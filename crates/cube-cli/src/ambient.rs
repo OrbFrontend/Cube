@@ -1586,6 +1586,7 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
     };
     Look {
         zoomed: frame.zoom.is_some(),
+        number: None,
         preface: new,
         text: format!("Now {}.{} In front: {window}", clock(), woke.map(|w| format!(" {w}.")).unwrap_or_default()),
         detail: listing.into(),

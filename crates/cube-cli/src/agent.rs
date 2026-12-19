@@ -42,6 +42,7 @@ You operate a {COMPUTER} by looking at screenshots of the window in front and ac
 - Text is split into CONTENT (what you work on) and APP UI (tab strips, toolbars). App UI text such as other tabs' titles describes other pages, not your progress.
 - Recent calls and results stay in this conversation. Older turns are kept in a short summary. Trust your notes and don't go back to re-check them after switching apps.
 - As soon as the screenshot shows the goal is achieved, call `done` in that same turn. Don't spend turns verifying, waiting, reloading or redoing finished work.
+- Each turn's look has a number. `done` with success=true lists evidence: for each part of the goal, the look that shows it done and what it shows. At least one cited look must come after your last action.
 - Call `done` with success=false if the goal is clearly impossible.";
 
 /// Screen mode: what the model sees instead of the front window.
@@ -144,7 +145,10 @@ fn base_tools() -> Value {
             "name":"done",
             "description":"Finish the task.",
             "parameters":{"type":"object","required":["success","summary"],"properties":{"note":{"type":"string"},
-                "success":{"type":"boolean"},"summary":{"type":"string"}}}
+                "success":{"type":"boolean"},"summary":{"type":"string"},
+                "evidence":{"type":"array","description":"required when success is true","items":{"type":"object","required":["look","shows"],"properties":{
+                    "look":{"type":"integer","description":"a look number"},
+                    "shows":{"type":"string","description":"what in that look shows a part of the goal done"}}}}}}
         }},
         ask_tool()
     ])
@@ -1429,6 +1433,12 @@ struct Task<'a> {
     stalled: usize,
     /// Batches in a row of nothing but `wait`.
     idle_batches: usize,
+    /// The looks the model was shown, by number (the turn).
+    shown: Vec<usize>,
+    /// The last turn that acted: its look came before that action.
+    acted: usize,
+    /// `done` calls refused for their evidence.
+    refused_done: usize,
     usage: Usage,
 }
 
@@ -1486,7 +1496,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     let frame = ctx.capture()?;
     let mut t = Task {
         goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, dead: vec![], quiet_since,
-        bad_replies: 0, stalled: 0, idle_batches: 0, usage: Usage::default(),
+        bad_replies: 0, stalled: 0, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, usage: Usage::default(),
     };
     for turn in 1..=max_turns {
         if !t.turn(turn)? {
@@ -1543,6 +1553,7 @@ impl Task<'_> {
         self.ctx.note_zoom_exit(&mut self.transcript);
         let look = Look {
             zoomed: frame.zoom.is_some(),
+            number: Some(turn),
             preface: String::new(),
             text: format!("In front: {}", self.ctx.view_text(&app, true)),
             detail: std::mem::take(&mut seen.listing),
@@ -1572,6 +1583,7 @@ impl Task<'_> {
         };
         self.bad_replies = 0;
         self.transcript.push(&self.client, look, &call);
+        self.shown.push(turn);
         if let Some(chars) = self.transcript.fit(context) {
             eprintln!("{} · conversation kept under {chars} characters", context_note(&self.client));
         }
@@ -1595,12 +1607,7 @@ impl Task<'_> {
             eprintln!("turn {turn} reasoning: {}", call.reasoning.trim());
         }
         let question = match call.name.as_str() {
-            "done" => {
-                audit(json!({"ts": now_secs(), "turn": turn, "done": call.args}));
-                let outcome = if call.args["success"].as_bool() == Some(true) { "Task completed" } else { "Task ended" };
-                eprintln!("{outcome} · {}", call.args["summary"].as_str().unwrap_or(""));
-                return Ok(false);
-            }
+            "done" => return Ok(self.done(turn, &call.args)),
             "ask" => match call.args["question"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
                 Some(q) => q.to_string(),
                 None => {
@@ -1609,6 +1616,7 @@ impl Task<'_> {
                 }
             },
             "computer" => {
+                self.acted = turn;
                 let mut acted = false;
                 let flow = self.batch(turn, &call.args, &marks, &mut || {
                     eprintln!("{timing} · act after {} ms", started.elapsed().as_millis());
@@ -1624,6 +1632,7 @@ impl Task<'_> {
                 };
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
+                self.acted = turn;
                 let code = self.ctx.opts.code.as_mut().expect("checked");
                 let choices = crate::ambient::ApprovalScope::ShellCommand.terminal_choices();
                 // Answering is your own input, not a takeover; what you do once
@@ -1648,6 +1657,37 @@ impl Task<'_> {
             }
         };
         self.ask(&question, false)
+    }
+
+    /// End the task, unless a claimed success doesn't cite a look that shows
+    /// it: then the model is told why and goes on, up to `DONE_REFUSALS`
+    /// times. False: the task is over.
+    fn done(&mut self, turn: usize, args: &Value) -> bool {
+        audit(json!({"ts": now_secs(), "turn": turn, "done": args}));
+        let summary = args["summary"].as_str().unwrap_or("");
+        if args["success"].as_bool() != Some(true) {
+            eprintln!("Task ended · {summary}");
+            return false;
+        }
+        match check_evidence(args, &self.shown, self.acted) {
+            Ok(evidence) => {
+                eprintln!("Task completed · {summary}");
+                for (look, shows) in evidence {
+                    eprintln!("  look {look}: {shows}");
+                }
+                false
+            }
+            Err(why) if self.refused_done < DONE_REFUSALS => {
+                self.refused_done += 1;
+                eprintln!("turn {turn}: done refused: {why}");
+                self.transcript.note(format!("Not done: {why}"));
+                true
+            }
+            Err(why) => {
+                eprintln!("Task ended · not verified ({why}) · {summary}");
+                false
+            }
+        }
     }
 
     /// A `computer` call: approve, run, and keep track of stalls.
@@ -1732,6 +1772,42 @@ impl Task<'_> {
         self.frame = self.ctx.capture()?;
         Ok(true)
     }
+}
+
+/// How many times `done` may be refused for its evidence before the task
+/// ends as not verified.
+const DONE_REFUSALS: usize = 2;
+
+/// A success claim's evidence: (look, what it shows) for looks the model
+/// was shown, at least one of them taken after the last action (a look
+/// comes before its turn's action). Err says what is wrong, for the model.
+fn check_evidence(args: &Value, shown: &[usize], acted: usize) -> Result<Vec<(usize, String)>, String> {
+    let latest = shown.last().copied().unwrap_or(0);
+    let items = args["evidence"].as_array().filter(|a| !a.is_empty()).ok_or(
+        "`done` with success=true needs evidence: for each part of the goal, the look that shows it done and what it shows",
+    )?;
+    let mut out = vec![];
+    for item in items {
+        let look = match &item["look"] {
+            Value::Number(n) => n.as_u64().map(|n| n as usize),
+            Value::String(s) => s.trim().trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok(),
+            _ => None,
+        };
+        let shows = item["shows"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let (Some(look), Some(shows)) = (look, shows) else {
+            return Err("each evidence item needs a look number and what that look shows".into());
+        };
+        if !shown.contains(&look) {
+            return Err(format!("look {look} is not one you were shown; the current look is {latest}"));
+        }
+        out.push((look, shows.to_string()));
+    }
+    if out.iter().all(|&(look, _)| look <= acted) {
+        return Err(format!(
+            "every cited look is from before your last action, which came after look {acted}; cite a later one, such as the current look {latest}, if it shows the goal done"
+        ));
+    }
+    Ok(out)
 }
 
 /// "muse context 32768 tokens", from the endpoint's model list.
@@ -2332,6 +2408,32 @@ mod tests {
         assert!(aim(json!({"action":"click","target":"a16"})).conflict(&frame).is_none());
         assert!(aim(json!({"action":"click","target":"a16","x":0,"y":0})).conflict(&frame).is_none());
         assert!(aim(json!({"action":"drag","x":219,"y":15,"to_target":"a16","x2":900,"y2":400})).conflict(&frame).is_some());
+    }
+
+    #[test]
+    fn done_cites_looks_it_was_shown_with_one_after_the_last_action() {
+        let shown = [1, 2, 4, 5];
+        let check = |evidence: Value, acted| check_evidence(&json!({"success":true,"summary":"s","evidence":evidence}), &shown, acted);
+        // Something done at look 2, the rest confirmed at the current look.
+        let ok = check(json!([{"look":2,"shows":"sent mail in Sent"},{"look":"look 5","shows":"event in calendar"}]), 4).unwrap();
+        assert_eq!(ok, [(2, "sent mail in Sent".to_string()), (5, "event in calendar".to_string())]);
+        assert!(check(json!([{"look":5,"shows":"saved"}]), 0).is_ok(), "no action yet");
+        let err = |evidence, acted| check(evidence, acted).unwrap_err();
+        assert!(err(json!([]), 4).contains("needs evidence"));
+        assert!(check_evidence(&json!({"success":true}), &shown, 4).unwrap_err().contains("needs evidence"));
+        assert!(err(json!([{"look":5}]), 4).contains("what that look shows"));
+        assert!(err(json!([{"look":5,"shows":"  "}]), 4).contains("what that look shows"));
+        assert!(err(json!([{"look":3,"shows":"x"}]), 2).contains("look 3 is not one you were shown; the current look is 5"));
+        let stale = err(json!([{"look":2,"shows":"x"},{"look":4,"shows":"y"}]), 4);
+        assert!(stale.contains("after look 4") && stale.contains("current look 5"), "{stale}");
+    }
+
+    #[test]
+    fn done_schema_and_prompt_ask_for_evidence() {
+        let t = tools(false);
+        let done = t.as_array().unwrap().iter().find(|t| t["function"]["name"] == "done").unwrap();
+        assert_eq!(done["function"]["parameters"]["properties"]["evidence"]["items"]["required"], json!(["look", "shows"]));
+        assert!(system(false).contains("lists evidence"));
     }
 
     fn zoom_fixture() -> (Ctx, Frame) {

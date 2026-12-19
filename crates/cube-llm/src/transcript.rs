@@ -47,6 +47,8 @@ pub struct Look {
     pub text: String,
     /// Kept even when a long window title and the screenshot are dropped.
     pub zoomed: bool,
+    /// Shown as "Look N." so the model can cite it (task mode).
+    pub number: Option<usize>,
     /// The listing and caption go with the screenshot.
     pub detail: String,
     pub caption: String,
@@ -97,7 +99,13 @@ impl Turn {
     fn summary(&self) -> Line {
         let view = &self.look.text;
         let call = if !view.is_empty() && view.chars().count() <= 100 { format!("{view}; {}", self.call) } else { self.call.clone() };
-        let call = if self.look.zoomed { format!("[zoomed] {call}") } else { call };
+        let tag = match (self.look.number, self.look.zoomed) {
+            (Some(n), true) => format!("[look {n}, zoomed] "),
+            (Some(n), false) => format!("[look {n}] "),
+            (None, true) => "[zoomed] ".into(),
+            (None, false) => String::new(),
+        };
+        let call = format!("{tag}{call}");
         let user = self.result.iter().any(|l| l.user);
         let mut results: Vec<_> = self.result.iter().collect();
         // Reserve up to half the line for results. If they won't fit, put
@@ -185,7 +193,11 @@ pub(super) fn strip_reasoning(reply: &mut Value) {
 /// The caption comes last so a text-only breakpoint covers the screenshot.
 fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option<Ttl>, image: &dyn Fn(&Look, &[u8]) -> Value) -> Value {
     let next = next.join("\n");
-    let parts = [head.unwrap_or(""), &next, &look.preface, &look.text, &look.detail];
+    let view = match look.number {
+        Some(n) => format!("Look {n}. {}", look.text),
+        None => look.text.clone(),
+    };
+    let parts = [head.unwrap_or(""), &next, &look.preface, &view, &look.detail];
     let text: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     let mut content = vec![json!({"type":"text","text":text.join("\n\n")})];
     if let Some(jpeg) = &look.jpeg {
@@ -467,6 +479,16 @@ mod tests {
         let view = Look { zoomed: true, text: "long window title ".repeat(20), ..Default::default() };
         t.push(&client("m"), view, &call("computer", "", ""));
         assert!(t.turns[0].summary().text.starts_with("[zoomed] computer"));
+    }
+
+    #[test]
+    fn a_numbered_look_says_its_number_and_keeps_it_in_the_summary() {
+        let look = Look { number: Some(7), zoomed: true, text: "In front: Notes".into(), ..Default::default() };
+        let m = look_message(None, &[], &look, None, &|_, _| json!({}));
+        assert_eq!(m["content"][0]["text"], "Look 7. In front: Notes");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.push(&client("m"), Look { text: "long window title ".repeat(20), ..look }, &call("computer", "", ""));
+        assert!(t.turns[0].summary().text.starts_with("[look 7, zoomed] computer"));
     }
 
     #[test]
