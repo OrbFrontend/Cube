@@ -20,12 +20,16 @@
 //! session bus) are not sandboxed, so approval is the guard for those.
 
 #[cfg(unix)]
-use std::io::Read;
+use std::io::{PipeReader, Read};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 #[cfg(all(test, target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 #[cfg(unix)]
 use std::time::Instant;
@@ -110,7 +114,7 @@ pub fn schema(allow_net: bool) -> Value {
     };
     let network = if allow_net { "Network access enabled." } else { "Network access blocked." };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a sandboxed {} command. Write files in the working directory or temporary storage. {network}{scripting} Returns exit status and truncated stdout and stderr.", shell().name),
+        "description":format!("Run a sandboxed {} command. Write files in the working directory or temporary storage. {network}{scripting} Background processes stop when the command ends. Returns exit status and truncated stdout and stderr.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string"},"timeout_s":{"type":"number","description":"default 30, max 120"}}}}})
 }
@@ -192,10 +196,10 @@ impl Tools {
     #[cfg(target_os = "linux")]
     fn sandbox_args(&self) -> Vec<String> {
         let w = self.workdir.display().to_string();
-        let mut a: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", &w, &w, "--chdir", &w, "--die-with-parent", "--new-session"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut a: Vec<String> = [
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--bind", &w, &w, "--chdir", &w, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1",
+        ].iter().map(|s| s.to_string()).collect();
         if !self.allow_net {
             a.push("--unshare-net".into());
         }
@@ -209,41 +213,124 @@ impl Tools {
         };
         let sh = shell();
         let mut c = Command::new(bwrap);
-        c.args(self.sandbox_args()).arg("--").arg(&sh.path).args(sh.args).arg(cmd).current_dir(&self.workdir).env_remove("BASH_ENV").env_remove("ENV");
+        // Run a small shell as PID 1. Its exit kills the namespace, and
+        // --die-with-parent kills it if we stop bwrap on timeout.
+        // kill -0 -1 checks for anyone else before the namespace goes away.
+        // Signal leftovers on fd 0. The command itself gets /dev/null.
+        let init = r#"
+            "$0" "$@" </dev/null
+            status=$?
+            kill -0 -1 2>/dev/null && printf x >&0
+            exit "$status"
+        "#;
+        c.args(self.sandbox_args()).arg("--").arg(&sh.path).args(sh.args).arg(init).arg(&sh.path).args(sh.args).arg(cmd);
+        c.current_dir(&self.workdir).env_remove("BASH_ENV").env_remove("ENV");
         Ok(c)
     }
 }
 
-/// Run with a timeout; report exit code, stdout, stderr.
+#[cfg(unix)]
+fn poll_fd(pipe: &impl AsRawFd) -> libc::pollfd {
+    libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 }
+}
+
+// Read one chunk per ready pipe so busy output can't starve the timeout.
+#[cfg(unix)]
+fn drain(pipe: &mut impl Read, fd: &mut libc::pollfd, output: &mut Vec<u8>) {
+    if fd.revents == 0 {
+        return;
+    }
+    let mut buf = [0; 16384];
+    match pipe.read(&mut buf) {
+        Ok(0) => fd.fd = -1,
+        Ok(n) => output.extend_from_slice(&buf[..n]),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(_) => fd.fd = -1,
+    }
+}
+
+/// Run with a timeout and stop the command's processes before returning.
 #[cfg(unix)]
 fn run(cmd: &mut Command, timeout: f64) -> String {
-    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-        Ok(c) => c,
-        Err(e) => return format!("Could not start the shell command: {e}"),
+    #[cfg(target_os = "linux")]
+    let (leftovers, stdin) = match std::io::pipe() {
+        Ok((reader, writer)) => (Some(reader), Stdio::from(writer)),
+        Err(e) => return format!("Could not create the shell status pipe: {e}"),
     };
-    // Drain pipes on threads so a chatty process can't block on a full pipe.
-    fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = r.read_to_string(&mut s);
-            s
-        })
+    #[cfg(target_os = "macos")]
+    let (leftovers, stdin) = (None, Stdio::null());
+    match cmd.process_group(0).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => collect(child, timeout, leftovers),
+        Err(e) => format!("Could not start the shell command: {e}"),
     }
-    let (to, te) = (drain(child.stdout.take().unwrap()), drain(child.stderr.take().unwrap()));
+}
+
+#[cfg(unix)]
+fn collect(mut child: Child, timeout: f64, leftovers: Option<PipeReader>) -> String {
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut fds = [poll_fd(&stdout), poll_fd(&stderr)];
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let mut pump = || {
+        // Each pipe has just one reader. A ready read won't block.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) } > 0 {
+            drain(&mut stdout, &mut fds[0], &mut o);
+            drain(&mut stderr, &mut fds[1], &mut e);
+        }
+        fds.iter().any(|fd| fd.fd >= 0)
+    };
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
-            Ok(None) if start.elapsed().as_secs_f64() < timeout => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+            Ok(None) if start.elapsed().as_secs_f64() < timeout => {
+                pump();
             }
+            _ => break None,
         }
     };
-    let (o, e) = (to.join().unwrap_or_default(), te.join().unwrap_or_default());
-    report(status.map(|st| st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())), timeout, &o, &e)
+
+    let stopped = stop(&mut child, status.is_none(), leftovers);
+    // A process that left the group may still have a pipe open.
+    let end = Instant::now() + Duration::from_secs(1);
+    let mut open = true;
+    while open && Instant::now() < end {
+        open = pump();
+    }
+
+    let code = status.map(|st| st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()));
+    let mut result = report(code, timeout, &String::from_utf8_lossy(&o), &String::from_utf8_lossy(&e));
+    let after_status = result.find('\n').unwrap();
+    if open {
+        result.insert_str(after_status, "\nStopped reading output because a pipe stayed open.");
+    }
+    if stopped {
+        let note = if status.is_none() {
+            "\nProcesses still running at the timeout were stopped."
+        } else {
+            "\nBackground processes the command started were stopped when it ended."
+        };
+        result.insert_str(after_status, note);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn stop(child: &mut Child, timed_out: bool, leftovers: Option<PipeReader>) -> bool {
+    // After a normal exit the shell is reaped, so a successful kill
+    // means there were other processes in its group.
+    let pgid = child.id() as libc::pid_t;
+    let killed = unsafe { libc::killpg(pgid, libc::SIGKILL) == 0 };
+    if timed_out {
+        let stopped = killed || child.kill().is_ok();
+        let _ = child.wait();
+        return stopped;
+    }
+    // Linux PID 1 writes a byte if the namespace still had members.
+    killed || leftovers.is_some_and(|pipe| {
+        let mut fd = poll_fd(&pipe);
+        unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLIN != 0 }
+    })
 }
 
 /// What the model is shown: exit code (None: the timeout stopped it), then
@@ -256,9 +343,90 @@ fn report(code: Option<String>, timeout: f64, o: &str, e: &str) -> String {
     format!("{code}\nstdout:\n{}\nstderr:\n{}", truncate(o, 2000), truncate(e, 1000))
 }
 
+#[cfg(all(test, unix))]
+mod process_tests {
+    use super::*;
+
+    fn shell_command(cmd: &str, timeout: f64, name: &str) -> (String, Duration) {
+        let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
+        let t = Tools::new(dir.clone(), false, false).unwrap();
+        let start = Instant::now();
+        let out = t.run_shell(cmd, timeout);
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(dir);
+        (out, elapsed)
+    }
+
+    fn assert_sleep_gone(duration: &str) {
+        let pattern = format!(r"(^|/)sleep {}$", duration.replace('.', "[.]"));
+        let found = Command::new("pgrep").args(["-f", &pattern]).output().unwrap();
+        assert_eq!(found.status.code(), Some(1), "sleep {duration}: {found:?}");
+    }
+
+    #[test]
+    fn open_pipe_does_not_hide_partial_output() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+
+        // Keep the writer open as if a process had left the group.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"partial").unwrap();
+        let mut child = Command::new("true").process_group(0).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdout = Some(OwnedFd::from(reader).into());
+        let start = Instant::now();
+        let out = collect(child, 10.0, None);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
+    }
+
+    pub(super) fn background() {
+        let (out, elapsed) = shell_command("echo hi; sleep 37.3 &", 10.0, "background");
+        assert_sleep_gone("37.3");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert!(out.starts_with("exit 0\nBackground processes") && out.contains("stdout:\nhi\n"), "{out}");
+    }
+
+    pub(super) fn timeout() {
+        let (out, elapsed) = shell_command("echo before; sleep 38.4; echo after", 1.0, "timeout");
+        assert_sleep_gone("38.4");
+        assert!((1.0..3.0).contains(&elapsed.as_secs_f64()), "{elapsed:?}");
+        assert!(out.starts_with("Command stopped after the 1 s timeout\nProcesses still running"), "{out}");
+        assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
+    }
+
+    pub(super) fn normal() {
+        let (out, _) = shell_command("echo hi; echo err >&2; exit 7", 10.0, "normal");
+        assert_eq!(out, "exit 7\nstdout:\nhi\n\nstderr:\nerr\n");
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
+
+    #[test]
+    fn stops_background_processes_on_exit() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        process_tests::background();
+    }
+
+    #[test]
+    fn stops_grandchildren_on_timeout() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        process_tests::timeout();
+    }
+
+    #[test]
+    fn preserves_output_and_exit_code() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        process_tests::normal();
+    }
 
     #[test]
     fn shell_is_sandboxed() {
@@ -302,6 +470,21 @@ mod linux_shell_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::*;
+
+    #[test]
+    fn stops_background_processes_on_exit() {
+        process_tests::background();
+    }
+
+    #[test]
+    fn stops_grandchildren_on_timeout() {
+        process_tests::timeout();
+    }
+
+    #[test]
+    fn preserves_output_and_exit_code() {
+        process_tests::normal();
+    }
 
     #[test]
     fn user_zsh_startup_files_are_skipped() {
