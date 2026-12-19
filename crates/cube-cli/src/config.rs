@@ -301,6 +301,27 @@ pub fn save_said(said: &Said) -> Result<(), String> {
     write(&said_path(), said)
 }
 
+fn ended_path() -> PathBuf {
+    dir().join("ended.json")
+}
+
+/// Why the model ended the always-on conversation, if it did and you haven't
+/// written since.
+pub fn load_ended() -> Option<String> {
+    std::fs::read(ended_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// `None`: the conversation goes on.
+pub fn save_ended(reason: Option<&str>) -> Result<(), String> {
+    match reason {
+        Some(r) => write(&ended_path(), &r),
+        None => match std::fs::remove_file(ended_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Write JSON atomically, readable only by you: config.json can hold a key.
 fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     use std::io::Write;

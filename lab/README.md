@@ -4,6 +4,24 @@ Findings from spikes on the dev Mac. Each file is dated and states what was run,
 
 Probes that replayed saved captures of the author's screen (ambient-replay, stillness, scroll-dy, labs 24, 30, 31) and those captures aren't published; their notes keep the method and the results.
 
+## Failure categories
+
+From lab 41 on, a replay lab or task eval puts every failed run in exactly one of these categories, taken from NVIDIA NOCA's failure triage. The list stays fixed, so results can be compared across labs (`crates/cube-cli/src/triage.rs`):
+
+| Category | When |
+|---|---|
+| agent error | the model chose wrong: bad target, misread screen, wrong plan, a false "done" |
+| grader issue | the lab's check counted the run wrong |
+| task ambiguity | the goal allowed what the model did, or left out something only the user knew |
+| simulated user | a scripted answer or message misled the model or didn't fit what it asked |
+| environment | capture, input, the app, the OS, a locked screen or a fixture broke |
+| step budget | the steps (`--steps`, or the replay's call budget) ran out first |
+| harness gave up | Cube stopped the run: unusable replies in a row, `done` refused too often, stuck with no one to ask |
+
+Report results as the line `triage::tally` prints: `7/10 passed · agent error 2 · step budget 1`, categories in this order, then `not triaged N`. Replay probes are test modules inside `cube-cli`, so they can call it. A user's cancellation is not a failure and isn't counted. `cube agent` already sets the categories only the harness can know (step budget, harness gave up, environment). It writes the outcome to `audit.jsonl` and to `outcome.json` in the `--save` folder. When the model reports a failure (`done` with `success: false`), the run is left untriaged until someone reads it.
+
+## Notes
+
 - [00-dragon-balls.md](00-dragon-balls.md): inventory of the machine, toolchain, permissions and models, done before milestone 1
 - [01-m1-ax-tree.md](01-m1-ax-tree.md): milestone 1, AX dump + AXPress (tier 1 ghost click confirmed)
 - [02-agent-loop-vscode.md](02-agent-loop-vscode.md): first DeepSeek loop on VS Code; tier 2 typing works; direction change to vision-first

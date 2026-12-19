@@ -26,6 +26,8 @@ use platform::screen::{self, Frame, WindowInfo};
 use platform::ax;
 use serde_json::{Value, json};
 
+use crate::triage::{self, Failure};
+
 /// The system prompt, for this platform (see `system`).
 const SYSTEM: &str = "\
 You operate a {COMPUTER} by looking at screenshots of the window in front and acting on it. Each turn names the app and window you are looking at.
@@ -1439,6 +1441,9 @@ struct Task<'a> {
     acted: usize,
     /// `done` calls refused for their evidence.
     refused_done: usize,
+    /// How the run ended and why, once it has (unset when a turn returns
+    /// false: you stopped it).
+    end: Option<(triage::Outcome, String)>,
     usage: Usage,
 }
 
@@ -1496,12 +1501,37 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     let frame = ctx.capture()?;
     let mut t = Task {
         goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, dead: vec![], quiet_since,
-        bad_replies: 0, stalled: 0, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, usage: Usage::default(),
+        bad_replies: 0, stalled: 0, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
     };
+    let mut result = Ok(());
+    let mut last = 0;
     for turn in 1..=max_turns {
-        if !t.turn(turn)? {
-            break;
+        last = turn;
+        match t.turn(turn) {
+            Ok(true) => {}
+            Ok(false) => {
+                t.end.get_or_insert((triage::Outcome::Cancelled, "stopped by the user".into()));
+                break;
+            }
+            Err(e) => {
+                // A model call that failed for good says so itself; anything
+                // else is the screen, the app or the OS failing under Cube.
+                t.end.get_or_insert((triage::Outcome::Failed(Some(Failure::Environment)), e.clone()));
+                result = Err(e);
+                break;
+            }
         }
+    }
+    let (outcome, why) = t.end.take().unwrap_or_else(|| (triage::Outcome::Failed(Some(Failure::StepBudget)), format!("{max_turns} steps used without done")));
+    eprintln!("Outcome · {} · {why}", outcome.describe());
+    let mut entry = outcome.json(&why);
+    entry["ts"] = json!(now_secs());
+    entry["goal"] = json!(goal);
+    entry["model"] = json!(t.client.model);
+    entry["turns"] = json!(last);
+    audit(entry.clone());
+    if let Some(d) = &t.save_dir {
+        let _ = std::fs::write(d.join("outcome.json"), entry.to_string());
     }
     if let Some(g) = t.ctx.ghost.as_mut() {
         g.hide();
@@ -1512,7 +1542,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         "pointer actions · accessibility {} · app-directed {} · borrowed cursor {} · model time {:.1}s · {cost} · {}",
         t.ctx.tiers[0], t.ctx.tiers[1], t.ctx.tiers[2], u.model_ms as f64 / 1000.0, cache_share(u.cached, u.prompt)
     );
-    Ok(())
+    result
 }
 
 impl Task<'_> {
@@ -1579,7 +1609,10 @@ impl Task<'_> {
                 sleep(Duration::from_millis(500));
                 return Ok(true);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("{} unusable model replies in a row: {e}", self.bad_replies + 1)));
+                return Err(e);
+            }
         };
         self.bad_replies = 0;
         self.transcript.push(&self.client, look, &call);
@@ -1667,6 +1700,8 @@ impl Task<'_> {
         let summary = args["summary"].as_str().unwrap_or("");
         if args["success"].as_bool() != Some(true) {
             eprintln!("Task ended · {summary}");
+            // The model's own account: whose fault it was needs a reader.
+            self.end = Some((triage::Outcome::Failed(None), summary.into()));
             return false;
         }
         match check_evidence(args, &self.shown, self.acted) {
@@ -1675,6 +1710,7 @@ impl Task<'_> {
                 for (look, shows) in evidence {
                     eprintln!("  look {look}: {shows}");
                 }
+                self.end = Some((triage::Outcome::Finished, summary.into()));
                 false
             }
             Err(why) if self.refused_done < DONE_REFUSALS => {
@@ -1685,6 +1721,7 @@ impl Task<'_> {
             }
             Err(why) => {
                 eprintln!("Task ended · not verified ({why}) · {summary}");
+                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("done refused {} times: {why}", DONE_REFUSALS + 1)));
                 false
             }
         }
@@ -1751,6 +1788,7 @@ impl Task<'_> {
         let Some(answer) = ask_user(self.ctx.home, question) else {
             if self.stalled >= STUCK_AFTER {
                 eprintln!("Task ended · no visible progress for {} turns and no way to ask for help", self.stalled);
+                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("stuck for {} turns, no one to ask", self.stalled)));
                 return Ok(false);
             }
             self.transcript.note(NO_ANSWER);

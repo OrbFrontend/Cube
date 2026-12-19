@@ -19,6 +19,7 @@ mod os;
 #[cfg(windows)]
 mod paste;
 mod tools;
+mod triage;
 mod tui;
 
 use platform::ax::{self, Node, WalkOptions};
