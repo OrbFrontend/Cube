@@ -1,0 +1,21 @@
+[package]
+name = "cube-mac"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Apple frameworks only build for Apple targets; on Linux this crate is empty
+# (cube-cli uses cube-linux there).
+[target.'cfg(target_os = "macos")'.dependencies]
+cube-frame = { path = "../cube-frame" }
+cube-ocr = { path = "../cube-ocr" }
+objc2-core-foundation.workspace = true
+objc2-application-services.workspace = true
+serde.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-screen-capture-kit.workspace = true
+objc2-core-graphics.workspace = true
+block2.workspace = true

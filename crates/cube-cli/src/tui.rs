@@ -1,0 +1,3371 @@
+//! `cube` with no arguments: the TUI. One screen to talk to Cube (what you
+//! type is what it follows) and watch what it sees and does; settings and
+//! help behind tab. Answer approvals, pause and resume.
+//! The mouse works where a click has one obvious meaning: the approval
+//! buttons, the keys in the footer, entries that open in the activity log,
+//! a long message of yours, and settings rows; the wheel scrolls what is
+//! under it. On Windows the right button pastes (`paste`). Everything else
+//! stays keyboard only.
+//! The always-on engine runs on the main thread (AppKit needs it); the TUI
+//! draws and reads keys on its own thread.
+
+use std::sync::mpsc::{self, Sender};
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ratatui::Frame;
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+#[cfg(unix)]
+use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::ambient::{self, Approval, Cmd, Kind, Link, Shared, State};
+use crate::agent::ApprovalPolicy;
+use crate::config::{Config, KeySource};
+use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
+use cube_llm::route::PRESETS;
+
+pub fn run() -> Result<(), String> {
+    let cfg = Config::load();
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (tx, rx) = mpsc::channel();
+    // Anything printed to stderr would scribble over the screen.
+    let log_path = redirect_stderr();
+    let link = Link::new(shared.clone(), rx, false);
+    let ui = {
+        let shared = shared.clone();
+        let cfg = cfg.clone();
+        let tx = tx.clone();
+        let abort = link.abort.clone();
+        std::thread::spawn(move || ui_main(shared, tx, cfg, log_path, abort))
+    };
+    let mut cfg = cfg;
+    let mut said = String::new();
+    while let Err(e) = ambient::run(cfg.clone(), &link, true) {
+        // No engine (e.g. no API key): keep the TUI up to show why. Changed
+        // settings may fix it: start again with them.
+        {
+            let mut s = shared.lock().unwrap();
+            s.state = State::Unavailable(e.clone());
+            if e != said {
+                s.log.push_back(ambient::Entry { clock: ambient::clock(), kind: Kind::Error, text: e.clone() });
+                said = e;
+            }
+            s.dirty = true;
+        }
+        let changed = loop {
+            match link.rx.recv() {
+                Ok(Cmd::Config(c)) => break Some(*c),
+                Ok(Cmd::Quit) | Err(_) => break None,
+                Ok(_) => {}
+            }
+        };
+        let Some(c) = changed else { break };
+        cfg = c;
+        let mut s = shared.lock().unwrap();
+        s.state = State::Starting;
+        s.dirty = true;
+    }
+    drop(tx);
+    ui.join().map_err(|_| "the TUI crashed".to_string())?
+}
+
+/// Send stderr to Cube's log file while the TUI owns the terminal.
+fn redirect_stderr() -> String {
+    let dir = crate::config::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("cube.log");
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe { libc::dup2(f.as_raw_fd(), 2) };
+        }
+        // Rust looks the stderr handle up on every write, so swapping it is enough.
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::IntoRawHandle;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+            }
+            const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+            unsafe { SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle()) };
+        }
+    }
+    path.display().to_string()
+}
+
+/// A one-line text editor with the keys people bring from shells and text
+/// fields: readline's (^A ^E ^B ^F, ^H ^D, ^W ^U ^K, ^Y, Alt+B/F/D,
+/// Alt+Backspace) and the PC ones (Home/End, Ctrl or Alt with the arrows,
+/// Backspace and Delete), and undo on ^Z or ^_. Most terminals send
+/// Ctrl+Backspace as ^H, so ^H takes a word like Ctrl+Backspace does.
+#[derive(Clone, Default)]
+struct Editor {
+    text: Vec<char>,
+    at: usize,
+    /// The last text cut by a word or line key, for ^Y.
+    killed: Vec<char>,
+    /// Earlier states, for undo. A run of typing is one step.
+    undo: Vec<(Vec<char>, usize)>,
+    typing: bool,
+}
+
+impl Editor {
+    fn new(s: &str) -> Self {
+        let text: Vec<char> = s.chars().collect();
+        Self { at: text.len(), text, ..Self::default() }
+    }
+    fn value(&self) -> String {
+        self.text.iter().collect()
+    }
+    fn key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        // With an arrow, Backspace or Delete, either modifier means a word.
+        let word = ctrl || alt;
+        let end = self.text.len();
+        let before = (self.text.clone(), self.at);
+        let typing = std::mem::take(&mut self.typing);
+        match k.code {
+            KeyCode::Char('z' | '7' | '_' | '/') if ctrl && !alt => {
+                if let Some((text, at)) = self.undo.pop() {
+                    (self.text, self.at) = (text, at);
+                }
+                return;
+            }
+            KeyCode::Char('a') if ctrl && !alt => self.at = 0,
+            KeyCode::Char('e') if ctrl && !alt => self.at = end,
+            KeyCode::Char('b') if ctrl && !alt => self.at = self.at.saturating_sub(1),
+            KeyCode::Char('f') if ctrl && !alt => self.at = (self.at + 1).min(end),
+            KeyCode::Char('b') if alt && !ctrl => self.at = self.word_back(),
+            KeyCode::Char('f') if alt && !ctrl => self.at = self.word_forward(),
+            KeyCode::Char('d') if ctrl && !alt => self.cut_quietly(self.at, (self.at + 1).min(end)),
+            KeyCode::Char('d') if alt && !ctrl => self.cut(self.at, self.word_forward()),
+            KeyCode::Char('h') if ctrl => self.cut(self.word_back(), self.at),
+            KeyCode::Char('w') if ctrl && !alt => {
+                let mut i = self.at;
+                while i > 0 && self.text[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                while i > 0 && !self.text[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                self.cut(i, self.at);
+            }
+            KeyCode::Char('u') if ctrl && !alt => self.cut(0, self.at),
+            KeyCode::Char('k') if ctrl && !alt => self.cut(self.at, end),
+            KeyCode::Char('y') if ctrl && !alt => {
+                let killed = self.killed.clone();
+                self.put(&killed);
+            }
+            // Windows sends AltGr as Ctrl+Alt: what it types is text. A
+            // letter held with Ctrl or Alt is not.
+            KeyCode::Char(c) if !ctrl && !alt || cfg!(windows) && ctrl && alt => {
+                self.put(&[c]);
+                self.typing = true;
+            }
+            KeyCode::Backspace if word => self.cut(self.word_back(), self.at),
+            KeyCode::Backspace => self.cut_quietly(self.at.saturating_sub(1), self.at),
+            KeyCode::Delete if word => self.cut(self.at, self.word_forward()),
+            KeyCode::Delete => self.cut_quietly(self.at, (self.at + 1).min(end)),
+            KeyCode::Left if word => self.at = self.word_back(),
+            KeyCode::Right if word => self.at = self.word_forward(),
+            KeyCode::Left => self.at = self.at.saturating_sub(1),
+            KeyCode::Right => self.at = (self.at + 1).min(end),
+            KeyCode::Home => self.at = 0,
+            KeyCode::End => self.at = end,
+            _ => {}
+        }
+        if self.text != before.0 && !(typing && self.typing) {
+            self.remember(before);
+        }
+    }
+    /// Pasted text, on one line.
+    fn paste(&mut self, s: &str) {
+        let flat: Vec<char> = s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+        if !flat.is_empty() {
+            self.remember((self.text.clone(), self.at));
+            self.put(&flat);
+        }
+    }
+    fn remember(&mut self, state: (Vec<char>, usize)) {
+        if self.undo.len() == 100 {
+            self.undo.remove(0);
+        }
+        self.undo.push(state);
+    }
+    fn put(&mut self, s: &[char]) {
+        self.text.splice(self.at..self.at, s.iter().copied());
+        self.at += s.len();
+    }
+    /// Cut to the kill buffer, as ^U ^K ^W and the word keys do.
+    fn cut(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.killed = self.text[from..to].to_vec();
+        }
+        self.cut_quietly(from, to);
+    }
+    fn cut_quietly(&mut self, from: usize, to: usize) {
+        self.text.drain(from..to);
+        self.at = from;
+    }
+    /// Where the word before the cursor starts, as readline sees words:
+    /// runs of letters and digits.
+    fn word_back(&self) -> usize {
+        let mut i = self.at;
+        while i > 0 && !self.text[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+        while i > 0 && self.text[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+        i
+    }
+    /// Where the word after the cursor ends.
+    fn word_forward(&self) -> usize {
+        let mut i = self.at;
+        while i < self.text.len() && !self.text[i].is_alphanumeric() {
+            i += 1;
+        }
+        while i < self.text.len() && self.text[i].is_alphanumeric() {
+            i += 1;
+        }
+        i
+    }
+    /// The text as dots: for a key.
+    fn masked(&self) -> Self {
+        Editor { text: vec!['•'; self.text.len()], at: self.at, ..Self::default() }
+    }
+    /// The text with a block cursor.
+    fn spans(&self) -> Line<'static> {
+        let before: String = self.text[..self.at].iter().collect();
+        let under: String = self.text.get(self.at).map(|c| c.to_string()).unwrap_or(" ".into());
+        let after: String = self.text.get(self.at + 1..).map(|r| r.iter().collect()).unwrap_or_default();
+        Line::from(vec![Span::raw(before), Span::styled(under, Style::new().add_modifier(Modifier::REVERSED)), Span::raw(after)])
+    }
+    /// The text with its cursor on one row of `width` columns. Longer text
+    /// scrolls with the cursor, with "…" where some is hidden.
+    fn scrolled(&self, width: usize) -> Line<'static> {
+        let cols = |c: &char| c.width().unwrap_or(0);
+        let len = self.text.len();
+        if self.text.iter().map(cols).sum::<usize>() < width {
+            return self.spans();
+        }
+        // A column at each end is for the "…".
+        let room = width.saturating_sub(2);
+        let (mut from, mut to) = (0, (self.at + 1).min(len));
+        let mut used = self.text[..self.at].iter().map(cols).sum::<usize>() + self.text.get(self.at).map_or(1, cols);
+        while used > room && from < self.at {
+            used -= cols(&self.text[from]);
+            from += 1;
+        }
+        while to < len && used + cols(&self.text[to]) <= room {
+            used += cols(&self.text[to]);
+            to += 1;
+        }
+        let mut line = Editor { text: self.text[from..to].to_vec(), at: self.at - from, ..Self::default() }.spans();
+        if from > 0 {
+            line.spans.insert(0, Span::raw("…"));
+        }
+        if to < len {
+            line.spans.push(Span::raw("…"));
+        }
+        line
+    }
+    /// The text with its cursor, word-wrapped to `width` columns, and the row
+    /// the cursor is on. Every character is kept, so the cursor can be on any
+    /// of them. Only a space takes the last column: after a word there is
+    /// always room for the cursor.
+    fn wrapped(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+        let mut starts = vec![0];
+        let (mut start, mut word, mut used) = (0, 0, 0);
+        // The space at the end stands for the cursor there.
+        for (i, &c) in self.text.iter().chain(&[' ']).enumerate() {
+            let w = c.width().unwrap_or(0);
+            let room = if c == ' ' { width } else { width.saturating_sub(1) };
+            while used + w > room && i > start {
+                // A word longer than a row is split.
+                start = if word > start { word } else { i };
+                starts.push(start);
+                used = self.text[start..i].iter().map(|c| c.width().unwrap_or(0)).sum();
+            }
+            used += w;
+            if c == ' ' {
+                word = i + 1;
+            }
+        }
+        let row = starts.iter().rposition(|&s| s <= self.at).unwrap_or(0);
+        let ends = starts.iter().skip(1).copied().chain([self.text.len()]);
+        let lines = starts.iter().zip(ends).enumerate().map(|(n, (&from, to))| {
+            let text = self.text[from..to].to_vec();
+            if n == row { Editor { text, at: self.at - from, ..Self::default() }.spans() } else { Line::from(text.into_iter().collect::<String>()) }
+        });
+        (lines.collect(), row)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Endpoint,
+    ApiKey,
+    Model,
+    Options,
+    Screen,
+    Cursor,
+    Code,
+    Approval,
+    Quiet,
+    MinLook,
+    BusyLook,
+    Budget,
+    Excluded,
+    Notify,
+}
+
+/// Each setting, with its label and help.
+const FIELDS: [(Field, &str, &str); 14] = [
+    (Field::Endpoint, "Endpoint", "Where model requests go. ←→ choose a provider; Enter types any OpenAI-compatible or Anthropic URL, which is kept with the providers. A base URL is probed for its chat route; one ending in /chat/completions or /messages is used as is. Del twice forgets the selected URL, if it’s one you added."),
+    (Field::ApiKey, "  API key", "The key for the endpoint above: each endpoint keeps its own, and choosing one switches to its key. Saved in config.json, readable only by you. Left empty, Cube uses the provider’s environment variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or CUBE_API_KEY. Servers on this machine usually need none."),
+    (Field::Model, "Model", "Enter lists the models the endpoint offers (OpenRouter: only those that take images); type to filter. If it can’t list them, Enter uses what you type."),
+    (Field::Options, "  Request options", "What each request sends besides the conversation, for the endpoint and model above: temperature, top_p, max tokens, reasoning effort, tool choice, whether reasoning is kept, and any extra field. Enter opens them. When a provider refuses a field, the log shows its words: change that field here."),
+    (Field::Screen, "Capture scope", crate::os::SCREEN_HELP),
+    (Field::Cursor, "Borrow cursor", "Lets Cube move your pointer for hover, drag, and pointer actions it can’t perform through accessibility. Cube waits for idle input before using it."),
+    (Field::Code, "Shell commands", crate::os::CODE_HELP),
+    (Field::Approval, "Approval", "Changes only asks about actions like sending a message or deleting a file. Always asks before desktop actions. Off skips prompts, even for enabled shell commands."),
+    (Field::Quiet, "Idle time before desktop actions", "Cube waits until you’ve stopped using the mouse and keyboard for this long before it acts."),
+    (Field::MinLook, "Minimum time between looks", "Sets the shortest interval between looks, including looks prompted by a message. After its own step changes the screen, Cube looks right away. Each look is one model call."),
+    (Field::BusyLook, "Look interval while active", "After this interval, a change on screen can trigger a look while you work. A new message also triggers a look."),
+    (Field::Budget, "Hourly model budget", "Cube holds when model costs over the past 60 minutes reach this amount, across endpoints. Endpoints that don’t report cost aren’t counted, and Cube warns when that happens."),
+    (Field::Excluded, "Excluded apps", crate::os::EXCLUDED_HELP),
+    (Field::Notify, "Desktop notifications", crate::os::NOTIFY_HELP),
+];
+
+impl Field {
+    fn is_text(self) -> bool {
+        matches!(self, Field::Endpoint | Field::ApiKey | Field::Model | Field::Excluded)
+    }
+    /// ←→ step through values (shown in ‹ ›).
+    fn steps(self) -> bool {
+        (!self.is_text() && self != Field::Options) || self == Field::Endpoint
+    }
+    /// What an edit starts from: a key is typed afresh.
+    fn edit_value(self, c: &Config) -> String {
+        match self {
+            Field::Endpoint => c.endpoint(),
+            Field::ApiKey => String::new(),
+            _ => self.value(c),
+        }
+    }
+    fn value(self, c: &Config) -> String {
+        let onoff = |b: bool| if b { "On" } else { "Off" }.to_string();
+        match self {
+            Field::Endpoint => {
+                let e = c.endpoint();
+                let from = if c.endpoint.trim().is_empty() && std::env::var_os("CUBE_LLM_URL").is_some() { " (CUBE_LLM_URL)" } else { "" };
+                match PRESETS.iter().find(|p| p.1 == e) {
+                    Some(p) => format!("{} · {e}{from}", p.0),
+                    None => format!("{e}{from}"),
+                }
+            }
+            Field::ApiKey => match c.api_key() {
+                (k, KeySource::Settings) => format!("Saved · ••••{}", k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+                (_, KeySource::Env(var)) => format!("From {var}"),
+                (_, KeySource::NotNeeded) => "None (endpoint on this machine)".into(),
+                (_, KeySource::Missing) => "Not set".into(),
+            },
+            Field::Model => c.model(),
+            Field::Options => c.options().summary(),
+            Field::Screen => if c.whole_screen { "Displays" } else { "Active window" }.into(),
+            Field::Cursor => onoff(c.allow_cursor),
+            Field::Code => onoff(c.shell_commands),
+            Field::Approval => c.approval_policy.label().into(),
+            Field::Quiet => format!("{:.1} s", c.quiet_secs),
+            Field::MinLook => format!("{:.0} s", c.min_look_secs),
+            Field::BusyLook => if c.busy_look_secs <= 0.0 { "Off".into() } else { format!("{:.0} s", c.busy_look_secs) },
+            Field::Budget => if c.budget_per_hour <= 0.0 { "No limit".into() } else { format!("${:.2}", c.budget_per_hour) },
+            Field::Excluded => c.excluded_apps.join(", "),
+            Field::Notify => onoff(c.notify),
+        }
+    }
+    /// Left/right (dir -1/+1) or enter (dir 0, toggles).
+    fn adjust(self, c: &mut Config, dir: i32) {
+        let d = if dir == 0 { 1.0 } else { dir as f64 };
+        match self {
+            Field::Endpoint => {
+                c.keep_endpoint();
+                let all = c.endpoints();
+                let n = all.len() as i32;
+                let next = match all.iter().position(|e| *e == c.endpoint()) {
+                    Some(i) => (i as i32 + if dir < 0 { n - 1 } else { 1 }) % n,
+                    None => 0,
+                };
+                c.endpoint = all[next as usize].clone();
+            }
+            Field::Screen => c.whole_screen = !c.whole_screen,
+            Field::Cursor => c.allow_cursor = !c.allow_cursor,
+            Field::Code => c.shell_commands = !c.shell_commands,
+            Field::Approval => {
+                const ORDER: [ApprovalPolicy; 3] = [ApprovalPolicy::Every, ApprovalPolicy::Effects, ApprovalPolicy::Never];
+                let i = ORDER.iter().position(|&a| a == c.approval_policy).unwrap_or(1);
+                c.approval_policy = ORDER[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
+            }
+            Field::Notify => c.notify = !c.notify,
+            Field::Quiet => c.quiet_secs = (c.quiet_secs + 0.5 * d).clamp(0.5, 10.0),
+            Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
+            Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
+            Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
+            Field::ApiKey | Field::Model | Field::Options | Field::Excluded => {}
+        }
+    }
+    fn set_text(self, c: &mut Config, v: &str) {
+        match self {
+            Field::Endpoint => c.set_endpoint(v),
+            Field::ApiKey => c.set_api_key(v),
+            Field::Model => c.model = v.trim().to_string(),
+            Field::Excluded => c.excluded_apps = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            _ => {}
+        }
+    }
+}
+
+enum Screen {
+    /// What you told Cube, what it does, and the input.
+    Home,
+    Settings { sel: usize, edit: Option<Editor> },
+    Help,
+}
+
+struct Perms {
+    ax: bool,
+    screen: bool,
+    input: bool,
+    key: KeySource,
+    /// A command that makes capture cheap (Linux: KWin's screenshot grant).
+    capture_fix: Option<String>,
+}
+
+impl Perms {
+    fn check(cfg: &Config) -> Self {
+        Self {
+            ax: platform::ax::is_trusted(),
+            screen: platform::session::can_record_screen(),
+            input: platform::session::can_listen_to_input(),
+            key: cfg.api_key().1,
+            capture_fix: platform::session::capture_fix(),
+        }
+    }
+}
+
+/// Cut text to `width` columns, line by line.
+fn wrap_hard(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    text.lines()
+        .flat_map(|l| {
+            let chars: Vec<char> = l.chars().collect();
+            if chars.is_empty() { vec![String::new()] } else { chars.chunks(width).map(|c| c.iter().collect()).collect() }
+        })
+        .collect()
+}
+
+struct App {
+    shared: Arc<Mutex<Shared>>,
+    tx: Sender<Cmd>,
+    cfg: Config,
+    screen: Screen,
+    perms: Perms,
+    log_path: String,
+    /// One message in the status row, cleared by the next key. It has its
+    /// own row so it never takes the footer's keys or moves anything.
+    flash: Option<(String, Color)>,
+    /// What you're typing to Cube; kept while you visit settings.
+    input: Editor,
+    reply: Editor,
+    /// ^l once arms forgetting; a second ^l forgets.
+    forget_armed: bool,
+    /// Del was pressed once on an added endpoint: again forgets it.
+    delete_armed: bool,
+    /// The approval on screen: a new question starts at the top.
+    approval: RefCell<Option<Shown>>,
+    /// The reply, look or message shown in full in the activity log, by its
+    /// number (see `Shared::log_dropped`), so new entries don't move it.
+    expanded: Option<u64>,
+    /// The message opened under "Your messages": a newer one starts closed.
+    told_open: Option<String>,
+    help: RefCell<Pane>,
+    /// Cube's question.
+    asked: RefCell<Pane>,
+    /// The settings, what the selected one does (or the selected request
+    /// option), and the setup.
+    list: RefCell<Pane>,
+    about: RefCell<Pane>,
+    setup: RefCell<Pane>,
+    /// The request options.
+    opt_list: RefCell<Pane>,
+    now_view: RefCell<Pane>,
+    log_view: Cell<LogView>,
+    /// Clickable regions of the last frame.
+    hits: RefCell<Vec<(Rect, Hit)>>,
+    /// Choosing a model from the endpoint's list.
+    picker: Option<Picker>,
+    /// The endpoint's model list, fetched in the background.
+    models: Arc<Mutex<ModelList>>,
+    /// Request options for the endpoint and model in use.
+    opts: Option<OptsPanel>,
+}
+
+/// An approval as drawn, and when it first showed.
+struct Shown {
+    q: Approval,
+    at: Instant,
+    pane: Pane,
+}
+
+/// Rows in a box that may be too short for them, as last drawn: the rest
+/// scrolls.
+#[derive(Default)]
+struct Pane {
+    /// The text it shows: another one starts at its top.
+    of: String,
+    area: Rect,
+    /// The first row shown, how many fit, and how many there are.
+    top: usize,
+    rows: usize,
+    all: usize,
+}
+
+impl Pane {
+    fn show(&mut self, of: &str) {
+        if self.of != of {
+            *self = Self { of: of.into(), ..Self::default() };
+        }
+    }
+    fn fit(&mut self, area: Rect, rows: usize, all: usize) {
+        (self.area, self.rows, self.all) = (area, rows, all);
+        self.top = self.top.min(self.max());
+    }
+    /// How far it can scroll: 0 when everything shows.
+    fn max(&self) -> usize {
+        self.all.saturating_sub(self.rows)
+    }
+    /// Scroll as little as shows `rows`, or their start if they don't fit.
+    fn follow(&mut self, rows: Range<usize>) {
+        self.top = self.top.max(rows.end.saturating_sub(self.rows)).min(rows.start).min(self.max());
+    }
+    /// False when it is already as far as it goes.
+    fn scroll(&mut self, by: isize) -> bool {
+        let to = self.top.saturating_add_signed(by).min(self.max());
+        std::mem::replace(&mut self.top, to) != to
+    }
+    fn range(&self) -> String {
+        format!("lines {}–{} of {}", self.top + 1, self.top + self.rows, self.all)
+    }
+}
+
+/// Which part of the activity log shows.
+#[derive(Clone, Copy, Default)]
+struct LogView {
+    /// Keep the first line of this entry on this row, which may be out of
+    /// view. None: the newest lines, or the open entry once they push it up.
+    hold: Option<(u64, isize)>,
+    /// An entry was just opened: scroll as little as shows it.
+    reveal: bool,
+    /// The same for the first entry shown, and how many rows fit, as last drawn.
+    first: (u64, isize),
+    rows: usize,
+}
+
+/// The model list and the endpoint and key it was fetched with.
+#[derive(Default)]
+struct ModelList {
+    from: (String, String),
+    state: Models,
+}
+
+#[derive(Clone, Default)]
+enum Models {
+    #[default]
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
+}
+
+struct Picker {
+    filter: Editor,
+    /// The highlighted match; None: the model in use, else the first.
+    sel: Option<usize>,
+}
+
+impl Picker {
+    /// Models with every word of the filter in them.
+    fn matches<'a>(&self, models: &'a [String]) -> Vec<&'a String> {
+        let words: Vec<String> = self.filter.value().split_whitespace().map(str::to_lowercase).collect();
+        models.iter().filter(|m| words.iter().all(|w| m.to_lowercase().contains(w))).collect()
+    }
+
+    fn selected(&self, matches: &[&String], current: &str) -> usize {
+        self.sel.unwrap_or_else(|| matches.iter().position(|m| *m == current).unwrap_or(0)).min(matches.len().saturating_sub(1))
+    }
+}
+
+/// The request options panel: a row selected, maybe one being typed.
+struct OptsPanel {
+    sel: usize,
+    edit: Option<Editor>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Opt {
+    Temperature,
+    TopP,
+    MaxTokens,
+    Reasoning,
+    ToolChoice,
+    KeepReasoning,
+    Extra,
+}
+
+const OPTS: [(Opt, &str, &str); 7] = [
+    (Opt::Temperature, "Temperature", "Cube uses 0.2 except on Anthropic Messages, where it leaves temperature to Claude unless tool choice is Forced. ←→ steps, Enter types a value."),
+    (Opt::TopP, "Top P", "Not sent unless you set it. ←→ steps, Enter types a value."),
+    (Opt::MaxTokens, "Max output tokens", "Caps the answer. Cube’s: 4096 on Anthropic Messages, which requires it; not sent elsewhere. Models that want max_completion_tokens instead: add it under Extra fields."),
+    (Opt::Reasoning, "Reasoning effort", "Sent as reasoning_effort, OpenRouter’s reasoning.effort or Anthropic’s output_config.effort. Enter types any level the provider knows (minimal, xhigh, …)."),
+    (Opt::ToolChoice, "Tool choice", "Auto (Cube’s) lets Claude think before calling a tool. If the model answers in prose, Cube asks once more. Forced requires a tool call. Not sent leaves tool_choice out."),
+    (Opt::KeepReasoning, "Keep reasoning", "Kept (Cube’s): the model’s reasoning goes back to it with its earlier calls, and a local server (llama.cpp, vLLM, …) is asked to keep it in its template (chat_template_kwargs), Z.ai with thinking.clear_thinking. Not kept: for a provider that refuses reasoning fields in a request."),
+    (Opt::Extra, "Extra fields", "A JSON object merged into the request last: a value adds or replaces a field, null removes one. Example: {\"parallel_tool_calls\": null, \"top_k\": 40}"),
+];
+
+const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
+const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
+const MAX_TOKENS: [Option<u64>; 6] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384)];
+const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
+const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
+
+/// The next value in `list` from `cur` (one not in the list starts before it).
+fn step<T: PartialEq + Clone>(list: &[T], cur: &T, dir: i32) -> T {
+    let n = list.len() as i32;
+    let next = match list.iter().position(|x| x == cur) {
+        Some(i) => (i as i32 + dir).rem_euclid(n),
+        None if dir < 0 => n - 1,
+        None => 0,
+    };
+    list[next as usize].clone()
+}
+
+fn num(v: f64) -> String {
+    format!("{v}")
+}
+
+impl Opt {
+    fn value(self, o: &Options, protocol: cube_llm::route::Protocol) -> String {
+        match self {
+            Opt::Temperature => match &o.temperature {
+                Param::Cube => o.cube_temperature(protocol).map_or_else(|| "Cube’s (not sent)".into(), |t| format!("Cube’s ({t})")),
+                Param::Off => "Not sent".into(),
+                Param::Set(t) => num(*t),
+            },
+            Opt::TopP => o.top_p.map_or("Not sent".into(), num),
+            Opt::MaxTokens => o.max_tokens.map_or("Cube’s".into(), |n| n.to_string()),
+            Opt::Reasoning => o.reasoning.clone().unwrap_or_else(|| "Not sent".into()),
+            Opt::ToolChoice => match o.tool_choice {
+                ToolChoice::Auto => "Auto (Cube’s)".into(),
+                ToolChoice::Forced => "Forced".into(),
+                ToolChoice::Off => "Not sent".into(),
+            },
+            Opt::KeepReasoning if o.drop_reasoning => "Not kept".into(),
+            Opt::KeepReasoning => "Kept (Cube’s)".into(),
+            Opt::Extra if o.extra.is_empty() => "None".into(),
+            Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
+        }
+    }
+    fn steps(self) -> bool {
+        self != Opt::Extra
+    }
+    /// What typing starts from: the value you set, else nothing.
+    fn edit_value(self, o: &Options) -> String {
+        match self {
+            Opt::Temperature => if let Param::Set(t) = o.temperature { num(t) } else { String::new() },
+            Opt::TopP => o.top_p.map(num).unwrap_or_default(),
+            Opt::MaxTokens => o.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
+            Opt::Reasoning => o.reasoning.clone().unwrap_or_default(),
+            Opt::ToolChoice | Opt::KeepReasoning => String::new(),
+            Opt::Extra if o.extra.is_empty() => String::new(),
+            Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
+        }
+    }
+    fn adjust(self, o: &mut Options, dir: i32) {
+        match self {
+            Opt::Temperature => o.temperature = step(&TEMPERATURES, &o.temperature, dir),
+            Opt::TopP => o.top_p = step(&TOP_PS, &o.top_p, dir),
+            Opt::MaxTokens => o.max_tokens = step(&MAX_TOKENS, &o.max_tokens, dir),
+            Opt::Reasoning => o.reasoning = step(&EFFORTS, &o.reasoning.as_deref(), dir).map(String::from),
+            Opt::ToolChoice => o.tool_choice = step(&TOOL_CHOICES, &o.tool_choice, dir),
+            Opt::KeepReasoning => o.drop_reasoning = !o.drop_reasoning,
+            Opt::Extra => {}
+        }
+    }
+    fn reset(self, o: &mut Options) {
+        let d = Options::default();
+        match self {
+            Opt::Temperature => o.temperature = d.temperature,
+            Opt::TopP => o.top_p = d.top_p,
+            Opt::MaxTokens => o.max_tokens = d.max_tokens,
+            Opt::Reasoning => o.reasoning = d.reasoning,
+            Opt::ToolChoice => o.tool_choice = d.tool_choice,
+            Opt::KeepReasoning => o.drop_reasoning = d.drop_reasoning,
+            Opt::Extra => o.extra = d.extra,
+        }
+    }
+    /// Read what was typed; empty goes back to Cube's.
+    fn set_text(self, o: &mut Options, v: &str) -> Result<(), String> {
+        let v = v.trim();
+        let number = || v.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| format!("“{v}” isn’t a number"));
+        match self {
+            Opt::Temperature => o.temperature = if v.is_empty() { Param::Cube } else { Param::Set(number()?) },
+            Opt::TopP => o.top_p = if v.is_empty() { None } else { Some(number()?) },
+            Opt::MaxTokens => o.max_tokens = if v.is_empty() { None } else { Some(v.parse().map_err(|_| format!("“{v}” isn’t a whole number"))?) },
+            Opt::Reasoning => o.reasoning = Some(v.to_string()).filter(|v| !v.is_empty()),
+            Opt::ToolChoice | Opt::KeepReasoning => {}
+            Opt::Extra => {
+                o.extra = match v {
+                    "" => Default::default(),
+                    _ => match serde_json::from_str(v) {
+                        Ok(serde_json::Value::Object(m)) => m,
+                        Ok(_) => return Err("Extra fields must be a JSON object: {…}".into()),
+                        Err(e) => return Err(format!("Not JSON: {e}")),
+                    },
+                };
+                if let Some(k) = o.extra.keys().find(|k| RESERVED.contains(&k.as_str())) {
+                    return Err(format!("“{k}” carries the conversation and can’t be set here"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a click on a drawn region does. Regions are recorded as each frame
+/// is drawn, so a click always means what was on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    /// The same as pressing this key.
+    Key(KeyCode, KeyModifiers),
+    /// An approval button: its key, once the request has been on screen
+    /// for `CLICK_GUARD`.
+    Answer(char),
+    /// Open or close this activity entry (by number), whose first line is
+    /// on this row of the log.
+    Entry(u64, isize),
+    /// Open or close the newest of your messages, where it is cut.
+    Told,
+    /// A settings row: select it; once selected, change it (the arrows
+    /// step down or up, the rest of the row is Enter).
+    Field(usize, i32),
+    /// A model in the picker, by its place among the matches: choose it.
+    Model(usize),
+    /// A request option: select it; once selected, change it.
+    Opt(usize),
+}
+
+/// How long quitting waits for the engine to stop on its own.
+const QUIT_GRACE: Duration = Duration::from_millis(1500);
+
+/// An approval can pop up under a click meant for something else: its
+/// buttons ignore clicks until it has been visible this long.
+const CLICK_GUARD: Duration = Duration::from_millis(600);
+
+/// Replies, looks and your messages can be long; ↑↓ or a click opens
+/// them in full.
+fn expands(k: Kind) -> bool {
+    matches!(k, Kind::Tell | Kind::Look | Kind::Idle | Kind::User)
+}
+
+/// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
+/// the tag in seven columns, and a space.
+const ENTRY_INDENT: usize = 17;
+
+fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, cfg: Config, log_path: String, abort: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    let mut term = ratatui::init();
+    // ratatui's panic hook restores the terminal but not the mouse.
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    // A paste arrives whole, so a line break in it doesn't send the message.
+    // The Windows console has no such mode: there `paste::Reader` sees to it.
+    #[cfg(unix)]
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        #[cfg(unix)]
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        hook(info);
+    }));
+    let mut app = App::new(shared, tx, cfg, log_path);
+    let mut last_age = None;
+    let mut input = true;
+    let mut wide = vec![];
+    #[cfg(windows)]
+    let mut reader = crate::paste::Reader::default();
+    let r = loop {
+        if (app.needs_draw(&mut last_age) || input)
+            && let Err(e) = term.draw(|f| {
+                app.draw(f);
+                redraw_tails(f.buffer_mut(), &mut wide);
+            })
+        {
+            break Err(e.to_string());
+        }
+        input = false;
+        let wait = Duration::from_millis(120);
+        #[cfg(not(windows))]
+        let next = next_event(wait);
+        #[cfg(windows)]
+        let next = reader.next(wait, next_event, platform::clipboard::text);
+        let ev = match next {
+            Ok(Some(ev)) => ev,
+            Ok(None) => continue,
+            Err(e) => break Err(e.to_string()),
+        };
+        // Redraw for anything but the pointer moving (resizes included).
+        input = !matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
+        match ev {
+            Event::Key(k) if k.kind == KeyEventKind::Press => {
+                if !app.key(k) {
+                    let _ = app.tx.send(Cmd::Quit);
+                    ambient::interrupt(&abort);
+                    // The engine stops within a moment once its waits end. A
+                    // wait nothing interrupts mustn't keep the terminal from
+                    // you: a last resort, and the log says when it was needed.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(QUIT_GRACE);
+                        eprintln!("The engine didn't stop within {} s of quitting; exiting anyway.", QUIT_GRACE.as_secs_f64());
+                        std::process::exit(0);
+                    });
+                    break Ok(());
+                }
+            }
+            Event::Mouse(m) => app.mouse(m),
+            Event::Paste(text) => app.paste(&text),
+            _ => {}
+        }
+    };
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    #[cfg(unix)]
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    r
+}
+
+/// The terminal's next event, waiting up to `wait` for one.
+fn next_event(wait: Duration) -> std::io::Result<Option<Event>> {
+    if event::poll(wait)? { event::read().map(Some) } else { Ok(None) }
+}
+
+/// Redraw the second half of every double-width character that has gone since
+/// the last frame (`wide`: where those began). ratatui writes only the first
+/// half, as most terminals then clear the second; the Windows console leaves
+/// it on screen.
+fn redraw_tails(buf: &mut Buffer, wide: &mut Vec<Position>) {
+    let is_wide = |buf: &Buffer, p: Position| buf.cell(p).is_some_and(|c| c.symbol().width() > 1);
+    for p in wide.drain(..) {
+        if !is_wide(buf, p)
+            && let Some(tail) = buf.cell_mut(Position::new(p.x + 1, p.y))
+        {
+            tail.set_diff_option(CellDiffOption::AlwaysUpdate);
+        }
+    }
+    wide.extend(buf.area.positions().filter(|&p| is_wide(buf, p)));
+}
+
+fn state_style(st: &State) -> (&'static str, Color) {
+    match st {
+        State::Starting => ("STARTING", Color::Blue),
+        State::Unavailable(_) => ("UNAVAILABLE", Color::LightRed),
+        State::WaitingForApp(_) => ("WAITING FOR APP", Color::Blue),
+        State::Paused(_) => ("PAUSED", Color::Yellow),
+        State::Pausing => ("PAUSING", Color::Yellow),
+        State::Resuming => ("RESUMING", Color::Green),
+        State::Held(_) => ("ON HOLD", Color::Blue),
+        State::Watching => ("WATCHING", Color::Green),
+        State::Yielding => ("WAITING FOR IDLE", Color::Cyan),
+        State::Looking(_) => ("LOOKING", Color::Magenta),
+        State::Question(_) => ("QUESTION", Color::LightYellow),
+        State::Approval => ("APPROVAL", Color::LightYellow),
+        State::Acting => ("ACTING", Color::LightRed),
+    }
+}
+
+fn state_line(st: &State) -> String {
+    match st {
+        State::Starting => "Loading settings and starting the desktop session.".into(),
+        State::Unavailable(why) | State::Held(why) => why.clone(),
+        State::WaitingForApp(app) => format!("Switch back to {app} to continue the plan."),
+        State::Paused(how) => format!("Paused ({how}). Resume with Esc or {}.", crate::os::PAUSE_SHORT),
+        State::Pausing => "Stopping: nothing more goes to the model or the screen.".into(),
+        State::Resuming => "Resuming.".into(),
+        State::Watching => "Checking the screen for changes worth a look.".into(),
+        State::Yielding => "Desktop actions wait until the mouse and keyboard are idle.".into(),
+        State::Looking(view) => format!("Looking at a screenshot of {view} with the model."),
+        State::Question(_) => "Waiting for your answer.".into(),
+        State::Approval => "Answer the request below.".into(),
+        State::Acting => crate::os::ACTING_NOTE.into(),
+    }
+}
+
+fn kind_style(k: Kind) -> Style {
+    match k {
+        Kind::Info | Kind::Idle => Style::new().dark_gray(),
+        Kind::Look => Style::new().magenta(),
+        Kind::Act => Style::new().light_red().bold(),
+        Kind::Step => Style::new().red(),
+        Kind::Tell => Style::new().light_yellow().bold(),
+        Kind::Yield => Style::new().cyan(),
+        Kind::Hold => Style::new().blue(),
+        Kind::Pause => Style::new().yellow(),
+        Kind::User => Style::new().green().bold(),
+        Kind::Error => Style::new().light_red(),
+    }
+}
+
+fn panel(title: &str) -> Block<'static> {
+    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().dark_gray()).padding(Padding::horizontal(1)).title(Span::styled(format!(" {title} "), Style::new().bold()))
+}
+
+/// How far a key scrolls text in a box of `rows`, if it does. A page keeps
+/// one row of the last.
+fn scroll_step(code: KeyCode, rows: usize) -> Option<isize> {
+    let page = rows.saturating_sub(1).max(1) as isize;
+    match code {
+        KeyCode::Up => Some(-1),
+        KeyCode::Down => Some(1),
+        KeyCode::PageUp => Some(-page),
+        KeyCode::PageDown => Some(page),
+        _ => None,
+    }
+}
+
+/// After the title of a box these keys scroll.
+const PAGE_KEYS: &str = " · PgUp PgDn";
+
+/// Wrapped text in a box. What doesn't fit scrolls: the title then says
+/// which lines show, and `keys`.
+fn text_box(f: &mut Frame, area: Rect, title: &str, keys: &str, lines: Vec<Line<'static>>, pane: &mut Pane) {
+    pane.fit(area, area.height.saturating_sub(2) as usize, lines.len());
+    let title = if pane.max() > 0 { format!("{title} · {}{keys}", pane.range()) } else { title.to_string() };
+    let shown: Vec<Line> = lines.into_iter().skip(pane.top).take(pane.rows).collect();
+    f.render_widget(Paragraph::new(shown).block(panel(&title)), area);
+}
+
+/// Share `room` rows among boxes. Each step, in order, raises a box to a
+/// height, as far as the rows go; a box too short for its frame gets none.
+fn share<const N: usize>(mut room: u16, steps: &[(usize, u16)]) -> [u16; N] {
+    let mut heights = [0; N];
+    for &(i, to) in steps {
+        let more = if heights[i] == 0 && room < 3 { 0 } else { to.saturating_sub(heights[i]).min(room) };
+        heights[i] += more;
+        room -= more;
+    }
+    heights
+}
+
+/// The most rows "Your messages" takes, unless you open a longer message.
+const TOLD_ROWS: usize = 6;
+
+/// The last thing you said, read or not.
+fn newest_told(s: &Shared) -> Option<&String> {
+    s.sent.last().or(s.said.last()).map(|(_, text)| text)
+}
+
+/// The most rows of text a message box grows to; past that it scrolls.
+const INPUT_ROWS: u16 = 6;
+
+/// What you're typing, boxed: the box's height and the box. It grows with the
+/// text up to `rows` (at least one, at most `INPUT_ROWS`), then scrolls with
+/// the cursor, and the title says which lines show.
+fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph<'static>) {
+    let (lines, at) = ed.wrapped(width.saturating_sub(4) as usize);
+    let all = lines.len();
+    let rows = all.min(rows.clamp(1, INPUT_ROWS) as usize);
+    let top = (at + 1).saturating_sub(rows);
+    let title = if rows < all { format!("{title} · lines {}–{} of {all}", top + 1, top + rows) } else { title.to_string() };
+    let shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
+    (rows as u16 + 2, Paragraph::new(shown).block(panel(&title)))
+}
+
+impl App {
+    fn new(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, cfg: Config, log_path: String) -> Self {
+        let perms = Perms::check(&cfg);
+        Self { shared, tx, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None }
+    }
+
+    /// This endpoint's models, fetching them if they aren't in hand.
+    fn models(&self) -> Models {
+        let from = (self.cfg.endpoint(), self.cfg.api_key().0);
+        let mut list = self.models.lock().unwrap();
+        if list.from == from {
+            return list.state.clone();
+        }
+        *list = ModelList { from: from.clone(), state: Models::Loading };
+        let (client, models, shared) = (self.cfg.client(), self.models.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            let state = match client.list_models() {
+                Ok(ids) if ids.is_empty() => Models::Failed("the endpoint listed no models".into()),
+                Ok(ids) => Models::Ready(ids),
+                Err(e) => Models::Failed(e),
+            };
+            let mut list = models.lock().unwrap();
+            if list.from == from {
+                list.state = state;
+            }
+            shared.lock().unwrap().dirty = true;
+        });
+        Models::Loading
+    }
+
+    fn open_picker(&mut self) {
+        // A failed list is fetched again each time the picker opens.
+        {
+            let mut list = self.models.lock().unwrap();
+            if matches!(list.state, Models::Failed(_)) {
+                list.from = Default::default();
+            }
+        }
+        self.models();
+        self.picker = Some(Picker { filter: Editor::default(), sel: None });
+    }
+
+    fn picker_key(&mut self, k: KeyEvent) {
+        let Some(p) = &mut self.picker else { return };
+        let models = match self.models.lock().unwrap().state.clone() {
+            Models::Ready(m) => m,
+            _ => vec![],
+        };
+        let current = self.cfg.model();
+        let matches = p.matches(&models);
+        let at = p.selected(&matches, &current);
+        match k.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Enter => {
+                // Nothing listed or nothing matches: what you typed is the model.
+                let typed = p.filter.value().trim().to_string();
+                let chosen = matches.get(at).map(|m| m.to_string()).or(Some(typed).filter(|t| !t.is_empty()));
+                self.picker = None;
+                if let Some(model) = chosen {
+                    let mut cfg = self.cfg.clone();
+                    cfg.model = model;
+                    self.commit(cfg);
+                }
+            }
+            KeyCode::Up => p.sel = Some(at.saturating_sub(1)),
+            KeyCode::Down => p.sel = Some((at + 1).min(matches.len().saturating_sub(1))),
+            KeyCode::PageUp => p.sel = Some(at.saturating_sub(10)),
+            KeyCode::PageDown => p.sel = Some((at + 10).min(matches.len().saturating_sub(1))),
+            _ => {
+                p.filter.key(k);
+                p.sel = Some(0);
+            }
+        }
+    }
+
+    fn opts_key(&mut self, k: KeyEvent) {
+        let Some(p) = &mut self.opts else { return };
+        let row = OPTS[p.sel].0;
+        let mut o = self.cfg.options();
+        if let Some(ed) = &mut p.edit {
+            match k.code {
+                KeyCode::Esc => p.edit = None,
+                KeyCode::Enter => match row.set_text(&mut o, &ed.value()) {
+                    Ok(()) => {
+                        p.edit = None;
+                        self.save_options(o);
+                    }
+                    Err(e) => self.flash = Some((e, Color::LightRed)),
+                },
+                _ => ed.key(k),
+            }
+            return;
+        }
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.opts = None,
+            KeyCode::Up | KeyCode::Char('k') => p.sel = (p.sel + OPTS.len() - 1) % OPTS.len(),
+            KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1) % OPTS.len(),
+            KeyCode::Left | KeyCode::Char('h') if row.steps() => {
+                row.adjust(&mut o, -1);
+                self.save_options(o);
+            }
+            KeyCode::Right | KeyCode::Char('l') if row.steps() => {
+                row.adjust(&mut o, 1);
+                self.save_options(o);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => {
+                row.adjust(&mut o, 1);
+                self.save_options(o);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => p.edit = Some(Editor::new(&row.edit_value(&o))),
+            KeyCode::Delete | KeyCode::Backspace => {
+                row.reset(&mut o);
+                self.save_options(o);
+            }
+            _ => {}
+        }
+    }
+
+    fn save_options(&mut self, o: Options) {
+        let mut cfg = self.cfg.clone();
+        cfg.set_options(o);
+        self.commit(cfg);
+    }
+
+    /// Keep polling for approvals and keys at the same pace. The only clock
+    /// visible between events is the relative age on the home screen.
+    fn needs_draw(&self, last_age: &mut Option<(u64, char)>) -> bool {
+        let mut s = self.shared.lock().unwrap();
+        let age = if matches!(self.screen, Screen::Home) { s.last_look.map(ambient::age) } else { None };
+        let changed = std::mem::take(&mut s.dirty) || *last_age != age;
+        *last_age = age;
+        changed
+    }
+
+    fn commit(&mut self, cfg: Config) {
+        if cfg == self.cfg {
+            return;
+        }
+        let saved = cfg.save();
+        let moved = !cfg.same_endpoint(&self.cfg);
+        self.flash = Some(match saved {
+            Err(e) => (format!("Could not save settings: {e}"), Color::LightRed),
+            // A new key counts as a new endpoint (the models depend on it), but say which.
+            Ok(()) if moved && cfg.endpoint() == self.cfg.endpoint() => ("API key saved".into(), Color::Green),
+            Ok(()) if moved => ("Endpoint saved. Choose a model it serves under Model.".into(), Color::Green),
+            Ok(()) => ("Settings saved".into(), Color::Green),
+        });
+        if moved {
+            self.perms = Perms::check(&cfg);
+        }
+        self.cfg = cfg.clone();
+        let _ = self.tx.send(Cmd::Config(Box::new(cfg)));
+    }
+
+    /// False means quit.
+    fn key(&mut self, k: KeyEvent) -> bool {
+        self.flash = None;
+        let forget_armed = std::mem::take(&mut self.forget_armed);
+        let delete_armed = std::mem::take(&mut self.delete_armed);
+        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        if matches!(self.shared.lock().unwrap().state, State::Question(_)) {
+            match k.code {
+                KeyCode::Enter | KeyCode::Esc => {
+                    let reply = std::mem::take(&mut self.reply);
+                    let _ = self.tx.send(Cmd::Reply(if k.code == KeyCode::Esc { String::new() } else { reply.value() }));
+                }
+                code => match scroll_step(code, self.asked.get_mut().rows) {
+                    Some(by) => _ = self.asked.get_mut().scroll(by),
+                    None => self.reply.key(k),
+                },
+            }
+            return true;
+        }
+        // An approval answers before anything else, on any screen.
+        let pending = self.shared.lock().unwrap().pending.clone();
+        if let Some(q) = pending {
+            match k.code {
+                KeyCode::Char(c) if q.scope.choices().iter().any(|(key, _)| *key == c.to_ascii_lowercase()) => {
+                    let _ = self.tx.send(Cmd::Answer(c.to_ascii_lowercase()));
+                }
+                KeyCode::Esc => {
+                    let _ = self.tx.send(Cmd::Answer('n'));
+                }
+                // Only what has been drawn scrolls.
+                code => {
+                    if let Some(v) = self.approval.get_mut().as_mut().filter(|v| v.q == q)
+                        && let Some(by) = scroll_step(code, v.pane.rows)
+                    {
+                        v.pane.scroll(by);
+                    }
+                }
+            }
+            return true;
+        }
+        if self.picker.is_some() && matches!(self.screen, Screen::Settings { .. }) {
+            self.picker_key(k);
+            return true;
+        }
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) && matches!(self.screen, Screen::Settings { .. }) {
+            self.page_texts(k.code);
+            return true;
+        }
+        if self.opts.is_some() && matches!(self.screen, Screen::Settings { .. }) {
+            self.opts_key(k);
+            return true;
+        }
+        match self.screen {
+            Screen::Home => self.home_key(k, forget_armed),
+            Screen::Settings { .. } => self.settings_key(k, delete_armed),
+            Screen::Help => {
+                let help = self.help.get_mut();
+                match scroll_step(k.code, help.rows).filter(|_| help.max() > 0) {
+                    Some(by) => _ = help.scroll(by),
+                    None => self.screen = Screen::Home,
+                }
+            }
+        }
+        true
+    }
+
+    /// PgDn goes through the text about the selected setting, then through
+    /// the setup under it; PgUp goes back the same way.
+    fn page_texts(&mut self, code: KeyCode) {
+        let (about, setup) = (self.about.get_mut(), self.setup.get_mut());
+        let order = if code == KeyCode::PageDown { [about, setup] } else { [setup, about] };
+        for pane in order {
+            if scroll_step(code, pane.rows).is_some_and(|by| pane.scroll(by)) {
+                break;
+            }
+        }
+    }
+
+    fn scroll_log(&mut self, by: isize) {
+        let v = self.log_view.get_mut();
+        v.first.1 -= by;
+        v.hold = Some(v.first);
+    }
+
+    /// A paste goes to the text field taking keys, if any.
+    fn paste(&mut self, text: &str) {
+        self.flash = None;
+        self.forget_armed = false;
+        self.delete_armed = false;
+        let s = self.shared.lock().unwrap();
+        let (question, pending) = (matches!(s.state, State::Question(_)), s.pending.is_some());
+        drop(s);
+        if question {
+            return self.reply.paste(text);
+        }
+        if pending {
+            return;
+        }
+        match &mut self.screen {
+            Screen::Settings { .. } if let Some(p) = &mut self.picker => {
+                p.filter.paste(text);
+                p.sel = Some(0);
+            }
+            Screen::Settings { .. } if let Some(OptsPanel { edit: Some(ed), .. }) = &mut self.opts => ed.paste(text),
+            Screen::Settings { edit: Some(ed), .. } => ed.paste(text),
+            Screen::Home => self.input.paste(text),
+            _ => {}
+        }
+    }
+
+    fn home_key(&mut self, k: KeyEvent, forget_armed: bool) {
+        match k.code {
+            // The switch itself, not a message: it takes effect while the
+            // engine is busy, and the header shows it at once.
+            KeyCode::Esc => {
+                let s = self.shared.lock().unwrap();
+                s.pause.toggle("Esc in Cube");
+            }
+            KeyCode::Enter => {
+                if let Some(cmd) = ambient::say(&self.shared, &self.input.value(), false) {
+                    let _ = self.tx.send(cmd);
+                    self.input = Editor::default();
+                    self.log_view.get_mut().hold = None;
+                }
+            }
+            KeyCode::Up | KeyCode::Down => self.expand_next(k.code == KeyCode::Up),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let by = scroll_step(k.code, self.log_view.get().rows).unwrap_or(0);
+                self.scroll_log(by);
+            }
+            KeyCode::Tab => {
+                self.perms = Perms::check(&self.cfg);
+                self.setup.take();
+                self.screen = Screen::Settings { sel: 0, edit: None };
+            }
+            KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                if forget_armed {
+                    let _ = self.tx.send(Cmd::Forget);
+                } else {
+                    self.forget_armed = true;
+                    self.flash = Some(("Press Ctrl+L again to clear conversation context".into(), Color::Yellow));
+                }
+            }
+            _ => self.input.key(k),
+        }
+    }
+
+    fn settings_key(&mut self, k: KeyEvent, delete_armed: bool) {
+        let Screen::Settings { sel, edit } = &mut self.screen else { return };
+        let field = FIELDS[*sel].0;
+        if let Some(ed) = edit {
+            match k.code {
+                KeyCode::Esc => *edit = None,
+                KeyCode::Enter => {
+                    let mut cfg = self.cfg.clone();
+                    field.set_text(&mut cfg, &ed.value());
+                    *edit = None;
+                    self.commit(cfg);
+                }
+                _ => ed.key(k),
+            }
+            return;
+        }
+        let dir = match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return self.screen = Screen::Home,
+            KeyCode::Tab => {
+                self.help.take();
+                return self.screen = Screen::Help;
+            }
+            KeyCode::Up | KeyCode::Char('k') => return *sel = (*sel + FIELDS.len() - 1) % FIELDS.len(),
+            KeyCode::Down | KeyCode::Char('j') => return *sel = (*sel + 1) % FIELDS.len(),
+            KeyCode::Char('r') => return self.perms = Perms::check(&self.cfg),
+            KeyCode::Delete | KeyCode::Backspace if field == Field::Endpoint => return self.delete_endpoint(delete_armed),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Model => return self.open_picker(),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Options => return self.opts = Some(OptsPanel { sel: 0, edit: None }),
+            KeyCode::Enter | KeyCode::Char(' ') if field.is_text() => return *edit = Some(Editor::new(&field.edit_value(&self.cfg))),
+            KeyCode::Enter | KeyCode::Char(' ') => 0,
+            KeyCode::Left | KeyCode::Char('h') => -1,
+            KeyCode::Right | KeyCode::Char('l') => 1,
+            _ => return,
+        };
+        let mut cfg = self.cfg.clone();
+        field.adjust(&mut cfg, dir);
+        self.commit(cfg);
+    }
+
+    /// Forget the selected endpoint if it's one you added; providers stay.
+    fn delete_endpoint(&mut self, armed: bool) {
+        let mut cfg = self.cfg.clone();
+        if !cfg.delete_endpoint() {
+            self.flash = Some(("Providers can’t be deleted: Del forgets a URL you added".into(), Color::Green));
+        } else if armed {
+            self.commit(cfg);
+        } else {
+            self.delete_armed = true;
+            self.flash = Some((format!("Press Del again to forget {}", self.cfg.endpoint.trim()), Color::Yellow));
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        let pending = self.shared.lock().unwrap().pending.clone();
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(Position::new(m.column, m.row), m.kind == MouseEventKind::ScrollDown),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = Position::new(m.column, m.row);
+                let Some(hit) = self.hits.borrow().iter().find(|(r, _)| r.contains(at)).map(|&(_, h)| h) else { return };
+                self.click(hit, pending);
+            }
+            _ => {}
+        }
+    }
+
+    /// The wheel scrolls what it is over. In a list that doesn't fit it moves
+    /// the selection, so what the keys change is always on screen.
+    fn wheel(&mut self, at: Position, down: bool) {
+        let (key, by) = if down { (KeyEvent::from(KeyCode::Down), 1) } else { (KeyEvent::from(KeyCode::Up), -1) };
+        let modal = {
+            let s = self.shared.lock().unwrap();
+            s.pending.is_some() || matches!(s.state, State::Question(_))
+        };
+        let presses = match &self.screen {
+            _ if modal => true,
+            Screen::Home => {
+                let now = self.now_view.get_mut();
+                return if now.max() > 0 && now.area.contains(at) { _ = now.scroll(by) } else { self.scroll_log(by) };
+            }
+            Screen::Help => self.help.get_mut().max() > 0,
+            Screen::Settings { .. } if self.picker.is_some() => true,
+            Screen::Settings { sel, .. } => {
+                if let Some(pane) = [self.about.get_mut(), self.setup.get_mut()].into_iter().find(|p| p.area.contains(at)) {
+                    pane.scroll(by);
+                    return;
+                }
+                let (sel, all, list) = match &self.opts {
+                    Some(p) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
+                    None => (*sel, FIELDS.len(), self.list.get_mut()),
+                };
+                // It stops at the ends, where the keys go around.
+                list.max() > 0 && if down { sel + 1 < all } else { sel > 0 }
+            }
+        };
+        if presses {
+            self.key(key);
+        }
+    }
+
+    fn click(&mut self, hit: Hit, pending: Option<Approval>) {
+        match hit {
+            Hit::Key(code, mods) => _ = self.key(KeyEvent::new(code, mods)),
+            Hit::Answer(c) => {
+                let settled = self.approval.borrow().as_ref().is_some_and(|v| Some(&v.q) == pending.as_ref() && v.at.elapsed() >= CLICK_GUARD);
+                if settled {
+                    self.key(KeyEvent::from(KeyCode::Char(c)));
+                }
+            }
+            // An approval that appeared since the last frame takes precedence.
+            _ if pending.is_some() => {}
+            Hit::Entry(id, row) => {
+                self.flash = None;
+                self.expanded = if self.expanded == Some(id) { None } else { Some(id) };
+                let v = self.log_view.get_mut();
+                (v.hold, v.reveal) = (Some((id, row.max(0))), true);
+            }
+            Hit::Told => {
+                self.flash = None;
+                let newest = newest_told(&self.shared.lock().unwrap()).cloned();
+                self.told_open = if self.told_open == newest { None } else { newest };
+            }
+            Hit::Model(i) => {
+                if let Some(p) = &mut self.picker {
+                    p.sel = Some(i);
+                    self.picker_key(KeyEvent::from(KeyCode::Enter));
+                }
+            }
+            Hit::Opt(i) => {
+                let Some(p) = &mut self.opts else { return };
+                if p.edit.is_some() || p.sel != i {
+                    p.edit = None;
+                    p.sel = i;
+                    return;
+                }
+                self.opts_key(KeyEvent::from(KeyCode::Enter));
+            }
+            Hit::Field(i, dir) => {
+                let Screen::Settings { sel, edit: None } = &mut self.screen else { return };
+                if *sel != i {
+                    self.flash = None;
+                    *sel = i;
+                    return;
+                }
+                let code = match dir {
+                    -1 => KeyCode::Left,
+                    1 => KeyCode::Right,
+                    _ => KeyCode::Enter,
+                };
+                self.key(KeyEvent::from(code));
+            }
+        }
+    }
+
+    fn hit(&self, r: Rect, hit: Hit) {
+        if !r.is_empty() {
+            self.hits.borrow_mut().push((r, hit));
+        }
+    }
+
+    /// Move the expanded entry to the next older (or newer) entry that
+    /// opens. Past the newest, everything is one line again.
+    fn expand_next(&mut self, older: bool) {
+        let s = self.shared.lock().unwrap();
+        let at = self.expanded.and_then(|id| id.checked_sub(s.log_dropped)).map(|i| i as usize).filter(|&i| i < s.log.len());
+        let hit = |&(_, e): &(usize, &ambient::Entry)| expands(e.kind);
+        let all = s.log.iter().enumerate();
+        let v = self.log_view.get_mut();
+        // Scrolled up, the first to open is the newest on screen.
+        let end = if v.hold.is_some() { v.first.0.saturating_sub(s.log_dropped) as usize + v.rows } else { s.log.len() };
+        let next = match (at, older) {
+            (None, true) => all.take(end).rev().find(hit),
+            (None, false) => None,
+            (Some(i), true) => all.take(i).rev().find(hit).or(Some((i, &s.log[i]))),
+            (Some(i), false) => all.skip(i + 1).find(hit),
+        };
+        self.expanded = next.map(|(i, _)| s.log_dropped + i as u64);
+        v.reveal = true;
+        if self.expanded.is_none() {
+            v.hold = None;
+        }
+    }
+
+    fn draw(&self, f: &mut Frame) {
+        let s = self.shared.lock().unwrap();
+        self.hits.borrow_mut().clear();
+        let area = f.area();
+        let [head, body, status, foot] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+
+        // Header: name, state badge, model and spend.
+        let (badge, color) = state_style(&s.shown_state());
+        let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
+        let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
+        let right = if s.cost_unknown { format!("{model} · spend unknown ") } else { format!("{model} · ${:.3}{budget} past hour ", s.spent_hour) };
+        let left = vec![
+            Span::styled(format!(" {} Cube ", crate::os::LOGO), Style::new().bold()),
+            Span::styled(format!(" ● {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
+        ];
+        let used: usize = left.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
+        let mut spans = left;
+        spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
+        spans.push(Span::styled(right, Style::new().dark_gray()));
+        f.render_widget(Line::from(spans), head);
+
+        if let State::Question(q) = &s.state {
+            let (height, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
+            let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
+            let lines = q.lines().flat_map(|l| wrap(l, question.width.saturating_sub(4) as usize)).map(Line::from).collect();
+            let mut asked = self.asked.borrow_mut();
+            asked.show(q);
+            text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
+            f.render_widget(reply, answer);
+            f.render_widget(Line::from(" Enter  reply    Esc or empty answer  dismiss"), foot);
+            return;
+        }
+        match &self.screen {
+            Screen::Home => self.draw_home(f, body, &s),
+            Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
+            Screen::Help => self.draw_help(f, body),
+        }
+
+        // Footer: keys for this screen. A click on one presses it, except
+        // where a click has no single meaning (↑↓) or would be costly (quit).
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        type Keys<'a> = &'a [(&'a str, &'a str, Option<(KeyCode, KeyModifiers)>)];
+        let keys: Keys = match &self.screen {
+            _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
+            Screen::Home => &[
+                ("Enter", "send", Some((KeyCode::Enter, NONE))),
+                ("↑↓", "expand entries", None),
+                ("Esc", "pause/resume", Some((KeyCode::Esc, NONE))),
+                ("Tab", "settings", Some((KeyCode::Tab, NONE))),
+                ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
+                ("Ctrl+C", "quit", None),
+            ],
+            Screen::Settings { .. } if self.picker.is_some() => &[
+                ("Enter", "choose", Some((KeyCode::Enter, NONE))),
+                ("↑↓", "move", None),
+                ("type", "filter", None),
+                ("Esc", "cancel", Some((KeyCode::Esc, NONE))),
+            ],
+            Screen::Settings { edit: Some(_), .. } => &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))],
+            Screen::Settings { .. } if self.opts.as_ref().is_some_and(|p| p.edit.is_some()) => {
+                &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("empty", "Cube’s", None), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))]
+            }
+            Screen::Settings { .. } if self.opts.is_some() => &[
+                ("↑↓", "choose", None),
+                ("←→ Enter", "change", None),
+                ("Del", "Cube’s", Some((KeyCode::Delete, NONE))),
+                ("Esc", "back", Some((KeyCode::Esc, NONE))),
+            ],
+            Screen::Settings { sel, .. } if FIELDS[*sel].0 == Field::Endpoint => &[
+                ("↑↓", "choose", None),
+                ("←→ Enter", "change", None),
+                ("Del", "delete", Some((KeyCode::Delete, NONE))),
+                ("r", "recheck setup", Some((KeyCode::Char('r'), NONE))),
+                ("Tab", "help", Some((KeyCode::Tab, NONE))),
+                ("Esc", "back", Some((KeyCode::Esc, NONE))),
+            ],
+            Screen::Settings { .. } => &[
+                ("↑↓", "choose", None),
+                ("←→ Enter", "change", None),
+                ("r", "recheck setup", Some((KeyCode::Char('r'), NONE))),
+                ("Tab", "help", Some((KeyCode::Tab, NONE))),
+                ("Esc", "back", Some((KeyCode::Esc, NONE))),
+            ],
+            Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
+            Screen::Help => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
+        };
+        let mut spans: Vec<Span> = vec![Span::raw(" ")];
+        let mut x = foot.x + 1;
+        for &(k, what, key) in keys {
+            let w = (k.width() + 1 + what.width()) as u16;
+            if let Some((code, mods)) = key {
+                self.hit(Rect { x, y: foot.y, width: w, height: 1 }.intersection(foot), Hit::Key(code, mods));
+            }
+            x = x.saturating_add(w + 3);
+            spans.push(Span::styled(k.to_string(), Style::new().bold()));
+            spans.push(Span::styled(format!(" {what}   "), Style::new().dark_gray()));
+        }
+        f.render_widget(Line::from(spans), foot);
+        if let Some((m, color)) = &self.flash {
+            f.render_widget(Line::from(Span::styled(format!(" {m}"), Style::new().fg(*color))), status);
+        }
+
+        if let Some(q) = &s.pending {
+            // Wrapped here, not by the paragraph, so the box knows its height:
+            // a long command scrolls, and the answer keys always show.
+            let w = body.width.saturating_sub(8).min(90);
+            let width = w.saturating_sub(4) as usize;
+            let lines = wrap_hard(&q.question, width);
+            let mut buttons = Vec::new();
+            let mut row = Line::default();
+            // Where each button sits: (row, column, width, key).
+            let mut spots = Vec::new();
+            for &(key, label) in q.scope.choices() {
+                let color = match key { 'y' => Color::Green, 's' => Color::Cyan, _ => Color::Red };
+                let label = format!(" {label}   ");
+                if row.width() > 0 && row.width() + 3 + label.len() > width {
+                    buttons.push(std::mem::take(&mut row));
+                }
+                spots.push((buttons.len(), row.width(), 3 + label.trim_end().width(), key));
+                row.spans.push(Span::styled(format!(" {key} "), Style::new().black().bg(color).bold()));
+                row.spans.push(Span::raw(label));
+            }
+            buttons.push(row);
+            let reserved = 4 + buttons.len() as u16;
+            let h = (lines.len() as u16 + reserved).min(body.height);
+            let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height.saturating_sub(h)) / 2, width: w, height: h };
+            f.render_widget(Clear, r);
+            let rows = h.saturating_sub(reserved) as usize;
+            let mut shown = self.approval.borrow_mut();
+            let pane = match &mut *shown {
+                Some(v) if v.q == *q => &mut v.pane,
+                slot => &mut slot.insert(Shown { q: q.clone(), at: Instant::now(), pane: Pane::default() }).pane,
+            };
+            pane.fit(r, rows, lines.len());
+            let mut t = Text::from(lines.iter().skip(pane.top).take(rows).map(|l| Line::from(l.clone())).collect::<Vec<_>>());
+            // The approval is modal: nothing under it takes clicks.
+            self.hits.borrow_mut().retain(|(h, _)| !h.intersects(r));
+            let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: r.height.saturating_sub(2) };
+            let first = inner.y + t.lines.len() as u16 + 1;
+            for (n, x, w, key) in spots {
+                let at = Rect { x: inner.x + x as u16, y: first + n as u16, width: w as u16, height: 1 };
+                self.hit(at.intersection(inner), Hit::Answer(key));
+            }
+            t.push_line(if pane.max() > 0 {
+                Line::styled(format!("↑↓ scroll · {}", pane.range()), Style::new().light_yellow())
+            } else {
+                Line::from("")
+            });
+            for line in buttons {
+                t.push_line(line);
+            }
+            t.push_line(Line::styled(
+                format!("Request expires after {} min", ambient::APPROVAL_TIMEOUT.as_secs() / 60),
+                Style::new().dark_gray(),
+            ));
+            let block = Block::bordered().border_type(BorderType::Double).border_style(Style::new().light_yellow()).padding(Padding::horizontal(1)).title(" Approval required ");
+            f.render_widget(Paragraph::new(t).block(block), r);
+        }
+    }
+
+    fn draw_home(&self, f: &mut Frame, area: Rect, s: &Shared) {
+        let width = area.width.saturating_sub(4) as usize;
+        let items = self.now(s);
+        // In a short window your messages give up rows before the rest does.
+        let most = (area.height as usize).saturating_sub(items.len() + 2 + 2 + 3 + 3).clamp(1, TOLD_ROWS);
+        let mut told = told(s, width, most);
+        // Long values wrap while that leaves the log three rows; else each
+        // is cut to one, so none pushes another out.
+        let room = width.saturating_sub(NOW_LABEL);
+        let spare = area.height.saturating_sub(told.rows.len() as u16 + 2 + 3 + 5 + 2) as usize;
+        let mut values: Vec<Vec<String>> = items.iter().map(|(_, v, _)| wrap(v, room)).collect();
+        if values.iter().map(Vec::len).sum::<usize>() > spare {
+            values = values.iter().map(|v| vec![ellipsize(&v.join(" "), room)]).collect();
+        }
+        let lines: Vec<Line> = items
+            .iter()
+            .zip(values)
+            .flat_map(|(&(label, _, style), rows)| {
+                let labels = std::iter::once(label).chain(std::iter::repeat(""));
+                labels.zip(rows).map(move |(l, v)| Line::from(vec![Span::styled(format!("{l:<NOW_LABEL$}"), Style::new().dark_gray()), Span::styled(v, style)]))
+            })
+            .collect();
+        let now = lines.len() as u16 + 2;
+        // What you type grows into the activity log, never into the rest. An
+        // opened message then takes what the log can still give.
+        let (height, message) = input_box("Message Cube", &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
+        if told.opens && self.told_open.as_ref() == newest_told(s) {
+            told = self::told(s, width, most.max(area.height.saturating_sub(now + 2 + 3 + height) as usize));
+        }
+        let told_height = told.rows.len() as u16 + 2;
+        let [now, told_area, activity, input] =
+            Layout::vertical([Constraint::Length(now), Constraint::Length(told_height), Constraint::Min(3), Constraint::Length(height)]).areas(area);
+
+        text_box(f, now, "Now", "", lines, &mut self.now_view.borrow_mut());
+        let block = panel(&told.title);
+        if told.opens {
+            self.hit(block.inner(told_area), Hit::Told);
+        }
+        f.render_widget(Paragraph::new(told.rows).block(block), told_area);
+
+        let (title, lines, hits) = self.activity(s, activity.height.saturating_sub(2) as usize, activity.width.saturating_sub(4) as usize);
+        let inner = panel(&title).inner(activity);
+        for (n, hit) in hits.into_iter().enumerate() {
+            if let Some(hit) = hit {
+                self.hit(Rect { y: inner.y + n as u16, height: 1, ..inner }.intersection(inner), hit);
+            }
+        }
+        f.render_widget(Paragraph::new(lines).block(panel(&title)), activity);
+
+        f.render_widget(message, input);
+    }
+
+    /// What the Now panel says: label, value and its style.
+    fn now(&self, s: &Shared) -> Vec<(&'static str, String, Style)> {
+        let shown = s.shown_state();
+        let (_, color) = state_style(&shown);
+        let last = match s.last_look {
+            Some(t) if s.note.trim().is_empty() => ambient::ago(t),
+            Some(t) => format!("{} · {}", ambient::ago(t), s.note),
+            None => "—".into(),
+        };
+        let mut items = vec![
+            ("State", state_line(&shown), Style::new().fg(color)),
+            ("Last target", if s.front.is_empty() { "—".to_string() } else { s.front.clone() }, Style::new()),
+            ("Last look", last, Style::new()),
+        ];
+        if let Some((at, check)) = &s.wake {
+            items.push(("Wakes", if check.is_empty() { at.clone() } else { format!("{at} · {check}") }, Style::new()));
+        }
+        let session = format!(
+            "Looks {} · Desktop plans {} · Model cost ${:.4}{}",
+            s.looks,
+            s.action_batches,
+            s.spent_total,
+            if s.cost_unknown { " (this endpoint doesn’t report cost)" } else { "" }
+        );
+        items.push(("Session", session, Style::new()));
+        items
+    }
+
+    /// The log's rows on screen (see `LogView`): an entry is one line, except
+    /// the open one, which is wrapped in full. The title says what is below.
+    /// Each line comes with what a click on it does, if anything.
+    fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Line<'static>>, Vec<Option<Hit>>) {
+        let n = s.log.len();
+        let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped)).map(|i| i as usize).filter(|&i| i < n);
+        let tall = open.map_or(1, |o| entry_lines(&s.log[o], true, width).len());
+        // Where entry `i` starts, counting lines from the oldest.
+        let line = |i: usize| if open.is_some_and(|o| o < i) { i + tall - 1 } else { i };
+        let max = line(n).saturating_sub(rows);
+        let reveal = |top: usize| open.map_or(top, |o| top.max((line(o) + tall).saturating_sub(rows)).min(line(o)));
+        let newest = reveal(max);
+        let mut v = self.log_view.get();
+        let top = match v.hold {
+            None => newest,
+            Some((id, row)) => {
+                let i = (id.saturating_sub(s.log_dropped) as usize).min(n);
+                let top = (line(i) as isize - row).clamp(0, max as isize) as usize;
+                if v.reveal { reveal(top) } else { top }
+            }
+        };
+        let end = top + rows;
+        let (mut lines, mut hits) = (vec![], vec![]);
+        for i in (0..n).filter(|&i| line(i + 1) > top && line(i) < end) {
+            let (id, row) = (s.log_dropped + i as u64, line(i) as isize - top as isize);
+            if lines.is_empty() {
+                v.first = (id, row);
+            }
+            let hit = expands(s.log[i].kind).then_some(Hit::Entry(id, row));
+            let entry = entry_lines(&s.log[i], open == Some(i), width);
+            lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
+            hits.resize(lines.len(), hit);
+        }
+        // Where it would be anyway isn't held: new entries move it along.
+        v.hold = (top != newest).then_some(v.first);
+        (v.reveal, v.rows) = (false, rows);
+        self.log_view.set(v);
+        let newer = (0..n).filter(|&i| line(i) >= end).count();
+        let title = if open.is_some_and(|o| line(o) < end && line(o) + tall > end) {
+            "Activity · PgDn for the rest".into()
+        } else if newer > 0 {
+            format!("Activity · {newer} newer below")
+        } else {
+            "Activity".into()
+        };
+        (title, lines, hits)
+    }
+
+    fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize, edit: Option<&Editor>) {
+        let width = area.width.saturating_sub(4) as usize;
+        let full = FIELDS.len() as u16 + 2;
+        let opts = self.opts.as_ref().map(|p| self.opts_text(p, width));
+        // A short window takes rows from the list first, then from the texts.
+        let [list, help, perms] = match &opts {
+            Some(t) => {
+                let [list, panel] = share(area.height, &[(0, 3), (1, t.height()), (0, full), (1, u16::MAX)]);
+                [list, panel, 0]
+            }
+            None => {
+                let about = tallest(FIELDS.iter().map(|f| f.2), width) as u16 + 2;
+                share(area.height, &[(0, 3), (1, 3), (2, 3), (0, 7), (1, 5), (2, 6), (0, full), (1, about), (2, u16::MAX)])
+            }
+        };
+        let [list, help, perms] = Layout::vertical([list, help, perms].map(Constraint::Length)).areas(area);
+        let inner = panel("Settings").inner(list);
+        let mut pane = self.list.borrow_mut();
+        let before = pane.top;
+        pane.fit(list, inner.height as usize, FIELDS.len());
+        pane.follow(sel..sel + 1);
+        let top = pane.top;
+        let lines: Vec<Line> = FIELDS
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(pane.rows)
+            .map(|(i, &(fl, label, _))| {
+                let on = i == sel;
+                let label = Span::raw(format!(" {} {label:<37}", if on { "▸" } else { " " }));
+                let row = Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner);
+                let room = (inner.width as usize).saturating_sub(label.width());
+                let arrows = on && fl.steps();
+                let shown = ellipsize(&fl.value(&self.cfg), room.saturating_sub(if arrows { 4 } else { 0 }));
+                if edit.is_none() && self.picker.is_none() && self.opts.is_none() {
+                    if arrows {
+                        // The ‹ › arrows around the value step it down and up.
+                        let x = row.x + label.width() as u16;
+                        let v = shown.width() as u16;
+                        self.hit(Rect { x, width: 2, ..row }.intersection(row), Hit::Field(i, -1));
+                        self.hit(Rect { x: x + 2 + v, width: 2, ..row }.intersection(row), Hit::Field(i, 1));
+                    }
+                    self.hit(row, Hit::Field(i, 0));
+                }
+                let value = match (on, edit, &self.picker) {
+                    (true, Some(ed), _) if fl == Field::ApiKey => ed.masked().scrolled(room).spans,
+                    (true, Some(ed), _) => ed.scrolled(room).spans,
+                    (true, None, Some(p)) => p.filter.scrolled(room).spans,
+                    _ => vec![Span::raw(if arrows { format!("‹ {shown} ›") } else { shown })],
+                };
+                let mut spans = vec![label];
+                spans.extend(value.into_iter().map(|span| span.patch_style(Style::new().cyan())));
+                Line::from(spans)
+            })
+            .collect();
+        let title = if pane.max() > 0 { format!("Settings · {}", pane.range()) } else { "Settings".into() };
+        f.render_widget(Paragraph::new(lines).block(panel(&title)), list);
+        if let Some(p) = &self.picker {
+            self.draw_models(f, Rect { height: help.height + perms.height, ..help }, p);
+            return;
+        }
+        let mut about = self.about.borrow_mut();
+        if let (Some(p), Some(t)) = (&self.opts, opts) {
+            // The list gave up rows for this: it comes back as it was.
+            pane.top = before;
+            self.setup.take();
+            about.show(OPTS[p.sel].2);
+            self.draw_opts(f, help, t, &mut about);
+            return;
+        }
+        about.show(FIELDS[sel].2);
+        let text = wrap(FIELDS[sel].2, width).into_iter().map(|l| Line::styled(l, Style::new().dark_gray())).collect();
+        text_box(f, help, "About this setting", PAGE_KEYS, text, &mut about);
+        text_box(f, perms, "Setup", PAGE_KEYS, self.setup_text(width), &mut self.setup.borrow_mut());
+    }
+
+    /// What Cube can reach, with how to fix it, wrapped.
+    fn setup_text(&self, width: usize) -> Vec<Line<'static>> {
+        let mark = |ok: bool| {
+            let (mark, style) = if ok { (crate::os::YES, Style::new().green()) } else { (crate::os::NO, Style::new().light_red()) };
+            Span::styled(format!("{mark} "), style.bold())
+        };
+        let p = &self.perms;
+        let mut lines = vec![
+            Line::from(vec![mark(p.ax), Span::raw(crate::os::PERM_AX)]),
+            Line::from(vec![mark(p.screen), Span::raw(crate::os::PERM_SCREEN)]),
+            Line::from(vec![mark(p.input), Span::raw(crate::os::PERM_INPUT)]),
+            Line::from(vec![mark(p.key != KeySource::Missing), Span::raw(p.key.describe())]),
+            Line::from(Span::styled(crate::os::PERM_NOTE, Style::new().dark_gray())),
+            Line::from(Span::styled(format!("Log: {}", self.log_path), Style::new().dark_gray())),
+        ];
+        if let Some(cmd) = &p.capture_fix {
+            lines.insert(2, Line::from(vec![mark(false), Span::raw("Enable direct window capture, then press r · "), Span::styled(cmd.clone(), Style::new().yellow())]));
+        }
+        lines.iter().flat_map(|l| wrap_line(l, width)).collect()
+    }
+
+    /// The request options, wrapped to `width` columns.
+    fn opts_text(&self, p: &OptsPanel, width: usize) -> OptsText {
+        const LABEL: usize = 23;
+        let o = self.cfg.options();
+        let endpoint = self.cfg.endpoint();
+        let route = cube_llm::route::deterministic(&endpoint);
+        let room = width.saturating_sub(LABEL).max(1);
+        let mut rows = vec![];
+        let mut at = 0..0;
+        for (i, &(row, label, _)) in OPTS.iter().enumerate() {
+            let on = i == p.sel;
+            let first = rows.len();
+            let value: Vec<Line> = match &p.edit {
+                Some(ed) if on => {
+                    let (lines, cursor) = ed.wrapped(room);
+                    at = first + cursor..first + cursor + 1;
+                    lines
+                }
+                _ => {
+                    let value = row.value(&o, route.protocol);
+                    let value = wrap(&if on && row.steps() { format!("‹ {value} ›") } else { value }, room);
+                    if on {
+                        at = first..first + value.len();
+                    }
+                    value.into_iter().map(Line::from).collect()
+                }
+            };
+            for (n, value) in value.into_iter().enumerate() {
+                let label = if n == 0 { format!(" {} {label:<20}", if on { "▸" } else { " " }) } else { " ".repeat(LABEL) };
+                let mut spans = vec![Span::raw(label)];
+                spans.extend(value.spans.into_iter().map(|span| span.patch_style(Style::new().cyan())));
+                rows.push((i, Line::from(spans)));
+            }
+        }
+        let dim = Style::new().dark_gray();
+        let sends = o.fields(route.protocol, cube_llm::route::Dialect::of(&endpoint), true);
+        let shape = match route.protocol {
+            cube_llm::route::Protocol::OpenAi => "chat/completions",
+            cube_llm::route::Protocol::Anthropic => "Messages",
+        };
+        let sends = Line::from(vec![Span::styled(format!("Sends ({shape}): "), dim), Span::raw(serde_json::Value::Object(sends).to_string())]);
+        let sends = wrap_line(&sends, width);
+        let most = tallest(OPTS.iter().map(|o| o.2), width) + 1 + sends.len();
+        let mut about: Vec<Line> = wrap(OPTS[p.sel].2, width).into_iter().map(|l| Line::styled(l, dim)).collect();
+        about.push(Line::default());
+        about.extend(sends);
+        OptsText { rows, at, about, most }
+    }
+
+    /// The request options under the settings, with the fields they send.
+    fn draw_opts(&self, f: &mut Frame, area: Rect, t: OptsText, about: &mut Pane) {
+        let inner = panel("").inner(area);
+        // Too short for both, the options and the text about them each get
+        // what the other leaves, and at least half.
+        let room = inner.height.saturating_sub(1) as usize;
+        let below = t.most.min((room / 2).max(room.saturating_sub(t.rows.len())));
+        let rows = (room - below).min(t.rows.len()) as u16;
+        let [list, between, text] = Layout::vertical([Constraint::Length(rows), Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let mut pane = self.opt_list.borrow_mut();
+        pane.fit(list, list.height as usize, t.rows.len());
+        pane.follow(t.at);
+        for ((i, line), row) in t.rows.into_iter().skip(pane.top).zip(list.rows()) {
+            self.hit(row, Hit::Opt(i));
+            f.render_widget(line, row);
+        }
+        about.fit(text, text.height as usize, t.about.len());
+        if about.max() > 0 {
+            f.render_widget(Line::styled(format!("{}{PAGE_KEYS}", about.range()), Style::new().light_yellow()), between);
+        }
+        f.render_widget(Paragraph::new(t.about.into_iter().skip(about.top).take(about.rows).collect::<Vec<_>>()), text);
+        let lines = if pane.max() > 0 { format!(" · {}", pane.range()) } else { String::new() };
+        f.render_widget(panel(&format!("Request options{lines} · {} at {}", self.cfg.model(), self.cfg.endpoint())), area);
+    }
+
+    /// The endpoint's models under the settings, filtered by what you type.
+    fn draw_models(&self, f: &mut Frame, area: Rect, p: &Picker) {
+        let current = self.cfg.model();
+        let room = area.height.saturating_sub(2) as usize;
+        let dim = Style::new().dark_gray();
+        let (title, lines) = match self.models() {
+            Models::Loading => (format!("Models · loading from {}", self.cfg.endpoint()), vec![Line::from(Span::styled("Enter uses what you type.", dim))]),
+            Models::Failed(e) => (
+                "Models · couldn’t list them".to_string(),
+                vec![Line::from(e), Line::from(""), Line::from(Span::styled("Type a model ID and press Enter.", dim))],
+            ),
+            Models::Ready(all) => {
+                let matches = p.matches(&all);
+                let at = p.selected(&matches, &current);
+                let top = (at + 1).saturating_sub(room);
+                let inner = panel("").inner(area);
+                let mut lines: Vec<Line> = matches
+                    .iter()
+                    .enumerate()
+                    .skip(top)
+                    .take(room)
+                    .map(|(i, m)| {
+                        self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Model(i));
+                        let mark = if **m == current { crate::os::YES } else { " " };
+                        let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
+                        Line::from(Span::styled(format!("{mark} {m}"), style))
+                    })
+                    .collect();
+                if matches.is_empty() {
+                    lines.push(Line::from(Span::styled(format!("No match. Enter uses “{}” as the model ID.", p.filter.value().trim()), dim)));
+                }
+                (format!("Models · {} of {} · type to filter", matches.len(), all.len()), lines)
+            }
+        };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(&title)), area);
+    }
+
+    fn draw_help(&self, f: &mut Frame, area: Rect) {
+        let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
+        let t = vec![
+            h("Checks and looks"),
+            Line::from("Cube checks the active window or your displays for changes with small captures that stay on this machine. When a look is due, Cube sends a screenshot, recognized text, available controls, and recent context to the model. Each look is one model call and counts toward the hourly budget."),
+            Line::from("A look is due when the screen changed and you are idle, after the look interval while you work, or as soon as you send a message. Cube keeps recent messages across restarts. Press Ctrl+L twice on the main screen to clear the conversation context."),
+            Line::from(""),
+            h("Desktop actions"),
+            Line::from("Cube waits for idle input and checks the capture again before acting. A change in the target or a large change in the image cancels the plan."),
+            Line::from(crate::os::INPUT_STOPS_ACTIONS),
+            Line::from("One approval covers all the desktop actions listed in that request. For shell commands, you can approve one command or the current shell session."),
+            Line::from(""),
+            h("Pause and resume"),
+            Line::from(format!("Press Esc on the main screen or {}.", crate::os::PAUSE_LONG)),
+            Line::from("It takes effect at once: a look in progress is dropped (your message waits for the next), an open request closes, and desktop actions stop before the next step."),
+            Line::from(crate::os::ESC_PAUSES),
+            Line::from("Cube also holds while a blocker is present, such as a locked screen, an excluded app in front, or the hourly model budget being reached."),
+            Line::from(""),
+            h("Typing"),
+            Line::from("Text fields take the usual shell and editor keys. Ctrl or Alt with Backspace, Delete or an arrow works by word. Ctrl+W, Ctrl+U and Ctrl+K cut, Ctrl+Y puts back, and Ctrl+Z undoes. Line breaks in a paste become spaces."),
+            Line::from(""),
+            h("Scrolling"),
+            Line::from("What doesn’t fit scrolls. PgUp and PgDn move the activity log on the main screen and the texts under the settings. The mouse wheel moves what is under it."),
+            Line::from(""),
+            h("Mouse"),
+            Line::from("Click a reply, look or message of yours in the activity log to open or close it, and a long one under Your messages too. Click a setting to choose it and again to change it, and the keys at the bottom to press them."),
+            Line::from(crate::os::SELECT_TEXT),
+        ];
+        self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
+        let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
+        text_box(f, area, "Using Cube", "", lines, &mut self.help.borrow_mut());
+    }
+}
+
+/// The width of the labels in the Now panel.
+const NOW_LABEL: usize = 14;
+
+/// The request options as drawn.
+struct OptsText {
+    /// Each row with the option it belongs to.
+    rows: Vec<(usize, Line<'static>)>,
+    /// The rows to keep on screen: the selected option's, or the one with
+    /// the cursor.
+    at: Range<usize>,
+    /// What the selected option does, and the fields sent.
+    about: Vec<Line<'static>>,
+    /// The rows `about` takes for the option with the longest text, so the
+    /// boxes stay put from one to the next.
+    most: usize,
+}
+
+impl OptsText {
+    /// The box that shows it all.
+    fn height(&self) -> u16 {
+        (self.rows.len() + 1 + self.most + 2) as u16
+    }
+}
+
+/// "Your messages" as drawn.
+struct Told {
+    title: String,
+    rows: Vec<Line<'static>>,
+    /// The newest message is longer than its usual rows: a click opens it.
+    opens: bool,
+}
+
+/// The current conversation context in up to `TOLD_ROWS` rows, or `most` if
+/// that is less. The newest message can take up to `most`, and ends in "…"
+/// if it is longer still.
+fn told(s: &Shared, width: usize, most: usize) -> Told {
+    let usual = most.min(TOLD_ROWS);
+    let dim = Style::new().dark_gray();
+    let said: Vec<_> = s.said.iter().chain(&s.sent).collect();
+    if said.is_empty() {
+        let start = "Send an instruction or a question about what’s on screen.";
+        return Told { title: "Your messages".into(), rows: vec![Line::styled(start, dim)], opens: false };
+    }
+    // Newest first, whole messages, until the rows run out.
+    let read = said.len().saturating_sub(s.unread + s.sent.len());
+    let room = width.saturating_sub(9);
+    let mut rows: Vec<Line<'static>> = vec![];
+    let mut shown = 0;
+    let mut opens = false;
+    for (i, (at, text)) in said.iter().enumerate().rev() {
+        let queued = if i + 1 == said.len() && i >= read { " · queued for the next look" } else { "" };
+        let style = if i >= read { Style::new().green() } else { Style::new() };
+        let mut wrapped = wrap(&format!("{text}{queued}"), room);
+        if shown > 0 && rows.len() + wrapped.len() > usual {
+            break;
+        }
+        opens |= wrapped.len() > usual;
+        if wrapped.len() > most {
+            wrapped = wrap(text, room);
+            let rest = wrapped.split_off(most - 1).join(" ");
+            wrapped.push(ellipsize(&rest, room.saturating_sub(queued.width())) + queued);
+        }
+        let clocks = std::iter::once(at.as_str()).chain(std::iter::repeat(""));
+        rows.splice(0..0, clocks.zip(wrapped).map(|(c, l)| Line::from(vec![Span::styled(format!("{c:<9}"), dim), Span::styled(l, style)])));
+        shown += 1;
+    }
+    let earlier = said.len() - shown;
+    let title = if earlier > 0 { format!("Your messages · {earlier} earlier") } else { "Your messages".into() };
+    Told { title, rows, opens }
+}
+
+/// One activity entry: a line, or when `open`, its full text wrapped
+/// under the tag. A collapsed line that doesn't fit ends in "…".
+fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Line<'static>> {
+    let step = format!("  {}", crate::os::STEP);
+    let tag = match e.kind {
+        Kind::Act => "actions",
+        Kind::Step => &step,
+        _ => e.kind.label(),
+    };
+    let text_style = match e.kind {
+        Kind::Idle | Kind::Info => Style::new().dark_gray(),
+        Kind::User => Style::new().green(),
+        _ => Style::new(),
+    };
+    let tag_style = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
+    let room = width.saturating_sub(ENTRY_INDENT).max(1);
+    let body: Vec<String> = if open {
+        e.text.lines().flat_map(|l| wrap(l, room)).collect()
+    } else {
+        let flat = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        vec![ellipsize(&flat, room)]
+    };
+    let head = [Span::styled(format!("{} ", e.clock), Style::new().dark_gray()), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
+    body.into_iter()
+        .enumerate()
+        .map(|(n, text)| {
+            let mut spans = if n == 0 { head.to_vec() } else { vec![Span::raw(" ".repeat(ENTRY_INDENT))] };
+            spans.push(Span::styled(text, text_style));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Cut `text` to `width` columns, marking the cut with "…".
+fn ellipsize(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Word-wrap to `width` columns. A word longer than a line is split.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = out.last_mut().expect("never empty");
+        let len = line.width();
+        if len > 0 && len + 1 + word.width() <= width {
+            line.push(' ');
+            line.push_str(word);
+            continue;
+        }
+        if len > 0 {
+            out.push(String::new());
+        }
+        // Fill lines a character at a time until the word fits.
+        for c in word.chars() {
+            let line = out.last_mut().expect("never empty");
+            if line.width() + c.width().unwrap_or(0) > width && !line.is_empty() {
+                out.push(String::new());
+            }
+            out.last_mut().expect("never empty").push(c);
+        }
+    }
+    out
+}
+
+/// `wrap` for a line with styles: each character keeps its own.
+fn wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
+    let mut styles = line.spans.iter().flat_map(|s| s.content.chars().filter(|c| !c.is_whitespace()).map(move |_| s.style));
+    let mut style = Style::new();
+    let mut styled = |row: String| {
+        let mut spans: Vec<Span> = vec![];
+        for c in row.chars() {
+            if !c.is_whitespace() {
+                style = styles.next().unwrap_or_default();
+            }
+            match spans.last_mut() {
+                Some(s) if s.style == style => s.content.to_mut().push(c),
+                _ => spans.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        Line::from(spans)
+    };
+    wrap(&line.to_string(), width).into_iter().map(&mut styled).collect()
+}
+
+/// The rows the longest of `texts` takes in `width` columns.
+fn tallest<'a>(texts: impl Iterator<Item = &'a str>, width: usize) -> usize {
+    texts.map(|t| wrap(t, width).len()).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// The console keeps the second half of a double-width character that is
+    /// overwritten by its first cell only: both have to be drawn again.
+    #[test]
+    fn both_halves_of_a_gone_wide_character_are_redrawn() {
+        let area = Rect::new(0, 0, 6, 1);
+        let frame = |text: &str, wide: &mut Vec<Position>| {
+            let mut b = Buffer::empty(area);
+            b.set_string(0, 0, text, Style::default());
+            redraw_tails(&mut b, wide);
+            b
+        };
+        let drawn = |a: &Buffer, b: &Buffer| a.diff(b).iter().map(|(x, ..)| *x).collect::<Vec<_>>();
+        let mut wide = vec![];
+        let before = frame("a日b", &mut wide);
+        assert_eq!(wide, [Position::new(1, 0)]);
+        let same = frame("a日b", &mut wide);
+        assert!(drawn(&before, &same).is_empty(), "a character that stays isn't drawn again");
+        let gone = frame("a", &mut wide);
+        assert_eq!(drawn(&same, &gone), [1, 2, 3]);
+        assert!(wide.is_empty());
+        // Moved one cell left: its old second half is now past its end.
+        let mut wide = vec![];
+        let before = frame("a日", &mut wide);
+        assert_eq!(drawn(&before, &frame("日", &mut wide)), [0, 2]);
+    }
+
+    fn app(screen: Screen) -> App {
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        {
+            let mut s = shared.lock().unwrap();
+            s.state = State::Yielding;
+            s.model = "anthropic/claude-haiku-5.5".into();
+            s.front = "Google Chrome · Dialogue test".into();
+            s.note = "A dialogue with three replies is open.".into();
+            s.last_look = Some(std::time::Instant::now());
+            s.looks = 7;
+            s.action_batches = 1;
+            s.spent_hour = 0.0041;
+            s.spent_total = 0.0041;
+            for (kind, text) in [
+                (Kind::Pause, "Resumed via Esc in Cube"),
+                (Kind::Info, "Target · Google Chrome · Dialogue test"),
+                (Kind::Idle, "The game map is showing; no dialogue.  (1840 ms)"),
+                (Kind::Look, "A dialogue with three replies is open.  (2210 ms)"),
+                (Kind::Act, "click t5"),
+                (Kind::Step, "click t5 \"I'd be glad to help.\" (412,530) → accessibility press · screen changed near the point"),
+                (Kind::Yield, "Stopped desktop actions · Mouse click detected"),
+                (Kind::Hold, "Cube’s terminal has focus"),
+                (Kind::User, "next time pick the funniest reply instead"),
+                (Kind::Tell, "The guard accepted your offer."),
+            ] {
+                s.log.push_back(ambient::Entry { clock: "14:02:11".into(), kind, text: text.into() });
+            }
+        }
+        shared.lock().unwrap().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
+        let (tx, _rx) = mpsc::channel();
+        App { screen, ..App::new(shared, tx, Config::default(), String::new()) }
+    }
+
+    fn render(a: &App) -> String {
+        let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        format!("{}", t.backend())
+    }
+
+    #[test]
+    fn now_panel_shows_a_pending_wake() {
+        let a = app(Screen::Home);
+        assert!(!render(&a).contains("Wakes"));
+        a.shared.lock().unwrap().wake = Some(("00:11:30".into(), "pick the next short sleep track".into()));
+        let out = render(&a);
+        assert!(out.contains("Wakes         00:11:30 · pick the next short sleep track"), "{out}");
+        assert!(out.contains("Session"), "the Now panel grows by a row rather than losing one");
+    }
+
+    #[test]
+    fn idle_ui_only_redraws_for_visible_changes() {
+        let mut a = app(Screen::Home);
+        a.shared.lock().unwrap().last_look = None;
+        let mut age = None;
+        assert!(a.needs_draw(&mut age));
+        assert!(!a.needs_draw(&mut age));
+        a.shared.lock().unwrap().last_look = Some(std::time::Instant::now() - Duration::from_secs(125));
+        assert!(a.needs_draw(&mut age));
+        assert_eq!(age, Some((2, 'm')));
+        assert!(!a.needs_draw(&mut age));
+        a.screen = Screen::Help;
+        assert!(a.needs_draw(&mut age));
+        a.shared.lock().unwrap().last_look = Some(std::time::Instant::now());
+        assert!(!a.needs_draw(&mut age));
+        a.shared.lock().unwrap().dirty = true;
+        assert!(a.needs_draw(&mut age));
+    }
+
+    #[test]
+    fn approval_setting_fits_a_narrow_terminal() {
+        let sel = FIELDS.iter().position(|&(field, _, _)| field == Field::Approval).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        let mut terminal = Terminal::new(TestBackend::new(60, 28)).unwrap();
+
+        for label in ["Changes only", "Always", "Off"] {
+            terminal.draw(|f| a.draw(f)).unwrap();
+            let shown = format!("{}", terminal.backend());
+            assert!(shown.contains("▸ Approval") && shown.contains(&format!("‹ {label} ›")), "{shown}");
+            assert!(shown.contains("sending a message") && shown.contains("enabled shell commands."), "{shown}");
+            let row = terminal.backend().buffer().content().chunks(60).nth(sel + 2).unwrap();
+            assert!(row.iter().all(|cell| !cell.modifier.contains(Modifier::BOLD)));
+            Field::Approval.adjust(&mut a.cfg, -1);
+        }
+    }
+
+    #[test]
+    fn screens_render() {
+        let home = render(&app(Screen::Home));
+        assert!(home.contains("WAITING FOR IDLE") && home.contains("kindest option") && home.contains("Stopped desktop actions"));
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Quiet).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        let quiet = render(&a);
+        assert!(quiet.contains("‹ 1.5 s ›"));
+        // A message has its own row: the keys stay, nothing else moves.
+        a.flash = Some(("Settings saved".into(), Color::Green));
+        let saved = render(&a);
+        assert!(saved.contains("Settings saved") && saved.contains("recheck setup"), "{saved}");
+        let differ: Vec<_> = quiet.lines().zip(saved.lines()).filter(|(x, y)| x != y).collect();
+        assert_eq!(differ.len(), 1, "{differ:?}");
+        a.flash = None;
+        a.screen = Screen::Help;
+        assert!(render(&a).contains("Pause and resume"));
+        a.screen = Screen::Home;
+        let (tx, rx) = mpsc::channel();
+        a.tx = tx;
+        a.shared.lock().unwrap().pending = Some(Approval {
+            scope: ambient::ApprovalScope::ActionBatch,
+            question: "Run these desktop actions in Slack?\nclick t3 \"Send\"".into(),
+        });
+        let shown = render(&a);
+        assert!(shown.contains("Approval required") && shown.contains("Allow once"));
+        assert!(!shown.contains("this session"), "{shown}");
+        a.key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(rx.try_recv().is_err());
+        a.key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('y'))));
+        // A command longer than the screen scrolls; the answer keys stay.
+        let long: String = (1..=80).map(|i| format!("echo line {i}\n")).collect();
+        a.shared.lock().unwrap().pending = Some(Approval {
+            scope: ambient::ApprovalScope::ShellCommand,
+            question: format!("Run this shell command?\n{long}"),
+        });
+        let shown = render(&a);
+        assert!(shown.contains("lines 1–") && shown.contains("this session") && !shown.contains("line 80"), "{shown}");
+        a.key(KeyEvent::from(KeyCode::PageDown));
+        for _ in 0..20 {
+            a.key(KeyEvent::from(KeyCode::PageDown));
+        }
+        let end = render(&a);
+        let mut narrow = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        narrow.draw(|f| a.draw(f)).unwrap();
+        let narrow = format!("{}", narrow.backend());
+        assert!(narrow.contains("Allow shell for this session") && narrow.contains("Decline"), "{narrow}");
+        assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
+        a.key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('s'))));
+        assert!(wrap_hard("abcdef\n\nxy", 4) == ["abcd", "ef", "", "xy"]);
+        {
+            let mut s = a.shared.lock().unwrap();
+            s.pending = None;
+            s.said.push(("14:02:30".into(), "skip the tutorial".into()));
+            s.unread = 1;
+        }
+        a.input = Editor::new("pick the second one");
+        let say = render(&a);
+        assert!(say.contains("Message Cube") && say.contains("pick the second one") && say.contains("skip the tutorial · queued for the next look"));
+        let empty = app(Screen::Home);
+        empty.shared.lock().unwrap().said.clear();
+        let empty = render(&empty);
+        assert!(empty.contains("Your messages") && empty.contains("Send an instruction or a question"));
+        if std::env::var("SHOW").is_ok() {
+            for s in [Screen::Home, Screen::Settings { sel: 7, edit: None }, Screen::Help] {
+                println!("{}", render(&app(s)));
+            }
+            println!("{say}\n{empty}");
+        }
+    }
+
+    /// The Windows console draws a box for what its font lacks. These are all
+    /// in Consolas (its default), Lucida Console and Courier New, or were seen
+    /// to draw in the default; check a new one before adding it.
+    #[cfg(windows)]
+    #[test]
+    fn screens_use_characters_the_console_has() {
+        const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’ ·•…–—";
+        let mut screens = vec![app(Screen::Home), app(Screen::Help)];
+        screens.extend((0..FIELDS.len()).map(|sel| app(Screen::Settings { sel, edit: None })));
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false);
+        screens.push(a);
+        let a = app(Screen::Home);
+        a.shared.lock().unwrap().pending = Some(Approval { scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60) });
+        screens.push(a);
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        a.opts = Some(OptsPanel { sel: 0, edit: None });
+        screens.push(a);
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(vec![a.cfg.model()]) };
+        a.picker = Some(Picker { filter: Editor::default(), sel: None });
+        screens.push(a);
+        for a in &screens {
+            let mut t = Terminal::new(TestBackend::new(110, 60)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            for cell in t.backend().buffer().content() {
+                assert!(cell.symbol().chars().all(|c| c.is_ascii() || KNOWN.contains(c)), "{:?} in\n{}", cell.symbol(), t.backend());
+            }
+        }
+    }
+
+    #[test]
+    fn question_takes_free_text_on_any_screen() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = app(Screen::Help);
+        a.tx = tx;
+        a.shared.lock().unwrap().state = State::Question("Which file?".into());
+        assert!(render(&a).contains("Which file?"));
+        for c in "Notes 2".chars() {
+            a.key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes 2"));
+        for key in [KeyCode::Esc, KeyCode::Enter] {
+            assert!(a.key(KeyEvent::from(key)));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t.is_empty()));
+        }
+        assert!(!a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn typing_goes_to_cube_and_forget_needs_two_presses() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = app(Screen::Home);
+        a.tx = tx;
+        let k = |c, m| KeyEvent::new(c, m);
+        for c in "q s".chars() {
+            assert!(a.key(k(KeyCode::Char(c), KeyModifiers::NONE)), "letters are typed, not commands");
+        }
+        a.key(k(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "q s"));
+        // In the log at once, before the engine reads it.
+        let last = a.shared.lock().unwrap().log.back().cloned().unwrap();
+        assert!(last.kind == Kind::User && last.text == "q s", "{last:?}");
+        assert!(render(&a).contains("q s · queued for the next look"), "and in your messages");
+        assert_eq!(a.input.value(), "");
+        a.key(k(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.shared.lock().unwrap().pause.is_on() && rx.try_recv().is_err(), "Esc flips the switch, no message");
+        a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        a.key(k(KeyCode::Char('x'), KeyModifiers::NONE));
+        a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(rx.try_recv().is_err(), "another key in between disarms");
+        a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget)));
+        a.key(k(KeyCode::Tab, KeyModifiers::NONE));
+        a.key(k(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(a.screen, Screen::Help));
+        a.key(k(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(a.screen, Screen::Home) && a.input.value() == "x");
+    }
+
+    #[test]
+    fn replies_and_looks_expand() {
+        let mut a = app(Screen::Home);
+        let reply = "Here's what's been going on in the GATEWAY group while you were away:\n1. Someone shared a build link.\n2. The release moved to Friday, after the demo.";
+        {
+            let mut s = a.shared.lock().unwrap();
+            s.log.push_back(ambient::Entry { clock: "14:19:22".into(), kind: Kind::Tell, text: reply.into() });
+            s.log.push_back(ambient::Entry { clock: "14:19:43".into(), kind: Kind::Hold, text: "Cube’s terminal has focus".into() });
+            // Older entries fell off: numbers, not positions, pick the entry.
+            s.log.pop_front();
+            s.log_dropped = 1;
+        }
+        let closed = render(&a);
+        assert!(closed.contains("…") && !closed.contains("after the demo"), "{closed}");
+        a.key(KeyEvent::from(KeyCode::Up));
+        let open = render(&a);
+        assert!(open.contains("1. Someone shared a build link.") && open.contains("after the demo.") && open.contains("Cube’s terminal has focus"), "{open}");
+        // Up again: the entry before it that opens (Tell, User, Look and
+        // Idle), skipping the rest.
+        a.key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(a.expanded, Some(1 + 8));
+        a.key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(a.expanded, Some(1 + 7), "your message opens too");
+        a.key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(a.expanded, Some(1 + 2));
+        a.key(KeyEvent::from(KeyCode::Up));
+        a.key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(a.expanded, Some(1 + 1), "stays on the oldest");
+        if std::env::var("SHOW").is_ok() {
+            a.expanded = Some(10);
+            println!("{}", render(&a));
+            a.expanded = Some(2);
+        }
+        // A short panel keeps the open entry in view and counts what's below.
+        let mut t = Terminal::new(TestBackend::new(110, 22)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        let short = format!("{}", t.backend());
+        assert!(short.contains("A dialogue with three replies") && short.contains("newer below"), "{short}");
+        for _ in 0..5 {
+            a.key(KeyEvent::from(KeyCode::Down));
+        }
+        assert_eq!(a.expanded, None);
+        assert_eq!(render(&a), closed);
+    }
+
+    /// A long message of yours shows where it is cut, and opens in full;
+    /// a tag never runs into its text.
+    #[test]
+    fn your_long_message_opens() {
+        let mut a = app(Screen::Home);
+        let said = "open SN360-4458 and rewrite its description: set up an Ubuntu 24 machine with every NGFW component, upgrade it to 26 LTS, rebuild openssl and squid, then run the regression suite";
+        a.shared.lock().unwrap().log.push_back(ambient::Entry { clock: "14:05:00".into(), kind: Kind::User, text: said.into() });
+        let closed = render(&a);
+        assert!(closed.contains("you     open SN360-4458") && closed.contains("…") && !closed.contains("regression suite"), "{closed}");
+        assert!(closed.contains("actions click t5"), "{closed}");
+        a.key(KeyEvent::from(KeyCode::Up));
+        let open = render(&a);
+        assert!(open.contains("then run the regression suite"), "{open}");
+    }
+
+    /// Draw at 110×30 and return where `text` starts.
+    fn spot(a: &App, text: &str) -> (u16, u16) {
+        let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        for y in 0..buf.area.height {
+            let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(x) = (0..row.len()).find(|&x| row[x..].concat().starts_with(text)) {
+                return (x as u16, y);
+            }
+        }
+        panic!("{text:?} not on screen:\n{}", t.backend());
+    }
+
+    fn click(a: &mut App, (column, row): (u16, u16)) {
+        a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE });
+    }
+
+    /// Click where `text` is drawn.
+    fn tap(a: &mut App, text: &str) {
+        let at = spot(a, text);
+        click(a, at);
+    }
+
+    #[test]
+    fn clicks() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = app(Screen::Home);
+        a.tx = tx;
+        // A reply opens and closes; lines that don't expand do nothing.
+        let at = spot(&a, "The guard accepted");
+        click(&mut a, at);
+        assert_eq!(a.expanded, Some(9));
+        click(&mut a, at);
+        assert_eq!(a.expanded, None);
+        tap(&mut a, "Stopped desktop actions");
+        assert_eq!(a.expanded, None);
+        // Footer keys press; quit and ↑↓ don't take clicks.
+        tap(&mut a, "Esc pause/resume");
+        assert!(a.shared.lock().unwrap().pause.is_on());
+        tap(&mut a, "Ctrl+C quit");
+        tap(&mut a, "Ctrl+L clear");
+        tap(&mut a, "Ctrl+L clear");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget)), "clear context still takes two");
+        tap(&mut a, "settings");
+        assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }));
+        // A setting: the first click chooses it, the next changes it.
+        let notify = FIELDS.iter().position(|&(f, _, _)| f == Field::Notify).unwrap();
+        let row = spot(&a, "Desktop notifications");
+        click(&mut a, row);
+        assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel == notify) && a.cfg.notify);
+        click(&mut a, row);
+        assert!(!a.cfg.notify);
+        tap(&mut a, "Idle time");
+        tap(&mut a, "‹ 1.5 s");
+        assert_eq!(a.cfg.quiet_secs, 1.0);
+        tap(&mut a, " ›");
+        tap(&mut a, " ›");
+        assert_eq!(a.cfg.quiet_secs, 2.0);
+        while rx.try_recv().is_ok() {}
+        // An approval takes clicks only on its buttons, after a moment.
+        a.shared.lock().unwrap().pending =
+            Some(Approval { scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into() });
+        let allow = spot(&a, " s  Allow shell");
+        tap(&mut a, "Model");
+        assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
+        click(&mut a, allow);
+        assert!(rx.try_recv().is_err(), "too soon after it appeared");
+        a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+        click(&mut a, (allow.0 + 6, allow.1));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('s'))));
+        tap(&mut a, "Decline");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('n'))));
+        a.shared.lock().unwrap().pending = None;
+        // Help: a click anywhere goes back.
+        a.screen = Screen::Help;
+        tap(&mut a, "Pause and resume");
+        assert!(matches!(a.screen, Screen::Home));
+    }
+
+    /// Help taller than the window scrolls, by key and by wheel; any other
+    /// key, or any key when it all fits, goes back.
+    #[test]
+    fn help_scrolls() {
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let at = |a: &App, height| {
+            let mut t = Terminal::new(TestBackend::new(110, height)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            format!("{}", t.backend())
+        };
+        let last = crate::os::SELECT_TEXT.split_whitespace().last().unwrap();
+        press(&mut a, KeyCode::Tab);
+        let start = at(&a, 20);
+        assert!(start.contains("Checks and looks") && start.contains("lines 1–15 of ") && !start.contains("Mouse"), "{start}");
+        assert!(start.contains("↑↓ scroll") && start.contains("any other key back"), "{start}");
+        press(&mut a, KeyCode::Up);
+        assert_eq!(at(&a, 20), start, "already at the top");
+        press(&mut a, KeyCode::Down);
+        assert!(at(&a, 20).contains("lines 2–16 of "));
+        let wheel = |a: &mut App, kind| a.mouse(MouseEvent { kind, column: 5, row: 5, modifiers: KeyModifiers::NONE });
+        wheel(&mut a, MouseEventKind::ScrollDown);
+        assert!(at(&a, 20).contains("lines 3–17 of "));
+        for _ in 0..10 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        let end = at(&a, 20);
+        assert!(end.contains("Mouse") && end.contains(last) && !end.contains("Checks and looks"), "{end}");
+        press(&mut a, KeyCode::Up);
+        assert_ne!(at(&a, 20), end, "one press up from the end moves at once");
+        // Back, and it opens at the top again.
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.screen, Screen::Home));
+        press(&mut a, KeyCode::Tab);
+        press(&mut a, KeyCode::Tab);
+        assert_eq!(at(&a, 20), start);
+        // It all fits: the wheel does nothing, and ↓ is any key.
+        let tall = at(&a, 80);
+        assert!(tall.contains("Checks and looks") && tall.contains(last) && !tall.contains("lines 1–") && tall.contains(" any key back"), "{tall}");
+        wheel(&mut a, MouseEventKind::ScrollDown);
+        assert!(matches!(a.screen, Screen::Help));
+        press(&mut a, KeyCode::Down);
+        assert!(matches!(a.screen, Screen::Home));
+    }
+
+    fn sized(a: &App, width: u16, height: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        format!("{}", t.backend())
+    }
+
+    /// The wheel over where `text` is drawn at this size.
+    fn wheel_over(a: &mut App, text: &str, (width, height): (u16, u16), kind: MouseEventKind) {
+        let shown = sized(a, width, height);
+        let row = shown.lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text:?} not on screen:\n{shown}"));
+        a.mouse(MouseEvent { kind, column: 5, row: row as u16, modifiers: KeyModifiers::NONE });
+    }
+
+    /// In a short window the settings scroll with the selection, and the
+    /// texts under them with PgUp and PgDn.
+    #[test]
+    fn settings_scroll_in_a_short_window() {
+        let (w, h) = (116, 23);
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        a.perms.capture_fix = None;
+        a.log_path = "C:\\cube.log".into();
+        let top = sized(&a, w, h);
+        assert!(top.contains("Settings · lines 1–7 of 14") && top.contains("▸ Endpoint") && !top.contains("Excluded apps"), "{top}");
+        // Every setting is on screen once it is selected, with its value.
+        for (_, label, _) in FIELDS {
+            let out = sized(&a, w, h);
+            assert!(out.contains(&format!("▸ {label}")), "{label}:\n{out}");
+            press(&mut a, KeyCode::Down);
+        }
+        assert_eq!(sized(&a, w, h), top, "down from the last goes around");
+        press(&mut a, KeyCode::Up);
+        let end = sized(&a, w, h);
+        assert!(end.contains("lines 8–14 of 14") && end.contains("▸ Desktop notifications") && !end.contains("Endpoint"), "{end}");
+        // Up moves the mark first, and the list only once it has to.
+        press(&mut a, KeyCode::Up);
+        assert!(sized(&a, w, h).contains("lines 8–14 of 14"));
+
+        // PgDn goes on to the rest of the setup, PgUp back.
+        assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
+        for _ in 0..4 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        let out = sized(&a, w, h);
+        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Excluded apps"), "{out}");
+        for _ in 0..4 {
+            press(&mut a, KeyCode::PageUp);
+        }
+        assert!(sized(&a, w, h).contains("Setup · lines 1–4 of "));
+
+        // A text longer than its box comes first; another setting's starts at its top.
+        a.screen = Screen::Settings { sel: 1, edit: None };
+        let key = sized(&a, 80, 24);
+        assert!(key.contains("About this setting · lines 1–3 of ") && key.contains("PgUp PgDn") && !key.contains("usually need none"), "{key}");
+        press(&mut a, KeyCode::PageDown);
+        let rest = sized(&a, 80, 24);
+        assert!(rest.contains("usually need none") && rest.contains("Setup · lines 1–4 of "), "{rest}");
+        press(&mut a, KeyCode::Up);
+        assert!(sized(&a, 80, 24).contains("Where model requests go."));
+        // While a value is typed too, and the keys don't reach it.
+        a.screen = Screen::Settings { sel: 1, edit: Some(Editor::new("sk")) };
+        sized(&a, 80, 24);
+        press(&mut a, KeyCode::PageDown);
+        assert!(matches!(&a.screen, Screen::Settings { edit: Some(e), .. } if e.value() == "sk"));
+        assert!(!sized(&a, 80, 24).contains("About this setting · lines 1–"));
+
+        // With the room, nothing scrolls and all of it shows.
+        let tall = sized(&a, 80, 44);
+        assert!(!tall.contains("· lines") && tall.contains("usually need none") && tall.contains("cube.log"), "{tall}");
+    }
+
+    /// The wheel moves what it is over, and a click lands on the row drawn.
+    #[test]
+    fn settings_take_the_mouse_when_scrolled() {
+        let size = (116, 23);
+        let (w, h) = size;
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let sel = |a: &App| match a.screen {
+            Screen::Settings { sel, .. } => sel,
+            _ => panic!("not in settings"),
+        };
+        wheel_over(&mut a, "Endpoint", size, MouseEventKind::ScrollUp);
+        assert_eq!(sel(&a), 0, "the wheel stops at the ends");
+        for _ in 0..20 {
+            wheel_over(&mut a, "Settings ·", size, MouseEventKind::ScrollDown);
+        }
+        assert_eq!(sel(&a), FIELDS.len() - 1);
+        wheel_over(&mut a, "Setup ·", size, MouseEventKind::ScrollDown);
+        let out = sized(&a, w, h);
+        assert!(out.contains("Setup · lines 2–") && sel(&a) == FIELDS.len() - 1, "{out}");
+        // The first click chooses, the list stays put, the second changes.
+        let row = out.lines().position(|l| l.contains("Hourly model budget")).unwrap() as u16;
+        click(&mut a, (5, row));
+        assert!(FIELDS[sel(&a)].0 == Field::Budget);
+        assert!(sized(&a, w, h).lines().nth(row as usize).unwrap().contains("▸ Hourly model budget"));
+        let budget = a.cfg.budget_per_hour;
+        click(&mut a, (5, row));
+        assert!(a.cfg.budget_per_hour > budget);
+        // Where it all fits the wheel changes nothing.
+        let before = sized(&a, 116, 50);
+        wheel_over(&mut a, "Endpoint", (116, 50), MouseEventKind::ScrollDown);
+        assert_eq!(sized(&a, 116, 50), before);
+    }
+
+    /// Request options take rows from the list, then scroll like it.
+    #[test]
+    fn request_options_scroll_in_a_short_window() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Options).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        let list = sized(&a, 116, 23);
+        press(&mut a, KeyCode::Enter);
+        let open = sized(&a, 116, 23);
+        assert!(open.contains("▸   Request options") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(sized(&a, 116, 23), list, "the list comes back as it was");
+        press(&mut a, KeyCode::Enter);
+        for (_, label, _) in OPTS {
+            let out = sized(&a, 60, 16);
+            assert!(out.contains(&format!("▸ {label}")) && out.contains("Request options · lines "), "{label}:\n{out}");
+            press(&mut a, KeyCode::Down);
+        }
+        assert!(!sized(&a, 60, 16).contains("\"auto\"}"));
+        for _ in 0..10 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        let end = sized(&a, 60, 16);
+        assert!(end.contains("\"auto\"}") && end.contains("▸ Temperature"), "{end}");
+        // A long value wraps, and the row with the cursor stays on screen.
+        press(&mut a, KeyCode::Up);
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, &format!("{{\"note\":\"{}the end", "word ".repeat(60)));
+        assert!(sized(&a, 60, 16).contains("the end"));
+        press(&mut a, KeyCode::Home);
+        let start = sized(&a, 60, 16);
+        assert!(start.contains("{\"note\"") && !start.contains("the end"), "{start}");
+    }
+
+    /// The activity log scrolls to its oldest entry and stays there as new
+    /// ones come; a reply taller than it can be read to its end.
+    #[test]
+    fn the_activity_log_scrolls() {
+        let size = (110, 20);
+        let (w, h) = size;
+        let mut a = app(Screen::Home);
+        let add = |a: &App, kind, text: &str| a.shared.lock().unwrap().push_log(ambient::Entry { clock: "14:30:00".into(), kind, text: text.into() });
+        let newest = sized(&a, w, h);
+        assert!(newest.contains("The guard accepted") && !newest.contains("Resumed via Esc"), "{newest}");
+        for _ in 0..10 {
+            press(&mut a, KeyCode::PageUp);
+            sized(&a, w, h);
+        }
+        let oldest = sized(&a, w, h);
+        assert!(oldest.contains("Resumed via Esc") && oldest.contains("newer below") && !oldest.contains("The guard accepted"), "{oldest}");
+        add(&a, Kind::Info, "something new");
+        let still = sized(&a, w, h);
+        assert!(still.contains("Resumed via Esc") && !still.contains("something new"), "{still}");
+        // Down to the end by the wheel, and it follows new entries again.
+        for _ in 0..20 {
+            wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollDown);
+        }
+        assert!(sized(&a, w, h).contains("something new"));
+        add(&a, Kind::Info, "newer still");
+        assert!(sized(&a, w, h).contains("newer still"));
+
+        // Opened, a long reply shows from its start, then the rest.
+        let reply = (1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        add(&a, Kind::Tell, &reply);
+        press(&mut a, KeyCode::Up);
+        let start = sized(&a, w, h);
+        assert!(start.contains("word1 ") && !start.contains("word200") && start.contains("PgDn for the rest"), "{start}");
+        for _ in 0..10 {
+            press(&mut a, KeyCode::PageDown);
+            sized(&a, w, h);
+        }
+        let end = sized(&a, w, h);
+        assert!(end.contains("word200") && !end.contains("word1 ") && !end.contains("for the rest"), "{end}");
+        press(&mut a, KeyCode::Down);
+        assert!(a.expanded.is_none() && sized(&a, w, h).contains("word1 "), "closed, it is one line at the end again");
+
+        // Opened and closed by a click, the log stays where you scrolled.
+        for _ in 0..4 {
+            wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollUp);
+        }
+        let here = sized(&a, w, h);
+        let row = here.lines().position(|l| l.contains("next time pick the funniest")).unwrap() as u16;
+        click(&mut a, (30, row));
+        assert!(sized(&a, w, h).contains("next time pick the funniest"));
+        click(&mut a, (30, row));
+        assert_eq!(sized(&a, w, h), here);
+        // ↑ opens from what is on screen, not from the newest.
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.expanded, Some(8));
+    }
+
+    /// A question longer than its box scrolls while you answer.
+    #[test]
+    fn a_long_question_scrolls() {
+        let mut a = app(Screen::Home);
+        let q = |n: usize| State::Question((1..=n).map(|i| format!("Line {i}.")).collect::<Vec<_>>().join("\n"));
+        a.shared.lock().unwrap().state = q(40);
+        let start = sized(&a, 80, 16);
+        assert!(start.contains("Cube asks · lines 1–") && start.contains("Line 1.") && !start.contains("Line 40."), "{start}");
+        for _ in 0..10 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        type_text(&mut a, "yes");
+        let end = sized(&a, 80, 16);
+        assert!(end.contains("Line 40.") && end.contains("yes"), "{end}");
+        wheel_over(&mut a, "Line 40.", (80, 16), MouseEventKind::ScrollUp);
+        assert!(!sized(&a, 80, 16).contains("Line 40."));
+        // The next question starts at its top.
+        a.shared.lock().unwrap().state = q(41);
+        assert!(sized(&a, 80, 16).contains("Line 1."));
+    }
+
+    /// Long values in the Now panel never push the last ones out.
+    #[test]
+    fn now_panel_keeps_every_row() {
+        let a = app(Screen::Home);
+        a.shared.lock().unwrap().note = "A dialogue with three replies is open. ".repeat(6) + "That is all.";
+        let roomy = sized(&a, 80, 40);
+        assert!(roomy.contains("That is all.") && roomy.contains("Session"), "{roomy}");
+        let short = sized(&a, 60, 20);
+        assert!(short.contains("Session") && short.contains("…") && short.contains("The guard accepted"), "{short}");
+        // Too short even for one row each: the wheel over it scrolls, and
+        // your message says it is cut.
+        let size = (60, 16);
+        let mut a = a;
+        let start = sized(&a, 60, 16);
+        assert!(start.contains("Now · lines 1–2 of 4") && start.contains("appears, pi…") && start.contains("The guard accepted"), "{start}");
+        wheel_over(&mut a, "State", size, MouseEventKind::ScrollDown);
+        wheel_over(&mut a, "Last look", size, MouseEventKind::ScrollDown);
+        let end = sized(&a, 60, 16);
+        assert!(end.contains("Session") && end.contains("The guard accepted"), "{end}");
+    }
+
+    /// Any size draws, and the selected row is on screen whenever its list is.
+    #[test]
+    fn every_size_draws() {
+        for height in [1, 4, 7, 8, 10, 13, 16, 20, 23, 30] {
+            for width in [1, 12, 30, 116] {
+                for sel in [0, 6, FIELDS.len() - 1] {
+                    let mut a = app(Screen::Settings { sel, edit: None });
+                    for code in [KeyCode::PageDown, KeyCode::Down, KeyCode::PageUp, KeyCode::Up] {
+                        let out = sized(&a, width, height);
+                        assert!(width < 30 || height < 8 || out.contains('▸'), "{width}×{height}:\n{out}");
+                        press(&mut a, code);
+                    }
+                    a.opts = Some(OptsPanel { sel: sel.min(OPTS.len() - 1), edit: None });
+                    sized(&a, width, height);
+                    press(&mut a, KeyCode::PageDown);
+                    sized(&a, width, height);
+                }
+                let mut a = app(Screen::Home);
+                for code in [KeyCode::PageUp, KeyCode::Up, KeyCode::PageUp, KeyCode::Up, KeyCode::PageDown, KeyCode::Down] {
+                    sized(&a, width, height);
+                    press(&mut a, code);
+                }
+                a.shared.lock().unwrap().state = State::Question("Which file? ".repeat(30));
+                sized(&a, width, height);
+                press(&mut a, KeyCode::PageDown);
+                sized(&a, width, height);
+                sized(&app(Screen::Help), width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn wraps_words() {
+        assert_eq!(wrap("pick the kindest option", 10), ["pick the", "kindest", "option"]);
+        assert_eq!(wrap("a abcdefghijkl b", 5), ["a", "abcde", "fghij", "kl b"]);
+        assert_eq!(wrap("ab 😅😆😅", 4), ["ab", "😅😆", "😅"]);
+        assert_eq!(wrap("", 5), [""]);
+    }
+
+    /// What you type wraps in its box, with the cursor always in it.
+    #[test]
+    fn editor_wraps_and_keeps_the_cursor() {
+        let rows = |e: &Editor, width| {
+            let (lines, at) = e.wrapped(width);
+            (lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), at)
+        };
+        // The last space of the row with the cursor is the cursor.
+        assert_eq!(rows(&Editor::new(""), 10), (vec![" ".into()], 0));
+        assert_eq!(rows(&Editor::new("pick the kindest one"), 10), (vec!["pick the ".into(), "kindest ".into(), "one ".into()], 2));
+        assert_eq!(rows(&Editor::new("a abcdefghijkl b"), 6).0, ["a ", "abcde", "fghij", "kl b "]);
+        assert_eq!(rows(&Editor::new("ab 日本語"), 6).0, ["ab ", "日本", "語 "]);
+        // Nothing is lost, every row fits, and each place the cursor can be
+        // is drawn, once, over the character it is on.
+        for text in ["The brown fox jumps over hte lazy dog......................The brown", "two  spaces   three ", "    ", "ab 日本語 😅😆😅 x"] {
+            for width in 3..30 {
+                let mut e = Editor::new(text);
+                for at in 0..=e.text.len() {
+                    e.at = at;
+                    let (lines, row) = e.wrapped(width);
+                    let all: String = lines.iter().map(|l| l.to_string()).collect();
+                    assert_eq!(all.strip_suffix(if at == e.text.len() { " " } else { "" }), Some(text), "width {width}, cursor {at}");
+                    assert!(lines.iter().all(|l| l.width() <= width), "width {width}, cursor {at}: {lines:?}");
+                    let cursor = |l: &Line| l.spans.iter().filter(|s| s.style.add_modifier.contains(Modifier::REVERSED)).map(|s| s.content.to_string()).collect::<String>();
+                    let under = e.text.get(at).copied().unwrap_or(' ').to_string();
+                    assert!(lines.iter().enumerate().all(|(n, l)| cursor(l) == if n == row { under.as_str() } else { "" }), "width {width}, cursor {at}: {lines:?}");
+                }
+            }
+        }
+    }
+
+    /// A message longer than the box is wide shows in full; one longer than
+    /// the box can grow scrolls with the cursor, and nothing else is pushed out.
+    #[test]
+    fn a_long_message_shows_while_you_type_it() {
+        let mut a = app(Screen::Home);
+        let at = |a: &App, height| {
+            let mut t = Terminal::new(TestBackend::new(110, height)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            format!("{}", t.backend())
+        };
+        let short = at(&a, 30);
+        type_text(&mut a, &format!("The brown fox jumps{}The end", " over the lazy dog".repeat(8)));
+        let out = at(&a, 30);
+        assert!(out.contains("The brown fox") && out.contains("The end") && out.contains("╭ Message Cube ─"), "{out}");
+        assert!(out.contains("Session") && out.contains("The guard accepted your offer."), "{out}");
+        a.input = Editor::new(&(1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
+        for height in [30, 24, 20] {
+            a.input.at = a.input.text.len();
+            let end = at(&a, height);
+            assert!(end.contains("word200") && !end.contains("word1 ") && end.contains("Message Cube · lines "), "{end}");
+            assert!(end.contains("Session") && end.contains("kindest option") && end.contains("The guard accepted your offer."), "{end}");
+            press(&mut a, KeyCode::Home);
+            let start = at(&a, height);
+            assert!(start.contains("word1 ") && !start.contains("word200") && start.contains("Message Cube · lines 1–"), "{start}");
+        }
+        // Once it's gone the box is one row again.
+        a.input = Editor::default();
+        assert_eq!(at(&a, 30), short);
+
+        // The same for an answer.
+        a.shared.lock().unwrap().state = State::Question("Which file?".into());
+        a.reply = Editor::new(&"notes ".repeat(40));
+        type_text(&mut a, "the end");
+        for height in [30, 12] {
+            let out = at(&a, height);
+            assert!(out.contains("Which file?") && out.contains("Your answer") && out.contains("the end"), "{out}");
+        }
+    }
+
+    /// A field on one row scrolls with the cursor and marks what it hides.
+    #[test]
+    fn a_one_row_field_scrolls_with_the_cursor() {
+        let row = |text: &str, at, width| Editor { at, ..Editor::new(text) }.scrolled(width).to_string();
+        assert_eq!(row("abcdefghi", 9, 10), "abcdefghi ", "it fits, cursor included");
+        assert_eq!(row("abcdefghij", 10, 10), "…defghij ");
+        assert_eq!(row("abcdefghij", 0, 10), "abcdefgh…");
+        assert_eq!(row("abcdefghijklmno", 9, 10), "…cdefghij…");
+        for text in ["https://example.com/v1/chat/completions", "ab 日本語 😅😆😅 x"] {
+            for width in 4..50 {
+                let mut e = Editor::new(text);
+                for at in 0..=e.text.len() {
+                    e.at = at;
+                    let line = e.scrolled(width);
+                    assert!(line.width() <= width, "width {width}, cursor {at}: {line:?}");
+                    let cursor: Vec<_> = line.spans.iter().filter(|s| s.style.add_modifier.contains(Modifier::REVERSED)).map(|s| s.content.to_string()).collect();
+                    assert_eq!(cursor, [e.text.get(at).copied().unwrap_or(' ').to_string()], "width {width}, cursor {at}");
+                    let all = line.to_string();
+                    let seen = all.trim_start_matches('…').trim_end_matches('…');
+                    assert!(format!("{text} ").contains(seen), "width {width}, cursor {at}: {all:?}");
+                }
+            }
+        }
+    }
+
+    /// Long settings keep the end you type at on screen, and their arrows.
+    #[test]
+    fn long_settings_show_where_you_type() {
+        let url = format!("https://llm.example.com/{}/v1", "team/".repeat(20));
+        let at = |field| FIELDS.iter().position(|&(f, _, _)| f == field).unwrap();
+        let mut a = app(Screen::Settings { sel: at(Field::Endpoint), edit: Some(Editor::new(&url)) });
+        let end = render(&a);
+        assert!(end.contains("team//v1 ") && end.contains("…") && !end.contains("llm.example"), "{end}");
+        press(&mut a, KeyCode::Home);
+        let start = render(&a);
+        assert!(start.contains("https://llm.example.com/team/") && start.contains("…") && !start.contains("/v1"), "{start}");
+        // Not being edited: cut with a mark, and both arrows still take clicks.
+        a.screen = Screen::Settings { sel: at(Field::Endpoint), edit: None };
+        a.cfg.endpoint = url.clone();
+        let (x, y) = spot(&a, "… ›");
+        a.cfg.keep_endpoint();
+        click(&mut a, (x + 2, y));
+        assert_ne!(a.cfg.endpoint(), url);
+        // A key stays hidden, and so does a filter's start once it's long.
+        a.screen = Screen::Settings { sel: at(Field::ApiKey), edit: Some(Editor::new(&"secret".repeat(20))) };
+        let key = render(&a);
+        assert!(key.contains("…••••") && !key.contains("secret"), "{key}");
+        a.screen = Screen::Settings { sel: at(Field::Model), edit: None };
+        a.picker = Some(Picker { filter: Editor::new(&format!("{}the-end", "model-".repeat(20))), sel: None });
+        assert!(render(&a).contains("model-the-end "));
+    }
+
+    /// Your newest message, longer than its panel, says that it is cut.
+    #[test]
+    fn a_long_sent_message_marks_its_cut() {
+        let a = app(Screen::Home);
+        let long = (1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let drawn = |a: &App| {
+            let Told { title, rows, .. } = told(&a.shared.lock().unwrap(), 106, TOLD_ROWS);
+            assert!(rows.len() <= 6 && rows.iter().all(|l| l.width() <= 106), "{rows:?}");
+            (title, rows.iter().map(|l| l.to_string()).collect::<Vec<_>>())
+        };
+        a.shared.lock().unwrap().said.push(("14:03:00".into(), long));
+        let (title, rows) = drawn(&a);
+        assert!(title == "Your messages · 1 earlier" && rows.len() == 6, "{title} {rows:?}");
+        assert!(rows[0].starts_with("14:03:00 word1 ") && rows[5].ends_with('…'), "{rows:?}");
+        a.shared.lock().unwrap().unread = 1;
+        let (_, rows) = drawn(&a);
+        assert!(rows.len() == 6 && rows[5].ends_with("… · queued for the next look"), "{rows:?}");
+        // Six rows exactly are shown in full.
+        a.shared.lock().unwrap().unread = 0;
+        a.shared.lock().unwrap().said.last_mut().unwrap().1 = ["x"; 6].map(|c| c.repeat(97)).join(" ");
+        let (_, rows) = drawn(&a);
+        assert!(rows.len() == 6 && !rows[5].contains('…'), "{rows:?}");
+    }
+
+    /// A click opens a long message in place, and another closes it.
+    #[test]
+    fn a_long_sent_message_opens_and_closes() {
+        let mut a = app(Screen::Home);
+        let short = render(&a);
+        tap(&mut a, "In my game, when");
+        assert_eq!(render(&a), short, "one that fits has nothing to open");
+        let long = (1..=120).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        a.shared.lock().unwrap().said.push(("14:03:00".into(), long));
+        let closed = render(&a);
+        assert!(closed.contains("…") && !closed.contains("word120"), "{closed}");
+        tap(&mut a, "14:03:00");
+        let open = render(&a);
+        assert!(open.contains("word1 ") && open.contains("word120") && open.contains("Session") && open.contains("The guard accepted your offer."), "{open}");
+        tap(&mut a, "word120");
+        assert_eq!(render(&a), closed);
+        tap(&mut a, "14:03:00");
+        // What you type keeps its rows; the open message gives way.
+        a.input = Editor::new(&"typing ".repeat(80));
+        for height in [30, 24, 20] {
+            let mut t = Terminal::new(TestBackend::new(110, height)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            let out = format!("{}", t.backend());
+            assert!(out.contains("word1 ") && out.contains("typing") && out.contains("The guard accepted your offer."), "{out}");
+        }
+        a.input = Editor::default();
+        // It stays open once read, and a newer message starts closed.
+        a.shared.lock().unwrap().unread = 1;
+        let out = render(&a);
+        assert!(out.contains("word120 · queued for the next"), "{out}");
+        let newer = "more ".repeat(150);
+        a.shared.lock().unwrap().sent.push(("14:04:00".into(), newer));
+        let out = render(&a);
+        assert!(out.contains("… · queued for the next look") && !out.contains("word1 "), "{out}");
+    }
+
+    #[test]
+    fn editor_keys() {
+        let mut e = Editor::new("pick the kind one");
+        let k = |c, m| KeyEvent::new(c, m);
+        e.key(k(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(e.value(), "pick the kind ");
+        e.key(k(KeyCode::Home, KeyModifiers::NONE));
+        e.key(k(KeyCode::Char('>'), KeyModifiers::NONE));
+        assert_eq!(e.value(), ">pick the kind ");
+        e.key(k(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        e.key(k(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(e.value(), "");
+    }
+
+    #[test]
+    fn editor_word_and_kill_keys() {
+        let (ctrl, alt, none) = (KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::NONE);
+        let mut e = Editor::new("open https://example.com/a-b now");
+        let mut key = |c, m| {
+            e.key(KeyEvent::new(c, m));
+            (e.value(), e.at)
+        };
+        // Ctrl+Backspace (most terminals send ^H), Alt+Backspace: a word, stopping at punctuation.
+        assert_eq!(key(KeyCode::Char('h'), ctrl).0, "open https://example.com/a-b ");
+        assert_eq!(key(KeyCode::Backspace, alt).0, "open https://example.com/a-");
+        assert_eq!(key(KeyCode::Backspace, ctrl).0, "open https://example.com/");
+        // ^W stops only at spaces.
+        assert_eq!(key(KeyCode::Char('w'), ctrl).0, "open ");
+        // ^Y puts back what ^W took.
+        assert_eq!(key(KeyCode::Char('y'), ctrl).0, "open https://example.com/");
+        // Words by arrows with Ctrl or Alt, and Alt+B/F.
+        assert_eq!(key(KeyCode::Left, ctrl).1, 21);
+        assert_eq!(key(KeyCode::Char('b'), alt).1, 13);
+        assert_eq!(key(KeyCode::Right, alt).1, 20);
+        assert_eq!(key(KeyCode::Char('f'), alt).1, 24);
+        assert_eq!(key(KeyCode::Char('a'), ctrl).1, 0);
+        // Alt+D and Ctrl+Delete take the next word; ^D and Delete a character.
+        assert_eq!(key(KeyCode::Char('d'), alt).0, " https://example.com/");
+        assert_eq!(key(KeyCode::Delete, ctrl).0, "://example.com/");
+        assert_eq!(key(KeyCode::Char('d'), ctrl).0, "//example.com/");
+        // ^K to the end; ^B ^F by character.
+        assert_eq!(key(KeyCode::Char('f'), ctrl).1, 1);
+        assert_eq!(key(KeyCode::Char('k'), ctrl).0, "/");
+        assert_eq!(key(KeyCode::Char('b'), ctrl).1, 0);
+        // A letter held with Alt is a command, not text; shifted letters are text.
+        assert_eq!(key(KeyCode::Char('x'), alt).0, "/");
+        assert_eq!(key(KeyCode::Char('X'), KeyModifiers::SHIFT).0, "X/");
+        assert_eq!(key(KeyCode::Char('y'), none).0, "Xy/");
+    }
+
+    #[test]
+    fn editor_undo_and_paste() {
+        let ctrl = KeyModifiers::CONTROL;
+        let mut e = Editor::new("hi");
+        for c in " there".chars() {
+            e.key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        e.key(KeyEvent::new(KeyCode::Char('u'), ctrl));
+        assert_eq!(e.value(), "");
+        // ^Z undoes the cut, then the run of typing as one step; ^_ too.
+        e.key(KeyEvent::new(KeyCode::Char('z'), ctrl));
+        assert_eq!((e.value().as_str(), e.at), ("hi there", 8));
+        e.key(KeyEvent::new(KeyCode::Char('7'), ctrl));
+        assert_eq!(e.value(), "hi");
+        e.key(KeyEvent::new(KeyCode::Char('z'), ctrl));
+        assert_eq!(e.value(), "hi");
+        // A paste stays on one line, without its final line break.
+        e.key(KeyEvent::from(KeyCode::Home));
+        e.paste("one\r\ntwo\tthree\n");
+        assert_eq!((e.value().as_str(), e.at), ("one two threehi", 13));
+        e.key(KeyEvent::new(KeyCode::Char('z'), ctrl));
+        assert_eq!(e.value(), "hi");
+    }
+
+    #[test]
+    fn paste_goes_to_the_field_taking_keys() {
+        let mut a = app(Screen::Home);
+        a.paste("look at\nthis");
+        assert_eq!(a.input.value(), "look at this");
+        press(&mut a, KeyCode::Tab);
+        a.paste("ignored");
+        assert_eq!(a.input.value(), "look at this");
+    }
+
+    fn press(a: &mut App, code: KeyCode) {
+        a.key(KeyEvent::from(code));
+    }
+
+    fn type_text(a: &mut App, text: &str) {
+        text.chars().for_each(|c| press(a, KeyCode::Char(c)));
+    }
+
+    #[test]
+    fn endpoint_steps_through_presets_and_takes_any_url() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Endpoint).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        a.cfg.endpoint = PRESETS[0].1.into();
+        assert!(render(&a).contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"));
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.cfg.endpoint, "https://api.anthropic.com/v1/messages");
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")));
+        press(&mut a, KeyCode::Left);
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].1);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('u'));
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut a, "http://gpu-box:9000/v1/");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
+        assert!(render(&a).contains("‹ http://gpu-box:9000/v1/ ›"));
+        // What you typed stays among the providers, after them.
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.cfg.endpoint, PRESETS[0].1);
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].1);
+        // Del on a provider does nothing.
+        press(&mut a, KeyCode::Delete);
+        press(&mut a, KeyCode::Delete);
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("can’t be deleted")));
+        assert_eq!((a.cfg.endpoint.as_str(), a.cfg.added_endpoints.len()), (PRESETS[PRESETS.len() - 1].1, 1));
+        // Del twice forgets only the selected URL you added.
+        press(&mut a, KeyCode::Enter);
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut a, "http://other:8000/v1");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/", "http://other:8000/v1"]);
+        // Anything else in between disarms it.
+        press(&mut a, KeyCode::Delete);
+        press(&mut a, KeyCode::Char('r'));
+        press(&mut a, KeyCode::Delete);
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Press Del again to forget http://other:8000/v1")));
+        assert_eq!(a.cfg.added_endpoints.len(), 2);
+        press(&mut a, KeyCode::Delete);
+        assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/"]);
+        assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
+    }
+
+    #[test]
+    fn api_key_is_typed_hidden_and_shown_by_its_end() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::ApiKey).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "sk-secret-1234");
+        let typing = render(&a);
+        assert!(!typing.contains("secret") && typing.contains("••••••••••••••"), "{typing}");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.api_key().0, "sk-secret-1234");
+        // This machine's capture grant must not decide what fits on screen
+        // (a test binary never has KWin's grant, and its hint takes two rows).
+        a.perms.capture_fix = None;
+        let shown = render(&a);
+        assert!(shown.contains("Saved · ••••1234") && !shown.contains("secret") && shown.contains("API key saved in settings"), "{shown}");
+        assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("API key saved"), "a new key isn't a new endpoint");
+    }
+
+    #[test]
+    fn model_picker_filters_the_endpoints_list() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Model).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        let models: Vec<String> = ["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5", "google/gemini-3-flash", "openai/gpt-5.2"].map(String::from).to_vec();
+        *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(models) };
+        press(&mut a, KeyCode::Enter);
+        let open = render(&a);
+        assert!(open.contains("Models · 4 of 4") && open.contains(&format!("{} anthropic/claude-haiku-5.5", crate::os::YES)) && open.contains("Esc cancel"), "{open}");
+        type_text(&mut a, "son 5.5");
+        assert!(render(&a).contains("Models · 1 of 4"));
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.model, "anthropic/claude-sonnet-5.5");
+        assert!(a.picker.is_none());
+        // Nothing matches: what you typed is the model. Esc keeps the old one.
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "my/finetune");
+        assert!(render(&a).contains("No match. Enter uses “my/finetune”"));
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.model, "my/finetune");
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.cfg.model, "my/finetune");
+        // A click on a model chooses it.
+        press(&mut a, KeyCode::Enter);
+        let at = spot(&a, "google/gemini-3-flash");
+        click(&mut a, at);
+        assert_eq!(a.cfg.model, "google/gemini-3-flash");
+        // A list that couldn't be fetched says why.
+        a.models.lock().unwrap().state = Models::Failed("http://x/v1/models answered HTTP 404".into());
+        a.picker = Some(Picker { filter: Editor::default(), sel: None });
+        assert!(render(&a).contains("couldn’t list them") && render(&a).contains("HTTP 404"));
+    }
+
+    #[test]
+    fn request_options_open_under_the_model() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Options).unwrap();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        let tall = |a: &App| {
+            let mut t = Terminal::new(TestBackend::new(110, 44)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            format!("{}", t.backend())
+        };
+        assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Cube’s defaults")), "{}", render(&a));
+        press(&mut a, KeyCode::Enter);
+        let open = tall(&a);
+        assert!(open.contains("Request options · anthropic/claude-haiku-5.5 at https://openrouter.ai/api/v1") && open.contains("‹ Cube’s (0.2) ›"), "{open}");
+        assert!(open.contains(r#"Sends (chat/completions): {"parallel_tool_calls":false,"temperature":0.2,"tool_choice":"auto"}"#), "{open}");
+        // ←→ steps: temperature not sent.
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.cfg.options().temperature, Param::Off);
+        // Typed values, and a bad one is said and kept for fixing.
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "x");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("isn’t a number")) && a.opts.as_ref().unwrap().edit.is_some());
+        press(&mut a, KeyCode::Backspace);
+        type_text(&mut a, "0.9");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().top_p, Some(0.9));
+        // Tool choice: Enter steps too.
+        assert!(open.contains("Auto (Cube’s)"), "{open}");
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Down);
+        }
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().tool_choice, ToolChoice::Forced);
+        // Keep reasoning: Enter switches it off and back on.
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.cfg.options().drop_reasoning && tall(&a).contains("‹ Not kept ›"));
+        press(&mut a, KeyCode::Enter);
+        assert!(!a.cfg.options().drop_reasoning);
+        // Extra fields: a JSON object, and never the conversation's own.
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, r#"{"model":"x"}"#);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("“model”")));
+        press(&mut a, KeyCode::Esc);
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, r#"{"parallel_tool_calls":null}"#);
+        press(&mut a, KeyCode::Enter);
+        let shown = tall(&a);
+        assert!(shown.contains(r#"Sends (chat/completions): {"tool_choice":"required","top_p":0.9}"#), "{shown}");
+        // Del goes back to Cube's; the row sums up what differs.
+        press(&mut a, KeyCode::Delete);
+        press(&mut a, KeyCode::Esc);
+        assert!(a.opts.is_none());
+        assert!(render(&a).contains("temperature not sent · top_p 0.9 · tool choice forced"), "{}", render(&a));
+        // Another model has its own.
+        let mut cfg = a.cfg.clone();
+        cfg.model = "openai/gpt-5.2".into();
+        a.commit(cfg);
+        assert!(a.cfg.options().is_default());
+    }
+
+    #[test]
+    fn unknown_cost_is_said() {
+        let a = app(Screen::Home);
+        a.shared.lock().unwrap().cost_unknown = true;
+        let home = render(&a);
+        assert!(home.contains("spend unknown") && home.contains("doesn’t report cost"), "{home}");
+    }
+}

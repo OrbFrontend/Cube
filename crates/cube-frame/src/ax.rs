@@ -1,0 +1,360 @@
+//! The accessibility tree as every platform reports it: roles, actions and
+//! subroles use macOS AX names (AXButton, AXPress, …), so cube-cli reads one
+//! vocabulary. cube-linux maps AT-SPI onto it, cube-windows UI Automation.
+
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::Rect;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Node {
+    pub path: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    /// Global coordinates; None when the element isn't showing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Rect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Node>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WalkOptions {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    /// Descend into the menu bar (large and mostly closed menus).
+    pub include_menus: bool,
+    /// Per-call timeout so a hung app cannot hang us.
+    pub timeout: Duration,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self { max_depth: 60, max_nodes: 5000, include_menus: false, timeout: Duration::from_secs(1) }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Snapshot {
+    pub pid: i32,
+    pub nodes_visited: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u128,
+    pub root: Node,
+}
+
+/// A labelled control of one window, for offering to the model next to the
+/// OCR text (icon buttons, empty text fields: things OCR can't see).
+#[derive(Debug, Clone)]
+pub struct Control {
+    /// Short role, e.g. "button", "textfield", "checkbox".
+    pub role: String,
+    pub label: String,
+    /// Nearest named container, for display only.
+    pub parent: Option<String>,
+    /// Global points.
+    pub frame: Rect,
+    /// Inside a toolbar, tab strip or menu bar (app UI, not content).
+    pub chrome: bool,
+}
+
+/// What one look's walk gives: the controls to offer, and where the app's
+/// toolbars, tab strips and menu bars are (global points).
+#[derive(Debug, Clone, Default)]
+pub struct Controls {
+    pub list: Vec<Control>,
+    /// The frames of every node in such a subtree, the subtree's own included
+    /// (a child may reach past its parent). None when the walk failed or was
+    /// cut short and may have missed some: then nothing is known to be content.
+    pub chrome: Option<Vec<Rect>>,
+}
+
+/// The controls and pressable or typable elements one hit test finds at a
+/// point, for a click: `E` is the platform's element handle.
+pub struct ClickTargets<E> {
+    /// The hit test found an element of the app at the point.
+    pub landed: bool,
+    pub press: Option<(E, Node)>,
+    pub field: Option<(E, Node)>,
+}
+
+impl<E> Default for ClickTargets<E> {
+    fn default() -> Self {
+        Self { landed: false, press: None, field: None }
+    }
+}
+
+/// Roles that tier 1 may press on behalf of a coordinate click. Generic
+/// containers (AXGroup, AXWebArea, AXImage…) are excluded on purpose: Chromium
+/// gives them AXPress too, and pressing one would act on its centre, not the
+/// point the model chose.
+pub const PRESS_ROLES: [&str; 9] = [
+    "AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXLink", "AXPopUpButton",
+    "AXMenuButton", "AXDisclosureTriangle",
+];
+
+/// What a hit test climbs from the element at a point for.
+#[derive(Clone, Copy)]
+pub struct Want {
+    pub press: bool,
+    pub field: bool,
+}
+
+impl Want {
+    pub const PRESS: Want = Want { press: true, field: false };
+    pub const FIELD: Want = Want { press: false, field: true };
+    pub const BOTH: Want = Want { press: true, field: true };
+}
+
+/// Climb from the element hit at global point (x, y) through `up` to its
+/// first few ancestors (a label inside a button), stopping at the window or
+/// a web area, for a pressable control and a text input. Each is the first
+/// one found, if enabled. `read` reads an element; `up` gives its parent.
+pub fn climb<E: Clone>(
+    hit: Option<E>,
+    (x, y): (f64, f64),
+    want: Want,
+    mut read: impl FnMut(&E) -> Option<Node>,
+    mut up: impl FnMut(&E) -> Option<E>,
+) -> ClickTargets<E> {
+    let mut out = ClickTargets { landed: hit.is_some(), ..Default::default() };
+    let Some(mut el) = hit else { return out };
+    let (mut press, mut field) = (want.press, want.field);
+    for _ in 0..4 {
+        let Some(node) = read(&el) else { break };
+        let enabled = node.enabled != Some(false);
+        if press && PRESS_ROLES.contains(&node.role.as_str()) && node.actions.iter().any(|a| a == "AXPress") && node.frame.is_some_and(|f| f.contains(x, y)) {
+            press = false;
+            out.press = enabled.then(|| (el.clone(), node.clone()));
+        } else if field && node.is_text_input() {
+            field = false;
+            out.field = enabled.then(|| (el.clone(), node.clone()));
+        }
+        if !press && !field || matches!(node.role.as_str(), "AXWindow" | "AXWebArea" | "AXApplication") {
+            break;
+        }
+        match up(&el) {
+            Some(p) => el = p,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Actions that make an element worth offering to the model. `AXShowMenu` is
+/// deliberately absent: Chromium/Electron attach it (and `AXScrollToVisible`)
+/// to every node, static text included.
+pub const INTERACTIVE_ACTIONS: [&str; 5] = ["AXPress", "AXConfirm", "AXPick", "AXIncrement", "AXOpen"];
+/// Roles that are interactive even without one of those actions.
+pub const INTERACTIVE_ROLES: [&str; 12] = [
+    "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField", "AXPopUpButton",
+    "AXMenuButton", "AXCheckBox", "AXRadioButton", "AXSlider", "AXRow", "AXTab",
+];
+/// Roles a typed text can go into.
+pub const TEXT_INPUT_ROLES: [&str; 4] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
+
+impl Node {
+    pub fn is_interactive(&self) -> bool {
+        self.actions.iter().any(|a| INTERACTIVE_ACTIONS.contains(&a.as_str()))
+            || INTERACTIVE_ROLES.contains(&self.role.as_str())
+            || self.subrole.as_deref() == Some("AXSearchField")
+    }
+    /// A field typed text can go into.
+    pub fn is_text_input(&self) -> bool {
+        TEXT_INPUT_ROLES.contains(&self.role.as_str()) || self.subrole.as_deref() == Some("AXSearchField")
+    }
+    pub fn is_visible(&self) -> bool {
+        self.frame.map(|f| f.w >= 1.0 && f.h >= 1.0).unwrap_or(false)
+    }
+    pub fn label(&self) -> Option<&str> {
+        self.title.as_deref().or(self.description.as_deref()).or(self.value.as_deref())
+    }
+    /// Depth-first list of visible, interactive nodes.
+    pub fn interactive(&self) -> Vec<&Node> {
+        let mut out = vec![];
+        fn go<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+            if n.is_interactive() && n.is_visible() {
+                out.push(n);
+            }
+            n.children.iter().for_each(|c| go(c, out));
+        }
+        go(self, &mut out);
+        out
+    }
+    /// The node at `path` in this subtree (a child's path extends its parent's).
+    pub fn find_path_mut(&mut self, path: &str) -> Option<&mut Node> {
+        if self.path == path {
+            return Some(self);
+        }
+        let child = self.children.iter_mut().find(|c| path == c.path || path.strip_prefix(c.path.as_str()).is_some_and(|r| r.starts_with('.')))?;
+        child.find_path_mut(path)
+    }
+    pub fn find(&self, pred: impl Fn(&Node) -> bool + Copy) -> Option<&Node> {
+        if pred(self) {
+            return Some(self);
+        }
+        self.children.iter().find_map(|c| c.find(pred))
+    }
+}
+
+impl Snapshot {
+    /// The controls inside `bounds` (`controls_in`) and where the app's
+    /// toolbars, tab strips and menu bars are (`Controls::chrome`).
+    pub fn for_look(&self, bounds: Rect, max: usize, is_chrome: fn(&Node) -> bool) -> Controls {
+        let list = self.controls_in(bounds, max, is_chrome);
+        if self.truncated {
+            return Controls { list, chrome: None };
+        }
+        fn go(n: &Node, inside: bool, is_chrome: fn(&Node) -> bool, out: &mut Vec<Rect>) {
+            let inside = inside || is_chrome(n);
+            if inside && let Some(f) = n.frame {
+                out.push(f);
+            }
+            n.children.iter().for_each(|c| go(c, inside, is_chrome, out));
+        }
+        let mut chrome = vec![];
+        go(&self.root, false, is_chrome, &mut chrome);
+        Controls { list, chrome: Some(chrome) }
+    }
+
+    /// Carry the nearest title down the captured tree. Looking up parents
+    /// through the OS would cost a round trip per level per control.
+    pub fn controls_in(&self, bounds: Rect, max: usize, is_chrome: fn(&Node) -> bool) -> Vec<Control> {
+        let root = self.root.children.iter().find(|n| n.role == "AXWindow" && n.frame.is_some_and(|f| f.approx_eq(&bounds, 2.0))).unwrap_or(&self.root);
+        let mut out = vec![];
+        fn go(n: &Node, chrome: bool, parent: Option<(&str, usize)>, bounds: Rect, max: usize, is_chrome: fn(&Node) -> bool, out: &mut Vec<Control>) {
+            if out.len() >= max {
+                return;
+            }
+            let chrome = chrome || is_chrome(n);
+            let inside = |f: &Rect| f.w >= 3.0 && f.h >= 3.0 && bounds.contains(f.x + f.w / 2.0, f.y + f.h / 2.0);
+            if n.is_interactive() && n.enabled != Some(false) && n.role != "AXRow"
+                && let Some(frame) = n.frame.filter(inside)
+            {
+                let input = n.is_text_input();
+                // A field's value is its content, not its name.
+                let label = if input { n.title.as_deref().or(n.description.as_deref()) } else { n.label() };
+                let label: String = label.unwrap_or("").trim().chars().take(60).collect();
+                if input || !label.is_empty() {
+                    let role = n.subrole.as_deref().filter(|s| *s == "AXSearchField" || *s == "AXSwitch").unwrap_or(&n.role);
+                    let parent = parent.map(|(s, _)| s.chars().take(60).collect());
+                    out.push(Control { role: role.trim_start_matches("AX").to_lowercase(), label, parent, frame, chrome });
+                }
+            }
+            let title = match n.role.as_str() {
+                "AXWindow" | "AXDialog" | "AXSheet" | "AXGroup" | "AXToolbar" | "AXRow" | "AXList" | "AXTabGroup" =>
+                    n.title.iter().chain(&n.description).map(|s| s.trim()).find(|s| !s.is_empty()),
+                _ => None,
+            };
+            let parent = match (title, parent) {
+                (Some(s), _) => Some((s, 6)),
+                (_, Some((s, left))) if left > 1 => Some((s, left - 1)),
+                _ => None,
+            };
+            for child in &n.children {
+                go(child, chrome, parent, bounds, max, is_chrome, out);
+            }
+        }
+        go(root, false, None, bounds, max, is_chrome, &mut out);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(role: &str, frame: Option<Rect>, children: Vec<Node>) -> Node {
+        Node {
+            role: role.into(), frame, children, path: String::new(), subrole: None, title: None, description: None,
+            value: None, identifier: None, enabled: None, actions: vec![],
+        }
+    }
+
+    fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn chrome_areas_cover_whole_subtrees() {
+        let toolbar = n("AXToolbar", None, vec![n("AXButton", Some(r(0.0, 0.0, 30.0, 20.0)), vec![]), n("AXGroup", Some(r(900.0, 0.0, 200.0, 20.0)), vec![])]);
+        let page = n("AXWebArea", Some(r(0.0, 20.0, 1000.0, 980.0)), vec![n("AXButton", Some(r(10.0, 30.0, 50.0, 20.0)), vec![])]);
+        let window = n("AXWindow", Some(r(0.0, 0.0, 1000.0, 1000.0)), vec![toolbar, page]);
+        let is_chrome: fn(&Node) -> bool = |n| n.role == "AXToolbar";
+        let mut snap = Snapshot { pid: 1, nodes_visited: 5, truncated: false, elapsed_ms: 0, root: n("AXApplication", None, vec![window]) };
+        // The toolbar has no frame of its own; a child reaching past the window still counts.
+        let areas = snap.for_look(r(0.0, 0.0, 1000.0, 1000.0), 10, is_chrome).chrome.unwrap();
+        assert_eq!(areas, [r(0.0, 0.0, 30.0, 20.0), r(900.0, 0.0, 200.0, 20.0)]);
+        snap.truncated = true;
+        assert!(snap.for_look(r(0.0, 0.0, 1000.0, 1000.0), 10, is_chrome).chrome.is_none(), "a cut walk knows nothing to be content");
+    }
+
+    #[test]
+    fn one_climb_finds_a_button_and_a_field() {
+        // label → button → text field → group → window, as parent indices.
+        let mut button = n("AXButton", Some(r(0.0, 0.0, 10.0, 10.0)), vec![]);
+        button.actions = vec!["AXPress".into()];
+        let mut far = button.clone();
+        far.frame = Some(r(50.0, 50.0, 10.0, 10.0));
+        let mut off = n("AXTextField", None, vec![]);
+        off.enabled = Some(false);
+        let chain = |nodes: Vec<Node>, want| {
+            let up = |&i: &usize| (i + 1 < nodes.len()).then_some(i + 1);
+            climb(Some(0usize), (5.0, 5.0), want, |&i| Some(nodes[i].clone()), up)
+        };
+        let both = chain(vec![n("AXStaticText", None, vec![]), button.clone(), n("AXTextField", None, vec![]), n("AXWindow", None, vec![])], Want::BOTH);
+        assert!(both.landed);
+        assert_eq!(both.press.map(|p| p.0), Some(1));
+        assert_eq!(both.field.map(|p| p.0), Some(2));
+        // As the single questions: the first match only, no climbing past the window.
+        let press = chain(vec![button.clone(), n("AXTextField", None, vec![])], Want::PRESS);
+        assert!(press.press.is_some() && press.field.is_none());
+        let stop = chain(vec![n("AXWindow", None, vec![]), n("AXTextField", None, vec![])], Want::FIELD);
+        assert!(stop.landed && stop.field.is_none());
+        // A disabled match is the answer (none), not a reason to climb on;
+        // a button whose box misses the point isn't one.
+        let disabled = chain(vec![off, n("AXTextField", None, vec![])], Want::FIELD);
+        assert!(disabled.field.is_none());
+        assert!(chain(vec![far], Want::PRESS).press.is_none());
+        let missed: ClickTargets<usize> = climb(None, (0.0, 0.0), Want::BOTH, |_| None, |_| None);
+        assert!(!missed.landed);
+    }
+
+    #[test]
+    fn nearest_container_within_six_levels() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+        let node = |role: &str, title: &str, children| Node {
+            role: role.into(), title: Some(title.into()), children, frame: Some(bounds),
+            path: String::new(), subrole: None, description: None, value: None,
+            identifier: None, enabled: None, actions: vec![],
+        };
+        let field = node("AXTextField", "", vec![]);
+        let mut deep = field.clone();
+        for _ in 0..6 {
+            deep = node("AXGroup", "", vec![deep]);
+        }
+        let row = node("AXRow", "Project", vec![field.clone(), deep]);
+        let root = node("AXWindow", "Settings", vec![row, field]);
+        let snap = Snapshot { root, pid: 1, nodes_visited: 11, truncated: false, elapsed_ms: 0 };
+        let controls = snap.controls_in(bounds, 10, |_| false);
+        assert_eq!(controls[0].parent.as_deref(), Some("Project"));
+        assert_eq!(controls[1].parent, None);
+        assert_eq!(controls[2].parent.as_deref(), Some("Settings"));
+        assert!(controls.iter().all(|c| c.label.is_empty()));
+    }
+}

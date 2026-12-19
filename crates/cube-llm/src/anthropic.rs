@@ -1,0 +1,257 @@
+//! Cube's OpenAI-shaped request as Anthropic Messages, and the answer back.
+//! Ported from Orb's `inference/anthropic.py`, without streaming: Cube makes
+//! one call per turn and needs one tool call from it. Calls and their results
+//! become `tool_use` and `tool_result` blocks; thinking blocks go back as they
+//! came, signatures included, before the call they led to.
+
+use serde_json::{Map, Value, json};
+
+use crate::{ANTHROPIC_THINKING, Reply};
+
+/// `text` and `image_url` parts as Messages blocks. A data URL becomes a
+/// base64 image source; any other image URL becomes a URL source.
+fn blocks(content: &Value, markers: bool) -> Vec<Value> {
+    let parts = match content {
+        Value::String(s) if !s.is_empty() => return vec![json!({"type":"text","text":s})],
+        Value::Array(a) => a,
+        _ => return vec![],
+    };
+    let mut out = vec![];
+    for p in parts {
+        match p["type"].as_str() {
+            Some("text") => {
+                let Some(text) = p["text"].as_str().filter(|t| !t.is_empty()) else { continue };
+                let mut b = json!({"type":"text","text":text});
+                if markers && p["cache_control"].is_object() {
+                    b["cache_control"] = p["cache_control"].clone();
+                }
+                out.push(b);
+            }
+            Some("image_url") => {
+                let url = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).unwrap_or("");
+                if let Some((header, data)) = url.strip_prefix("data:").and_then(|u| u.split_once(',')).filter(|(h, _)| h.ends_with(";base64")) {
+                    let media = header.trim_end_matches(";base64");
+                    out.push(json!({"type":"image","source":{"type":"base64","media_type":media,"data":data}}));
+                } else if !url.is_empty() {
+                    out.push(json!({"type":"image","source":{"type":"url","url":url}}));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The leading system text (one block carrying its breakpoint, when it has
+/// one) and the turns, with consecutive same-role turns merged.
+fn messages(msgs: &[Value], markers: bool) -> Result<(Value, Vec<Value>), String> {
+    let mut system: Vec<String> = vec![];
+    let mut cache: Option<Value> = None;
+    let mut turns: Vec<Value> = vec![];
+    for m in msgs {
+        let role = m["role"].as_str().unwrap_or("");
+        if role == "system" {
+            if !turns.is_empty() {
+                return Err("Anthropic's Messages API takes system text only before the first message.".into());
+            }
+            for b in blocks(&m["content"], true) {
+                system.extend(b["text"].as_str().map(String::from));
+                if b["cache_control"].is_object() {
+                    cache = Some(b["cache_control"].clone());
+                }
+            }
+            continue;
+        }
+        let (role, new) = match role {
+            "user" => (role, blocks(&m["content"], markers)),
+            "assistant" => {
+                let mut new: Vec<Value> = m[ANTHROPIC_THINKING].as_array().cloned().unwrap_or_default();
+                new.extend(blocks(&m["content"], markers));
+                for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    let f = &c["function"];
+                    let input = match &f["arguments"] {
+                        Value::String(a) => serde_json::from_str(a).unwrap_or_else(|_| json!({})),
+                        Value::Object(_) => f["arguments"].clone(),
+                        _ => json!({}),
+                    };
+                    new.push(json!({"type":"tool_use","id":c["id"],"name":f["name"],"input":input}));
+                }
+                (role, new)
+            }
+            // A result goes back in the user turn that follows its call.
+            "tool" => {
+                let content = blocks(&m["content"], markers);
+                ("user", vec![json!({"type":"tool_result","tool_use_id":m["tool_call_id"],"content":content})])
+            }
+            _ => continue,
+        };
+        if new.is_empty() {
+            continue;
+        }
+        match turns.last_mut() {
+            Some(last) if last["role"] == role => last["content"].as_array_mut().unwrap().extend(new),
+            _ => turns.push(json!({"role":role,"content":new})),
+        }
+    }
+    let text = system.join("\n\n");
+    let system = match cache.filter(|_| markers && !text.is_empty()) {
+        Some(cc) => json!([{"type":"text","text":text,"cache_control":cc}]),
+        None => Value::String(text),
+    };
+    Ok((system, turns))
+}
+
+fn tools(tools: &Value) -> Vec<Value> {
+    tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let f = &t["function"];
+            let name = f["name"].as_str()?;
+            let schema = if f["parameters"].is_object() { f["parameters"].clone() } else { json!({"type":"object","properties":{}}) };
+            let mut out = json!({"name":name,"input_schema":schema});
+            if let Some(d) = f["description"].as_str() {
+                out["description"] = d.into();
+            }
+            Some(out)
+        })
+        .collect()
+}
+
+/// A Messages body: the conversation translated, then `fields` (max_tokens,
+/// tool_choice, sampling: `Options::fields` for this protocol).
+pub fn body(model: &str, msgs: &[Value], tool_defs: &Value, fields: Map<String, Value>, markers: bool) -> Result<Value, String> {
+    let (system, turns) = messages(msgs, markers)?;
+    let mut b = Map::new();
+    b.insert("model".into(), model.into());
+    if system.as_str() != Some("") {
+        b.insert("system".into(), system);
+    }
+    b.insert("messages".into(), turns.into());
+    let tool_defs = tools(tool_defs);
+    if !tool_defs.is_empty() {
+        b.insert("tools".into(), tool_defs.into());
+    }
+    b.extend(fields);
+    Ok(Value::Object(b))
+}
+
+/// The first tool call, the text, the thinking, and usage as all prompt
+/// tokens and those read from cache; the message to replay is OpenAI-shaped,
+/// with the thinking blocks under `ANTHROPIC_THINKING`.
+pub(crate) fn reply(v: &Value) -> Reply {
+    let content = v["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let used = content.iter().find(|b| b["type"] == "tool_use");
+    let call = used.and_then(|b| Some((b["name"].as_str()?.to_string(), b["input"].clone())));
+    let text: Vec<&str> = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    let text = text.join("\n");
+    let thinking: Vec<Value> = content.iter().filter(|b| b["type"] == "thinking" || b["type"] == "redacted_thinking").cloned().collect();
+    let reasoning: Vec<&str> = thinking.iter().filter_map(|b| b["thinking"].as_str()).collect();
+    let mut message = json!({"role":"assistant","content":text});
+    if !thinking.is_empty() {
+        message[ANTHROPIC_THINKING] = thinking.clone().into();
+    }
+    if let (Some(b), Some((name, input))) = (used, &call) {
+        message["tool_calls"] = json!([{"id":b["id"],"type":"function","function":{"name":name,"arguments":input.to_string()}}]);
+    }
+    let u = &v["usage"];
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    let cached = n("cache_read_input_tokens");
+    Reply {
+        call,
+        text,
+        cost: None,
+        prompt_tokens: n("input_tokens") + cached + n("cache_creation_input_tokens"),
+        cached_tokens: cached,
+        message,
+        reasoning: reasoning.join("\n\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::Options;
+    use crate::route::{Dialect, Protocol};
+    use crate::{Ttl, system_message};
+
+    #[test]
+    fn translates_cubes_request() {
+        let msgs = [
+            system_message("sys", Ttl::Hour),
+            json!({"role":"user","content":[
+                {"type":"text","text":"Goal: g","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                {"type":"text","text":"now"},
+                {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9g="}}
+            ]}),
+            json!({"role":"user","content":"Answer with a tool."}),
+        ];
+        let defs = json!([{"type":"function","function":{"name":"idle","description":"Nothing to do.","parameters":{"type":"object","properties":{"note":{"type":"string"}}}}}]);
+        let fields = Options::default().fields(Protocol::Anthropic, Dialect::OpenAi, true);
+        let b = body("claude-haiku-5-5", &msgs, &defs, fields, true).unwrap();
+        assert_eq!(
+            b,
+            json!({
+                "model":"claude-haiku-5-5", "max_tokens":4096,
+                "system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+                "messages":[{"role":"user","content":[
+                    {"type":"text","text":"Goal: g","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                    {"type":"text","text":"now"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9g="}},
+                    {"type":"text","text":"Answer with a tool."}
+                ]}],
+                "tools":[{"name":"idle","description":"Nothing to do.","input_schema":{"type":"object","properties":{"note":{"type":"string"}}}}],
+                "tool_choice":{"type":"auto","disable_parallel_tool_use":true}
+            })
+        );
+        // Without markers: plain system text, no breakpoints.
+        let b = body("m", &msgs, &defs, Map::new(), false).unwrap();
+        assert_eq!(b["system"], "sys");
+        assert!(!b.to_string().contains("cache_control") && b.get("tool_choice").is_none() && b.get("temperature").is_none());
+    }
+
+    #[test]
+    fn reads_the_reply() {
+        let v = json!({"content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"t","name":"tell","input":{"text":"hi"}}],
+            "usage":{"input_tokens":10,"cache_read_input_tokens":1500,"cache_creation_input_tokens":200,"output_tokens":30}});
+        let r = reply(&v);
+        assert_eq!((r.call, r.text.as_str(), r.prompt_tokens, r.cached_tokens), (Some(("tell".into(), json!({"text":"hi"}))), "Looking.", 1710, 1500));
+        assert_eq!(r.message, json!({"role":"assistant","content":"Looking.","tool_calls":[{"id":"t","type":"function","function":{"name":"tell","arguments":"{\"text\":\"hi\"}"}}]}));
+    }
+
+    /// A call goes back as `tool_use` after its thinking (signature and
+    /// all), and its result as a `tool_result` first in the next user turn.
+    #[test]
+    fn replays_thinking_calls_and_results() {
+        let v = json!({"content":[
+            {"type":"thinking","thinking":"The dialog is open.","signature":"sig1"},
+            {"type":"redacted_thinking","data":"enc"},
+            {"type":"tool_use","id":"toolu_1","name":"computer","input":{"note":"n"}}
+        ],"usage":{}});
+        let r = reply(&v);
+        assert_eq!(r.reasoning, "The dialog is open.");
+        let msgs = [
+            json!({"role":"user","content":"look 1"}),
+            r.message,
+            json!({"role":"tool","tool_call_id":"toolu_1","content":"1. click → changed"}),
+            json!({"role":"user","content":[{"type":"text","text":"look 2"}]}),
+        ];
+        let b = body("m", &msgs, &json!([]), Map::new(), true).unwrap();
+        assert_eq!(
+            b["messages"],
+            json!([
+                {"role":"user","content":[{"type":"text","text":"look 1"}]},
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"The dialog is open.","signature":"sig1"},
+                    {"type":"redacted_thinking","data":"enc"},
+                    {"type":"tool_use","id":"toolu_1","name":"computer","input":{"note":"n"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"1. click → changed"}]},
+                    {"type":"text","text":"look 2"}
+                ]}
+            ])
+        );
+    }
+}

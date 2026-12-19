@@ -1,0 +1,441 @@
+//! Settings for always-on mode, edited in the TUI and kept in config.json
+//! under `dir()`: ~/Library/Application Support/Cube on macOS,
+//! $XDG_CONFIG_HOME/cube (~/.config/cube) on Linux, %APPDATA%\\Cube on Windows. What you told Cube is
+//! kept next to it, in said.json: the engine writes that, the TUI this.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    /// Where model requests go: a base URL (`…/v1`) or a full resource URL
+    /// (`…/chat/completions`, `…/messages`). Empty: `CUBE_LLM_URL`, else OpenRouter.
+    pub endpoint: String,
+    /// Endpoints you typed, offered after the presets when stepping through them.
+    pub added_endpoints: Vec<String>,
+    /// A key for each endpoint, by URL. None for the one in use: read from
+    /// its usual environment variable (`OPENROUTER_API_KEY`, …), else `CUBE_API_KEY`.
+    pub api_keys: BTreeMap<String, String>,
+    /// Older configs: one key for whichever endpoint was in use.
+    #[serde(rename = "api_key", skip_serializing)]
+    pub legacy_api_key: Option<String>,
+    pub model: String,
+    /// Request options by endpoint, then model: only those that differ from Cube's.
+    pub request_options: BTreeMap<String, BTreeMap<String, cube_llm::options::Options>>,
+    /// Tier 3: borrow the real cursor when nothing gentler works.
+    pub allow_cursor: bool,
+    /// Screen mode: look at the whole display you work on, not just your window.
+    pub whole_screen: bool,
+    /// Enable sandboxed shell commands.
+    #[serde(rename = "code_tools")]
+    pub shell_commands: bool,
+    /// Approval policy for action batches and shell commands.
+    #[serde(rename = "ask_before")]
+    pub approval_policy: crate::agent::ApprovalPolicy,
+    /// Older configs: `true` meant ask before every action.
+    #[serde(rename = "ask_every_action", skip_serializing)]
+    pub legacy_ask_every: Option<bool>,
+    /// Older configs: standing instructions, now the first thing you said.
+    #[serde(rename = "brief", skip_serializing)]
+    pub legacy_brief: Option<String>,
+    /// Act only after this many seconds without a click, key or scroll from you.
+    pub quiet_secs: f64,
+    /// Look no more often than this, except right after a step of Cube's that worked.
+    pub min_look_secs: f64,
+    /// While you keep using the computer, still look this often (0: only in quiet moments).
+    pub busy_look_secs: f64,
+    /// Hold once the last hour's model spend reaches this (USD).
+    pub budget_per_hour: f64,
+    /// Never look at these apps (names, case-insensitive).
+    pub excluded_apps: Vec<String>,
+    /// Desktop notification for messages and approvals while you're elsewhere.
+    pub notify: bool,
+    /// Use only what's saved here, never the environment (task mode).
+    #[serde(skip)]
+    pub settings_only: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            added_endpoints: Vec::new(),
+            api_keys: BTreeMap::new(),
+            legacy_api_key: None,
+            model: DEFAULT_MODEL.into(),
+            request_options: BTreeMap::new(),
+            allow_cursor: false,
+            whole_screen: false,
+            shell_commands: false,
+            approval_policy: Default::default(),
+            legacy_ask_every: None,
+            legacy_brief: None,
+            quiet_secs: 1.5,
+            min_look_secs: 3.0,
+            busy_look_secs: 30.0,
+            budget_per_hour: 0.50,
+            excluded_apps: if cfg!(target_os = "linux") {
+                ["1Password", "Bitwarden", "KeePassXC", "KWalletManager", "Passwords and Keys"].map(String::from).to_vec()
+            } else if cfg!(windows) {
+                ["1Password", "Bitwarden", "KeePass", "KeePassXC", "Credential Manager"].map(String::from).to_vec()
+            } else {
+                ["1Password", "Bitwarden", "Keychain Access", "Passwords"].map(String::from).to_vec()
+            },
+            notify: true,
+            settings_only: false,
+        }
+    }
+}
+
+pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
+
+/// Where a key in use came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeySource {
+    Settings,
+    Env(&'static str),
+    /// None, on an endpoint on this machine: usually it wants none.
+    NotNeeded,
+    Missing,
+}
+
+impl KeySource {
+    /// For setup checks.
+    pub fn describe(&self) -> String {
+        match self {
+            KeySource::Settings => "API key saved in settings".into(),
+            KeySource::Env(var) => format!("API key from {var}"),
+            KeySource::NotNeeded => "No API key needed (endpoint on this machine)".into(),
+            KeySource::Missing => "API key: set one in Settings or in the environment".into(),
+        }
+    }
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+impl Config {
+    fn env(&self, name: &str) -> Option<String> {
+        if self.settings_only { None } else { env(name) }
+    }
+
+    /// The endpoint in use: settings, else `CUBE_LLM_URL`, else OpenRouter.
+    pub fn endpoint(&self) -> String {
+        Some(self.endpoint.trim().to_string()).filter(|e| !e.is_empty()).or_else(|| self.env("CUBE_LLM_URL")).unwrap_or_else(|| cube_llm::route::DEFAULT_ENDPOINT.into())
+    }
+
+    /// The endpoints to step through: the presets, then the ones you added.
+    pub fn endpoints(&self) -> Vec<String> {
+        cube_llm::route::PRESETS.iter().map(|p| p.1.to_string()).chain(self.added_endpoints.iter().cloned()).collect()
+    }
+
+    /// Use an endpoint you typed, keeping it among the ones to step through.
+    pub fn set_endpoint(&mut self, url: &str) {
+        self.endpoint = url.trim().to_string();
+        self.keep_endpoint();
+    }
+
+    /// Keep the endpoint in settings among the ones to step through (older
+    /// configs saved one without adding it).
+    pub fn keep_endpoint(&mut self) {
+        let e = self.endpoint.trim();
+        if !e.is_empty() && !self.endpoints().iter().any(|x| x == e) {
+            self.added_endpoints.push(e.to_string());
+        }
+    }
+
+    /// Forget the endpoint in settings if it's one you added, moving to the
+    /// one that takes its place in the list, else the one before it. False
+    /// when it's a preset (or the default), which stays.
+    pub fn delete_endpoint(&mut self) -> bool {
+        let e = self.endpoint.trim().to_string();
+        let Some(i) = self.added_endpoints.iter().position(|x| *x == e) else { return false };
+        let at = cube_llm::route::PRESETS.len() + i;
+        self.added_endpoints.remove(i);
+        self.api_keys.remove(&e);
+        self.request_options.remove(&e);
+        let all = self.endpoints();
+        self.endpoint = all[at.min(all.len() - 1)].clone();
+        true
+    }
+
+    /// The key in use and where it came from. An environment key goes only
+    /// to the provider it's named for; `CUBE_API_KEY` to any endpoint.
+    pub fn api_key(&self) -> (String, KeySource) {
+        let endpoint = self.endpoint();
+        if let Some(k) = self.api_keys.get(&endpoint).map(|k| k.trim()).filter(|k| !k.is_empty()) {
+            return (k.into(), KeySource::Settings);
+        }
+        let named = cube_llm::route::preset(&endpoint).map(|p| p.2).filter(|v| !v.is_empty());
+        for var in named.into_iter().chain(["CUBE_API_KEY"]) {
+            if let Some(k) = self.env(var) {
+                return (k, KeySource::Env(var));
+            }
+        }
+        (String::new(), if cube_llm::route::is_local(&endpoint) { KeySource::NotNeeded } else { KeySource::Missing })
+    }
+
+    /// Save a key for the endpoint in use; empty forgets it.
+    pub fn set_api_key(&mut self, key: &str) {
+        match key.trim() {
+            "" => self.api_keys.remove(&self.endpoint()),
+            k => self.api_keys.insert(self.endpoint(), k.into()),
+        };
+    }
+
+    /// The model in use: settings, else `CUBE_MODEL`.
+    pub fn model(&self) -> String {
+        Some(self.model.trim().to_string()).filter(|m| !m.is_empty()).or_else(|| self.env("CUBE_MODEL")).unwrap_or_else(|| DEFAULT_MODEL.into())
+    }
+
+    /// The request options for the endpoint and model in use.
+    pub fn options(&self) -> cube_llm::options::Options {
+        self.request_options.get(&self.endpoint()).and_then(|m| m.get(&self.model())).cloned().unwrap_or_default()
+    }
+
+    /// Set them for the endpoint and model in use; Cube's defaults are not kept.
+    pub fn set_options(&mut self, o: cube_llm::options::Options) {
+        let (e, m) = (self.endpoint(), self.model());
+        if o.is_default() {
+            if let Some(models) = self.request_options.get_mut(&e) {
+                models.remove(&m);
+                if models.is_empty() {
+                    self.request_options.remove(&e);
+                }
+            }
+        } else {
+            self.request_options.entry(e).or_default().insert(m, o);
+        }
+    }
+
+    pub fn client(&self) -> cube_llm::Client {
+        let mut c = cube_llm::Client::new(&self.endpoint(), &self.api_key().0, &self.model());
+        c.options = self.options();
+        c
+    }
+
+    /// Why requests can't go out yet: no key for an endpoint that needs one.
+    pub fn missing_key(&self) -> Option<String> {
+        if self.api_key().1 != KeySource::Missing {
+            return None;
+        }
+        let e = self.endpoint();
+        if self.settings_only {
+            return Some(format!("No API key for {e}. Set one in Settings › API key (Tab in cube)."));
+        }
+        let var = cube_llm::route::preset(&e).map(|p| p.2).filter(|v| !v.is_empty()).unwrap_or("CUBE_API_KEY");
+        Some(format!("No API key for {e}. Set one in Settings › API key (Tab), or in {var}."))
+    }
+
+    /// Setting the endpoint or key in use changes, which needs a new client.
+    pub fn same_endpoint(&self, other: &Config) -> bool {
+        self.endpoint() == other.endpoint() && self.api_key().0 == other.api_key().0
+    }
+}
+
+pub fn dir() -> PathBuf {
+    if cfg!(windows) {
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let home = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(r"AppData\Roaming"));
+        return appdata.or(home).unwrap_or_else(std::env::temp_dir).join("Cube");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
+    if cfg!(target_os = "linux") {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("cube")
+    } else {
+        home.join("Library/Application Support/Cube")
+    }
+}
+
+fn path() -> PathBuf {
+    dir().join("config.json")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        std::fs::read(path()).ok().and_then(|b| Self::parse(&b)).unwrap_or_default()
+    }
+
+    fn parse(json: &[u8]) -> Option<Self> {
+        let mut c: Self = serde_json::from_slice(json).ok()?;
+        if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
+            let e = c.endpoint();
+            c.api_keys.entry(e).or_insert(k);
+        }
+        if c.legacy_ask_every.take() == Some(true) {
+            c.approval_policy = crate::agent::ApprovalPolicy::Every;
+        }
+        Some(c)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        // Tests change settings through the TUI: never over yours.
+        if cfg!(test) {
+            return Ok(());
+        }
+        write(&path(), self)
+    }
+
+    pub fn is_excluded(&self, app: &str) -> bool {
+        self.excluded_apps.iter().any(|a| a.trim().eq_ignore_ascii_case(app.trim()))
+    }
+}
+
+/// What you told Cube, oldest first: (HH:MM:SS, text). Kept across restarts.
+pub type Said = Vec<(String, String)>;
+
+fn said_path() -> PathBuf {
+    dir().join("said.json")
+}
+
+/// None when nothing was ever saved (not even an empty list).
+pub fn load_said() -> Option<Said> {
+    std::fs::read(said_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn save_said(said: &Said) -> Result<(), String> {
+    write(&said_path(), said)
+}
+
+/// Write JSON atomically, readable only by you: config.json can hold a key.
+fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(&serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::ApprovalPolicy;
+
+    #[test]
+    fn request_options_per_endpoint_and_model() {
+        let mut c = Config::default();
+        let o = cube_llm::options::Options { top_p: Some(0.9), ..Default::default() };
+        c.set_options(o.clone());
+        assert_eq!(c.options(), o);
+        let saved = serde_json::to_value(&c).unwrap();
+        assert_eq!(saved["request_options"], serde_json::json!({"https://openrouter.ai/api/v1": {DEFAULT_MODEL: {"top_p": 0.9}}}));
+        assert_eq!(Config::parse(saved.to_string().as_bytes()).unwrap().options(), o);
+        c.endpoint = "https://api.openai.com/v1".into();
+        assert!(c.options().is_default());
+        c.endpoint = String::new();
+        c.set_options(Default::default());
+        assert!(c.request_options.is_empty());
+    }
+
+    #[test]
+    fn ask_before_reads_old_and_new_configs() {
+        assert_eq!(Config::parse(br#"{"ask_every_action": true}"#).unwrap().approval_policy, ApprovalPolicy::Every);
+        assert_eq!(Config::parse(br#"{"ask_every_action": false}"#).unwrap().approval_policy, ApprovalPolicy::Effects);
+        assert_eq!(Config::parse(br#"{"ask_before": "never"}"#).unwrap().approval_policy, ApprovalPolicy::Never);
+        let c = Config { approval_policy: ApprovalPolicy::Never, ..Config::default() };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains(r#""ask_before":"never""#) && !json.contains("ask_every_action"));
+        assert_eq!(Config::parse(json.as_bytes()).unwrap(), c);
+        assert!(!ApprovalPolicy::Never.requires_approval(&["send".into()]));
+        assert!(ApprovalPolicy::Effects.requires_approval(&["send".into()]) && !ApprovalPolicy::Effects.requires_approval(&[]));
+        assert!(ApprovalPolicy::Every.requires_approval(&[]));
+    }
+
+    #[test]
+    fn keys_go_only_where_they_belong() {
+        // Settings win; environment keys are named for one provider.
+        let mut c = Config { endpoint: "https://api.anthropic.com/v1/messages".into(), ..Config::default() };
+        c.set_api_key(" sk-x ");
+        assert_eq!(c.api_key(), ("sk-x".into(), KeySource::Settings));
+        let local = Config { endpoint: "http://localhost:11434/v1".into(), ..Config::default() };
+        if std::env::var_os("CUBE_API_KEY").is_none() {
+            assert_eq!(local.api_key(), (String::new(), KeySource::NotNeeded));
+            let custom = Config { endpoint: "https://llm.example.com/v1".into(), ..Config::default() };
+            assert_eq!(custom.api_key().1, KeySource::Missing);
+        }
+        // Older configs have neither field.
+        let old = Config::parse(br#"{"model": "x/y"}"#).unwrap();
+        assert_eq!((old.endpoint.as_str(), old.api_keys.len(), old.model()), ("", 0, "x/y".to_string()));
+    }
+
+    #[test]
+    fn settings_only_ignores_the_environment() {
+        // Whatever this shell has set, none of it counts.
+        let mut c = Config { endpoint: "https://llm.example.com/v1".into(), model: String::new(), settings_only: true, ..Config::default() };
+        assert_eq!((c.api_key().1, c.model()), (KeySource::Missing, DEFAULT_MODEL.to_string()));
+        let said = c.missing_key().unwrap();
+        assert!(said.contains("Settings › API key") && !said.contains("CUBE_API_KEY"), "{said}");
+        c.set_api_key("sk-saved");
+        assert_eq!((c.api_key(), c.missing_key()), (("sk-saved".into(), KeySource::Settings), None));
+        let local = Config { endpoint: "http://localhost:11434/v1".into(), settings_only: true, ..Config::default() };
+        assert_eq!(local.missing_key(), None);
+    }
+
+    #[test]
+    fn each_endpoint_keeps_its_own_key() {
+        let a = cube_llm::route::PRESETS[0].1;
+        let mut c = Config::default();
+        c.set_endpoint(a);
+        c.set_api_key("sk-a");
+        c.set_endpoint("http://gpu-box:9000/v1");
+        c.set_api_key("sk-b");
+        assert_eq!(c.api_key(), ("sk-b".into(), KeySource::Settings));
+        c.set_endpoint(a);
+        assert_eq!(c.api_key().0, "sk-a");
+        // Forgetting an added endpoint forgets its key; empty forgets one.
+        c.set_endpoint("http://gpu-box:9000/v1");
+        assert!(c.delete_endpoint());
+        assert_eq!(c.api_keys.keys().collect::<Vec<_>>(), [a]);
+        c.set_endpoint(a);
+        c.set_api_key(" ");
+        assert!(c.api_keys.is_empty());
+        // An older config's one key goes to the endpoint it was used with.
+        let old = Config::parse(br#"{"endpoint": "https://api.anthropic.com/v1/messages", "api_key": "sk-old"}"#).unwrap();
+        assert_eq!(old.api_keys.get("https://api.anthropic.com/v1/messages").map(String::as_str), Some("sk-old"));
+        assert!(!serde_json::to_string(&old).unwrap().contains(r#""api_key""#));
+    }
+
+    #[test]
+    fn typed_endpoints_are_added_after_the_presets() {
+        let n = cube_llm::route::PRESETS.len();
+        let mut c = Config::default();
+        c.set_endpoint(" http://gpu-box:9000/v1 ");
+        c.set_endpoint(cube_llm::route::PRESETS[1].1);
+        c.set_endpoint("http://gpu-box:9000/v1");
+        assert_eq!(c.added_endpoints, ["http://gpu-box:9000/v1"]);
+        assert_eq!((c.endpoints().len(), c.endpoints()[n].as_str()), (n + 1, "http://gpu-box:9000/v1"));
+        let back = Config::parse(serde_json::to_string(&c).unwrap().as_bytes()).unwrap();
+        assert_eq!(back.added_endpoints, c.added_endpoints);
+        // Only the selected one goes; the next added one takes its place,
+        // else the one before it.
+        c.set_endpoint("http://b/v1");
+        c.set_endpoint("http://c/v1");
+        c.set_endpoint("http://b/v1");
+        assert!(c.delete_endpoint());
+        assert_eq!((c.added_endpoints.clone(), c.endpoint.as_str()), (vec!["http://gpu-box:9000/v1".to_string(), "http://c/v1".into()], "http://c/v1"));
+        assert!(c.delete_endpoint());
+        assert_eq!(c.endpoint, "http://gpu-box:9000/v1");
+        assert!(c.delete_endpoint());
+        assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, cube_llm::route::PRESETS[n - 1].1));
+        assert!(!c.delete_endpoint());
+        assert_eq!(c.endpoint, cube_llm::route::PRESETS[n - 1].1);
+    }
+
+    #[test]
+    fn old_brief_is_read_but_not_written() {
+        let c = Config::parse(br#"{"brief": "pick the kindest option"}"#).unwrap();
+        assert_eq!(c.legacy_brief.as_deref(), Some("pick the kindest option"));
+        assert!(!serde_json::to_string(&c).unwrap().contains("brief"));
+    }
+}

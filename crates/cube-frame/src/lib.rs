@@ -1,0 +1,395 @@
+//! What the platform layers (cube-mac, cube-linux, cube-windows) share: the
+//! types of the platform contract (see cube-cli's `contract.rs`), window and
+//! display geometry, RGBA scaling and change detection.
+
+use std::sync::Arc;
+
+pub mod ax;
+pub mod input;
+pub mod ocr;
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    /// Same position and size, each within `tol`.
+    pub fn approx_eq(&self, o: &Rect, tol: f64) -> bool {
+        (self.x - o.x).abs() < tol && (self.y - o.y).abs() < tol && (self.w - o.w).abs() < tol && (self.h - o.h).abs() < tol
+    }
+
+    /// The point is inside (right and bottom edges excluded).
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// Area shared with `o`.
+    pub fn overlap(&self, o: &Rect) -> f64 {
+        let w = (self.x + self.w).min(o.x + o.w) - self.x.max(o.x);
+        let h = (self.y + self.h).min(o.y + o.h) - self.y.max(o.y);
+        w.max(0.0) * h.max(0.0)
+    }
+}
+
+/// One top-level window, front to back in `screen::windows()`.
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    /// The platform's window number (CGWindowID, HWND, or a route's own).
+    pub id: u32,
+    pub pid: i32,
+    /// Global points, top-left origin (the space input events use).
+    pub bounds: Rect,
+    pub title: Option<String>,
+}
+
+/// One display (monitor) for screen mode, in the same global space as windows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Display {
+    /// The platform's id (CGDirectDisplayID on macOS, the DISPLAYn number on Windows).
+    pub id: u32,
+    pub bounds: Rect,
+    /// Holds the menu bar (macOS) or is the primary output.
+    pub main: bool,
+    /// Short description for the model and the log, e.g. "built-in".
+    pub label: String,
+}
+
+impl Display {
+    /// "external, main, 1920x1080".
+    pub fn describe(&self) -> String {
+        format!("{}{}, {:.0}x{:.0}", self.label, if self.main { ", main" } else { "" }, self.bounds.w, self.bounds.h)
+    }
+}
+
+/// Number displays as people point at them: left to right, then top to bottom.
+pub fn order_displays(ds: &mut [Display]) {
+    ds.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x).then(a.bounds.y.total_cmp(&b.bounds.y)));
+}
+
+/// The display showing most of `r`; when it is on none (no window, or
+/// off screen), the one holding `fallback`, else the main one.
+pub fn display_for(ds: &[Display], r: Option<Rect>, fallback: (f64, f64)) -> Option<&Display> {
+    let best = r.and_then(|r| ds.iter().map(|d| (d.bounds.overlap(&r), d)).filter(|(a, _)| *a > 0.0).max_by(|a, b| a.0.total_cmp(&b.0)));
+    best.map(|(_, d)| d)
+        .or_else(|| ds.iter().find(|d| d.bounds.contains(fallback.0, fallback.1)))
+        .or_else(|| ds.iter().find(|d| d.main))
+        .or(ds.first())
+}
+
+/// Map a model coordinate on a 0–1000 grid over the captured window to a global point.
+pub fn to_global(bounds: Rect, nx: f64, ny: f64) -> (f64, f64) {
+    let x = bounds.x + (nx.clamp(0.0, 1000.0) / 1000.0 * bounds.w).min(bounds.w - 1.0);
+    let y = bounds.y + (ny.clamp(0.0, 1000.0) / 1000.0 * bounds.h).min(bounds.h - 1.0);
+    (x, y)
+}
+
+/// The inverse of `to_global` for a box: a global-points rect as (x, y, w, h)
+/// on the 0–1000 grid over the window at `bounds`.
+pub fn to_grid(bounds: Rect, r: Rect) -> (f64, f64, f64, f64) {
+    let sx = 1000.0 / bounds.w.max(1.0);
+    let sy = 1000.0 / bounds.h.max(1.0);
+    ((r.x - bounds.x) * sx, (r.y - bounds.y) * sy, r.w * sx, r.h * sy)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Change {
+    /// Fraction of pixels that changed noticeably, whole frame.
+    pub global: f64,
+    /// Same, inside a box around the point of interest (if given).
+    pub near: Option<f64>,
+}
+
+/// A capture in tightly packed RGBA. Clones (e.g. the last check and last
+/// model look) share pixels. JPEG encoding belongs to the consumers.
+#[derive(Clone)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub bounds: Rect,
+    /// The system gave a picture but can't say it is current: the app may look
+    /// different by now (Windows: a full-screen app that bypasses the desktop).
+    pub maybe_old: bool,
+    pixels: Arc<Vec<u8>>,
+}
+
+pub fn target_size(bounds: Rect, max_side: usize) -> (usize, usize) {
+    let scale = (max_side as f64 / bounds.w.max(bounds.h)).min(1.0);
+    (((bounds.w * scale).round() as usize).max(1), ((bounds.h * scale).round() as usize).max(1))
+}
+
+impl Frame {
+    pub fn new(width: usize, height: usize, rgba: Vec<u8>, bounds: Rect) -> Self {
+        assert!(width > 0 && height > 0 && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(rgba.len()));
+        Self { width, height, bounds, maybe_old: false, pixels: Arc::new(rgba) }
+    }
+
+    pub fn maybe_old(self) -> Self {
+        Self { maybe_old: true, ..self }
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn shares_pixels(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pixels, &other.pixels)
+    }
+
+    /// Resize directly from the source, even when the desktop uses fractional scaling.
+    pub fn scaled(&self, max_side: usize) -> Self {
+        let (w, h) = target_size(self.bounds, max_side);
+        if (w, h) == (self.width, self.height) {
+            return self.clone();
+        }
+        Self { maybe_old: self.maybe_old, ..Self::new(w, h, scale_rgba(self.rgba(), self.width, self.height, w, h), self.bounds) }
+    }
+}
+
+/// Area average using the original integer bin boundaries, nearest for upscaling.
+fn scale_rgba(src: &[u8], sw: usize, sh: usize, tw: usize, th: usize) -> Vec<u8> {
+    let mut out = vec![0; tw * th * 4];
+    if sw == tw * 2 && sh == th * 2 {
+        // The common 1440 -> 720 case. Sum both rows before rounding.
+        for (rows, dest) in src.chunks_exact(sw * 8).zip(out.chunks_exact_mut(tw * 4)) {
+            let (a, b) = rows.split_at(sw * 4);
+            for ((p, q), d) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0).zip(dest.as_chunks_mut::<4>().0) {
+                for c in 0..4 {
+                    d[c] = ((p[c] as u16 + p[c + 4] as u16 + q[c] as u16 + q[c + 4] as u16) / 4) as u8;
+                }
+            }
+        }
+        return out;
+    }
+    // Each column has the same source range on every row.
+    let bins: Vec<_> = (0..tw)
+        .map(|x| {
+            let left = x * sw / tw;
+            (left, ((x + 1) * sw / tw).max(left + 1))
+        })
+        .collect();
+    let pixels = src.as_chunks::<4>().0;
+    for (ty, row) in out.chunks_exact_mut(tw * 4).enumerate() {
+        let y0 = ty * sh / th;
+        let y1 = ((ty + 1) * sh / th).max(y0 + 1);
+        for (&(x0, x1), dest) in bins.iter().zip(row.as_chunks_mut::<4>().0) {
+            let mut acc = [0u32; 4];
+            for y in y0..y1 {
+                for px in &pixels[y * sw + x0..y * sw + x1] {
+                    for c in 0..4 {
+                        acc[c] += px[c] as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            for c in 0..4 {
+                dest[c] = (acc[c] / n) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Identical blocks are common even when e.g. a caret or a dialog changed.
+/// Within a dirty block keep the exact RGB Manhattan distance, ignoring alpha.
+fn changed(a: &[u8], b: &[u8]) -> usize {
+    if a == b {
+        return 0;
+    }
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .map(|(p, q)| {
+            let distance = p[0].abs_diff(q[0]) as u16 + p[1].abs_diff(q[1]) as u16 + p[2].abs_diff(q[2]) as u16;
+            usize::from(distance > 48)
+        })
+        .sum()
+}
+
+fn changed_blocks<'a>(a: &'a Frame, b: &'a Frame) -> impl Iterator<Item = usize> + 'a {
+    a.rgba().chunks(4096).zip(b.rgba().chunks(4096)).map(|(p, q)| changed(p, q))
+}
+
+/// Equivalent to `diff(a, b, None).global > threshold`, but stop as soon as
+/// the decision is known. Use the same floating-point division at the boundary.
+pub fn changed_more_than(a: &Frame, b: &Frame, threshold: f64) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return 1.0 > threshold;
+    }
+    let total = (a.width * a.height) as f64;
+    let mut count = 0;
+    for n in changed_blocks(a, b) {
+        count += n;
+        if count as f64 / total > threshold {
+            return true;
+        }
+    }
+    false
+}
+
+/// Change inside the box around a 0–1000 grid point, without a full-frame scan.
+pub fn diff_near(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> f64 {
+    if a.width != b.width || a.height != b.height {
+        return 1.0;
+    }
+    let cx = (nx / 1000.0 * a.width as f64) as i64;
+    let cy = (ny / 1000.0 * a.height as f64) as i64;
+    let r = (a.width.max(a.height) as i64 / 12).max(24);
+    let x0 = cx.saturating_sub(r).max(0);
+    let x1 = cx.saturating_add(r).min(a.width as i64);
+    let y0 = cy.saturating_sub(r).max(0);
+    let y1 = cy.saturating_add(r).min(a.height as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let mut count = 0;
+    for y in y0..y1 {
+        let row = y as usize * a.width;
+        let range = (row + x0 as usize) * 4..(row + x1 as usize) * 4;
+        count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
+    }
+    count as f64 / ((x1 - x0) * (y1 - y0)) as f64
+}
+
+pub fn diff(a: &Frame, b: &Frame, at: Option<(f64, f64)>) -> Change {
+    if a.width != b.width || a.height != b.height {
+        return Change { global: 1.0, near: at.map(|_| 1.0) };
+    }
+    let count = changed_blocks(a, b).sum::<usize>();
+    let global = count as f64 / (a.width * a.height) as f64;
+    let near = at.map(|point| if count == 0 { 0.0 } else { diff_near(a, b, point) });
+    Change { global, near }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(w: usize, h: usize, px: impl Fn(usize, usize) -> u8) -> Frame {
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = px(x, y);
+                rgba[(y * w + x) * 4..][..3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        Frame::new(w, h, rgba, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+    }
+
+    #[test]
+    fn grid_round_trip() {
+        let b = Rect { x: 100.0, y: 1080.0, w: 1512.0, h: 945.0 };
+        let (gx, gy) = to_global(b, 250.0, 500.0);
+        assert_eq!((gx, gy), (100.0 + 378.0, 1080.0 + 472.5));
+        let (x, y, w, h) = to_grid(b, Rect { x: gx, y: gy, w: 151.2, h: 94.5 });
+        assert!((x - 250.0).abs() < 1e-9 && (y - 500.0).abs() < 1e-9 && (w - 100.0).abs() < 1e-9 && (h - 100.0).abs() < 1e-9);
+        // Clamped to the window.
+        assert_eq!(to_global(b, 2000.0, -5.0), (100.0 + 1511.0, 1080.0));
+    }
+
+    #[test]
+    fn displays_by_position_and_overlap() {
+        let d = |id, x, y, w, h, main| Display { id, bounds: Rect { x, y, w, h }, main, label: String::new() };
+        // Main external display, the laptop to its left and a bit lower.
+        let mut ds = vec![d(1, 0.0, 0.0, 1920.0, 1080.0, true), d(2, -1512.0, 300.0, 1512.0, 982.0, false)];
+        order_displays(&mut ds);
+        assert_eq!(ds.iter().map(|d| d.id).collect::<Vec<_>>(), [2, 1]);
+        // A window straddling both counts for the one showing more of it.
+        let straddle = Rect { x: -400.0, y: 400.0, w: 1000.0, h: 500.0 };
+        assert_eq!(display_for(&ds, Some(straddle), (0.0, 0.0)).unwrap().id, 1);
+        let left = Rect { x: -900.0, y: 400.0, w: 1000.0, h: 500.0 };
+        assert_eq!(display_for(&ds, Some(left), (0.0, 0.0)).unwrap().id, 2);
+        // No window: where the pointer is, else the main display.
+        assert_eq!(display_for(&ds, None, (-10.0, 500.0)).unwrap().id, 2);
+        assert_eq!(display_for(&ds, None, (99999.0, 0.0)).unwrap().id, 1);
+        assert_eq!(display_for(&ds, Some(Rect { x: 5000.0, y: 0.0, w: 10.0, h: 10.0 }), (99999.0, 0.0)).unwrap().id, 1);
+        assert_eq!(straddle.overlap(&Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }), 0.0);
+        assert_eq!(ds[1].describe(), ", main, 1920x1080");
+    }
+
+    #[test]
+    fn diff_near_and_global() {
+        let a = frame(200, 100, |_, _| 0);
+        let b = frame(200, 100, |x, y| if x < 20 && y < 20 { 255 } else { 0 });
+        let c = diff(&a, &b, Some((50.0, 100.0)));
+        assert!((c.global - 0.02).abs() < 1e-9);
+        assert!(c.near.unwrap() > 0.2, "the change is around grid (50,100)");
+        let far = diff(&a, &b, Some((900.0, 900.0)));
+        assert_eq!(far.near, Some(0.0));
+        assert_eq!(diff(&a, &a, None).global, 0.0);
+    }
+
+    #[test]
+    fn threshold_and_diff_match_scalar_rgb() {
+        // Non-multiple of a block, alpha-only changes, exact boundary,
+        // large channel deltas and clipped corners.
+        let (w, h) = (109, 73);
+        let a = frame(w, h, |_, _| 0);
+        let pixels = [[0, 0, 0, 255], [15, 16, 17, 27], [17, 16, 16, 0], [255, 255, 255, 0]];
+        let rgba: Vec<u8> = pixels.into_iter().cycle().take(w * h).flatten().collect();
+        let b = Frame::new(w, h, rgba, a.bounds);
+        let reference = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+            let total = xs.len() * ys.len();
+            let mut count = 0;
+            for y in ys {
+                for x in xs.clone() {
+                    let i = (y * w + x) * 4;
+                    let delta: i32 = (0..3).map(|c| (a.rgba()[i + c] as i32 - b.rgba()[i + c] as i32).abs()).sum();
+                    count += usize::from(delta > 48);
+                }
+            }
+            count as f64 / total as f64
+        };
+        let expected = reference(0..w, 0..h);
+        let result = diff(&a, &b, Some((0.0, 1000.0)));
+        assert_eq!(result.global, expected);
+        assert_eq!(result.near, Some(reference(0..24, h - 24..h)));
+        assert_eq!(diff_near(&a, &b, (1000.0, 0.0)), reference(w - 24..w, 0..24));
+        for limit in [0.0, 0.002, 0.25, expected.next_down(), expected, 1.0] {
+            assert_eq!(changed_more_than(&a, &b, limit), expected > limit);
+        }
+        let resized = a.scaled(50);
+        assert_eq!(diff(&a, &resized, Some((0.0, 0.0))).near, Some(1.0));
+        assert!(changed_more_than(&a, &resized, 0.25));
+    }
+
+    #[test]
+    fn watch_boundary_and_shared_pixels() {
+        let a = frame(100, 50, |_, _| 0);
+        let exact = frame(100, 50, |x, y| if y == 49 && x >= 90 { 255 } else { 0 });
+        let over = frame(100, 50, |x, y| if y == 49 && x >= 89 { 255 } else { 0 });
+        assert!(a.shares_pixels(&a.clone()));
+        assert!(a.shares_pixels(&a.scaled(1440)));
+        assert!(!a.shares_pixels(&exact));
+        assert!(!changed_more_than(&a, &exact, 0.002));
+        assert!(changed_more_than(&a, &over, 0.002));
+        assert!(!changed_more_than(&exact, &over, 0.002));
+    }
+
+    #[test]
+    fn an_old_picture_stays_marked_when_scaled() {
+        let a = frame(100, 50, |_, _| 0);
+        assert!(!a.maybe_old && !a.scaled(50).maybe_old);
+        let old = a.maybe_old();
+        assert!(old.scaled(50).maybe_old && old.scaled(1440).maybe_old);
+    }
+
+    #[test]
+    fn scaling_averages_all_channels_without_intermediate_rounding() {
+        let pixels = [[0, 13, 100, 255], [100, 6, 0, 255], [200, 2, 3, 255], [255, 3, 6, 255]];
+        let src: Vec<u8> = pixels.into_iter().cycle().take(8).flatten().collect();
+        assert_eq!(scale_rgba(&src, 4, 2, 2, 1), [50, 9, 50, 255, 227, 2, 4, 255]);
+        let a = frame(7, 5, |x, y| (x + 10 * y) as u8);
+        let small = a.scaled(3);
+        assert_eq!((small.width, small.height), (3, 2));
+        let samples = small.rgba().as_chunks::<4>().0.iter().map(|px| px[0]).collect::<Vec<_>>();
+        assert_eq!(samples, [5, 7, 10, 30, 32, 35]);
+        assert_eq!(scale_rgba(&src[..4], 1, 1, 2, 2), src[..4].repeat(4));
+    }
+}

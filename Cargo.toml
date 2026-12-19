@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes", "CFArray", "CFNumber", "CFString"] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "AXValue", "AXAttributeConstants", "AXActionConstants", "libc"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSData", "NSDictionary", "NSString", "NSError", "NSObject", "NSDate", "NSRunLoop", "NSGeometry", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSBox", "NSColor", "NSControl", "NSFont", "NSResponder", "NSRunningApplication", "NSScreen", "NSText", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "NSGraphics", "objc2-core-foundation", "libc"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "SCShareableContent", "SCScreenshotManager", "SCStream", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace"] }
+block2 = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Debug builds are what `cargo run` gives, and Cube runs for hours: keep the
+# capture, pixel operations and request serialization optimized there too, while
+# cube-cli stays quick to rebuild and debug. Lab notes 14 and 16.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.cube-frame]
+opt-level = 2
+
+[profile.dev.package.cube-linux]
+opt-level = 2
+
+[profile.dev.package.cube-llm]
+opt-level = 2
+
+[profile.dev.package.cube-mac]
+opt-level = 2

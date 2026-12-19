@@ -1,0 +1,1000 @@
+//! Model requests: one call per turn, no streaming, exactly one tool call back.
+//!
+//! Endpoints: any OpenAI-compatible `/chat/completions` or Anthropic Messages
+//! endpoint. `route` reads which from the configured URL's shape (probing a
+//! few same-host routes when it's ambiguous), `options` holds the fields you
+//! set for each model, `anthropic` translates the request. Ported from Orb's
+//! inference layer; see lab notes 21 and 23. A provider's refusal is never
+//! read for what to change: its words reach you, and you change the field in
+//! Settings › Request options.
+//!
+//! Conversation: `transcript` keeps a run's looks, the model's calls (with
+//! the reasoning it streamed) and their results, and builds each request
+//! from them (lab 32).
+//!
+//! Prompt caching: tools and system never change within a run and end in a
+//! breakpoint; the transcript only grows, and the look being sent carries the
+//! second breakpoint, so each request reads the previous one's write.
+//! Anthropic's lookback finds it as long as a turn adds fewer than 20 blocks.
+
+pub mod anthropic;
+pub mod errors;
+pub mod options;
+pub mod route;
+pub mod transcript;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use options::Options;
+use route::{Auth, Dialect, Protocol, Route};
+
+/// How long a cache entry should outlive its last use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ttl {
+    /// 5 minutes: turns of a task come seconds apart.
+    Short,
+    /// 1 hour: always-on looks can be minutes apart. Writes cost 2x, not 1.25x.
+    Hour,
+}
+
+fn cache_control(ttl: Ttl) -> Value {
+    match ttl {
+        Ttl::Short => json!({"type":"ephemeral"}),
+        Ttl::Hour => json!({"type":"ephemeral","ttl":"1h"}),
+    }
+}
+
+/// The system prompt, ending in a cache breakpoint (it covers the tools too).
+pub fn system_message(text: &str, ttl: Ttl) -> Value {
+    json!({"role":"system", "content":[{"type":"text", "text":text, "cache_control":cache_control(ttl)}]})
+}
+
+/// A screenshot as an `image_url` part, its data URL built in its final buffer.
+fn image_part(jpeg: &[u8]) -> Value {
+    const PREFIX: &str = "data:image/jpeg;base64,";
+    let mut url = String::with_capacity(PREFIX.len() + jpeg.len().div_ceil(3) * 4);
+    url.push_str(PREFIX);
+    BASE64_STANDARD.encode_string(jpeg, &mut url);
+    let mut image = json!({"type":"image_url","image_url":{}});
+    image["image_url"]["url"] = Value::String(url);
+    image
+}
+
+/// Where providers put reasoning on an assistant message: llama.cpp reads
+/// `reasoning_content`, vLLM `reasoning`, and OpenRouter needs
+/// `reasoning_details` to keep signed reasoning valid. A reply's are replayed
+/// under the names it came with.
+pub const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
+/// Cube's own field for Anthropic's thinking blocks (signatures included),
+/// replayed as they came; never sent on chat/completions.
+pub const ANTHROPIC_THINKING: &str = "anthropic_thinking";
+
+/// Borrow messages directly, including potentially large screenshot URLs.
+#[derive(Serialize)]
+struct ChatBody<'a> {
+    model: &'a str,
+    messages: &'a [Value],
+    tools: &'a Value,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
+/// Seen on this endpoint for one model ("" for the whole endpoint), from
+/// status codes alone. Kept for the life of the client.
+#[derive(Clone, Debug, Default)]
+struct Facts {
+    /// The route that last answered, so later calls skip probing.
+    route: Option<Route>,
+    /// The cache markers were refused: a 400/422 went away without them.
+    cache_markers_refused: bool,
+    /// The model's context in tokens, once asked: None inside if the
+    /// endpoint's model list doesn't say.
+    context: Option<Option<u64>>,
+}
+
+/// Sent once when a model answers in prose: some endpoints can't force a tool.
+const NUDGE: &str = "Answer by calling exactly one of the tools.";
+
+pub struct Client {
+    http: ureq::Agent,
+    /// As configured: a base URL or a full resource URL.
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    /// The fields set for this model in Settings › Request options.
+    pub options: Options,
+    /// One id per run: OpenRouter keeps a session on the provider holding its
+    /// cache. Without it, routing keys on the first user message, which
+    /// carries a new screenshot every turn.
+    pub session: String,
+    /// What each model was seen to refuse here; "" holds endpoint-wide facts.
+    facts: Mutex<HashMap<String, Facts>>,
+    /// Set when Cube quits: a call in flight or waiting to retry ends at once.
+    abort: Arc<AtomicBool>,
+    /// Like `abort`, with its own answer: set while Cube is paused.
+    halt: Option<(Arc<AtomicBool>, &'static str)>,
+}
+
+/// What a call answers when it was aborted.
+pub const ABORTED: &str = "Model request stopped: Cube is quitting";
+
+/// How often a wait looks at the abort flag.
+const SLICE: Duration = Duration::from_millis(100);
+
+/// A fresh session id: process and start time, nothing about the user.
+pub fn new_session() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    format!("cube-{}-{t}", std::process::id())
+}
+
+#[derive(Debug)]
+pub struct ToolCall {
+    pub name: String,
+    pub args: Value,
+    /// What the provider says the call cost (OpenRouter's `usage.cost`);
+    /// None where the endpoint doesn't report it.
+    pub cost: Option<f64>,
+    /// Prompt tokens in all, and how many of them were read from the cache.
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    /// The assistant message to replay: content, reasoning under the names
+    /// the provider used, and this one call.
+    pub message: Value,
+    /// The reasoning as text, where the provider sent it readable.
+    pub reasoning: String,
+}
+
+impl ToolCall {
+    /// "· 1830/4102 cached" for logs.
+    pub fn cache_note(&self) -> String {
+        format!("{}/{} tokens cached", self.cached_tokens, self.prompt_tokens)
+    }
+}
+
+/// One parsed answer.
+struct Reply {
+    call: Option<(String, Value)>,
+    text: String,
+    cost: Option<f64>,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    message: Value,
+    reasoning: String,
+}
+
+impl Reply {
+    /// Replay both answers as one turn. Only the second reply's reasoning
+    /// belongs to the tool call.
+    fn prepend_prose(&mut self, prose: &str) {
+        let parts = [prose, &self.text];
+        self.message["content"] = parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n").into();
+    }
+}
+
+impl Client {
+    pub fn new(endpoint: &str, api_key: &str, model: &str) -> Self {
+        Self {
+            // A request in flight when the Mac sleeps can hang on a dead
+            // connection after wake: time it out and retry instead. Status
+            // codes are read here: a refusal's text says what to change.
+            http: ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_global(Some(Duration::from_secs(180)))
+                .http_status_as_error(false)
+                .build()
+                .new_agent(),
+            endpoint: endpoint.trim().to_string(),
+            api_key: api_key.trim().to_string(),
+            model: model.trim().to_string(),
+            options: Options::default(),
+            session: new_session(),
+            facts: Default::default(),
+            abort: Default::default(),
+            halt: None,
+        }
+    }
+
+    /// Share an abort flag: once it's set, calls end with `ABORTED` instead
+    /// of waiting for a response or a retry.
+    pub fn with_abort(mut self, abort: Arc<AtomicBool>) -> Self {
+        self.abort = abort;
+        self
+    }
+
+    /// A second flag that ends calls the same way, answering `why`
+    /// (pausing: the call is dropped, Cube goes on later).
+    pub fn with_halt(mut self, halt: Arc<AtomicBool>, why: &'static str) -> Self {
+        self.halt = Some((halt, why));
+        self
+    }
+
+    /// Why calls end now, if they do.
+    fn stopped(&self) -> Option<&'static str> {
+        if self.abort.load(Ordering::SeqCst) {
+            return Some(ABORTED);
+        }
+        self.halt.as_ref().filter(|(f, _)| f.load(Ordering::SeqCst)).map(|(_, why)| *why)
+    }
+
+    /// Sleep before a retry, unless stopped.
+    fn pause(&self, d: Duration) -> Result<(), String> {
+        let end = Instant::now() + d;
+        loop {
+            if let Some(why) = self.stopped() {
+                return Err(why.into());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(SLICE));
+        }
+    }
+
+    /// Run one blocking HTTP exchange on its own thread, so an abort needn't
+    /// wait for the provider: the exchange is left to finish on its own.
+    fn exchange(&self, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
+        let (tx, rx) = mpsc::channel();
+        let http = self.http.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(send(&http));
+        });
+        loop {
+            if let Some(why) = self.stopped() {
+                return Err(why.into());
+            }
+            match rx.recv_timeout(SLICE) {
+                Ok(r) => return Ok(r),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Model request failed: the request thread stopped".into()),
+            }
+        }
+    }
+
+    fn load(&self, model: &str) -> Facts {
+        self.facts.lock().unwrap().get(model).cloned().unwrap_or_default()
+    }
+
+    /// The model list and the reply can arrive in either order.
+    fn update(&self, model: &str, change: impl FnOnce(&mut Facts)) {
+        change(self.facts.lock().unwrap().entry(model.to_string()).or_default());
+    }
+
+    fn headers(&self, r: &Route, auth: Auth) -> Vec<(&'static str, String)> {
+        let mut h = vec![];
+        match auth {
+            Auth::Bearer if !self.api_key.is_empty() => h.push(("Authorization", format!("Bearer {}", self.api_key))),
+            Auth::Bearer => {}
+            Auth::XApiKey => {
+                if !self.api_key.is_empty() {
+                    h.push(("x-api-key", self.api_key.clone()));
+                }
+                h.push(("anthropic-version", "2023-06-01".into()));
+            }
+        }
+        h.extend(Dialect::of(&r.url).extra_headers(&self.session));
+        h
+    }
+
+    /// The request body for this route, with or without cache markers.
+    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool) -> Result<Vec<u8>, String> {
+        let has_tools = tools.as_array().is_some_and(|t| !t.is_empty());
+        let fields = self.options.fields(r.protocol, Dialect::of(&self.endpoint), has_tools);
+        let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
+        match r.protocol {
+            Protocol::OpenAi => {
+                let cleaned;
+                let foreign = messages.iter().any(|m| m.get(ANTHROPIC_THINKING).is_some());
+                let messages = if markers && !foreign {
+                    messages
+                } else {
+                    cleaned = for_chat(messages, markers);
+                    &cleaned
+                };
+                serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, fields }).map_err(encode)
+            }
+            Protocol::Anthropic => serde_json::to_vec(&anthropic::body(&self.model, messages, tools, fields, markers)?).map_err(encode),
+        }
+    }
+
+    /// POST, retrying dropped connections. Any HTTP status comes back with its body.
+    fn post(&self, r: &Route, auth: Auth, body: Vec<u8>) -> Result<(u16, String), String> {
+        let body: Arc<[u8]> = body.into();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (url, headers, body) = (r.url.clone(), self.headers(r, auth), body.clone());
+            let res = self.exchange(move |http| {
+                let mut req = http.post(&url).header("Content-Type", "application/json");
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                let mut resp = req.send(&body[..])?;
+                let status = resp.status().as_u16();
+                resp.body_mut().read_to_string().map(|t| (status, t))
+            })?;
+            match res {
+                Ok(x) => return Ok(x),
+                Err(e) if attempt < 3 => {
+                    eprintln!("Model request failed: {e}. Retrying model request.");
+                    self.pause(Duration::from_millis(800 * attempt))?;
+                }
+                Err(e) => return Err(format!("Model request failed: {e}")),
+            }
+        }
+    }
+
+    /// Send until a route answers: retry 429/5xx, swap auth once on a
+    /// 401/403 where the route is ambiguous, move to the next route on a
+    /// 404/405, and as a last resort drop the cache markers. Only status codes
+    /// decide; the provider's words go into the error as they are.
+    fn request(&self, messages: &[Value], tools: &Value) -> Result<(Value, Protocol), String> {
+        let model = self.model.clone();
+        if model.is_empty() {
+            return Err("No model is selected. Pick one in Settings › Model.".into());
+        }
+        let facts = self.load(&model);
+        let learned = facts.route.or_else(|| self.load("").route);
+        let routes = route::candidates(&self.endpoint, learned.as_ref());
+        let mut markers = !facts.cache_markers_refused;
+        let mut withdrawn = false;
+        // The configured URL's own answer: the one to show if no route works.
+        let mut first: Option<String> = None;
+        'routes: for (i, r) in routes.iter().enumerate() {
+            let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
+            loop {
+                let body = self.body(r, messages, tools, markers)?;
+                let (status, text) = self.post(r, auth, body)?;
+                let (status, text) = if status < 400 {
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                        return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
+                    };
+                    // OpenRouter can answer 200 with an error object.
+                    match v.get("error").filter(|e| !e.is_null()) {
+                        Some(e) => (e["code"].as_u64().filter(|c| (400..600).contains(c)).unwrap_or(502) as u16, text),
+                        None => {
+                            self.update(&model, |f| {
+                                f.cache_markers_refused |= withdrawn;
+                                f.route = Some(r.clone());
+                            });
+                            return Ok((v, r.protocol));
+                        }
+                    }
+                } else {
+                    (status, text)
+                };
+                if (status == 429 || status >= 500) && transient < 2 {
+                    transient += 1;
+                    eprintln!("Model provider answered HTTP {status}. Retrying model request.");
+                    self.pause(Duration::from_millis(1500 * transient))?;
+                    continue;
+                }
+                let auths = route::auth_families(r, status);
+                if !auth_retried && auths.len() > 1 {
+                    auth = auths[1];
+                    auth_retried = true;
+                    continue;
+                }
+                if matches!(status, 404 | 405) && i + 1 < routes.len() {
+                    eprintln!("Model endpoint probe: {} answered HTTP {status}; trying {}", r.url, routes[i + 1].url);
+                    first.get_or_insert_with(|| self.describe(r, status, &text));
+                    continue 'routes;
+                }
+                // A strict schema can refuse the markers' shape: learned only
+                // if the unmarked retry is accepted.
+                if markers && (status == 400 || status == 422) {
+                    markers = false;
+                    withdrawn = true;
+                    eprintln!("Model recovery: HTTP {status}; retrying without cache markers.");
+                    continue;
+                }
+                return Err(match first {
+                    Some(f) if matches!(status, 404 | 405) => format!("{f} ({} other routes on this host answered {status} too.)", routes.len() - 1),
+                    _ => self.describe(r, status, &text),
+                });
+            }
+        }
+        Err(first.unwrap_or_else(|| format!("No route answered at {}", self.endpoint)))
+    }
+
+    fn describe(&self, r: &Route, status: u16, text: &str) -> String {
+        let said = errors::sentence(&errors::redact(text, &self.api_key));
+        let hint = match status {
+            401 | 403 if self.api_key.is_empty() => " No API key is set: add one in Settings › API key.",
+            401 | 403 => " Check the API key in Settings.",
+            404 | 405 => " Check the endpoint URL and the model in Settings.",
+            400 | 422 => " Check the model in Settings, or change what Cube sends in Settings › Request options.",
+            _ => "",
+        };
+        format!("Model provider returned HTTP {status} for {} at {}: {said}.{hint}", self.model, r.url)
+    }
+
+    /// One request; the model must answer with exactly one tool call. A model
+    /// that answers in prose is asked once more.
+    pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
+        let (v, protocol) = self.request(messages, tools)?;
+        let mut reply = parse(&v, protocol)?;
+        if reply.call.is_none() {
+            eprintln!("{} answered without a tool call; asking again.", self.model);
+            let mut again = messages.to_vec();
+            // A reply with reasoning but no text (cut off by max_tokens) is
+            // no turn a provider takes back: only the nudge goes.
+            if !reply.text.trim().is_empty() {
+                if self.options.drop_reasoning {
+                    transcript::strip_reasoning(&mut reply.message);
+                }
+                again.push(reply.message);
+            }
+            again.push(json!({"role":"user","content":NUDGE}));
+            let (v, protocol) = self.request(&again, tools)?;
+            let mut second = parse(&v, protocol)?;
+            second.prepend_prose(&reply.text);
+            let cost = reply.cost.zip(second.cost).map(|(a, b)| a + b);
+            reply = Reply { cost, ..second };
+        }
+        let Some((name, args)) = reply.call else {
+            let text: String = reply.text.chars().take(300).collect();
+            return Err(format!("{} answered without a tool call: {text}", self.model));
+        };
+        Ok(ToolCall { name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, message: reply.message, reasoning: reply.reasoning })
+    }
+
+    /// Only trimming needs the context, so the first look can ask for it
+    /// while the model answers.
+    pub fn call_for_look(&self, messages: &[Value], tools: &Value) -> (Result<ToolCall, String>, Option<u64>) {
+        if let Some(known) = self.load(&self.model).context {
+            return (self.one_tool_call(messages, tools), known);
+        }
+        std::thread::scope(|s| {
+            let context = s.spawn(|| self.context_tokens());
+            (self.one_tool_call(messages, tools), context.join().unwrap())
+        })
+    }
+
+    /// Model ids the endpoint lists, sorted. Models an endpoint says can't
+    /// take images (OpenRouter lists input modalities) are left out.
+    pub fn list_models(&self) -> Result<Vec<String>, String> {
+        let (r, data) = self.model_entries()?;
+        let dialect = Dialect::of(&r.url);
+        let mut ids: Vec<String> = data
+            .iter()
+            .filter(|m| m["architecture"]["input_modalities"].as_array().is_none_or(|a| a.iter().any(|x| x == "image")))
+            .filter_map(|m| m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(|id| dialect.normalize_model_id(id))
+            .collect();
+        ids.sort_by_key(|s| s.to_lowercase());
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// How many tokens this model's context holds, where the endpoint's
+    /// model list says; asked once per model. What a server runs with comes
+    /// before what the model takes: llama.cpp's `context_length` is its
+    /// training size, often far more than the server holds (`meta.n_ctx`).
+    pub fn context_tokens(&self) -> Option<u64> {
+        if let Some(known) = self.load(&self.model).context {
+            return known;
+        }
+        let found = self.model_entries().ok().and_then(|(r, data)| {
+            let dialect = Dialect::of(&r.url);
+            let entry = data.iter().find(|m| m["id"].as_str().is_some_and(|id| dialect.normalize_model_id(id.trim()) == self.model))?;
+            context_of(entry)
+        });
+        self.update(&self.model, |f| f.context = Some(found));
+        found
+    }
+
+    /// The endpoint's model list as it answers it, and the route that did.
+    /// Walks the same routes as a request and remembers the one that answers.
+    fn model_entries(&self) -> Result<(Route, Vec<Value>), String> {
+        let learned = self.load("").route;
+        let mut seen = std::collections::HashSet::new();
+        let mut last = None;
+        for r in route::candidates(&self.endpoint, learned.as_ref()) {
+            if !seen.insert((r.models_url.clone(), r.auth)) {
+                continue;
+            }
+            // Anthropic pages its list, 20 by default.
+            let url = if r.protocol == Protocol::Anthropic {
+                format!("{}{}limit=1000", r.models_url, if r.models_url.contains('?') { '&' } else { '?' })
+            } else {
+                r.models_url.clone()
+            };
+            let (get, headers) = (url.clone(), self.headers(&r, r.auth));
+            let (status, text) = self
+                .exchange(move |http| {
+                    let mut req = http.get(&get).config().timeout_global(Some(Duration::from_secs(20))).build();
+                    for (k, v) in headers {
+                        req = req.header(k, v);
+                    }
+                    let mut resp = req.call()?;
+                    let status = resp.status().as_u16();
+                    resp.body_mut().with_config().limit(64 << 20).read_to_string().map(|t| (status, t))
+                })?
+                .map_err(|e| format!("Could not reach {url}: {e}"))?;
+            if status >= 400 {
+                last = Some(format!("{url} answered HTTP {status}: {}", errors::sentence(&errors::redact(&text, &self.api_key))));
+                continue;
+            }
+            let Some(data) = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("data").and_then(Value::as_array).cloned()) else {
+                last = Some(format!("{url} didn't answer with a model list"));
+                continue;
+            };
+            self.update("", |f| f.route = Some(r.clone()));
+            return Ok((r, data));
+        }
+        Err(last.unwrap_or_else(|| format!("{} didn't answer with a model list", self.endpoint)))
+    }
+}
+
+/// A model's context in tokens from its model-list entry: what the server
+/// runs with (llama.cpp's `meta.n_ctx`, vLLM's `max_model_len`, LM Studio's
+/// `loaded_context_length`) before what the model takes (`context_length`,
+/// as OpenRouter lists it, `context_window`, `max_input_tokens`). llama.cpp
+/// lists its training size as `context_length`; while a model is unloaded
+/// its router has no `meta`, but names the `--ctx-size` it will load with.
+fn context_of(entry: &Value) -> Option<u64> {
+    let n = |p: &str| entry.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0);
+    let running = n("/meta/n_ctx").or_else(|| n("/max_model_len")).or_else(|| n("/loaded_context_length"));
+    if running.is_some() {
+        return running;
+    }
+    if entry["owned_by"] == "llamacpp" {
+        let args = entry["status"]["args"].as_array()?;
+        let size = args.windows(2).find(|w| w[0] == "--ctx-size" || w[0] == "-c")?;
+        return size[1].as_str()?.parse().ok().filter(|n| *n > 0);
+    }
+    n("/context_length").or_else(|| n("/context_window")).or_else(|| n("/max_input_tokens"))
+}
+
+/// Messages for chat/completions without Cube's Anthropic field; without
+/// `markers`, also as a strict server takes them: no breakpoints, and a
+/// system prompt as plain text.
+fn for_chat(messages: &[Value], markers: bool) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if let Some(o) = m.as_object_mut() {
+                o.remove(ANTHROPIC_THINKING);
+            }
+            if markers {
+                return m;
+            }
+            let system = m["role"] == "system";
+            if let Some(parts) = m["content"].as_array_mut() {
+                for p in parts.iter_mut() {
+                    if let Some(p) = p.as_object_mut() {
+                        p.remove("cache_control");
+                    }
+                }
+                if system {
+                    let text: Vec<&str> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+                    let text = text.join("\n\n");
+                    m["content"] = Value::String(text);
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
+    if protocol == Protocol::Anthropic {
+        return Ok(anthropic::reply(v));
+    }
+    let msg = &v["choices"][0]["message"];
+    if !msg.is_object() {
+        return Err(format!("Could not read the model response: {}", v.to_string().chars().take(300).collect::<String>()));
+    }
+    let f = &msg["tool_calls"][0]["function"];
+    let call = match f["name"].as_str() {
+        Some(name) => {
+            let args = match &f["arguments"] {
+                Value::String(s) if s.trim().is_empty() => json!({}),
+                Value::String(s) => serde_json::from_str(s).map_err(|e| format!("bad tool arguments: {e}"))?,
+                Value::Null => json!({}),
+                other => other.clone(),
+            };
+            Some((name.to_string(), args))
+        }
+        None => None,
+    };
+    let usage = &v["usage"];
+    let text = msg["content"].as_str().unwrap_or("").to_string();
+    // The message as it would be replayed: only the call Cube runs, its
+    // arguments as a string, everything else the provider put on it kept
+    // (Gemini signs a call inside it).
+    let mut message = json!({"role":"assistant","content":text});
+    for k in REASONING_FIELDS {
+        let present = match &msg[k] {
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Null => false,
+            _ => true,
+        };
+        if present {
+            message[k] = msg[k].clone();
+        }
+    }
+    if let Some(first) = msg["tool_calls"].as_array().and_then(|a| a.first()).filter(|_| call.is_some()) {
+        let mut first = first.clone();
+        first["type"] = "function".into();
+        let args = &call.as_ref().expect("filtered").1;
+        if first["function"]["arguments"].as_str().is_none_or(|a| a.trim().is_empty()) {
+            first["function"]["arguments"] = args.to_string().into();
+        }
+        message["tool_calls"] = json!([first]);
+    }
+    let reasoning = msg["reasoning_content"].as_str().or(msg["reasoning"].as_str()).unwrap_or("").to_string();
+    Ok(Reply {
+        call,
+        text,
+        cost: usage["cost"].as_f64(),
+        prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
+        cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        message,
+        reasoning,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_part_keeps_its_padding() {
+        for (jpeg, encoded) in [(&[255][..], "/w=="), (&[255, 216], "/9g="), (&[255, 216, 255], "/9j/")] {
+            assert_eq!(image_part(jpeg), json!({"type":"image_url", "image_url":{"url": format!("data:image/jpeg;base64,{encoded}")}}));
+        }
+        assert_eq!(
+            system_message("sys", Ttl::Short)["content"],
+            json!([{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}])
+        );
+    }
+
+    #[test]
+    fn context_from_the_model_list() {
+        // llama.cpp: the server's context, not the training size.
+        let llama = json!({"id":"m","owned_by":"llamacpp","context_length":1048576,"meta":{"n_ctx":32768,"n_ctx_train":1048576}});
+        assert_eq!(context_of(&llama), Some(32768));
+        // Unloaded on llama.cpp's router: the size it will load with, else unknown.
+        let unloaded = json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"value":"unloaded","args":["--port","0","--ctx-size","26384"]}});
+        assert_eq!(context_of(&unloaded), Some(26384));
+        assert_eq!(context_of(&json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"args":[]}})), None);
+        assert_eq!(context_of(&json!({"id":"m","max_model_len":16384})), Some(16384));
+        assert_eq!(context_of(&json!({"id":"m","context_length":200000})), Some(200000));
+        assert_eq!(context_of(&json!({"id":"m","meta":{"n_ctx":0}})), None);
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn two_turns_share_one_connection() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener); // Any attempt to open a second connection will fail.
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(socket);
+            for turn in 1..=2 {
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.starts_with("post /v1/chat/completions http/1.1"));
+                assert!(headers.contains("content-type: application/json"));
+                assert!(headers.contains("authorization: bearer local-test"));
+                // OpenRouter's headers go to OpenRouter only.
+                assert!(!headers.contains("x-session-id"));
+                let len = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({
+                        "model": "test", "messages": [{"role":"user","content":turn.to_string()}], "tools": [],
+                        "tool_choice": "auto", "parallel_tool_calls": false, "temperature": 0.2,
+                        "chat_template_kwargs": {"preserve_thinking": true, "clear_thinking": false}
+                    })
+                );
+                let response = json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"idle","arguments":"{}"}}]}}]}).to_string();
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        for turn in 1..=2 {
+            let msg = json!({"role":"user","content":turn.to_string()});
+            assert_eq!(client.one_tool_call(&[msg], &json!([])).unwrap().name, "idle");
+        }
+        server.join().unwrap();
+    }
+
+    fn test_client(endpoint: String) -> Client {
+        let mut c = Client::new(&endpoint, "local-test", "test");
+        c.http = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(3))).http_status_as_error(false).build().new_agent();
+        c.session = "s1".into();
+        c
+    }
+
+    /// Answers each request in turn, one connection each. Returns what was
+    /// asked: request line, lowercased headers, JSON body (Null if none).
+    type Seen = Vec<(String, String, Value)>;
+
+    fn serve(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Seen>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for (status, body) in replies {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let line = head.lines().next().unwrap().to_string();
+                let headers = head.to_ascii_lowercase();
+                let len = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
+                let mut req = vec![0; len];
+                reader.read_exact(&mut req).unwrap();
+                let req = if len == 0 { Value::Null } else { serde_json::from_slice(&req).unwrap() };
+                write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                seen.push((line, headers, req));
+            }
+            seen
+        });
+        (addr, server)
+    }
+
+    fn tool(name: &str) -> String {
+        json!({"choices":[{"message":{"tool_calls":[{"function":{"name":name,"arguments":"{}"}}]}}]}).to_string()
+    }
+
+    fn turn() -> Vec<Value> {
+        transcript::Transcript::new("Goal: g", Ttl::Short).messages(&Client::new("http://x", "", "m"), "sys", &transcript::Look { text: "now".into(), ..Default::default() })
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn probes_routes_then_remembers_the_one_that_answered() {
+        let (addr, server) = serve(vec![
+            (404, "Cannot POST /proxy/chat/completions".into()),
+            (404, "Cannot POST /proxy/messages".into()),
+            (200, tool("idle")),
+            (200, tool("tell")),
+        ]);
+        let c = test_client(format!("{addr}/proxy"));
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "idle");
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "tell");
+        let seen = server.join().unwrap();
+        let lines: Vec<&str> = seen.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(lines, ["POST /proxy/chat/completions HTTP/1.1", "POST /proxy/messages HTTP/1.1", "POST /v1/chat/completions HTTP/1.1", "POST /v1/chat/completions HTTP/1.1"]);
+        assert!(seen[1].1.contains("x-api-key: local-test") && seen[1].1.contains("anthropic-version: 2023-06-01"));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn sends_your_options_and_shows_a_refusal() {
+        let refusal = json!({"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model.","param":"temperature"}});
+        let (addr, server) = serve(vec![(400, refusal.to_string()), (400, refusal.to_string()), (200, tool("idle"))]);
+        let mut c = test_client(format!("{addr}/v1/chat/completions"));
+        let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
+        assert!(err.contains("HTTP 400") && err.contains("'temperature' is not supported") && err.contains("Request options"), "{err}");
+        c.options = serde_json::from_value(json!({"temperature":null,"reasoning":"low","extra":{"parallel_tool_calls":null}})).unwrap();
+        c.one_tool_call(&turn(), &json!([])).unwrap();
+        let seen = server.join().unwrap();
+        // The refusal isn't read: the field stays until you change it.
+        assert_eq!((seen[0].2["temperature"].clone(), seen[1].2["temperature"].clone()), (json!(0.2), json!(0.2)));
+        let b = &seen[2].2;
+        assert!(b.get("temperature").is_none() && b.get("parallel_tool_calls").is_none());
+        assert_eq!((&b["tool_choice"], &b["reasoning_effort"]), (&json!("auto"), &json!("low")));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn the_configured_routes_error_when_none_answers() {
+        let (addr, server) = serve(vec![
+            (404, r#"{"error":{"message":"model 'nope' not found"}}"#.into()),
+            (404, "Not Found".into()),
+            (404, "Not Found".into()),
+            (405, "Not Found".into()),
+            (404, "Not Found".into()),
+        ]);
+        let c = test_client(format!("{addr}/proxy"));
+        let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
+        assert!(err.contains("/proxy/chat/completions") && err.contains("model 'nope' not found") && err.contains("4 other routes"), "{err}");
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn anthropic_route() {
+        let reply = json!({"content":[{"type":"tool_use","id":"t","name":"tell","input":{"text":"hi"}}],"usage":{"input_tokens":5,"cache_read_input_tokens":100}});
+        let (addr, server) = serve(vec![(200, reply.to_string())]);
+        let c = test_client(format!("{addr}/v1/messages"));
+        let call = c.one_tool_call(&turn(), &json!([{"type":"function","function":{"name":"tell","parameters":{"type":"object"}}}])).unwrap();
+        assert_eq!((call.name.as_str(), call.args, call.cost, call.prompt_tokens, call.cached_tokens), ("tell", json!({"text":"hi"}), None, 105, 100));
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].0, "POST /v1/messages HTTP/1.1");
+        assert!(seen[0].1.contains("x-api-key: local-test") && !seen[0].1.contains("authorization"));
+        assert_eq!(seen[0].2["tool_choice"]["type"], "auto");
+        assert!(seen[0].2.get("temperature").is_none());
+        assert_eq!(seen[0].2["system"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn unmarked_retry_then_the_providers_words() {
+        let (addr, server) = serve(vec![
+            (400, r#"{"error":{"message":"messages[0].content: invalid type"}}"#.into()),
+            (400, r#"{"error":{"message":"context length exceeded"}}"#.into()),
+        ]);
+        let c = test_client(format!("{addr}/v1/chat/completions"));
+        let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
+        assert!(err.contains("HTTP 400") && err.contains("context length exceeded"), "{err}");
+        let seen = server.join().unwrap();
+        assert_eq!(seen[1].2["messages"][0]["content"], "sys");
+        assert!(!seen[1].2.to_string().contains("cache_control"));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn prose_answer_is_asked_again() {
+        let prose = json!({"choices":[{"message":{"content":"I'd idle.","reasoning_content":"Nothing changed."}}],"usage":{"cost":0.001}});
+        let mut call = serde_json::from_str::<Value>(&tool("idle")).unwrap();
+        call["usage"] = json!({"cost":0.002});
+        let (addr, server) = serve(vec![(200, prose.to_string()), (200, call.to_string())]);
+        let c = test_client(format!("{addr}/v1"));
+        let got = c.one_tool_call(&turn(), &json!([])).unwrap();
+        assert_eq!((got.name.as_str(), got.cost), ("idle", Some(0.003)));
+        assert_eq!(got.message["content"], "I'd idle.");
+        assert!(got.message.get("reasoning_content").is_none());
+        let seen = server.join().unwrap();
+        assert_eq!(seen[1].2["messages"][2], json!({"role":"assistant","content":"I'd idle.","reasoning_content":"Nothing changed."}));
+        assert_eq!(seen[1].2["messages"][3], json!({"role":"user","content":NUDGE}));
+    }
+
+    #[test]
+    fn prose_retry_and_replay_on_messages() {
+        let first = anthropic::reply(&json!({"content":[
+            {"type":"thinking","thinking":"First","signature":"one"},
+            {"type":"text","text":"Ready."}
+        ]}));
+        let look = json!({"role":"user","content":"look"});
+        let retry = [look.clone(), first.message, json!({"role":"user","content":NUDGE})];
+        let body = |msgs: &[Value]| anthropic::body("m", msgs, &json!([]), Default::default(), false).unwrap();
+        let b = body(&retry);
+        assert_eq!(b["messages"][1], json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"First","signature":"one"},
+            {"type":"text","text":"Ready."}
+        ]}));
+        assert_eq!(b["messages"][2], json!({"role":"user","content":[{"type":"text","text":NUDGE}]}));
+
+        let mut second = anthropic::reply(&json!({"content":[
+            {"type":"thinking","thinking":"Second","signature":"two"},
+            {"type":"text","text":"Waiting."},
+            {"type":"tool_use","id":"t","name":"idle","input":{}}
+        ]}));
+        second.prepend_prose(&first.text);
+        assert_eq!(second.message["content"], "Ready.\n\nWaiting.");
+        let replay = [look, second.message, json!({"role":"tool","tool_call_id":"t","content":"ok"})];
+        assert_eq!(body(&replay)["messages"][1], json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"Second","signature":"two"},
+            {"type":"text","text":"Ready.\n\nWaiting."},
+            {"type":"tool_use","id":"t","name":"idle","input":{}}
+        ]}));
+    }
+
+    /// The second look carries the first call back with its reasoning, under
+    /// the name the server used, and the call's result.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn reasoning_comes_back_on_the_next_request() {
+        let first = json!({"choices":[{"message":{"content":null,"reasoning_content":"A dialog is open.",
+            "tool_calls":[{"id":"abc","function":{"name":"idle","arguments":"{\"note\":\"n\"}"}}]}}]});
+        let (addr, server) = serve(vec![(200, first.to_string()), (200, tool("tell"))]);
+        let c = test_client(format!("{addr}/v1"));
+        let mut t = transcript::Transcript::new("", Ttl::Short);
+        let look = |n: &str| transcript::Look { text: n.into(), ..Default::default() };
+        let call = c.one_tool_call(&t.messages(&c, "sys", &look("1")), &json!([])).unwrap();
+        assert_eq!(call.reasoning, "A dialog is open.");
+        t.push(&c, look("1"), &call);
+        t.note("watching");
+        c.one_tool_call(&t.messages(&c, "sys", &look("2")), &json!([])).unwrap();
+        let seen = server.join().unwrap();
+        let m = &seen[1].2["messages"];
+        assert_eq!(
+            m[2],
+            json!({"role":"assistant","content":"","reasoning_content":"A dialog is open.",
+                "tool_calls":[{"id":"abc","type":"function","function":{"name":"idle","arguments":"{\"note\":\"n\"}"}}]})
+        );
+        assert_eq!(m[3], json!({"role":"tool","tool_call_id":"abc","content":"watching"}));
+        assert_eq!(m[4]["content"][0]["text"], "2");
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn the_first_look_keeps_both_route_and_context() {
+        // Either request can arrive first.
+        let mut reply: Value = serde_json::from_str(&tool("idle")).unwrap();
+        reply["data"] = json!([{"id":"test","context_length":32768}]);
+        let (addr, server) = serve(vec![(200, reply.to_string()); 2]);
+        let c = test_client(format!("{addr}/v1"));
+        let (call, context) = c.call_for_look(&turn(), &json!([]));
+        assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(32768)));
+        server.join().unwrap();
+        assert!(c.load("test").route.is_some());
+        assert_eq!(c.context_tokens(), context);
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn lists_models_and_keeps_the_route() {
+        let list = json!({"data":[
+            {"id":"b/vision","architecture":{"input_modalities":["text","image"]}},
+            {"id":"a/text-only","architecture":{"input_modalities":["text"]}},
+            {"id":"A/plain"}
+        ]});
+        let (addr, server) = serve(vec![(200, list.to_string()), (200, tool("idle")), (200, list.to_string())]);
+        let mut c = test_client(format!("{addr}/v1"));
+        assert_eq!(c.list_models().unwrap(), ["A/plain", "b/vision"]);
+        c.one_tool_call(&turn(), &json!([])).unwrap();
+        // The context is asked once per model, and the list may not say.
+        c.model = "A/plain".into();
+        assert_eq!((c.context_tokens(), c.context_tokens()), (None, None));
+        let seen = server.join().unwrap();
+        assert_eq!((seen[0].0.as_str(), seen[1].0.as_str(), seen.len()), ("GET /v1/models HTTP/1.1", "POST /v1/chat/completions HTTP/1.1", 3));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn abort_ends_a_call_the_provider_never_answers() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Take the request, then say nothing.
+        std::thread::spawn(move || {
+            let held = listener.accept();
+            std::thread::sleep(Duration::from_secs(10));
+            drop(held);
+        });
+        let abort = Arc::new(AtomicBool::new(false));
+        let c = test_client(format!("http://{addr}/v1")).with_abort(abort.clone());
+        let flag = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap_err(), ABORTED);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // Retry sleeps end too.
+        assert_eq!(c.pause(Duration::from_secs(5)).unwrap_err(), ABORTED);
+    }
+
+    /// A halt ends waits with its own answer, and lifts again; quitting wins over it.
+    #[test]
+    fn halt_ends_waits_with_its_reason() {
+        let (halt, abort) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone()).with_halt(halt.clone(), "paused");
+        let t = Instant::now();
+        assert_eq!(c.pause(Duration::from_secs(5)).unwrap_err(), "paused");
+        assert!(t.elapsed() < Duration::from_millis(50));
+        abort.store(true, Ordering::SeqCst);
+        assert_eq!(c.pause(Duration::from_secs(5)).unwrap_err(), ABORTED);
+        halt.store(false, Ordering::SeqCst);
+        abort.store(false, Ordering::SeqCst);
+        assert!(c.pause(Duration::from_millis(1)).is_ok());
+    }
+}

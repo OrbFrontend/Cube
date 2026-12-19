@@ -1,0 +1,13 @@
+[package]
+name = "atspi-walk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+serde = "1"
+futures-lite = "2"
+async-lock = "3"

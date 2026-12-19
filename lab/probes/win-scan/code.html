@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- Lab 27 (#8): open in Chrome or Edge on Windows, click the page, then from a
+     terminal run, e.g.:  cube key --pid <browser pid> left
+                          cube key --pid <browser pid> ctrl+shift+k
+     Each key shows its key, code and location. Before the fix, code was "". -->
+<title>event.code</title>
+<body style="font:16px monospace">
+<p>Press keys (or send them with cube key). Newest first.</p>
+<ol id="log" reversed></ol>
+<script>
+for (const t of ["keydown", "keyup"]) addEventListener(t, e => {
+  e.preventDefault();
+  const li = document.createElement("li");
+  li.textContent = `${t} key=${JSON.stringify(e.key)} code=${JSON.stringify(e.code)} ctrl=${e.ctrlKey} shift=${e.shiftKey} alt=${e.altKey}`;
+  if (!e.code) li.style.color = "red";
+  log.prepend(li);
+});
+</script>

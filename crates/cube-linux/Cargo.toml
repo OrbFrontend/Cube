@@ -1,0 +1,25 @@
+[package]
+name = "cube-linux"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Linux platform layer: the same modules and functions as cube-mac, over a
+# desktop route (KDE, X11, or any Wayland desktop with portals). Findings:
+# lab/12-linux-kde-spike.md, lab/15-linux-generic-spike.md. libpipewire is
+# loaded at runtime, so building needs no system libraries.
+[target.'cfg(target_os = "linux")'.dependencies]
+cube-frame = { path = "../cube-frame" }
+cube-ocr = { path = "../cube-ocr" }
+serde.workspace = true
+serde_json.workspace = true
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+futures-lite = "2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+jpeg-encoder = "0.6"
+libc = "0.2"
+x11rb = { version = "0.13", features = ["xtest", "xinput"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }

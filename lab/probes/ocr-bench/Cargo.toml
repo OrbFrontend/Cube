@@ -1,0 +1,11 @@
+[package]
+name = "ocr-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cube-ocr = { path = "../../../crates/cube-ocr" }
+serde_json = "1"

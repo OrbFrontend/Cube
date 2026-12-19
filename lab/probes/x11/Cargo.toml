@@ -1,0 +1,10 @@
+[package]
+name = "x11-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+x11rb = { version = "0.13", features = ["xtest", "xinput", "screensaver", "shm"] }

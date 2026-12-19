@@ -1,0 +1,10 @@
+[package]
+name = "chrome-rects"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cube-linux = { path = "../../../crates/cube-linux" }

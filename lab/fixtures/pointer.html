@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<!--
+  Cube lab fixture for hover and drag, drawn on a <canvas> (no AX tree, like
+  a game). State goes to document.title so runs can be scored from outside.
+
+  pointer.html            slider, drag-to-target, hover-to-reveal
+  pointer.html?anim=1     same, with a moving background (an animating scene)
+
+  Title: "Pointer · slider=N · box=in|out · code=SEEN|hidden"
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pointer fixture</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #14161c; overflow: hidden; user-select: none; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: default; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const anim = new URLSearchParams(location.search).get("anim") === "1";
+const cv = document.getElementById("c");
+const g = cv.getContext("2d");
+let W = 0, H = 0;
+const st = { slider: 0, box: { x: 0.18, y: 0.62 }, inBox: false, code: false, hover: false, drag: null, t: 0 };
+
+const L = () => ({
+  track: { x: W * 0.12, y: H * 0.26, w: W * 0.6, h: 10 },
+  zone: { x: W * 0.62, y: H * 0.52, w: W * 0.2, h: H * 0.22 },
+  box: { x: W * st.box.x, y: H * st.box.y, w: W * 0.08, h: W * 0.08 },
+  card: { x: W * 0.12, y: H * 0.84, w: W * 0.3, h: H * 0.1 },
+});
+
+function resize() {
+  const d = devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  cv.width = W * d; cv.height = H * d;
+  g.setTransform(d, 0, 0, d, 0, 0);
+  draw();
+}
+addEventListener("resize", resize);
+
+function text(s, x, y, size, color, align = "left") {
+  g.font = `${size}px Georgia, serif`; g.fillStyle = color; g.textAlign = align; g.textBaseline = "middle";
+  g.fillText(s, x, y);
+}
+function rect(r, fill, stroke) {
+  g.beginPath(); g.roundRect(r.x, r.y, r.w, r.h, 8);
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  if (stroke) { g.strokeStyle = stroke; g.lineWidth = 2; g.setLineDash([8, 6]); g.stroke(); g.setLineDash([]); }
+}
+
+function draw() {
+  const l = L();
+  g.fillStyle = "#14161c"; g.fillRect(0, 0, W, H);
+  if (anim) {
+    // Drifting stars on the right half: the scene moves by itself.
+    for (let i = 0; i < 60; i++) {
+      const x = W * 0.86 + ((i * 37 + st.t * (1 + i % 5)) % (W * 0.14));
+      const y = (i * 53) % H;
+      g.fillStyle = `hsl(${(i * 40 + st.t) % 360} 70% 70%)`;
+      g.fillRect(x, y, 6, 6);
+    }
+  }
+  text("VOLUME", l.track.x, l.track.y - 34, 22, "#c9d1e0");
+  rect(l.track, "#2c3240");
+  rect({ ...l.track, w: l.track.w * st.slider / 100 }, "#5b8cff");
+  const kx = l.track.x + l.track.w * st.slider / 100;
+  g.beginPath(); g.arc(kx, l.track.y + 5, 16, 0, 7); g.fillStyle = "#e8ecf5"; g.fill();
+  text(`${st.slider}`, l.track.x + l.track.w + 30, l.track.y + 5, 22, "#e8ecf5");
+
+  rect(l.zone, st.inBox ? "#1f3b2a" : null, "#7bd88f");
+  text("DROP ZONE", l.zone.x + l.zone.w / 2, l.zone.y + l.zone.h / 2, 20, "#7bd88f", "center");
+  rect(l.box, "#ffb454");
+  text("CRATE", l.box.x + l.box.w / 2, l.box.y + l.box.h / 2, 16, "#14161c", "center");
+
+  rect(l.card, st.hover ? "#3a3150" : "#262a35");
+  text(st.hover ? "Secret code: PLUM-42" : "Hover here to reveal", l.card.x + 20, l.card.y + l.card.h / 2, 20, "#e8ecf5");
+  document.title = `Pointer · slider=${st.slider} · box=${st.inBox ? "in" : "out"} · code=${st.code ? "SEEN" : "hidden"}`;
+}
+
+const inside = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+const pos = (e) => ({ x: e.clientX, y: e.clientY });
+cv.addEventListener("mousedown", (e) => {
+  const p = pos(e), l = L();
+  if (inside(p, l.box)) st.drag = { kind: "box", dx: p.x - l.box.x, dy: p.y - l.box.y };
+  else if (inside(p, { x: l.track.x - 20, y: l.track.y - 24, w: l.track.w + 40, h: 58 })) st.drag = { kind: "slider" };
+  move(p);
+});
+function move(p) {
+  const l = L();
+  if (st.drag?.kind === "slider") st.slider = Math.round(Math.max(0, Math.min(1, (p.x - l.track.x) / l.track.w)) * 100);
+  if (st.drag?.kind === "box") { st.box.x = (p.x - st.drag.dx) / W; st.box.y = (p.y - st.drag.dy) / H; }
+  const h = inside(p, l.card);
+  if (h && !st.hover) st.code = true;
+  st.hover = h;
+  draw();
+}
+addEventListener("mousemove", (e) => move(pos(e)));
+addEventListener("mouseup", () => {
+  if (st.drag?.kind === "box") {
+    const l = L(), c = { x: l.box.x + l.box.w / 2, y: l.box.y + l.box.h / 2 };
+    st.inBox = inside(c, l.zone);
+  }
+  st.drag = null; draw();
+});
+if (anim) setInterval(() => { st.t += 3; draw(); }, 50);
+resize();
+</script>
+</body>
+</html>
