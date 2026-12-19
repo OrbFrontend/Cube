@@ -7,7 +7,7 @@ use objc2_core_graphics::CGImage;
 use std::ffi::{CStr, c_char, c_void};
 
 use crate::ax::Rect;
-pub use cube_frame::{Change, WindowInfo, Display, Frame, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
+pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
 
 type CFTypeRef = *const c_void;
 
@@ -50,6 +50,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, rel: u32) -> CFTypeRef;
     fn CGRectMakeWithDictionaryRepresentation(d: CFTypeRef, r: *mut CGRect) -> bool;
+    fn CGImageGetWidth(i: CFTypeRef) -> usize;
+    fn CGImageGetHeight(i: CFTypeRef) -> usize;
     fn CGImageRelease(i: CFTypeRef);
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
@@ -213,19 +215,28 @@ enum Shot {
 
 /// Capture one window, scaled so the long side is at most `max_side` points.
 pub fn capture(win: &WindowInfo, max_side: usize) -> Result<Frame, String> {
-    capture_shot(Shot::Window(win.id), win.bounds, max_side)
+    capture_shot(Shot::Window(win.id), win.bounds, Some(max_side))
 }
 
 /// Capture a whole display as you see it, minus every window of the `hide`
 /// processes (Cube itself and its ghost, the terminal it runs in, apps it
 /// must never look at): what is behind them shows instead.
 pub fn capture_display(d: &Display, hide: &[i32], max_side: usize) -> Result<Frame, String> {
-    capture_shot(Shot::Display(d.id, window_ids_of(hide)), d.bounds, max_side)
+    capture_shot(Shot::Display(d.id, window_ids_of(hide)), d.bounds, Some(max_side))
+}
+
+/// For zoom, keep the backing pixels until after the crop.
+pub fn capture_source(win: &WindowInfo) -> Result<Frame, String> {
+    capture_shot(Shot::Window(win.id), win.bounds, None)
+}
+
+pub fn display_source(d: &Display, hide: &[i32]) -> Result<Frame, String> {
+    capture_shot(Shot::Display(d.id, window_ids_of(hide)), d.bounds, None)
 }
 
 /// ScreenCaptureKit first; the obsoleted CGWindowListCreateImage as fallback
 /// (warned once for windows and once for displays).
-fn capture_shot(shot: Shot, bounds: Rect, max_side: usize) -> Result<Frame, String> {
+fn capture_shot(shot: Shot, bounds: Rect, max_side: Option<usize>) -> Result<Frame, String> {
     let e = match capture_sck(shot.clone(), bounds, max_side) {
         Ok(f) => return Ok(f),
         Err(e) => e,
@@ -268,13 +279,12 @@ fn watch_with(
     Ok((thumb, frame))
 }
 
-fn capture_sck(shot: Shot, bounds: Rect, max_side: usize) -> Result<Frame, String> {
+fn capture_sck(shot: Shot, bounds: Rect, max_side: Option<usize>) -> Result<Frame, String> {
     use block2::RcBlock;
     use objc2::AnyThread;
     use objc2_foundation::{NSArray, NSError};
     use objc2_screen_capture_kit::{SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration};
 
-    let (w, h) = target_size(bounds, max_side);
     let (tx, rx) = std::sync::mpsc::channel::<Result<Frame, String>>();
     let content_handler = RcBlock::new(move |content: *mut SCShareableContent, _err: *mut NSError| {
         let tx = tx.clone();
@@ -301,6 +311,13 @@ fn capture_sck(shot: Shot, bounds: Rect, max_side: usize) -> Result<Frame, Strin
                 let excluded: Vec<_> = windows.iter().filter(|w| hidden.contains(&unsafe { w.windowID() })).collect();
                 let excluded = NSArray::from_retained_slice(&excluded);
                 unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) }
+            }
+        };
+        let (w, h) = match max_side {
+            Some(side) => target_size(bounds, side),
+            None => {
+                let scale = unsafe { filter.pointPixelScale() }.max(1.0) as f64;
+                target_size(Rect { w: bounds.w * scale, h: bounds.h * scale, ..bounds }, usize::MAX)
             }
         };
         unsafe {
@@ -332,23 +349,27 @@ fn capture_sck(shot: Shot, bounds: Rect, max_side: usize) -> Result<Frame, Strin
     }
 }
 
-fn capture_legacy(shot: &Shot, bounds: Rect, max_side: usize) -> Result<Frame, String> {
+fn capture_legacy(shot: &Shot, bounds: Rect, max_side: Option<usize>) -> Result<Frame, String> {
     let f = create_image_fn().ok_or("CGWindowListCreateImage is gone and ScreenCaptureKit failed")?;
+    let resolution = if max_side.is_some() { IMAGE_NOMINAL_RESOLUTION } else { 0 };
     let img = match shot {
         Shot::Window(id) => {
             let null_rect = CGRect { x: f64::INFINITY, y: f64::INFINITY, w: 0.0, h: 0.0 };
-            unsafe { f(null_rect, INCLUDING_WINDOW, *id, IMAGE_IGNORE_FRAMING | IMAGE_NOMINAL_RESOLUTION) }
+            unsafe { f(null_rect, INCLUDING_WINDOW, *id, IMAGE_IGNORE_FRAMING | resolution) }
         }
         // Everything on screen in the display's bounds: hidden windows included.
         Shot::Display(..) => {
             let r = CGRect { x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h };
-            unsafe { f(r, ON_SCREEN_ONLY, 0, IMAGE_NOMINAL_RESOLUTION) }
+            unsafe { f(r, ON_SCREEN_ONLY, 0, resolution) }
         }
     };
     if img.is_null() {
         return Err("capture returned nothing (window gone or no Screen Recording permission?)".into());
     }
-    let (w, h) = target_size(bounds, max_side);
+    let (w, h) = match max_side {
+        Some(side) => target_size(bounds, side),
+        None => unsafe { (CGImageGetWidth(img), CGImageGetHeight(img)) },
+    };
     let frame = unsafe { from_cgimage(img, bounds, w, h) };
     unsafe { CGImageRelease(img) };
     frame

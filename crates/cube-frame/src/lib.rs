@@ -105,6 +105,67 @@ pub struct Change {
     pub near: Option<f64>,
 }
 
+/// The part in view, as fractions of the whole window or display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zoom(Rect);
+
+impl Zoom {
+    /// A region specified before the first capture, as in `cube shot`.
+    pub fn from_whole(view: Rect, max_side: usize, corners: [f64; 4]) -> Result<Self, String> {
+        Self::new(None, target_size(view, max_side), corners)
+    }
+
+    /// Corners in the current picture, including when it is already zoomed.
+    pub fn new(current: Option<Self>, size: (usize, usize), [x, y, x2, y2]: [f64; 4]) -> Result<Self, String> {
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        if !(0.0 <= x && x < x2 && x2 <= w && 0.0 <= y && y < y2 && y2 <= h) {
+            return Err("zoom needs top-left and bottom-right corners inside the screenshot".into());
+        }
+        if x2 - x < 24.0 || y2 - y < 24.0 {
+            return Err("zoom region too small, each side must be at least 24 screenshot pixels".into());
+        }
+        let r = current.map_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, |z| z.0);
+        Ok(Self(Rect { x: r.x + x / w * r.w, y: r.y + y / h * r.h, w: (x2 - x) / w * r.w, h: (y2 - y) / h * r.h }))
+    }
+
+    fn within(self, r: Rect) -> Rect {
+        let z = self.0;
+        Rect { x: r.x + z.x * r.w, y: r.y + z.y * r.h, w: z.w * r.w, h: z.h * r.h }
+    }
+
+    /// A resize can leave less than one addressable point in the region.
+    pub fn bounds(self, view: Rect) -> Option<Rect> {
+        let b = self.within(view);
+        (b.w >= 1.0 && b.h >= 1.0 && b.x + b.w <= view.x + view.w + 1e-6 && b.y + b.h <= view.y + view.h + 1e-6).then_some(b)
+    }
+
+    /// Crop from the original pixels. Limit the total enlargement relative
+    /// to the ordinary screenshot, even after several zooms.
+    pub fn crop(self, source: &Frame, max_side: usize) -> Result<Frame, String> {
+        let bounds = self.bounds(source.bounds).ok_or("zoom no longer fits the view")?;
+        let (w, h) = target_size(source.bounds, max_side);
+        let region = self.within(Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 });
+        let scale = (max_side as f64 / region.w.max(region.h)).min(8.0);
+        let width = ((region.w * scale).round() as usize).max(1);
+        let height = ((region.h * scale).round() as usize).max(1);
+        let span = |start: f64, len: f64, n: usize| {
+            let a = ((start * n as f64).round() as usize).min(n - 1);
+            let b = (((start + len) * n as f64).round() as usize).clamp(a + 1, n);
+            (a, b - a)
+        };
+        let (x, sw) = span(self.0.x, self.0.w, source.width);
+        let (y, sh) = span(self.0.y, self.0.h, source.height);
+        let mut pixels = Vec::with_capacity(sw * sh * 4);
+        for row in source.rgba().chunks_exact(source.width * 4).skip(y).take(sh) {
+            pixels.extend_from_slice(&row[x * 4..(x + sw) * 4]);
+        }
+        if (sw, sh) != (width, height) {
+            pixels = scale_rgba(&pixels, sw, sh, width, height);
+        }
+        Ok(Frame { zoom: Some(region), maybe_old: source.maybe_old, ..Frame::new(width, height, pixels, bounds) })
+    }
+}
+
 /// A capture in tightly packed RGBA. Clones (e.g. the last check and last
 /// model look) share pixels. JPEG encoding belongs to the consumers.
 #[derive(Clone)]
@@ -115,6 +176,8 @@ pub struct Frame {
     /// The system gave a picture but can't say it is current: the app may look
     /// different by now (Windows: a full-screen app that bypasses the desktop).
     pub maybe_old: bool,
+    /// If enlarged, the region in pixels of the ordinary screenshot.
+    pub zoom: Option<Rect>,
     pixels: Arc<Vec<u8>>,
 }
 
@@ -126,7 +189,11 @@ pub fn target_size(bounds: Rect, max_side: usize) -> (usize, usize) {
 impl Frame {
     pub fn new(width: usize, height: usize, rgba: Vec<u8>, bounds: Rect) -> Self {
         assert!(width > 0 && height > 0 && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(rgba.len()));
-        Self { width, height, bounds, maybe_old: false, pixels: Arc::new(rgba) }
+        Self { width, height, bounds, maybe_old: false, zoom: None, pixels: Arc::new(rgba) }
+    }
+
+    pub fn enlargement(&self) -> f64 {
+        self.zoom.map_or(1.0, |r| self.width.max(self.height) as f64 / r.w.max(r.h))
     }
 
     pub fn maybe_old(self) -> Self {
@@ -147,7 +214,7 @@ impl Frame {
         if (w, h) == (self.width, self.height) {
             return self.clone();
         }
-        Self { maybe_old: self.maybe_old, ..Self::new(w, h, scale_rgba(self.rgba(), self.width, self.height, w, h), self.bounds) }
+        Self { zoom: self.zoom, maybe_old: self.maybe_old, ..Self::new(w, h, scale_rgba(self.rgba(), self.width, self.height, w, h), self.bounds) }
     }
 }
 
@@ -280,6 +347,35 @@ mod tests {
             }
         }
         Frame::new(w, h, rgba, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+    }
+
+    #[test]
+    fn zoom_crops_backing_pixels_before_scaling() {
+        let mut source = frame(200, 120, |x, y| (x + y) as u8).maybe_old();
+        source.bounds = Rect { x: -100.0, y: 10.0, w: 100.0, h: 60.0 };
+        let zoom = Zoom::new(None, (100, 60), [25.0, 12.0, 75.0, 42.0]).unwrap();
+        let f = zoom.crop(&source, 200).unwrap();
+        assert_eq!((f.width, f.height), (200, 120));
+        assert_eq!(f.bounds, Rect { x: -75.0, y: 22.0, w: 50.0, h: 30.0 });
+        assert_eq!(&f.rgba()[..12], &[74, 74, 74, 0, 74, 74, 74, 0, 75, 75, 75, 0]);
+        assert_eq!(&f.rgba()[f.rgba().len() - 4..], &[232, 232, 232, 0]);
+        assert!(f.maybe_old);
+        assert_eq!(f.enlargement(), 4.0);
+    }
+
+    #[test]
+    fn zoom_limits_apply_across_nested_crops() {
+        let source = frame(400, 300, |_, _| 0);
+        let zoom = |corners| Zoom::new(None, (400, 300), corners);
+        assert!(zoom([0., 0., 23., 24.]).unwrap_err().contains("24"));
+        assert!(zoom([0., 0., 24., 23.]).is_err());
+        assert!(zoom([380., 0., 404., 24.]).is_err());
+        let z = zoom([376., 276., 400., 300.]).unwrap();
+        let f = z.crop(&source, 1440).unwrap();
+        assert_eq!((f.width, f.height), (192, 192));
+        let nested = Zoom::new(Some(z), (192, 192), [0., 0., 24., 48.]).unwrap().crop(&source, 1440).unwrap();
+        assert_eq!((nested.width, nested.height), (24, 48));
+        assert_eq!(nested.enlargement(), 8.0);
     }
 
     #[test]

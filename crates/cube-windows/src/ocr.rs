@@ -36,6 +36,11 @@ const UPSCALE: f64 = 3.0;
 
 /// Recognize text in an encoded image (JPEG/PNG bytes).
 pub fn recognize(image: &[u8]) -> Result<Vec<TextMark>, String> {
+    recognize_at_scale(image, 1.0)
+}
+
+/// Count any enlargement already in the screenshot toward the OCR scale.
+pub fn recognize_at_scale(image: &[u8], enlargement: f64) -> Result<Vec<TextMark>, String> {
     // WinRT needs COM on this thread; an apartment already set up is fine.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let stream = InMemoryRandomAccessStream::new().map_err(err("stream"))?;
@@ -48,7 +53,7 @@ pub fn recognize(image: &[u8]) -> Result<Vec<TextMark>, String> {
     let (w, h) = (decoder.PixelWidth().map_err(err("size"))?.max(1), decoder.PixelHeight().map_err(err("size"))?.max(1));
     // Up to UPSCALE, within the largest image the engine takes.
     let max = OcrEngine::MaxImageDimension().unwrap_or(2600).max(1) as f64;
-    let scale = (max / w.max(h) as f64).clamp(1.0, UPSCALE);
+    let scale = (max / w.max(h) as f64).clamp(1.0, (UPSCALE / enlargement).max(1.0));
     let t = BitmapTransform::new().map_err(err("transform"))?;
     t.SetScaledWidth((w as f64 * scale) as u32).map_err(err("transform"))?;
     t.SetScaledHeight((h as f64 * scale) as u32).map_err(err("transform"))?;

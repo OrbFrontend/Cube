@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 
 use cube_frame::{Rect, target_size};
-pub use cube_frame::{Change, Display, Frame, WindowInfo, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
+pub use cube_frame::{Change, Display, Frame, WindowInfo, Zoom, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -109,18 +109,22 @@ pub fn pick_window(pid: i32, want: Option<&str>, main_frame: Option<Rect>) -> Op
 
 /// Capture one window, scaled so the long side is at most `max_side` pixels.
 pub fn capture(win: &WindowInfo, max_side: usize) -> Result<Frame, String> {
-    Ok(grab_window(win)?.scaled(max_side))
+    Ok(capture_source(win)?.scaled(max_side))
 }
 
 /// Capture a whole display as you see it. `hide` can't be honoured on
 /// Windows (`HIDES_WINDOWS`); Cube's ghost leaves itself out.
 pub fn capture_display(d: &Display, _hide: &[i32], max_side: usize) -> Result<Frame, String> {
-    Ok(grab_screen(d.bounds)?.scaled(max_side))
+    Ok(display_source(d, _hide)?.scaled(max_side))
+}
+
+pub fn display_source(d: &Display, _hide: &[i32]) -> Result<Frame, String> {
+    grab_screen(d.bounds)
 }
 
 /// One grab at full size, scaled twice: GDI has no cheaper small capture.
 pub fn capture_watch(win: &WindowInfo, side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    watch_with(grab_window(win)?, side, full, look)
+    watch_with(capture_source(win)?, side, full, look)
 }
 
 pub fn capture_display_watch(d: &Display, _hide: &[i32], side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
@@ -141,7 +145,7 @@ fn watch_with(raw: Frame, side: usize, full: usize, look: impl FnOnce(&Frame) ->
 
 /// The window as it is on screen when nothing covers it, or when it's in front
 /// and fills its monitor; else drawn by the app into Cube's bitmap.
-fn grab_window(w: &WindowInfo) -> Result<Frame, String> {
+pub fn capture_source(w: &WindowInfo) -> Result<Frame, String> {
     let h = win::hwnd(w.id);
     if !win::is_window(h) {
         return Err("the window is gone".into());

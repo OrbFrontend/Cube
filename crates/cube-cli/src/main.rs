@@ -49,10 +49,11 @@ Task options
   --save DIR                 Save task screenshots
 
 Desktop inspection
-  cube shot [TARGET] [--window ID|TITLE] FILE.jpg
+  cube shot [TARGET] [--window ID|TITLE] [--zoom x,y,x2,y2] FILE.jpg
                              Save a window screenshot
-  cube shot --display N FILE.jpg
+  cube shot --display N [--zoom x,y,x2,y2] FILE.jpg
                              Save a display screenshot
+  --zoom x,y,x2,y2           Use top-left and bottom-right corners in screenshot pixels
   cube displays              List display numbers for --display
   cube windows               List window IDs, process IDs, and bounds
   cube at X Y                Identify apps at a desktop coordinate
@@ -502,9 +503,15 @@ fn grant_capture(mut a: Args) -> Result<(), String> {
     Err("Sign out and back in to refresh KWin’s desktop entries, then run cube setup to check window capture.".into())
 }
 
-/// `cube shot [TARGET] [--window ID|TITLE] FILE.jpg` · `cube shot --display N FILE.jpg`
+/// Save a window or display, optionally zoomed as the model would see it.
 fn shot(mut a: Args) -> Result<(), String> {
     let file = a.rest.pop().ok_or("missing FILE")?;
+    let corners = a.opt("--zoom")?.map(|s| {
+        let error = "expected --zoom x,y,x2,y2 in screenshot pixels";
+        let values = s.split(',').map(|n| n.trim().parse::<f64>()).collect::<Result<Vec<_>, _>>().map_err(|_| error)?;
+        <[f64; 4]>::try_from(values).map_err(|_| error)
+    }).transpose()?;
+    let zoom = |bounds| corners.map(|c| platform::screen::Zoom::from_whole(bounds, agent::MAX_SIDE, c)).transpose();
     let save = |f: &platform::screen::Frame| -> Result<usize, String> {
         let jpeg = platform::screen::jpeg(f)?;
         std::fs::write(&file, &jpeg).map_err(|e| e.to_string())?;
@@ -514,7 +521,11 @@ fn shot(mut a: Args) -> Result<(), String> {
         let ds = platform::screen::displays();
         let d = n.parse::<usize>().ok().and_then(|n| ds.get(n.checked_sub(1)?)).ok_or(format!("Run cube displays to find a display number. Got {n:?}."))?;
         let t = std::time::Instant::now();
-        let f = platform::screen::capture_display(d, &agent::own_pids(agent::home_pid()), agent::MAX_SIDE)?;
+        let hidden = agent::own_pids(agent::home_pid());
+        let f = match zoom(d.bounds)? {
+            Some(z) => z.crop(&platform::screen::display_source(d, &hidden)?, agent::MAX_SIDE)?,
+            None => platform::screen::capture_display(d, &hidden, agent::MAX_SIDE)?,
+        };
         let kb = save(&f)?;
         eprintln!("display {n} ({}) → {}x{} px, {kb} KB, {} ms", d.describe(), f.width, f.height, t.elapsed().as_millis());
         return Ok(());
@@ -524,7 +535,10 @@ fn shot(mut a: Args) -> Result<(), String> {
     // Same choice as the agent: the AX main window, not just any window of the pid.
     let win = platform::screen::pick_window(pid, window.as_deref(), ax::main_window_frame(pid)).ok_or("no on-screen window")?;
     let t = std::time::Instant::now();
-    let f = platform::screen::capture(&win, agent::MAX_SIDE)?;
+    let f = match zoom(win.bounds)? {
+        Some(z) => z.crop(&platform::screen::capture_source(&win)?, agent::MAX_SIDE)?,
+        None => platform::screen::capture(&win, agent::MAX_SIDE)?,
+    };
     let kb = save(&f)?;
     eprintln!("window {} {:?} @{:.0},{:.0} {:.0}x{:.0} pt → {}x{} px, {kb} KB, {} ms",
         win.id, win.title.unwrap_or_default(), win.bounds.x, win.bounds.y, win.bounds.w, win.bounds.h,

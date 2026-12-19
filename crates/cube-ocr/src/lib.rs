@@ -33,6 +33,11 @@ pub fn recognize(image: &[u8]) -> Result<Vec<TextMark>, String> {
     Ok(phrases(&words, gray.w as f64, gray.h as f64))
 }
 
+/// The detector already chooses its second pass by measured text height.
+pub fn recognize_at_scale(image: &[u8], _enlargement: f64) -> Result<Vec<TextMark>, String> {
+    recognize(image)
+}
+
 /// Load the runtime and the weights (fetching them if needed); says what was loaded.
 pub fn prepare() -> Result<String, String> {
     model::prepare()

@@ -45,6 +45,8 @@ pub struct Look {
     pub preface: String,
     /// The time and what is in front.
     pub text: String,
+    /// Kept even when a long window title and the screenshot are dropped.
+    pub zoomed: bool,
     /// The listing and caption go with the screenshot.
     pub detail: String,
     pub caption: String,
@@ -95,6 +97,7 @@ impl Turn {
     fn summary(&self) -> Line {
         let view = &self.look.text;
         let call = if !view.is_empty() && view.chars().count() <= 100 { format!("{view}; {}", self.call) } else { self.call.clone() };
+        let call = if self.look.zoomed { format!("[zoomed] {call}") } else { call };
         let user = self.result.iter().any(|l| l.user);
         let mut results: Vec<_> = self.result.iter().collect();
         // Reserve up to half the line for results. If they won't fit, put
@@ -456,6 +459,14 @@ mod tests {
         assert!(text.contains("choice 3") && text.contains("choice 5") && text.contains("choice 6"));
         t.clear();
         assert_eq!(t.size(), 0);
+    }
+
+    #[test]
+    fn zoom_survives_a_long_view_and_a_dropped_caption() {
+        let mut t = Transcript::new("", Ttl::Short);
+        let view = Look { zoomed: true, text: "long window title ".repeat(20), ..Default::default() };
+        t.push(&client("m"), view, &call("computer", "", ""));
+        assert!(t.turns[0].summary().text.starts_with("[zoomed] computer"));
     }
 
     #[test]

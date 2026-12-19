@@ -94,6 +94,9 @@ fn contract() {
     let w = win.unwrap();
     let f: Result<screen::Frame, String> = screen::capture(&w, 1440);
     let _: Result<screen::Frame, String> = screen::capture_display(&ds[0], &[0], 1440);
+    // Original pixels for zoom, including the backing scale where available.
+    let _: Result<screen::Frame, String> = screen::capture_source(&w);
+    let _: Result<screen::Frame, String> = screen::display_source(&ds[0], &[0]);
     // A small capture first; the full one only when `look` says so.
     let _: Result<(screen::Frame, Option<screen::Frame>), String> = screen::capture_watch(&w, 160, 1440, |_| true);
     let _: Result<(screen::Frame, Option<screen::Frame>), String> = screen::capture_display_watch(&ds[0], &[], 160, 1440, |_| true);
@@ -130,6 +133,7 @@ fn contract() {
 
     // ---- ocr ----------------------------------------------------------------
     let _: Result<Vec<ocr::TextMark>, String> = ocr::recognize(&[]);
+    let _: Result<Vec<ocr::TextMark>, String> = ocr::recognize_at_scale(&[], 2.0);
 
     // ---- overlay: the ghost cursor -----------------------------------------
     // Run the UI event loop for `secs` (also the way to sleep on the main thread).

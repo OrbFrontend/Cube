@@ -31,6 +31,7 @@ const SYSTEM: &str = "\
 You operate a {COMPUTER} by looking at screenshots of the window in front and acting on it. Each turn names the app and window you are looking at.
 - To work in another app, use open_app (e.g. {APPS}): it launches the app or switches to it.
 - Each turn lists on-screen text found by OCR (t1, t2…) and, when the app exposes them, accessibility CONTROLS (a1, a2…). Give a listed id as `target`: it is far more precise than coordinates. Otherwise point at the centre of the target in screenshot pixels, origin top-left.
+- Use `zoom` for small or dense targets, tiny text or exact points. While zoomed, x,y and ids refer to the zoomed picture.
 - Batch only steps whose outcome you can predict; stop when you need to see what a step did.
 - Each step result says whether the screen changed. Never repeat an action that had no visible effect; try something different.
 - Use `ask` for unclear intent, missing information only the user has, or when stuck. Skip routine confirmations.
@@ -126,7 +127,7 @@ fn base_tools() -> Value {
             "parameters":{"type":"object","required":["note","steps"],"properties":{"note":{"type":"string","description":"one sentence: what you see and your progress"},"steps":{"type":"array","minItems":1,"maxItems":6,"items":{
                 "type":"object","required":["action"],
                 "properties":{
-                    "action":{"type":"string","enum":["click","double_click","right_click","hover","drag","scroll","type_text","key","menu","open_app","wait"]},
+                    "action":{"type":"string","enum":["click","double_click","right_click","hover","drag","scroll","type_text","key","menu","open_app","wait","zoom"],"description":"zoom ends the batch. Give top-left x,y and bottom-right x2,y2 in screenshot pixels, or omit all four for the whole view. Its effect is none."},
                     "effect":{"type":"string","enum":["none","send","submit","pay","delete","install","settings"],"description":"lasting consequence of this step"},
                     "target":{"type":"string","description":"pointer actions: a listed id like t7 or a3"},
                     "x":{"type":"number"},
@@ -384,11 +385,13 @@ pub(crate) struct Ctx {
     pub(crate) display: Option<screen::Display>,
     /// Screen mode: the display the model chose with `display`, until the front app changes.
     pub(crate) pinned: Option<u32>,
+    zoom: Option<screen::Zoom>,
+    zoom_exit: Option<&'static str>,
     /// Processes whose windows Cube never looks at or acts on: Cube itself
     /// (its ghost), the terminal it runs in, and in always-on screen mode the
     /// excluded apps.
     pub(crate) hidden: Vec<i32>,
-    /// The window Cube was working in went away and another was picked.
+    /// The view changed under the model, so remaining steps must stop.
     pub(crate) switched: bool,
     pub(crate) opts: Options,
     pub(crate) tiers: [usize; 3],
@@ -407,6 +410,8 @@ impl Ctx {
             win: no_window(0),
             display: None,
             pinned: None,
+            zoom: None,
+            zoom_exit: None,
             hidden: own_pids(home),
             switched: false,
             opts,
@@ -415,9 +420,49 @@ impl Ctx {
         }
     }
 
-    /// Where Cube looks and points: the display in screen mode, else the window.
-    pub(crate) fn bounds(&self) -> ax::Rect {
+    fn whole(&self) -> ax::Rect {
         self.display.as_ref().map_or(self.win.bounds, |d| d.bounds)
+    }
+
+    fn bounds(&self) -> ax::Rect {
+        let whole = self.whole();
+        self.zoom.and_then(|z| z.bounds(whole)).unwrap_or(whole)
+    }
+
+    pub(crate) fn zoomed(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    pub(crate) fn leave_zoom(&mut self, reason: &'static str) {
+        if self.zoom.take().is_some() {
+            self.zoom_exit = Some(reason);
+            self.switched = true;
+        }
+    }
+
+    pub(crate) fn note_zoom_exit(&mut self, transcript: &mut Transcript) {
+        if let Some(reason) = self.zoom_exit.take() {
+            transcript.note_next(format!("Cube left zoom because {reason}. You see the whole view again."));
+        }
+    }
+
+    pub(crate) fn check_zoom(&mut self) {
+        if self.zoom.is_some_and(|z| z.bounds(self.whole()).is_none()) {
+            self.leave_zoom("the region no longer fits after a resize");
+        }
+    }
+
+    fn set_zoom(&mut self, st: &Value, frame: &Frame) -> Result<(), String> {
+        let keys = ["x", "y", "x2", "y2"];
+        if keys.iter().all(|k| st.get(k).is_none()) {
+            self.zoom = None;
+            return Ok(());
+        }
+        let [Some(x), Some(y), Some(x2), Some(y2)] = keys.map(|k| st[k].as_f64()) else {
+            return Err("zoom needs all four coordinates x,y,x2,y2 or none".into());
+        };
+        self.zoom = Some(screen::Zoom::new(self.zoom, (frame.width, frame.height), [x, y, x2, y2])?);
+        Ok(())
     }
 
     /// Screen mode: look at the display the model chose, else the one
@@ -443,11 +488,13 @@ impl Ctx {
     /// What the model is told it looks at, after "In front: ". `switchable`:
     /// it can look at another display with the `display` action.
     pub(crate) fn view_text(&self, app: &str, switchable: bool) -> String {
-        let front = format!("{app} · window {:?}", self.win.title.as_deref().unwrap_or(""));
+        let zoom = if self.zoomed() { " (zoomed view)" } else { "" };
+        let front = format!("{app} · window {:?}{zoom}", self.win.title.as_deref().unwrap_or(""));
         let Some(d) = &self.display else { return front };
         let ds = screen::displays();
         let n = ds.iter().position(|o| o.id == d.id).map_or(1, |i| i + 1);
-        let mut s = format!("{front}\nYou see the whole of display {n} of {} ({}).", ds.len().max(1), d.describe());
+        let part = if self.zoomed() { "part" } else { "the whole" };
+        let mut s = format!("{front}\nYou see {part} of display {n} of {} ({}).", ds.len().max(1), d.describe());
         if let Some(i) = window_display(&ds, &self.win).filter(|w| w.id != d.id).and_then(|w| ds.iter().position(|o| o.id == w.id)) {
             s += &format!(" The window in front is on display {}, not this one.", i + 1);
         }
@@ -460,28 +507,57 @@ impl Ctx {
 
     /// What the screenshot shows, for the prompt.
     pub(crate) fn shot_of(&self) -> &'static str {
-        if self.display.is_some() { "the whole display" } else { "the window" }
+        match (self.display.is_some(), self.zoomed()) {
+            (true, true) => "part of the display",
+            (false, true) => "part of the window",
+            (true, false) => "the whole display",
+            (false, false) => "the window",
+        }
     }
 
     /// Capture what Cube looks at, as it is now. Nothing while the screen
     /// is locked or asleep: a display shows the lock screen, a window comes
     /// back blank once the display sleeps, and input can't reach apps then.
-    pub(crate) fn grab(&self) -> Result<Frame, String> {
+    pub(crate) fn grab(&mut self) -> Result<Frame, String> {
         screen_visible()?;
+        if let Some(zoom) = self.zoom {
+            let source = match &self.display {
+                Some(d) => screen::display_source(d, &self.hidden)?,
+                None => screen::capture_source(&self.win)?,
+            };
+            // A backend can find newer bounds than the window list did.
+            if zoom.bounds(source.bounds).is_some() {
+                return zoom.crop(&source, MAX_SIDE);
+            }
+            self.leave_zoom("the region no longer fits after a resize");
+            return Ok(source.scaled(MAX_SIDE));
+        }
         match &self.display {
             Some(d) => screen::capture_display(d, &self.hidden, MAX_SIDE),
             None => screen::capture(&self.win, MAX_SIDE),
         }
     }
 
-    /// `screen::capture_watch` for what Cube looks at: a `side` capture, and
-    /// a full one when `look` says so.
-    pub(crate) fn grab_watch(&self, side: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
+    /// Watch whole views, even during a zoom. Only a look changes the
+    /// selected display. Checking another display must leave the zoom alone.
+    pub(crate) fn grab_watch(&mut self, view: Option<screen::Display>, side: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
         screen_visible()?;
-        match &self.display {
-            Some(d) => screen::capture_display_watch(d, &self.hidden, side, MAX_SIDE, look),
-            None => screen::capture_watch(&self.win, side, MAX_SIDE, look),
+        let same = self.display == view;
+        let full = if same && self.zoomed() { side } else { MAX_SIDE };
+        let (thumb, mut frame) = match &view {
+            Some(d) => screen::capture_display_watch(d, &self.hidden, side, full, look)?,
+            None => screen::capture_watch(&self.win, side, full, look)?,
+        };
+        if frame.is_some() {
+            if !same {
+                self.leave_zoom("the display changed");
+            }
+            self.display = view;
+            if self.zoomed() {
+                frame = Some(self.grab()?);
+            }
         }
+        Ok((thumb, frame))
     }
 
     /// The app a pointer action at global (gx, gy) reaches: in window mode
@@ -510,6 +586,7 @@ impl Ctx {
         if !ax::bring_to_front(pid) {
             return;
         }
+        self.leave_zoom("the front app changed");
         self.pid = pid;
         self.win = screen::pick_window(pid, None, ax::main_window_frame(pid)).unwrap_or_else(|| no_window(pid));
         wake_web(pid);
@@ -653,14 +730,14 @@ fn maybe_chrome(areas: Option<&[ax::Rect]>, x: f64, y: f64) -> bool {
 /// OCR text marks plus accessibility controls OCR can't name (icons, empty
 /// fields), minus controls whose own text is already listed. Positions in
 /// the listing are pixels of `frame`.
-/// `screen`: the frame is a whole display; controls that other apps' windows
+/// `screen`: the frame comes from a display; controls that other apps' windows
 /// cover are left out.
 pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool) -> Observation {
     let (fw, fh) = (frame.width as f64, frame.height as f64);
     let to_px = |x: f64, y: f64| (x * fw / 1000.0, y * fh / 1000.0);
     let recognize = || {
         let start = Instant::now();
-        let text = platform::ocr::recognize(jpeg).unwrap_or_default();
+        let text = platform::ocr::recognize_at_scale(jpeg, frame.enlargement()).unwrap_or_default();
         (text, start.elapsed())
     };
     // Keep AX on the main thread. OCR only needs the immutable JPEG and
@@ -815,6 +892,13 @@ fn short(s: &str) -> String {
 /// The line under a look's screenshot.
 pub(crate) fn shot_caption(of: &str, frame: &Frame) -> String {
     let old = if frame.maybe_old { " It may be out of date: Cube gets no new picture of this full-screen app until the app draws one." } else { "" };
+    if let Some(r) = frame.zoom {
+        let view = if of.ends_with("display") { "display" } else { "window" };
+        return format!(
+            "Above: zoomed screenshot of part of the {view} (x {:.0}–{:.0}, y {:.0}–{:.0} of the whole {view}'s screenshot), enlarged {:.1}x, {}x{} px. x,y are pixels in it. Use zoom without coordinates to see the whole {view}.{old}",
+            r.x, r.x + r.w, r.y, r.y + r.h, frame.enlargement(), frame.width, frame.height
+        );
+    }
     format!("Above: screenshot of {of}, {}x{} px. x,y are pixels in it.{old}", frame.width, frame.height)
 }
 
@@ -907,6 +991,14 @@ impl Ctx {
             },
             "open_app" => self.switch_app(frame, text),
             "display" => self.look_at_display(frame, text.trim()),
+            "zoom" => {
+                if let Err(why) = self.set_zoom(st, frame) {
+                    return refused(frame, why);
+                }
+                let after = self.capture()?;
+                let what = if self.zoomed() { "zoomed in" } else { "showing the whole view" };
+                Ok((after, what.into(), true))
+            }
             "menu" => self.menu(frame, text),
             "key" => match menu_for_combo(self.pid, text) {
                 Some(item) => self.press_menu(frame, &item, &format!(" (shortcut {text})")),
@@ -970,6 +1062,7 @@ impl Ctx {
         }
         sleep(Duration::from_millis(500));
         self.retarget()?;
+        self.leave_zoom("you opened an app");
         let after = self.capture()?;
         self.switched = true;
         let title = self.win.title.clone().unwrap_or_default();
@@ -987,6 +1080,7 @@ impl Ctx {
             return refused(frame, format!("ERROR no display {n:?}: they are numbered 1 to {}", ds.len()));
         };
         let d = ds[i - 1].clone();
+        self.leave_zoom("you selected a display");
         self.pinned = Some(d.id);
         self.display = Some(d.clone());
         let after = self.capture()?;
@@ -1041,12 +1135,20 @@ impl Ctx {
             let changed = pid != self.pid || win.as_ref().map_or(0, |w| w.id) != self.win.id;
             self.pid = pid;
             self.win = win.unwrap_or_else(|| no_window(pid));
-            return Ok(self.choose_display()? || changed);
+            let changed = self.choose_display()? || changed;
+            if changed {
+                self.leave_zoom("the front app, window or display changed");
+            }
+            return Ok(changed);
         }
         let win = win.ok_or_else(|| format!("{} has no open window", ax::app_name(pid).unwrap_or_else(|| format!("pid {pid}"))))?;
         let changed = pid != self.pid || win.id != self.win.id;
         self.pid = pid;
         self.win = win;
+        if changed {
+            self.leave_zoom("the front app or window changed");
+        }
+        self.check_zoom();
         Ok(changed)
     }
 
@@ -1054,9 +1156,15 @@ impl Ctx {
         if let Some(d) = &self.display {
             // Displays come and go (unplugged, rearranged).
             match screen::displays().into_iter().find(|o| o.id == d.id) {
-                Some(o) => self.display = Some(o),
+                Some(o) => {
+                    if o != *d {
+                        self.leave_zoom("the display changed");
+                    }
+                    self.display = Some(o);
+                }
                 None => {
                     self.pinned = None;
+                    self.leave_zoom("the display went away");
                     self.retarget()?;
                     self.switched = true;
                 }
@@ -1068,10 +1176,12 @@ impl Ctx {
             Some(w) => self.win = w,
             None => {
                 // Closed (or a tab became its own window): carry on in the front one.
+                self.leave_zoom("the window closed");
                 self.retarget()?;
                 self.switched = true;
             }
         }
+        self.check_zoom();
         self.grab()
     }
 
@@ -1116,7 +1226,7 @@ impl Ctx {
             return Err(CURSOR_WAIT_EXPIRED.into());
         }
         if self.display.is_some() {
-            // The model saw the whole display: whatever is at the point is
+            // The model saw the display: whatever is at the point is
             // what it means, unless it is a window Cube must not touch.
             for &(x, y) in points {
                 self.app_at(x, y)?;
@@ -1164,6 +1274,9 @@ impl Ctx {
         let r = self.pointer_to(pid, before, kind, (x, y), (gx, gy), dy)?;
         if r.2 && pid != self.pid && kind != "scroll" {
             self.adopt(pid);
+            if r.0.zoom.is_some() && !self.zoomed() {
+                return Ok((self.capture()?, r.1, r.2));
+            }
         }
         Ok(r)
     }
@@ -1408,7 +1521,7 @@ impl Task<'_> {
         // you were away). A frame from the last step is reused only if the
         // target and geometry held.
         let retargeted = self.ctx.retarget()?;
-        let fresh = locked || retargeted || self.frame.bounds != self.ctx.bounds();
+        let fresh = locked || retargeted || self.frame.bounds != self.ctx.bounds() || self.frame.zoom.is_some() != self.ctx.zoomed();
         if fresh {
             self.frame = self.ctx.capture()?;
         }
@@ -1427,7 +1540,9 @@ impl Task<'_> {
         // executor works on the 0–1000 grid over the window (run_batch).
         let mut seen = collect_marks(pid, frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some());
         // The goal and earlier turns come first (cached), then this look.
+        self.ctx.note_zoom_exit(&mut self.transcript);
         let look = Look {
+            zoomed: frame.zoom.is_some(),
             preface: String::new(),
             text: format!("In front: {}", self.ctx.view_text(&app, true)),
             detail: std::mem::take(&mut seen.listing),
@@ -1561,7 +1676,7 @@ impl Task<'_> {
             self.transcript.note(format!("NOTE: you have only waited for {} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.", self.idle_batches));
         }
         let mut log = vec![];
-        let end = run_batch(&mut self.ctx, turn, &plan.steps, marks, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
+        let end = run_batch(&mut self.ctx, turn, &plan, marks, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
         for line in log {
             self.transcript.note(line);
         }
@@ -1635,6 +1750,8 @@ fn cache_share(cached: u64, prompt: u64) -> String {
 /// A `computer` batch as the user is asked about it.
 pub(crate) struct Plan {
     pub(crate) steps: Vec<Value>,
+    /// Steps after a zoom never reach approval or execution.
+    dropped: usize,
     /// Lasting effects: what the model declared, plus a risky word under a click.
     pub(crate) effects: Vec<String>,
     /// The approval policy wants the user's OK.
@@ -1645,10 +1762,23 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn new(args: &Value, marks: &[Mark], frame: &Frame, ctx: &Ctx, policy: ApprovalPolicy) -> Self {
-        let steps = args["steps"].as_array().cloned().unwrap_or_default();
+        let mut steps = args["steps"].as_array().cloned().unwrap_or_default();
+        let mut dropped = 0;
+        if let Some(i) = steps.iter().position(|st| st["action"] == "zoom") {
+            dropped = steps.len() - i - 1;
+            steps.truncate(i + 1);
+            steps[i]["effect"] = "none".into();
+        }
         let effects = effects_of(&steps, marks, frame, ctx);
+        let needs_ok = steps.iter().any(|st| st["action"] != "zoom") && policy.requires_approval(&effects);
         let summary = steps.iter().map(|st| step_summary(st, marks)).collect();
-        Self { needs_ok: policy.requires_approval(&effects), steps, effects, summary }
+        Self { steps, dropped, effects, needs_ok, summary }
+    }
+
+    fn report_zoom(&self, log: &mut Vec<String>) {
+        if self.dropped > 0 {
+            log.push(format!("   (zoom ends the batch. Remaining {} step(s) skipped)", self.dropped));
+        }
     }
 
     /// The approval question, `place` like " in Slack".
@@ -1710,6 +1840,8 @@ fn step_summary(st: &Value, marks: &[Mark]) -> String {
         "type_text" => format!("type {:?}", short(text)),
         "key" | "menu" | "open_app" | "display" => format!("{a} {text}"),
         "wait" => format!("wait {}s", st["seconds"].as_f64().unwrap_or(1.0)),
+        "zoom" if ["x", "y", "x2", "y2"].iter().all(|k| st.get(k).is_none()) => "zoom out".into(),
+        "zoom" => format!("zoom ({},{}) to ({},{})", st["x"], st["y"], st["x2"], st["y2"]),
         "drag" => format!("drag {} → {}", place("target", "x", "y"), place("to_target", "x2", "y2")),
         "scroll" => format!("scroll {} dy={}", place("target", "x", "y"), scroll_dy(st)),
         _ => format!("{a} {}", place("target", "x", "y")),
@@ -1721,7 +1853,7 @@ fn scroll_dy(st: &Value) -> String {
 }
 
 /// A scroll distance in screenshot pixels, in screen pixels (what the
-/// platforms scroll by): the screenshot may be scaled down from the window.
+/// platforms scroll by): the screenshot may be scaled down or enlarged.
 fn screen_dy(frame: &Frame, dy: i64) -> i32 {
     (dy as f64 * frame.bounds.h / frame.height as f64).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
 }
@@ -1822,6 +1954,7 @@ impl Aim {
         match action {
             "type_text" | "menu" | "open_app" => format!("{action} {text:?}"),
             "display" => format!("display {}", text.trim()),
+            "zoom" => step_summary(st, &[]),
             "key" => format!("key {text}"),
             "wait" => format!("wait {}s", st["seconds"].as_f64().unwrap_or(1.0)),
             "scroll" => format!("scroll {} dy={}", place(&None, self.at()), scroll_dy(st)),
@@ -1912,7 +2045,7 @@ fn user_took_over(since_ms: u64, paused: &std::sync::atomic::AtomicBool) -> Opti
 pub(crate) fn run_batch(
     ctx: &mut Ctx,
     turn: usize,
-    steps: &[Value],
+    plan: &Plan,
     marks: &[Mark],
     frame: &mut Frame,
     dead: &mut DeadSpots,
@@ -1927,8 +2060,8 @@ pub(crate) fn run_batch(
         OnInput::Ask => None,
     };
     let mut changed = false;
-    for (i, st) in steps.iter().enumerate() {
-        let (n, rest) = (i + 1, steps.len() - i - 1);
+    for (i, st) in plan.steps.iter().enumerate() {
+        let (n, rest) = (i + 1, plan.steps.len() + plan.dropped - i - 1);
         if task && platform::watch::cancelled() {
             log.push(format!("{n}. cancelled by user input"));
             return Ok(BatchEnd::Stop);
@@ -1955,6 +2088,10 @@ pub(crate) fn run_batch(
         // Ignore motion elsewhere while the model was thinking.
         let recheck = i == 0 && pointer && !ctx.ambient;
         let moved = if recheck { aim.moved(ctx, frame, action == "drag")? } else { changed };
+        if recheck && ctx.switched {
+            log.push("1. SKIPPED: the view changed since you chose the target. Look again.".into());
+            break;
+        }
         if recheck && moved {
             dead.clear();
             if aim.mark.is_none() || action == "drag" && aim.to_mark.is_none() {
@@ -1990,13 +2127,19 @@ pub(crate) fn run_batch(
         }
         // A step that may have done nothing visible goes on, but isn't progress.
         changed |= ok && action != "wait" && result != CARET_ONLY;
-        if ok && !ctx.switched {
+        if ok {
             dead.clear(); // the screen moved on; old dead spots may be live again
+        }
+        if action == "zoom" {
+            plan.report_zoom(log);
+            break;
+        }
+        if ok && !ctx.switched {
             continue;
         }
         if rest > 0 {
             log.push(if ctx.switched {
-                format!("   (now in another window; remaining {rest} step(s) skipped: look at it first)")
+                format!("   (the view changed; remaining {rest} step(s) skipped: look at it first)")
             } else {
                 format!("   (remaining {rest} step(s) of this batch skipped)")
             });
@@ -2100,6 +2243,10 @@ mod tests {
         let actions = |t: &Value| t.pointer("/0/function/parameters/properties/steps/items/anyOf/1/properties/action/enum").unwrap().to_string();
         assert!(!actions(&tools(false)).contains("display"));
         assert!(actions(&tools(true)).contains("\"display\""));
+        for screen in [false, true] {
+            assert!(actions(&tools(screen)).contains("\"zoom\""));
+            assert!(system(screen).contains("`zoom`"));
+        }
         assert_eq!(flat_tools(false), base_tools());
     }
 
@@ -2185,6 +2332,79 @@ mod tests {
         assert!(aim(json!({"action":"click","target":"a16"})).conflict(&frame).is_none());
         assert!(aim(json!({"action":"click","target":"a16","x":0,"y":0})).conflict(&frame).is_none());
         assert!(aim(json!({"action":"drag","x":219,"y":15,"to_target":"a16","x2":900,"y2":400})).conflict(&frame).is_some());
+    }
+
+    fn zoom_fixture() -> (Ctx, Frame) {
+        let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
+        let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
+        let ctx = Ctx {
+            ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
+            display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
+            opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false },
+            tiers: [0; 3], ambient: false,
+        };
+        (ctx, frame)
+    }
+
+    #[test]
+    fn zoom_click_and_nested_zoom_use_the_picture_shown() {
+        let (mut ctx, whole) = zoom_fixture();
+        ctx.set_zoom(&json!({"action":"zoom","x":120,"y":300,"x2":420,"y2":520}), &whole).unwrap();
+        let f = ctx.zoom.unwrap().crop(&whole, MAX_SIDE).unwrap();
+        assert_eq!((f.width, f.height), (1440, 1056));
+        assert_eq!(f.bounds, ctx.bounds());
+        let caption = shot_caption(ctx.shot_of(), &f);
+        assert!(caption.contains("zoomed") && caption.contains("x 120–420, y 300–520") && caption.contains("4.8x"));
+        assert!(ctx.view_text("Test", false).contains("zoomed"));
+        let click = Aim::new(&json!({"action":"click","x":720,"y":528}), &[], &f);
+        let (x, y) = click.at();
+        let (gx, gy) = screen::to_global(f.bounds, x, y);
+        assert!((gx - 440.0).abs() < 1e-6 && (gy - 860.0).abs() < 1e-6);
+        assert_eq!(screen_dy(&f, 240), 100);
+
+        ctx.set_zoom(&json!({"action":"zoom","x":720,"y":528,"x2":1440,"y2":1056}), &f).unwrap();
+        let nested = ctx.zoom.unwrap().crop(&whole, MAX_SIDE).unwrap();
+        assert!(nested.bounds.approx_eq(&ax::Rect { x: 440., y: 860., w: 300., h: 220. }, 1e-6));
+        assert!(shot_caption(ctx.shot_of(), &nested).contains("x 270–420, y 410–520"));
+        assert!(ctx.set_zoom(&json!({"action":"zoom","x":10}), &nested).is_err());
+        assert_eq!(ctx.bounds(), nested.bounds);
+        ctx.set_zoom(&json!({"action":"zoom"}), &nested).unwrap();
+        assert!(!ctx.zoomed() && ctx.zoom_exit.is_none());
+        assert_eq!(ctx.bounds(), whole.bounds);
+    }
+
+    #[test]
+    fn zoom_follows_the_window_until_the_region_no_longer_fits() {
+        let (mut ctx, whole) = zoom_fixture();
+        ctx.set_zoom(&json!({"x":720,"y":0,"x2":792,"y2":777}), &whole).unwrap();
+        ctx.win.bounds = ax::Rect { x: 50., y: 100., w: 800., h: 400. };
+        ctx.check_zoom();
+        assert!(ctx.bounds().approx_eq(&ax::Rect { x: 450., y: 100., w: 40., h: 400. }, 1e-6));
+        ctx.win.bounds.w = 10.;
+        ctx.check_zoom();
+        assert!(!ctx.zoomed() && ctx.switched && ctx.zoom_exit.unwrap().contains("resize"));
+    }
+
+    #[test]
+    fn zoom_ends_the_batch_without_approval_for_dropped_steps() {
+        let (ctx, frame) = zoom_fixture();
+        let zoom = json!({"action":"zoom","effect":"delete"});
+        for policy in [ApprovalPolicy::Every, ApprovalPolicy::Effects, ApprovalPolicy::Never] {
+            let plan = Plan::new(&json!({"steps":[zoom]}), &[], &frame, &ctx, policy);
+            assert!(!plan.needs_ok && plan.effects.is_empty());
+            let args = json!({"steps":[zoom,{"action":"click","effect":"send"},{"action":"wait"}]});
+            let plan = Plan::new(&args, &[], &frame, &ctx, policy);
+            assert!(!plan.needs_ok && plan.effects.is_empty());
+            assert_eq!(plan.summary, ["zoom out"]);
+            let mut log = vec![];
+            assert_eq!(plan.steps, [json!({"action":"zoom","effect":"none"})]);
+            plan.report_zoom(&mut log);
+            assert!(log[0].contains("zoom") && log[0].contains("Remaining 2 step(s) skipped"));
+            let args = json!({"steps":[{"action":"key","text":"return","effect":"send"},zoom]});
+            let plan = Plan::new(&args, &[], &frame, &ctx, policy);
+            assert_eq!(plan.needs_ok, policy != ApprovalPolicy::Never);
+            assert_eq!(plan.effects, ["send"]);
+        }
     }
 
     #[test]

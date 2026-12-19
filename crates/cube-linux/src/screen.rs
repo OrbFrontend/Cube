@@ -18,7 +18,7 @@ use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
 
 use crate::ax::Rect;
-pub use cube_frame::{Change, WindowInfo, Display, Frame, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
+pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
 use crate::bus;
 use crate::desk::{Route, Win, route};
 
@@ -160,15 +160,15 @@ pub fn displays() -> Vec<Display> {
 /// Capture a whole display. `_hide` can't be honoured (`HIDES_WINDOWS`);
 /// a consent or password prompt anywhere on it means no capture at all.
 pub fn capture_display(d: &Display, _hide: &[i32], max_side: usize) -> Result<Frame, String> {
-    Ok(display_source(d)?.scaled(max_side))
+    Ok(display_source(d, _hide)?.scaled(max_side))
 }
 
 /// `capture_watch` for a whole display: one grab, scaled twice.
 pub fn capture_display_watch(d: &Display, _hide: &[i32], side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    Ok(thumb_and_full(display_source(d)?, side, full, look))
+    Ok(thumb_and_full(display_source(d, _hide)?, side, full, look))
 }
 
-fn display_source(d: &Display) -> Result<Frame, String> {
+pub fn display_source(d: &Display, _hide: &[i32]) -> Result<Frame, String> {
     if desk()?.windows.iter().any(|w| is_protected(w.pid) && w.rect().overlap(&d.bounds) > 0.0) {
         return Err("a system consent or password prompt is on this screen; Cube doesn't look at those".into());
     }
@@ -180,7 +180,7 @@ fn display_source(d: &Display) -> Result<Frame, String> {
     to_frame(image, b)
 }
 
-fn capture_source(win: &WindowInfo) -> Result<Frame, String> {
+pub fn capture_source(win: &WindowInfo) -> Result<Frame, String> {
     if is_protected(win.pid) {
         return Err("that window is a system consent or password prompt; Cube doesn't look at those".into());
     }
