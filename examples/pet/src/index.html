@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Cube Pet</title>
+    <link rel="stylesheet" href="pet.css" />
+    <script type="module" src="pet.js"></script>
+  </head>
+  <body data-pose="offline">
+    <section id="bubble" hidden>
+      <p id="text"></p>
+      <div id="buttons"></div>
+    </section>
+    <nav id="menu" hidden>
+      <button id="talk">Tell Cube…</button>
+      <button id="pause">Pause Cube</button>
+      <button id="quit">Close pet</button>
+    </nav>
+    <svg id="pet" viewBox="0 0 120 120" role="img" aria-label="Cube">
+      <ellipse class="shadow" cx="60" cy="112" rx="34" ry="5" />
+      <g class="body">
+        <path class="top" d="M60 12 104 34 60 56 16 34Z" />
+        <path class="left" d="M16 34 60 56V104L16 82Z" />
+        <path class="right" d="M104 34 60 56V104L104 82Z" />
+        <ellipse class="eye" cx="30" cy="62" rx="4" ry="6" />
+        <ellipse class="eye" cx="47" cy="70" rx="4" ry="6" />
+        <text id="mark" x="82" y="80"></text>
+      </g>
+    </svg>
+  </body>
+</html>

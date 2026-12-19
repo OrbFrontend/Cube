@@ -24,7 +24,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 6. **Shell commands**: Cube can run commands in a sandbox when that's easier than clicking, and asks before each one
 7. **Ghost cursor**: on macOS and Windows you see where Cube is pointing without losing your own cursor
 8. **Any model**: OpenRouter, Anthropic, OpenAI, Gemini, or a local server like llama.cpp, Ollama or LM Studio
-9. **Your own frontend**: a desktop pet, a voice assistant or a script can watch and steer Cube over a local socket ([example](examples/README.md)). [`pet/`](pet/README.md) is a ready one to restyle
+9. **Your own frontend**: a desktop pet, a voice assistant or a script can watch and steer Cube over a local socket ([example](examples/README.md)). [`examples/pet`](examples/pet/README.md) is a desktop pet your coding agent can restyle
 10. **Local OCR and speech recognition**: reading the screen and hearing you happen on your machine
 
 ## Design Principles
@@ -48,7 +48,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 3. [Rust](https://rustup.rs), to build Cube
 4. **macOS**: permission for your terminal app under Accessibility, Screen Recording and Input Monitoring
 5. **Linux**: KDE, GNOME, Hyprland, Sway or X11, and ONNX Runtime 1.17+ for OCR and voice (`sudo apt install libonnxruntime-dev`)
-6. **Windows**: tested on Windows 10. The app socket isn't available there yet
+6. **Windows**: tested on Windows 10
 
 ## Getting Started
 

@@ -1,0 +1,32 @@
+[package]
+name = "cube-pet"
+version = "0.1.0"
+description = "A desktop pet for Cube"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# On its own: copy the folder anywhere. Inside Cube's repository it stays out
+# of Cube's workspace, which has no need of a web view.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# macos-private-api: a transparent window on macOS.
+tauri = { version = "2.13", features = ["macos-private-api"] }
+tauri-plugin-window-state = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The version tauri uses: for the window's type and its clickable shape.
+gtk = "0.19"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

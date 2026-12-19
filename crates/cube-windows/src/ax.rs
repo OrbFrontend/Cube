@@ -659,10 +659,11 @@ pub fn is_focused(el: &Element) -> bool {
     el.has_keyboard_focus().unwrap_or(false)
 }
 
-/// The app whose element is on top at global point (x, y).
+/// The app whose window a click at global point (x, y) reaches. Not UI
+/// Automation's answer: in a web view (Tauri apps) that is the web view's own
+/// process, not the app.
 pub fn app_at(x: f64, y: f64) -> Option<i32> {
-    let from_uia = uia().ok().and_then(|u| u.auto.element_from_point_build_cache(Point::new(x as i32, y as i32), &u.one).ok()).and_then(|e| e.get_cached_process_id().ok());
-    from_uia.filter(|p| *p > 0).or_else(|| screen::topmost_at(x, y).map(|w| w.pid))
+    win::root_at(x, y).map(win::window_pid).filter(|p| *p > 0)
 }
 
 // ---- chrome vs content --------------------------------------------------------------

@@ -5,6 +5,7 @@
 //! `Host::cube` from any other.
 
 pub mod serve;
+mod sock;
 pub mod voice;
 
 use cube_core::ambient::{self, Handle, Link};

@@ -64,6 +64,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [42-voice.md](42-voice.md) · Talk to Cube (Ctrl+T, socket `listen`) and hear its replies: Whisper on ONNX Runtime ported from Orb, matching it exactly; the system voice or an OpenAI-compatible speech endpoint.
 - [43-tauri-pet.md](43-tauri-pet.md) · A Tauri pet window on KDE Wayland: natively KWin ignores position, keep-above and no-focus; under XWayland a dock-type window with focus-on-map off does all three, with an input shape for clicks. Built as `pet/`: a Rust shell and a restylable page.
 - [44-unseen-prose.md](44-unseen-prose.md) · The model's text outside tools never reached the user: a local model answered in prose, was asked again for a tool, and called `end` saying it had answered. That text is now shown as a reply, and `end` reasons are logged as `ended`.
+- [45-pet-stub.md](45-pet-stub.md) · A Tauri pet users copy and restyle with their own agents (`examples/pet`), `cube rehearse` to check it without a model, and a named pipe for Windows. On Windows, `app_at` named a web view's process instead of its app, and windows that can't take focus were listed as app windows: both fixed.
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

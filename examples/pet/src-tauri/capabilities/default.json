@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "What the pet's pages may ask of Tauri, besides the commands in main.rs",
+  "windows": ["pet", "ask"],
+  "permissions": ["core:event:default"]
+}

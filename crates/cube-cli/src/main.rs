@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod paste;
+mod rehearse;
 mod tui;
 mod voice;
 
@@ -71,9 +72,12 @@ Voice
   cube speak TEXT...         Say TEXT in the voice set in Settings
   In the TUI, Ctrl+T talks to Cube instead of typing; Speak replies says its replies aloud.
 
-Apps (a desktop pet, a voice loop, a script) connect to a running cube or
-cube ambient at cube.sock: in Cube's settings folder on macOS, and on Linux in
-$XDG_RUNTIME_DIR/cube (else the settings folder). Protocol: examples/README.md.
+Apps (a desktop pet, a voice loop, a script)
+  cube rehearse              Play every state to a connected app and check how it behaves.
+                             Needs no model; nothing is clicked. A pet to start from: examples/pet
+  They connect to a running cube or cube ambient at cube.sock: in Cube's settings
+  folder on macOS, and on Linux in $XDG_RUNTIME_DIR/cube (else the settings folder).
+  On Windows it is the named pipe \\.\pipe\cube-USERNAME. Protocol: examples/README.md.
 
 Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
 Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
@@ -204,6 +208,7 @@ fn run() -> Result<(), String> {
         "ocr" => ocr(a),
         "hear" => voice::hear_cmd(a.rest.first().map(String::as_str)),
         "speak" => voice::speak_cmd(&a.rest.join(" ")),
+        "rehearse" => rehearse::run(),
         #[cfg(not(target_os = "macos"))]
         "setup" => setup(),
         #[cfg(target_os = "linux")]

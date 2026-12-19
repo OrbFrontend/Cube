@@ -109,7 +109,8 @@ fn cloaked(h: HWND) -> bool {
 
 /// A window a person would call an app window: visible, not cloaked (other
 /// virtual desktops, suspended Store apps), not a tool window or an owned
-/// popup, not minimized, and of some size.
+/// popup, not minimized, and of some size. Nor one that can't take focus: a
+/// desktop pet, on top of everything, which toolkits mark as an app window.
 fn is_app_window(h: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || cloaked(h) {
@@ -117,7 +118,7 @@ fn is_app_window(h: HWND) -> bool {
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let app = ex & WS_EX_APPWINDOW.0 != 0;
-        if !app && (ex & WS_EX_TOOLWINDOW.0 != 0 || ex & WS_EX_NOACTIVATE.0 != 0) {
+        if ex & WS_EX_NOACTIVATE.0 != 0 || !app && ex & WS_EX_TOOLWINDOW.0 != 0 {
             return false;
         }
         if !app && GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) && !is_dialog(h) {

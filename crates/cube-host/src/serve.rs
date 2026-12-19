@@ -7,14 +7,18 @@
 //! commands the TUI does, through the same `Handle`, and `hello` to say what
 //! they show the user. The process at the other end counts as Cube's own
 //! from the moment it connects.
-// Windows has no socket yet: only the tests use the shared parts there.
-#![cfg_attr(not(unix), allow(dead_code))]
 
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use cube_core::ambient::{self, Entry, Frontend, Handle, Kind, Shared, State};
+use cube_core::ambient::{self, Board, Entry, Frontend, Handle, Kind, Shared, State};
 use serde_json::{Value, json};
 
+use crate::sock::{self, BindError, Stream};
 use crate::voice::{self, Voice};
 
 /// The protocol's version, in every `status` and `welcome`: it counts up
@@ -33,15 +37,13 @@ pub fn path() -> PathBuf {
 /// Keep the result while Cube runs: dropping it removes the socket.
 pub fn open(cube: Handle, voice: Voice) -> Option<Serving> {
     let shared = cube.shared.clone();
-    let (serving, text) = match imp::start(Reach { cube, voice }) {
+    let (serving, text) = match start(&path(), Reach { cube, voice }) {
         Ok(s) => (Some(s), format!("Apps can connect at {}", path().display())),
         Err(e) => (None, e),
     };
     shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text });
     serving
 }
-
-pub use imp::Serving;
 
 /// How many activity entries a new client gets.
 const BACKLOG: usize = 100;
@@ -176,338 +178,208 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
     Ok(None)
 }
 
-#[cfg(unix)]
-mod imp {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+/// How often `Shared` is checked for news.
+const POLL: Duration = Duration::from_millis(50);
+/// How many messages may wait for a client that reads slowly; past
+/// that it is dropped, without holding up the others.
+const QUEUED: usize = 256;
 
-    use cube_core::ambient::{self, Board, Entry, Frontend, Kind};
+/// The open socket. Dropping it closes the socket and ends every
+/// connection and the threads that serve them.
+pub struct Serving {
+    _bound: sock::Bound,
+    stop: Arc<AtomicBool>,
+    clients: Clients,
+}
 
-    use super::{BACKLOG, MAX_LINE, NO_NAME, Peer, Reach, handle, log_line, path, status};
-
-    /// How often `Shared` is checked for news.
-    const POLL: Duration = Duration::from_millis(50);
-    /// A client that doesn't read for this long is dropped.
-    const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-    /// How many messages may wait for a client that reads slowly; past
-    /// that it is dropped, without holding up the others.
-    const QUEUED: usize = 256;
-
-    /// The open socket. Dropping it closes the socket and ends every
-    /// connection and the threads that serve them.
-    pub struct Serving {
-        path: PathBuf,
-        /// The socket file's inode: one another Cube put there since stays.
-        ino: u64,
-        stop: Arc<AtomicBool>,
-        clients: Clients,
-    }
-
-    impl Drop for Serving {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            // Under the lock `accept` registers with: no client slips in after.
-            for c in self.clients.lock().unwrap().drain(..) {
-                let _ = c.stream.shutdown(std::net::Shutdown::Both);
-            }
-            if std::fs::metadata(&self.path).is_ok_and(|m| m.ino() == self.ino) {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    struct Client {
-        id: u64,
-        /// To end the connection; its writer thread does the writing.
-        stream: UnixStream,
-        out: SyncSender<String>,
-        /// Log entries before this number have been sent.
-        seen: u64,
-        /// The last status it was sent.
-        status: String,
-    }
-
-    impl Client {
-        /// Queue `text` for the client; false if it can't take more, or is gone.
-        fn send(&self, text: String) -> bool {
-            match self.out.try_send(text) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                    // Its reader ends too, and the app is no longer connected.
-                    let _ = self.stream.shutdown(std::net::Shutdown::Both);
-                    false
-                }
-            }
-        }
-    }
-
-    type Clients = Arc<Mutex<Vec<Client>>>;
-
-    pub fn start(reach: Reach) -> Result<Serving, String> {
-        start_at(path(), reach)
-    }
-
-    fn start_at(path: PathBuf, reach: Reach) -> Result<Serving, String> {
-        if UnixStream::connect(&path).is_ok() {
-            return Err(format!("Another Cube has the app socket {}: apps connect to it", path.display()));
-        }
-        let failed = |e: std::io::Error| format!("Apps can't connect: {} · {e}", path.display());
-        // Only you: anything that connects can act as you. The folder is
-        // closed first, so no one else reaches the socket before it is too.
-        let dir = path.parent().expect("in Cube's folder");
-        std::fs::create_dir_all(dir).map_err(failed)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).map_err(failed)?;
-        let ino = std::fs::metadata(&path).map_err(failed)?.ino();
-        // Polled, so the thread taking connections sees Cube stop serving.
-        listener.set_nonblocking(true).map_err(failed)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(failed)?;
-        let (clients, stop): (Clients, Arc<AtomicBool>) = Default::default();
-        {
-            let (shared, clients, stop) = (reach.cube.shared.clone(), clients.clone(), stop.clone());
-            std::thread::spawn(move || send_news(&shared, &clients, &stop));
-        }
-        {
-            let (clients, stop) = (clients.clone(), stop.clone());
-            std::thread::spawn(move || accept(listener, &reach, &clients, &stop));
-        }
-        Ok(Serving { path, ino, stop, clients })
-    }
-
-    /// Take connections until Cube stops serving.
-    fn accept(listener: UnixListener, reach: &Reach, clients: &Clients, stop: &AtomicBool) {
-        let next = AtomicU64::new(1);
-        let mut failing = String::new();
-        while !stop.load(Ordering::SeqCst) {
-            // Out of file descriptors, say: the next connection may get
-            // through. Said in the log once, not for every try.
-            let stream = match listener.accept() {
-                Ok((s, _)) if s.set_nonblocking(false).is_ok() => s,
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(POLL);
-                    continue;
-                }
-                Err(e) => {
-                    if e.to_string() != failing {
-                        failing = e.to_string();
-                        let text = format!("An app couldn't connect: {e}");
-                        reach.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Error, text });
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            };
-            failing.clear();
-            let id = next.fetch_add(1, Ordering::SeqCst);
-            let (Ok(writer), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else { continue };
-            let _ = writer.set_write_timeout(Some(WRITE_TIMEOUT));
-            let (out, queued) = sync_channel::<String>(QUEUED);
-            std::thread::spawn(move || write(writer, queued));
-            let pid = peer_pid(&stream);
-            {
-                // The status and the backlog first, before anything the
-                // client's own lines bring back; `send_news` goes on from here.
-                let mut cs = clients.lock().unwrap();
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                // Cube's own from now: before `hello`, or without one.
-                reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, shows: vec![] });
-                let s = reach.cube.shared.lock();
-                let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
-                let now = status(&s).to_string() + "\n";
-                let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone() };
-                if c.send(now + &backlog) {
-                    cs.push(c);
-                }
-            }
-            let (clients, reach) = (clients.clone(), reach.clone());
-            std::thread::spawn(move || read(stream, Peer { id, pid, name: NO_NAME.into() }, &reach, &clients));
-        }
-    }
-
-    /// One client's writes, in order, until it stops reading.
-    fn write(mut stream: UnixStream, queued: std::sync::mpsc::Receiver<String>) {
-        for text in queued {
-            if stream.write_all(text.as_bytes()).is_err() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                return;
-            }
-        }
-    }
-
-    /// Every `POLL`: what changed in `Shared`, to every client, until Cube
-    /// stops serving.
-    fn send_news(shared: &Board, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
-        let mut version = 0u64;
-        while !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(POLL);
-            // Held throughout, so a client can't come in between what it was
-            // greeted with and the news after it.
-            let mut cs = clients.lock().unwrap();
-            if cs.is_empty() || shared.version() == version {
-                continue;
-            }
-            let s = shared.lock();
-            version = shared.version();
-            let now = status(&s).to_string() + "\n";
-            let from = cs.iter().map(|c| c.seen).min().unwrap_or(0);
-            let lines: Vec<(u64, String)> = s.entries_from(from).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
-            let end = s.log_end();
-            drop(s);
-            cs.retain_mut(|c| {
-                let news: String = lines.iter().filter(|(n, _)| *n >= c.seen).map(|(_, l)| l.as_str()).collect();
-                c.seen = end;
-                let out = if now != c.status { format!("{now}{news}") } else { news };
-                c.status.clone_from(&now);
-                out.is_empty() || c.send(out)
-            });
-        }
-    }
-
-    /// The process at the other end of the socket.
-    fn peer_pid(s: &UnixStream) -> Option<i32> {
-        use std::os::fd::AsRawFd;
-        #[cfg(target_os = "macos")]
-        {
-            let mut pid: libc::pid_t = 0;
-            let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
-            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
-            (r == 0 && pid > 0).then_some(pid)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-            let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
-            (r == 0 && cred.pid > 0).then_some(cred.pid)
-        }
-    }
-
-    /// The next line, without its newline; None at the end, or for a line
-    /// longer than `MAX_LINE`.
-    fn next_line(r: &mut impl BufRead) -> Option<Result<String, String>> {
-        let mut buf = Vec::new();
-        match r.take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => None,
-            Ok(_) if buf.last() != Some(&b'\n') && buf.len() as u64 > MAX_LINE => Some(Err(format!("a line is longer than {} KiB", MAX_LINE >> 10))),
-            Ok(_) => Some(Ok(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string())),
-        }
-    }
-
-    /// One client's commands, until it goes.
-    fn read(stream: UnixStream, mut peer: Peer, reach: &Reach, clients: &Mutex<Vec<Client>>) {
-        let id = peer.id;
-        let answer = |v: serde_json::Value| {
-            if let Some(c) = clients.lock().unwrap().iter().find(|c| c.id == id) {
-                c.send(v.to_string() + "\n");
-            }
-        };
-        let mut r = BufReader::new(stream);
-        while let Some(line) = next_line(&mut r) {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    answer(serde_json::json!({"type": "error", "text": e}));
-                    break;
-                }
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            match handle(&line, &mut peer, reach) {
-                Ok(Some(v)) => answer(v),
-                Ok(None) => {}
-                Err(e) => answer(serde_json::json!({"type": "error", "text": e, "line": line})),
-            }
-        }
-        reach.cube.frontends.lock().unwrap().retain(|f| f.id != id);
-        // Dropping it ends its writer once the queue is written.
-        clients.lock().unwrap().retain(|c| c.id != id);
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn the_socket_names_the_process_at_the_other_end() {
-            let (a, _b) = UnixStream::pair().unwrap();
-            assert_eq!(peer_pid(&a), Some(std::process::id() as i32));
-        }
-
-        #[test]
-        fn a_line_too_long_ends_the_connection() {
-            let long = "x".repeat(MAX_LINE as usize + 10);
-            let input = format!("{{\"type\":\"pause\"}}\r\n{long}\nnever read\n");
-            let mut r = BufReader::new(input.as_bytes());
-            assert_eq!(next_line(&mut r), Some(Ok("{\"type\":\"pause\"}".into())));
-            assert!(matches!(next_line(&mut r), Some(Err(e)) if e.contains("64 KiB")));
-            let mut r = BufReader::new("last line, no newline".as_bytes());
-            assert_eq!(next_line(&mut r), Some(Ok("last line, no newline".into())));
-            assert_eq!(next_line(&mut r), None);
-        }
-
-        /// A new client gets the status and the backlog before anything
-        /// else; closing the socket ends its connection.
-        #[test]
-        fn greeted_first_and_closed_with_cube() {
-            let dir = std::env::temp_dir().join(format!("cube-serve-{}", std::process::id()));
-            let path = dir.join("cube.sock");
-            let (r, _rx) = super::super::tests::reach();
-            r.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text: "before".into() });
-            let serving = start_at(path.clone(), r).unwrap();
-            let mut c = UnixStream::connect(&path).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            c.write_all(b"{\"type\":\"hello\",\"name\":\"t\"}\n").unwrap();
-            let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
-            let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
-            assert_eq!(next()["type"], "status");
-            assert_eq!(next()["text"], "before");
-            assert_eq!(next()["type"], "welcome");
-            drop(serving);
-            assert!(lines.next().is_none_or(|l| l.is_err()), "the connection ends with the socket");
-            assert!(!path.exists());
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        /// A client that stops reading is dropped, and the others still get theirs.
-        #[test]
-        fn a_stuck_client_does_not_hold_up_the_rest() {
-            let (stuck, _peer) = UnixStream::pair().unwrap();
-            let (out, _queued) = sync_channel::<String>(1);
-            let c = Client { id: 1, stream: stuck, out, seen: 0, status: String::new() };
-            assert!(c.send("one\n".into()));
-            assert!(!c.send("two\n".into()), "its queue is full: dropped at once");
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Under the lock `accept` registers with: no client slips in after.
+        for c in self.clients.lock().unwrap().drain(..) {
+            c.stream.close();
         }
     }
 }
 
-#[cfg(not(unix))]
-mod imp {
-    use super::Reach;
+struct Client {
+    id: u64,
+    /// To end the connection; its writer thread does the writing.
+    stream: Stream,
+    out: SyncSender<String>,
+    /// Log entries before this number have been sent.
+    seen: u64,
+    /// The last status it was sent.
+    status: String,
+}
 
-    /// Never made: no socket on Windows yet.
-    pub struct Serving;
-
-    pub fn start(_reach: Reach) -> Result<Serving, String> {
-        Err("Apps can't connect to Cube on Windows yet".into())
+impl Client {
+    /// Queue `text` for the client; false if it can't take more, or is gone.
+    fn send(&self, text: String) -> bool {
+        match self.out.try_send(text) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                // Its reader ends too, and the app is no longer connected.
+                self.stream.close();
+                false
+            }
+        }
     }
+}
+
+type Clients = Arc<Mutex<Vec<Client>>>;
+
+fn start(path: &Path, reach: Reach) -> Result<Serving, String> {
+    let (listener, bound) = sock::bind(path).map_err(|e| match e {
+        BindError::Taken => format!("Another Cube has the app socket {}: apps connect to it", path.display()),
+        BindError::Io(e) => format!("Apps can't connect: {} · {e}", path.display()),
+    })?;
+    let (clients, stop): (Clients, Arc<AtomicBool>) = Default::default();
+    {
+        let (shared, clients, stop) = (reach.cube.shared.clone(), clients.clone(), stop.clone());
+        std::thread::spawn(move || send_news(&shared, &clients, &stop));
+    }
+    {
+        let (clients, stop) = (clients.clone(), stop.clone());
+        std::thread::spawn(move || accept(listener, &reach, &clients, &stop));
+    }
+    Ok(Serving { _bound: bound, stop, clients })
+}
+
+/// Take connections until Cube stops serving.
+fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: &AtomicBool) {
+    let next = AtomicU64::new(1);
+    let mut failing = String::new();
+    while !stop.load(Ordering::SeqCst) {
+        // Out of file descriptors, say: the next connection may get
+        // through. Said in the log once, not for every try.
+        let stream = match listener.accept() {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(e) => {
+                if e.to_string() != failing {
+                    failing = e.to_string();
+                    let text = format!("An app couldn't connect: {e}");
+                    reach.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Error, text });
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        failing.clear();
+        let id = next.fetch_add(1, Ordering::SeqCst);
+        let (Ok(writer), Ok(handle)) = (stream.another(), stream.another()) else { continue };
+        let (out, queued) = sync_channel::<String>(QUEUED);
+        std::thread::spawn(move || write(writer, queued));
+        let pid = stream.peer_pid();
+        {
+            // The status and the backlog first, before anything the
+            // client's own lines bring back; `send_news` goes on from here.
+            let mut cs = clients.lock().unwrap();
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            // Cube's own from now: before `hello`, or without one.
+            reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, shows: vec![] });
+            let s = reach.cube.shared.lock();
+            let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
+            let now = status(&s).to_string() + "\n";
+            let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone() };
+            if c.send(now + &backlog) {
+                cs.push(c);
+            }
+        }
+        let (clients, reach) = (clients.clone(), reach.clone());
+        std::thread::spawn(move || read(stream, Peer { id, pid, name: NO_NAME.into() }, &reach, &clients));
+    }
+}
+
+/// One client's writes, in order, until it stops reading.
+fn write(mut stream: Stream, queued: std::sync::mpsc::Receiver<String>) {
+    for text in queued {
+        if stream.write_all(text.as_bytes()).is_err() {
+            stream.close();
+            return;
+        }
+    }
+}
+
+/// Every `POLL`: what changed in `Shared`, to every client, until Cube
+/// stops serving.
+fn send_news(shared: &Board, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
+    let mut version = 0u64;
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(POLL);
+        // Held throughout, so a client can't come in between what it was
+        // greeted with and the news after it.
+        let mut cs = clients.lock().unwrap();
+        if cs.is_empty() || shared.version() == version {
+            continue;
+        }
+        let s = shared.lock();
+        version = shared.version();
+        let now = status(&s).to_string() + "\n";
+        let from = cs.iter().map(|c| c.seen).min().unwrap_or(0);
+        let lines: Vec<(u64, String)> = s.entries_from(from).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
+        let end = s.log_end();
+        drop(s);
+        cs.retain_mut(|c| {
+            let news: String = lines.iter().filter(|(n, _)| *n >= c.seen).map(|(_, l)| l.as_str()).collect();
+            c.seen = end;
+            let out = if now != c.status { format!("{now}{news}") } else { news };
+            c.status.clone_from(&now);
+            out.is_empty() || c.send(out)
+        });
+    }
+}
+
+/// The next line, without its newline; None at the end, or for a line
+/// longer than `MAX_LINE`.
+fn next_line(r: &mut impl BufRead) -> Option<Result<String, String>> {
+    let mut buf = Vec::new();
+    match r.take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
+        Ok(0) | Err(_) => None,
+        Ok(_) if buf.last() != Some(&b'\n') && buf.len() as u64 > MAX_LINE => Some(Err(format!("a line is longer than {} KiB", MAX_LINE >> 10))),
+        Ok(_) => Some(Ok(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string())),
+    }
+}
+
+/// One client's commands, until it goes.
+fn read(stream: Stream, mut peer: Peer, reach: &Reach, clients: &Mutex<Vec<Client>>) {
+    let id = peer.id;
+    let answer = |v: Value| {
+        if let Some(c) = clients.lock().unwrap().iter().find(|c| c.id == id) {
+            c.send(v.to_string() + "\n");
+        }
+    };
+    let mut r = BufReader::new(stream);
+    while let Some(line) = next_line(&mut r) {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                answer(json!({"type": "error", "text": e}));
+                break;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match handle(&line, &mut peer, reach) {
+            Ok(Some(v)) => answer(v),
+            Ok(None) => {}
+            Err(e) => answer(json!({"type": "error", "text": e, "line": line})),
+        }
+    }
+    reach.cube.frontends.lock().unwrap().retain(|f| f.id != id);
+    // Dropping it ends its writer once the queue is written.
+    clients.lock().unwrap().retain(|c| c.id != id);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    pub(super) fn reach() -> (Reach, std::sync::mpsc::Receiver<ambient::Cmd>) {
+    fn reach() -> (Reach, std::sync::mpsc::Receiver<ambient::Cmd>) {
         let (cube, rx) = ambient::channel();
         let voice = Voice::idle(cube.clone());
         (Reach { cube, voice }, rx)
@@ -573,5 +445,121 @@ mod tests {
         s.state = State::Ended("Reported the thread.".into());
         let v = status(&s);
         assert_eq!((v["state"].as_str(), v["detail"].as_str()), (Some("ended"), Some("Reported the thread.")));
+    }
+
+    #[test]
+    fn a_line_too_long_ends_the_connection() {
+        let long = "x".repeat(MAX_LINE as usize + 10);
+        let input = format!("{{\"type\":\"pause\"}}\r\n{long}\nnever read\n");
+        let mut r = BufReader::new(input.as_bytes());
+        assert_eq!(next_line(&mut r), Some(Ok("{\"type\":\"pause\"}".into())));
+        assert!(matches!(next_line(&mut r), Some(Err(e)) if e.contains("64 KiB")));
+        let mut r = BufReader::new("last line, no newline".as_bytes());
+        assert_eq!(next_line(&mut r), Some(Ok("last line, no newline".into())));
+        assert_eq!(next_line(&mut r), None);
+    }
+
+    /// Somewhere to listen that no other test, or Cube, uses.
+    fn a_path(test: &str) -> PathBuf {
+        let name = format!("cube-serve-{test}-{}", std::process::id());
+        if cfg!(windows) { PathBuf::from(format!(r"\\.\pipe\{name}")) } else { std::env::temp_dir().join(name).join("cube.sock") }
+    }
+
+    /// What a client hears, read on a thread of its own so that a test can't
+    /// hang: an error after five seconds of nothing, or at the end.
+    fn lines(c: &Stream) -> impl FnMut() -> Result<Value, std::sync::mpsc::RecvTimeoutError> + use<> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = BufReader::new(c.another().unwrap());
+        std::thread::spawn(move || c.lines().map_while(Result::ok).try_for_each(|l| tx.send(serde_json::from_str(&l).unwrap())));
+        move || rx.recv_timeout(Duration::from_secs(5))
+    }
+
+    /// A new client gets the status and the backlog before anything else,
+    /// though it speaks first; closing the socket ends its connection.
+    #[test]
+    fn greeted_first_and_closed_with_cube() {
+        let path = a_path("greeted");
+        let (r, _rx) = reach();
+        r.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text: "before".into() });
+        let serving = start(&path, r.clone()).unwrap();
+        assert!(start(&path, r.clone()).is_err_and(|e| e.starts_with("Another Cube")));
+        let mut c = sock::connect(&path).unwrap();
+        c.write_all(b"{\"type\":\"hello\",\"name\":\"t\"}\n").unwrap();
+        let mut next = lines(&c);
+        assert_eq!(next().unwrap()["type"], "status");
+        assert_eq!(next().unwrap()["text"], "before");
+        assert_eq!(next().unwrap()["type"], "welcome");
+        assert_eq!(r.cube.frontends.lock().unwrap()[0].pid, Some(std::process::id() as i32), "the socket names the process at the other end");
+        drop(serving);
+        assert_eq!(next(), Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "the connection ends with the socket");
+        assert!(sock::connect(&path).is_err() || cfg!(windows), "the socket's file is gone");
+        #[cfg(unix)]
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Several apps at once, each quiet and listening when its news comes and
+    /// when it speaks; one that leaves is forgotten.
+    #[test]
+    fn apps_come_and_go() {
+        let path = a_path("several");
+        let (r, rx) = reach();
+        let _serving = start(&path, r.clone()).unwrap();
+        let mut apps: Vec<_> = (0..4).map(|_| sock::connect(&path).unwrap()).map(|c| (lines(&c), c)).collect();
+        for (next, _) in &mut apps {
+            assert_eq!(next().unwrap()["type"], "status");
+        }
+        r.cube.shared.lock().state = State::Acting;
+        for (next, c) in &mut apps {
+            assert_eq!(next().unwrap()["state"], "acting");
+            c.write_all(b"{\"type\":\"say\",\"text\":\"hi\"}\n").unwrap();
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(ambient::Cmd::Say(t, _)) if t == "hi"));
+        }
+        assert_eq!(r.cube.frontends.lock().unwrap().len(), 4);
+        // Their reading threads still hold the connections: end those.
+        apps.iter().for_each(|(_, c)| c.close());
+        drop(apps);
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            r.cube.frontends.lock().unwrap().is_empty()
+        });
+        assert!(gone, "all four are forgotten");
+    }
+
+    /// Anything that connects can approve shell commands, so a shell command
+    /// the model wrote must not.
+    #[cfg(windows)]
+    #[test]
+    fn the_shell_sandbox_cannot_connect() {
+        let path = a_path("sandbox");
+        let (r, _rx) = reach();
+        let _serving = start(&path, r).unwrap();
+        let dir = std::env::temp_dir().join(format!("cube-serve-sandbox-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let cmd = format!("$p = New-Object IO.Pipes.NamedPipeClientStream('.', '{name}', 'InOut'); try {{ $p.Connect(2000); 'connected' }} catch {{ 'refused: ' + $_.Exception.InnerException.GetType().Name }}");
+        let outside = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&outside.stdout).trim(), "connected", "you can");
+        let inside = platform::sandbox::run(&cmd, &dir, true, Duration::from_secs(30)).unwrap();
+        assert_eq!(inside.stdout.trim(), "refused: UnauthorizedAccessException", "{}", inside.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that stops reading is dropped, and the others still get theirs.
+    #[test]
+    fn a_stuck_client_does_not_hold_up_the_rest() {
+        let path = a_path("stuck");
+        let (mut listener, _bound) = sock::bind(&path).unwrap_or_else(|_| panic!("nobody has it"));
+        let _peer = sock::connect(&path).unwrap();
+        let stuck = (0..100).find_map(|_| listener.accept().unwrap()).unwrap();
+        let mut writer = stuck.another().unwrap();
+        let (out, _queued) = sync_channel::<String>(1);
+        let c = Client { id: 1, stream: stuck, out, seen: 0, status: String::new() };
+        assert!(c.send("one\n".into()));
+        // What the system holds for it fills up, and the write gives up.
+        let late = std::time::Instant::now();
+        assert!(writer.write_all(&vec![b'x'; 8 << 20]).is_err());
+        assert!(late.elapsed() < Duration::from_secs(10));
+        assert!(!c.send("two\n".into()), "its queue is full: dropped at once");
+        assert!(writer.write_all(b"x").is_err(), "and its connection has ended");
     }
 }

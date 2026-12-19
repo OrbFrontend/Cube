@@ -1,16 +1,18 @@
 # Talking to Cube from your own app
 
-Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a script can do the same over a local socket, while the TUI is open or not. `client.py` here is the smallest working app; [`pet/`](../pet/README.md) is a whole desktop pet to build on.
+Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a script can do the same over a local socket, while the TUI is open or not. `client.py` here is the smallest working app; [`pet/`](pet/README.md) is a whole desktop pet to build on, by hand or with your coding agent.
 
 ## Connecting
 
-While `cube` or `cube ambient` runs, it listens on a Unix socket:
+While `cube` or `cube ambient` runs, it listens on a Unix socket, or a named pipe on Windows:
 
 | OS | Socket |
 |---|---|
 | macOS | `~/Library/Application Support/Cube/cube.sock` |
 | Linux | `$XDG_RUNTIME_DIR/cube/cube.sock`; without `XDG_RUNTIME_DIR`, `$XDG_CONFIG_HOME/cube/cube.sock` (else `~/.config/cube/cube.sock`) |
-| Windows | not yet |
+| Windows | `\\.\pipe\cube-%USERNAME%` |
+
+On Windows, open the pipe for overlapped (asynchronous) I/O, as Node, tokio and Python's `asyncio` do. On a plain handle, such as Python's `open()`, a read that waits for Cube holds up every write. A pipe that is busy is free again in a moment: try again.
 
 Only your user can open it. Anything that connects can do what you can in the TUI, approving shell commands included.
 
@@ -93,7 +95,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 
 What `hello` does:
 
-- **`pid`**: the process whose windows are yours, if it isn't the one connected (Cube asks the socket for that one). From the moment you connect, Cube treats those windows as its own, as it does its terminal: the model can't click them, and Cube holds while your app has focus. On macOS they're also left out of screenshots. Linux and Windows can't leave a window out of a whole-display capture, so there the model may see yours.
+- **`pid`**: the process whose windows are yours, if it isn't the one connected (Cube asks the socket for that one). From the moment you connect, Cube treats those windows as its own, as it does its terminal: the model can't click them, and Cube holds while your app has focus. On macOS they're also left out of screenshots. On Windows your app can do that itself, with `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`). Linux can't, so there the model may see yours.
 - **`shows`**: what your app shows the user itself: `reply` (Cube's messages), `question`, `approval`. Cube sends no desktop notification for those while you're connected. It still notifies about the rest.
 - **`name`**: how pausing from your app is described.
 
@@ -102,3 +104,5 @@ What `hello` does:
 - **Never take focus when you show or animate.** While your window has focus Cube holds, which is right while the user types into it and wrong otherwise. Use a non-activating panel (macOS), `WS_EX_NOACTIVATE` (Windows), or your toolkit's "don't focus on show".
 - **While `state` is `acting`, let clicks through** (or move aside). Cube sometimes clicks with the real cursor, and a click that lands on your window is lost.
 - Connect before you open a window.
+
+`cube rehearse` checks these. It plays every state to your app, with no model and no clicks, and says what your app got wrong.

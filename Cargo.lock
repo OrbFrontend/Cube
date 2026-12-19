@@ -526,9 +526,11 @@ version = "0.0.0"
 dependencies = [
  "cube-core",
  "cube-dirs",
+ "cube-platform",
  "cube-voice",
  "libc",
  "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]

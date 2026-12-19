@@ -43,8 +43,13 @@ pub fn data() -> PathBuf {
 /// Where apps connect. Linux: `$XDG_RUNTIME_DIR/cube/cube.sock`, which the
 /// desktop clears at logout, else in the settings folder; macOS: in the
 /// settings folder. Only Cube's own folder may be closed to others: never
-/// the runtime folder itself.
+/// the runtime folder itself. Windows: the named pipe `\\.\pipe\cube-NAME`,
+/// after the user, since every account shares the one list of pipes.
 pub fn socket() -> PathBuf {
+    if cfg!(windows) {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        return PathBuf::from(format!(r"\\.\pipe\cube-{user}"));
+    }
     let runtime = if cfg!(target_os = "linux") { var("XDG_RUNTIME_DIR").map(|d| d.join("cube")) } else { None };
     runtime.unwrap_or_else(config).join("cube.sock")
 }

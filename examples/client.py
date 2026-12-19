@@ -6,11 +6,10 @@ A line you type is a message to Cube. While Cube waits on an approval, your
 line answers it (y, n, or s where offered); while it asks a question, your
 line is the answer. The protocol is in examples/README.md.
 """
+import asyncio
 import json
 import os
-import socket
 import sys
-import threading
 
 
 def socket_path():
@@ -24,14 +23,26 @@ def socket_path():
     return os.path.join(config, "cube", "cube.sock")
 
 
+async def connect():
+    longest = 1 << 24  # A status can be longer than asyncio's usual 64 KiB.
+    if sys.platform != "win32":
+        return await asyncio.open_unix_connection(socket_path(), limit=longest)
+    # A named pipe. Not with open(): a read that waits would hold up every write.
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=longest)
+    pipe = "\\\\.\\pipe\\cube-" + os.environ["USERNAME"]
+    transport, protocol = await loop.create_pipe_connection(lambda: asyncio.StreamReaderProtocol(reader), pipe)
+    return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
+
+
 # The protocol this client was written for (examples/README.md).
 PROTOCOL = 1
 
 status = {}
 
 
-def listen(sock):
-    for line in sock.makefile(encoding="utf-8"):
+async def listen(reader):
+    async for line in reader:
         event = json.loads(line)
         if event["type"] == "log":
             print(f'{event["clock"]} {event["kind"]:<7} {event["text"]}')
@@ -51,17 +62,16 @@ def listen(sock):
     os._exit(0)
 
 
-def main():
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+async def main():
     try:
-        sock.connect(socket_path())
+        reader, writer = await connect()
     except OSError as e:
         sys.exit(f"Cube isn't running, or apps can't connect: {e}")
-    send = lambda message: sock.sendall((json.dumps(message) + "\n").encode())
+    send = lambda message: writer.write((json.dumps(message) + "\n").encode())
     # Not a window, and it shows nothing itself: Cube still notifies.
     send({"type": "hello", "name": "client.py", "shows": []})
-    threading.Thread(target=listen, args=(sock,), daemon=True).start()
-    for line in sys.stdin:
+    listening = asyncio.create_task(listen(reader))
+    while line := await asyncio.to_thread(sys.stdin.readline):
         line = line.strip()
         if status.get("approval"):
             send({"type": "answer", "id": status["approval"]["id"], "choice": line or "n"})
@@ -69,7 +79,11 @@ def main():
             send({"type": "reply", "text": line})
         elif line:
             send({"type": "say", "text": line})
+    await writer.drain()
+    listening.cancel()
+    writer.close()
+    await asyncio.sleep(0.1)  # Let it close before the loop does.
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

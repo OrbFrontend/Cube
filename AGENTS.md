@@ -9,13 +9,13 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 - `cube-llm`: OpenAI-compatible and Anthropic requests, and the transcript.
 - `cube-platform`: picks `cube-mac` / `cube-linux` / `cube-windows`; `contract.rs` is the interface, shared types are in `cube-frame`.
 - `cube-ocr`, `cube-voice` (on `cube-onnx`), `cube-dirs` (where files live). `lab/`: dated spike notes and throwaway probes, not product code.
-- `pet/`: the Tauri desktop pet, outside the workspace (it needs WebKitGTK headers). A Rust shell for window and socket rules, and a web page in `ui/` that users restyle; `ui/cube.js` is the page's API, documented in `pet/README.md`.
+- `examples/pet/`: a Tauri desktop pet that users copy and restyle with their own agents, outside the workspace (on Linux it needs WebKitGTK headers). `src-tauri/` is the Rust shell for window and socket rules, `src/` the page; `src/cube.js` is the page's API, documented in `examples/pet/AGENTS.md`, which is written for those agents.
 
 ## Before you finish
 
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. CI runs both on all three OSes.
 - If you touched another OS's code: `lab/probes/xcheck/xcheck.sh <target> clippy`.
-- If you touched `pet/`: `cargo clippy --manifest-path pet/Cargo.toml --all-targets -- -D warnings` and `cargo test --manifest-path pet/Cargo.toml`. Keep `pet/README.md` in sync with `ui/cube.js`.
+- If you touched `examples/pet/`: `cargo clippy --manifest-path examples/pet/src-tauri/Cargo.toml --all-targets -- -D warnings`, `cargo test --manifest-path examples/pet/src-tauri/Cargo.toml`, and a run against `cube rehearse`. Keep its `AGENTS.md` in sync with `src/cube.js` and `src-tauri/src/view.rs`.
 
 ## Rules
 
