@@ -29,9 +29,12 @@ pub struct Config {
     pub allow_cursor: bool,
     /// Screen mode: look at the whole display you work on, not just your window.
     pub whole_screen: bool,
-    /// Enable sandboxed shell commands.
-    #[serde(rename = "code_tools")]
-    pub shell_commands: bool,
+    /// Always-on tools turned on or off, by name: only those that differ
+    /// from `TOOLS`. One that's on is in the model's schema and allowed.
+    pub tools: BTreeMap<String, bool>,
+    /// Older configs: the shell tool's switch.
+    #[serde(rename = "code_tools", skip_serializing)]
+    pub legacy_shell: Option<bool>,
     /// Approval policy for action batches and shell commands.
     #[serde(rename = "ask_before")]
     pub approval_policy: crate::agent::ApprovalPolicy,
@@ -69,7 +72,8 @@ impl Default for Config {
             request_options: BTreeMap::new(),
             allow_cursor: false,
             whole_screen: false,
-            shell_commands: false,
+            tools: BTreeMap::new(),
+            legacy_shell: None,
             approval_policy: Default::default(),
             legacy_ask_every: None,
             legacy_brief: None,
@@ -91,6 +95,10 @@ impl Default for Config {
 }
 
 pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
+
+/// The always-on tools, in the order the model is given them, and whether
+/// each is on until you change it.
+pub const TOOLS: [(&str, bool); 6] = [("computer", true), ("ask", true), ("idle", true), ("tell", true), ("end", true), (crate::tools::NAME, false)];
 
 /// Where a key in use came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -266,6 +274,9 @@ impl Config {
             let e = c.endpoint();
             c.api_keys.entry(e).or_insert(k);
         }
+        if let Some(on) = c.legacy_shell.take() {
+            c.set_tool(crate::tools::NAME, c.tools.get(crate::tools::NAME).copied().unwrap_or(on));
+        }
         if c.legacy_ask_every.take() == Some(true) {
             c.approval_policy = crate::agent::ApprovalPolicy::Every;
         }
@@ -278,6 +289,25 @@ impl Config {
             return Ok(());
         }
         write(&path(), self)
+    }
+
+    /// Whether the always-on tool `name` is on.
+    pub fn tool_on(&self, name: &str) -> bool {
+        self.tools.get(name).copied().unwrap_or_else(|| TOOLS.iter().any(|&(t, on)| t == name && on))
+    }
+
+    /// Turn a tool on or off; only a change from its default is kept.
+    pub fn set_tool(&mut self, name: &str, on: bool) {
+        if TOOLS.iter().any(|&(t, d)| t == name && d == on) {
+            self.tools.remove(name);
+        } else {
+            self.tools.insert(name.into(), on);
+        }
+    }
+
+    /// The tools that are on, in `TOOLS` order.
+    pub fn tools_on(&self) -> Vec<&'static str> {
+        TOOLS.iter().map(|t| t.0).filter(|t| self.tool_on(t)).collect()
     }
 
     pub fn is_excluded(&self, app: &str) -> bool {
@@ -451,6 +481,26 @@ mod tests {
         assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, cube_llm::route::PRESETS[n - 1].1));
         assert!(!c.delete_endpoint());
         assert_eq!(c.endpoint, cube_llm::route::PRESETS[n - 1].1);
+    }
+
+    #[test]
+    fn tools_keep_only_changes_and_read_the_old_shell_switch() {
+        let mut c = Config::default();
+        assert_eq!(c.tools_on(), ["computer", "ask", "idle", "tell", "end"]);
+        c.set_tool("idle", false);
+        c.set_tool(crate::tools::NAME, true);
+        assert_eq!(c.tools_on(), ["computer", "ask", "tell", "end", crate::tools::NAME]);
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["tools"], serde_json::json!({"idle": false, "shell": true}));
+        assert!(json.get("code_tools").is_none());
+        assert_eq!(Config::parse(json.to_string().as_bytes()).unwrap(), c);
+        c.set_tool("idle", true);
+        c.set_tool(crate::tools::NAME, false);
+        assert!(c.tools.is_empty());
+        // Older configs: the shell switch, unless tools already say.
+        assert!(Config::parse(br#"{"code_tools": true}"#).unwrap().tool_on(crate::tools::NAME));
+        assert!(!Config::parse(br#"{"code_tools": true, "tools": {"shell": false}}"#).unwrap().tool_on(crate::tools::NAME));
+        assert_eq!(Config::parse(br#"{"code_tools": false}"#).unwrap(), Config::default());
     }
 
     #[test]

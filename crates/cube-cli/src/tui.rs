@@ -324,7 +324,7 @@ enum Field {
     Options,
     Screen,
     Cursor,
-    Code,
+    Tools,
     Approval,
     Quiet,
     MinLook,
@@ -342,7 +342,7 @@ const FIELDS: [(Field, &str, &str); 14] = [
     (Field::Options, "  Request options", "What each request sends besides the conversation, for the endpoint and model above: temperature, top_p, max tokens, reasoning effort, tool choice, whether reasoning is kept, and any extra field. Enter opens them. When a provider refuses a field, the log shows its words: change that field here."),
     (Field::Screen, "Capture scope", crate::os::SCREEN_HELP),
     (Field::Cursor, "Borrow cursor", "Lets Cube move your pointer for hover, drag, and pointer actions it can’t perform through accessibility. Cube waits for idle input before using it."),
-    (Field::Code, "Shell commands", crate::os::CODE_HELP),
+    (Field::Tools, "Tools", "Which tools the model has while Cube is always on. One that’s on is in the model’s tools and allowed; one that’s off is left out, and refused if the model calls it anyway. Enter opens them."),
     (Field::Approval, "Approval", "Changes only asks about actions like sending a message or deleting a file. Always asks before desktop actions. Off skips prompts, even for enabled shell commands."),
     (Field::Quiet, "Idle time before desktop actions", "Cube waits until you’ve stopped using the mouse and keyboard for this long before it acts."),
     (Field::MinLook, "Minimum time between looks", "Sets the shortest interval between looks, including looks prompted by a message. After its own step changes the screen, Cube looks right away. Each look is one model call."),
@@ -358,7 +358,7 @@ impl Field {
     }
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
-        (!self.is_text() && self != Field::Options) || self == Field::Endpoint
+        (!self.is_text() && !matches!(self, Field::Options | Field::Tools)) || self == Field::Endpoint
     }
     /// What an edit starts from: a key is typed afresh.
     fn edit_value(self, c: &Config) -> String {
@@ -389,7 +389,14 @@ impl Field {
             Field::Options => c.options().summary(),
             Field::Screen => if c.whole_screen { "Displays" } else { "Active window" }.into(),
             Field::Cursor => onoff(c.allow_cursor),
-            Field::Code => onoff(c.shell_commands),
+            Field::Tools => {
+                let on = c.tools_on();
+                match on.len() {
+                    0 => "None".into(),
+                    n if n == crate::config::TOOLS.len() => format!("All · {}", on.join(", ")),
+                    _ => on.join(", "),
+                }
+            }
             Field::Approval => c.approval_policy.label().into(),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
@@ -415,7 +422,6 @@ impl Field {
             }
             Field::Screen => c.whole_screen = !c.whole_screen,
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
-            Field::Code => c.shell_commands = !c.shell_commands,
             Field::Approval => {
                 const ORDER: [ApprovalPolicy; 3] = [ApprovalPolicy::Every, ApprovalPolicy::Effects, ApprovalPolicy::Never];
                 let i = ORDER.iter().position(|&a| a == c.approval_policy).unwrap_or(1);
@@ -426,7 +432,7 @@ impl Field {
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
-            Field::ApiKey | Field::Model | Field::Options | Field::Excluded => {}
+            Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Excluded => {}
         }
     }
     fn set_text(self, c: &mut Config, v: &str) {
@@ -511,7 +517,7 @@ struct App {
     list: RefCell<Pane>,
     about: RefCell<Pane>,
     setup: RefCell<Pane>,
-    /// The request options.
+    /// The request options, or the tools.
     opt_list: RefCell<Pane>,
     now_view: RefCell<Pane>,
     log_view: Cell<LogView>,
@@ -523,6 +529,8 @@ struct App {
     models: Arc<Mutex<ModelList>>,
     /// Request options for the endpoint and model in use.
     opts: Option<OptsPanel>,
+    /// The tools panel, open at this row of `config::TOOLS`.
+    tool_sel: Option<usize>,
 }
 
 /// An approval as drawn, and when it first showed.
@@ -645,6 +653,19 @@ const OPTS: [(Opt, &str, &str); 7] = [
     (Opt::KeepReasoning, "Keep reasoning", "Kept (Cube’s): the model’s reasoning goes back to it with its earlier calls, and a local server (llama.cpp, vLLM, …) is asked to keep it in its template (chat_template_kwargs), Z.ai with thinking.clear_thinking. Not kept: for a provider that refuses reasoning fields in a request."),
     (Opt::Extra, "Extra fields", "A JSON object merged into the request last: a value adds or replaces a field, null removes one. Example: {\"parallel_tool_calls\": null, \"top_k\": 40}"),
 ];
+
+/// What each always-on tool lets the model do, by its name in `config::TOOLS`.
+fn tool_help(name: &str) -> &'static str {
+    match name {
+        "computer" => "Desktop actions on what Cube sees: click, type, press keys, choose menu items, scroll, drag and zoom in. Off, Cube can still watch and talk but not act.",
+        "ask" => "Stop and ask you a question, answered here. Off, the model can’t wait for an answer from you.",
+        "idle" => "Say there’s nothing to do on this look. Off, every look must act, talk or end.",
+        "tell" => "Show you a short message here, and as a desktop notification while Cube isn’t in front.",
+        "end" => "End the conversation once everything you asked is finished: Cube stops looking until you write again.",
+        crate::tools::NAME => crate::os::CODE_HELP,
+        _ => "",
+    }
+}
 
 const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
@@ -776,6 +797,8 @@ enum Hit {
     Model(usize),
     /// A request option: select it; once selected, change it.
     Opt(usize),
+    /// A tool: select it; once selected, turn it on or off.
+    Tool(usize),
 }
 
 /// How long quitting waits for the engine to stop on its own.
@@ -1005,7 +1028,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph
 impl App {
     fn new(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared, tx, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None }
+        Self { shared, tx, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1120,6 +1143,27 @@ impl App {
         }
     }
 
+    fn tools_key(&mut self, k: KeyEvent) {
+        let Some(sel) = &mut self.tool_sel else { return };
+        let n = crate::config::TOOLS.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.tool_sel = None,
+            KeyCode::Up | KeyCode::Char('k') => *sel = (*sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1) % n,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
+                let name = crate::config::TOOLS[*sel].0;
+                let mut cfg = self.cfg.clone();
+                cfg.set_tool(name, !cfg.tool_on(name));
+                if cfg.tools_on().is_empty() {
+                    self.flash = Some(("Keep at least one tool on: with none, Cube can’t answer a look".into(), Color::Yellow));
+                } else {
+                    self.commit(cfg);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn save_options(&mut self, o: Options) {
         let mut cfg = self.cfg.clone();
         cfg.set_options(o);
@@ -1208,6 +1252,10 @@ impl App {
         }
         if self.opts.is_some() && matches!(self.screen, Screen::Settings { .. }) {
             self.opts_key(k);
+            return true;
+        }
+        if self.tool_sel.is_some() && matches!(self.screen, Screen::Settings { .. }) {
+            self.tools_key(k);
             return true;
         }
         match self.screen {
@@ -1333,6 +1381,7 @@ impl App {
             KeyCode::Delete | KeyCode::Backspace if field == Field::Endpoint => return self.delete_endpoint(delete_armed),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Model => return self.open_picker(),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Options => return self.opts = Some(OptsPanel { sel: 0, edit: None }),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
             KeyCode::Enter | KeyCode::Char(' ') if field.is_text() => return *edit = Some(Editor::new(&field.edit_value(&self.cfg))),
             KeyCode::Enter | KeyCode::Char(' ') => 0,
             KeyCode::Left | KeyCode::Char('h') => -1,
@@ -1391,9 +1440,10 @@ impl App {
                     pane.scroll(by);
                     return;
                 }
-                let (sel, all, list) = match &self.opts {
-                    Some(p) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
-                    None => (*sel, FIELDS.len(), self.list.get_mut()),
+                let (sel, all, list) = match (&self.opts, self.tool_sel) {
+                    (Some(p), _) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
+                    (None, Some(t)) => (t, crate::config::TOOLS.len(), self.opt_list.get_mut()),
+                    (None, None) => (*sel, FIELDS.len(), self.list.get_mut()),
                 };
                 // It stops at the ends, where the keys go around.
                 list.max() > 0 && if down { sel + 1 < all } else { sel > 0 }
@@ -1440,6 +1490,14 @@ impl App {
                     return;
                 }
                 self.opts_key(KeyEvent::from(KeyCode::Enter));
+            }
+            Hit::Tool(i) => {
+                let Some(sel) = &mut self.tool_sel else { return };
+                if *sel != i {
+                    *sel = i;
+                    return;
+                }
+                self.tools_key(KeyEvent::from(KeyCode::Enter));
             }
             Hit::Field(i, dir) => {
                 let Screen::Settings { sel, edit: None } = &mut self.screen else { return };
@@ -1549,6 +1607,11 @@ impl App {
             Screen::Settings { .. } if self.opts.as_ref().is_some_and(|p| p.edit.is_some()) => {
                 &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("empty", "Cube’s", None), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))]
             }
+            Screen::Settings { .. } if self.tool_sel.is_some() => &[
+                ("↑↓", "choose", None),
+                ("←→ Enter", "on/off", None),
+                ("Esc", "back", Some((KeyCode::Esc, NONE))),
+            ],
             Screen::Settings { .. } if self.opts.is_some() => &[
                 ("↑↓", "choose", None),
                 ("←→ Enter", "change", None),
@@ -1778,7 +1841,7 @@ impl App {
     fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize, edit: Option<&Editor>) {
         let width = area.width.saturating_sub(4) as usize;
         let full = FIELDS.len() as u16 + 2;
-        let opts = self.opts.as_ref().map(|p| self.opts_text(p, width));
+        let opts = self.opts.as_ref().map(|p| self.opts_text(p, width)).or_else(|| self.tool_sel.map(|t| self.tools_text(t, width)));
         // A short window takes rows from the list first, then from the texts.
         let [list, help, perms] = match &opts {
             Some(t) => {
@@ -1809,7 +1872,7 @@ impl App {
                 let room = (inner.width as usize).saturating_sub(label.width());
                 let arrows = on && fl.steps();
                 let shown = ellipsize(&fl.value(&self.cfg), room.saturating_sub(if arrows { 4 } else { 0 }));
-                if edit.is_none() && self.picker.is_none() && self.opts.is_none() {
+                if edit.is_none() && self.picker.is_none() && self.opts.is_none() && self.tool_sel.is_none() {
                     if arrows {
                         // The ‹ › arrows around the value step it down and up.
                         let x = row.x + label.width() as u16;
@@ -1837,12 +1900,17 @@ impl App {
             return;
         }
         let mut about = self.about.borrow_mut();
-        if let (Some(p), Some(t)) = (&self.opts, opts) {
+        if let Some(t) = opts {
             // The list gave up rows for this: it comes back as it was.
             pane.top = before;
             self.setup.take();
-            about.show(OPTS[p.sel].2);
-            self.draw_opts(f, help, t, &mut about);
+            let (of, title, hit): (&str, String, fn(usize) -> Hit) = match (&self.opts, self.tool_sel) {
+                (Some(p), _) => (OPTS[p.sel].2, format!("Request options{{}} · {} at {}", self.cfg.model(), self.cfg.endpoint()), Hit::Opt),
+                (None, Some(i)) => (tool_help(crate::config::TOOLS[i].0), "Tools{} · always on".into(), Hit::Tool),
+                (None, None) => unreachable!("a panel is open"),
+            };
+            about.show(of);
+            self.draw_opts(f, help, t, &mut about, &title, hit);
             return;
         }
         about.show(FIELDS[sel].2);
@@ -1921,8 +1989,29 @@ impl App {
         OptsText { rows, at, about, most }
     }
 
-    /// The request options under the settings, with the fields they send.
-    fn draw_opts(&self, f: &mut Frame, area: Rect, t: OptsText, about: &mut Pane) {
+    /// The tools, on or off, wrapped to `width` columns.
+    fn tools_text(&self, sel: usize, width: usize) -> OptsText {
+        const LABEL: usize = 14;
+        let mut rows = vec![];
+        for (i, &(name, _)) in crate::config::TOOLS.iter().enumerate() {
+            let on = i == sel;
+            let value = if self.cfg.tool_on(name) { "On" } else { "Off" };
+            let value = if on { format!("‹ {value} ›") } else { value.into() };
+            let label = format!(" {} {name:<width$}", if on { "▸" } else { " " }, width = LABEL - 3);
+            rows.push((i, Line::from(vec![Span::raw(label), Span::styled(value, Style::new().cyan())])));
+        }
+        let dim = Style::new().dark_gray();
+        let note = "On: in the model’s tools and allowed. Off: left out, and refused if the model calls it anyway.";
+        let mut about: Vec<Line> = wrap(tool_help(crate::config::TOOLS[sel].0), width).into_iter().map(|l| Line::styled(l, dim)).collect();
+        about.push(Line::default());
+        about.extend(wrap(note, width).into_iter().map(|l| Line::styled(l, dim)));
+        let most = tallest(crate::config::TOOLS.iter().map(|t| tool_help(t.0)), width) + 1 + wrap(note, width).len();
+        OptsText { rows, at: sel..sel + 1, about, most }
+    }
+
+    /// The request options or the tools under the settings, with what the
+    /// selected one does. `title` has `{}` where the lines shown go.
+    fn draw_opts(&self, f: &mut Frame, area: Rect, t: OptsText, about: &mut Pane, title: &str, hit: fn(usize) -> Hit) {
         let inner = panel("").inner(area);
         // Too short for both, the options and the text about them each get
         // what the other leaves, and at least half.
@@ -1934,7 +2023,7 @@ impl App {
         pane.fit(list, list.height as usize, t.rows.len());
         pane.follow(t.at);
         for ((i, line), row) in t.rows.into_iter().skip(pane.top).zip(list.rows()) {
-            self.hit(row, Hit::Opt(i));
+            self.hit(row, hit(i));
             f.render_widget(line, row);
         }
         about.fit(text, text.height as usize, t.about.len());
@@ -1943,7 +2032,7 @@ impl App {
         }
         f.render_widget(Paragraph::new(t.about.into_iter().skip(about.top).take(about.rows).collect::<Vec<_>>()), text);
         let lines = if pane.max() > 0 { format!(" · {}", pane.range()) } else { String::new() };
-        f.render_widget(panel(&format!("Request options{lines} · {} at {}", self.cfg.model(), self.cfg.endpoint())), area);
+        f.render_widget(panel(&title.replacen("{}", &lines, 1)), area);
     }
 
     /// The endpoint's models under the settings, filtered by what you type.
@@ -2781,6 +2870,45 @@ mod tests {
         press(&mut a, KeyCode::Home);
         let start = sized(&a, 60, 16);
         assert!(start.contains("{\"note\"") && !start.contains("the end"), "{start}");
+    }
+
+    /// Tools open from their row; each turns on and off, the last one stays.
+    #[test]
+    fn tools_panel_turns_each_tool_on_and_off() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Tools).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut a = app(Screen::Settings { sel, edit: None });
+        a.tx = tx;
+        let list = sized(&a, 116, 30);
+        assert!(list.contains("computer, ask, idle, tell, end") && !list.contains("Shell commands"), "{list}");
+        press(&mut a, KeyCode::Enter);
+        let open = sized(&a, 116, 30);
+        assert!(open.contains("Tools · always on") && open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
+        assert!(open.contains("Desktop actions on what Cube sees"), "{open}");
+        // Shell, the last row: on.
+        press(&mut a, KeyCode::Up);
+        press(&mut a, KeyCode::Right);
+        assert!(a.cfg.tool_on(crate::tools::NAME));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(crate::tools::NAME)));
+        assert!(sized(&a, 116, 30).contains("▸ shell      ‹ On ›"));
+        // Idle by a click: select, then toggle.
+        tap(&mut a, "idle   ");
+        assert!(a.cfg.tool_on("idle"));
+        tap(&mut a, "idle   ");
+        assert!(!a.cfg.tool_on("idle"));
+        // All off but one: that one stays.
+        for name in ["computer", "ask", "tell", "end"] {
+            a.tool_sel = Some(crate::config::TOOLS.iter().position(|t| t.0 == name).unwrap());
+            press(&mut a, KeyCode::Enter);
+        }
+        assert_eq!(a.cfg.tools_on(), [crate::tools::NAME]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.tools_on(), [crate::tools::NAME], "the last tool stays on");
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least one tool")));
+        press(&mut a, KeyCode::Esc);
+        assert!(a.tool_sel.is_none() && sized(&a, 116, 30).contains("▸ Tools"));
+        assert!(sized(&a, 116, 30).contains(" shell"), "the row lists what's on");
     }
 
     /// The activity log scrolls to its oldest entry and stays there as new
