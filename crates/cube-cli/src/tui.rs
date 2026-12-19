@@ -1534,8 +1534,7 @@ impl App {
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
-                ("↑↓", "expand entries", None),
-                ("Esc", "pause/resume", Some((KeyCode::Esc, NONE))),
+                (crate::os::PAUSE_KEYS, "pause/resume", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
                 ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
                 ("Ctrl+C", "quit", None),
@@ -2562,7 +2561,7 @@ mod tests {
         tap(&mut a, "Stopped desktop actions");
         assert_eq!(a.expanded, None);
         // Footer keys press; quit and ↑↓ don't take clicks.
-        tap(&mut a, "Esc pause/resume");
+        tap(&mut a, "pause/resume");
         assert!(a.shared.lock().unwrap().pause.is_on());
         tap(&mut a, "Ctrl+C quit");
         tap(&mut a, "Ctrl+L clear");

@@ -12,6 +12,8 @@ mod imp {
     pub const PAUSE_SHORT: &str = "right Option twice";
     pub const PAUSE_LONG: &str = "tap right Option twice";
     pub const PAUSED_BY_GESTURE: &str = "right Option twice";
+    /// The TUI footer's pause keys: Esc in Cube, the gesture anywhere.
+    pub const PAUSE_KEYS: &str = "Esc / right Option ×2";
     /// How a run is cancelled, and what counts as taking over.
     pub const CANCEL_KEY: &str = "Esc";
     pub const TASK_INPUT_HELP: &str = "Esc cancels. A mouse click or another key press prompts you to continue.";
@@ -44,6 +46,7 @@ mod imp {
     pub const PAUSE_SHORT: &str = "the pause shortcut";
     pub const PAUSE_LONG: &str = "use the desktop pause shortcut configured by cube setup";
     pub const PAUSED_BY_GESTURE: &str = "pause shortcut";
+    pub const PAUSE_KEYS: &str = "Esc / pause shortcut";
     pub const CANCEL_KEY: &str = "the pause shortcut";
     pub const TASK_INPUT_HELP: &str = "The desktop pause shortcut cancels. Esc also cancels on X11. Other detected input prompts you to continue.";
     pub const INPUT_STOPS_ACTIONS: &str = "Mouse and keyboard activity stops desktop actions on Wayland. On X11, clicks and key presses stop them.";
@@ -75,6 +78,7 @@ mod imp {
     pub const PAUSE_SHORT: &str = "right Ctrl twice";
     pub const PAUSE_LONG: &str = "tap right Ctrl twice";
     pub const PAUSED_BY_GESTURE: &str = "right Ctrl twice";
+    pub const PAUSE_KEYS: &str = "Esc / right Ctrl ×2";
     pub const CANCEL_KEY: &str = "Esc";
     pub const TASK_INPUT_HELP: &str = "Esc cancels. A mouse click or another key press prompts you to continue.";
     pub const INPUT_STOPS_ACTIONS: &str = "A mouse click or key press stops desktop actions.";
