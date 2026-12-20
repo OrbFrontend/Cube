@@ -13,7 +13,7 @@ fn home() -> PathBuf {
     var("HOME").unwrap_or_else(std::env::temp_dir)
 }
 
-/// Settings, what you said, the audit log and saved looks. macOS:
+/// Settings, what you said, the logs and saved looks (when kept). macOS:
 /// `~/Library/Application Support/Cube`; Linux: `$XDG_CONFIG_HOME/cube`
 /// (`~/.config/cube`); Windows: `%APPDATA%\Cube`.
 pub fn config() -> PathBuf {

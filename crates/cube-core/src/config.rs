@@ -362,6 +362,37 @@ pub fn save_ended(reason: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// How big a log in the settings folder grows before a new one starts.
+const LOG_BYTES: u64 = 1 << 20;
+
+/// Open the log `name` (audit.jsonl, cube.log) in the settings folder for
+/// appending, readable only by you, making the folder if needed. Past
+/// `LOG_BYTES` it is kept as `<stem>.1.<ext>`, replacing the one before, and
+/// a new one starts: a log never takes more than twice `LOG_BYTES`.
+pub fn open_log(name: &str) -> Option<std::fs::File> {
+    open_capped(&dir().join(name), LOG_BYTES)
+}
+
+fn open_capped(path: &std::path::Path, cap: u64) -> Option<std::fs::File> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= cap) {
+        let ext = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
+        let _ = std::fs::rename(path, path.with_extension(format!("1{ext}")));
+    }
+    let open = || {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(path)
+    };
+    open()
+        .or_else(|_| {
+            std::fs::create_dir_all(path.parent().unwrap_or(path))?;
+            open()
+        })
+        .ok()
+}
+
 /// Write JSON atomically, readable only by you: config.json can hold a key.
 fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
@@ -518,5 +549,29 @@ mod tests {
         let c = Config::parse(br#"{"brief": "pick the kindest option"}"#).unwrap();
         assert_eq!(c.legacy_brief.as_deref(), Some("pick the kindest option"));
         assert!(!serde_json::to_string(&c).unwrap().contains("brief"));
+    }
+
+    #[test]
+    fn a_full_log_rolls_over_once() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("cube-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+        let old = dir.join("audit.1.jsonl");
+        // The folder is made on first use.
+        writeln!(open_capped(&path, 8).unwrap(), "first").unwrap();
+        writeln!(open_capped(&path, 8).unwrap(), "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        // Full: it becomes the older log, replacing the one before.
+        std::fs::write(&old, "oldest\n").unwrap();
+        writeln!(open_capped(&path, 8).unwrap(), "third").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "first\nsecond\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -294,18 +294,25 @@ pub(crate) fn note_shell(transcript: &mut Transcript, summary: String, result: O
     }
 }
 
-/// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`).
+/// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`,
+/// capped by `config::open_log`).
 pub(crate) fn audit(entry: Value) {
     use std::io::Write;
-    let dir = crate::config::dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("audit.jsonl")) {
+    if let Some(mut f) = crate::config::open_log("audit.jsonl") {
         let _ = writeln!(f, "{entry}");
     }
 }
 
 /// How many looks `save_look` keeps.
 const LOOKS_KEPT: usize = 50;
+
+/// Whether `save_look` keeps anything: only with `CUBE_SAVE_LOOKS=1`, for
+/// debugging. A look is a screenshot and a whole conversation, written after
+/// every model call, so by default nothing is.
+pub(crate) fn saving_looks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CUBE_SAVE_LOOKS").is_some_and(|v| v == "1"))
+}
 
 /// A new look's id: the time in ms, which also names its saved copy.
 pub(crate) fn look_id() -> u128 {
@@ -318,8 +325,12 @@ pub(crate) fn look_id() -> u128 {
 /// besides the system prompt (`conversation`, from `Transcript::record`:
 /// each screenshot named `look:<id>`, on disk while its look is among the
 /// newest `LOOKS_KEPT`). `timing`: where the look's time went, in ms
-/// (`look_timing`).
-pub(crate) fn save_look(look: &Look, conversation: Vec<Value>, reply: &Result<cube_llm::ToolCall, String>, model: &str, timing: Value) {
+/// (`look_timing`). Nothing unless `saving_looks`.
+pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, reply: &Result<cube_llm::ToolCall, String>, model: &str, timing: Value) {
+    if !saving_looks() {
+        return;
+    }
+    let conversation = conversation();
     let ms = look.id;
     let reply = match reply {
         Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text}),
@@ -1633,7 +1644,7 @@ impl Task<'_> {
         let t0 = Instant::now();
         let (result, context) = self.client.call_for_look(&messages, &self.tools);
         drop(messages);
-        save_look(&look, self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen));
+        save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen));
         let Observation { marks, n_ocr, n_ax, ocr_ms, ax_ms, .. } = seen;
         let call = match result {
             Ok(c) => c,

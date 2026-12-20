@@ -316,9 +316,10 @@ fn capture_spectacle(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
     if !d.windows.iter().any(|w| w.key == uuid && w.active) {
         return Err("without KWin ScreenShot2 access only the active window can be captured".into());
     }
-    let dir = std::env::temp_dir().join(format!("cube-{}", std::process::id()));
+    // Uncompressed: kept in memory where the desktop allows, not on disk.
+    let dir = crate::portal::runtime_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join("shot.ppm");
+    let file = dir.join(format!("shot-{}.ppm", std::process::id()));
     let ok = std::process::Command::new("spectacle")
         .args(["-b", "-n", "-a", "-e", "-S", "-o"])
         .arg(&file)

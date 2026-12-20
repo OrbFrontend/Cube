@@ -1714,7 +1714,7 @@ impl Engine<'_> {
         let t0 = Instant::now();
         let (result, context) = self.client.call_for_look(&messages, &tools(&on));
         drop(messages);
-        agent::save_look(&look, self.transcript.record(&self.client, &look), &result, &self.client.model, agent::look_timing(started, t0, &seen));
+        agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, agent::look_timing(started, t0, &seen));
         let marks = seen.marks;
         // Paused while the model thought: the look is dropped. What you said
         // stays unread, and this view is looked at again after you resume.
@@ -2520,8 +2520,9 @@ mod tests {
         assert_eq!(prose_to_show(&said("idle", json!({}), " \n")), None);
     }
 
-    /// Lab 44: replay a saved look against a live model and print what Cube
-    /// would show. `CUBE_LOOK=~/.config/cube/looks/<id>.json`, optionally
+    /// Lab 44: replay a saved look (kept with `CUBE_SAVE_LOOKS=1`) against a
+    /// live model and print what Cube would show.
+    /// `CUBE_LOOK=~/.config/cube/looks/<id>.json`, optionally
     /// `CUBE_ENDPOINT` (default http://localhost:5000/v1) and `CUBE_MODEL`
     /// (default: the look's model).
     #[test]

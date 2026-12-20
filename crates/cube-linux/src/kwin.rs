@@ -44,11 +44,6 @@ fn sink_name() -> Result<String, String> {
         .clone()
 }
 
-fn script_dir() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("cube")
-}
-
 /// Run `expr` (a JavaScript expression, evaluated inside KWin) and return its
 /// value as JSON text. `expr` must evaluate to something JSON-serializable.
 fn eval(expr: &str) -> Result<String, String> {
@@ -60,7 +55,7 @@ fn eval(expr: &str) -> Result<String, String> {
         "var __r; try {{ __r = JSON.stringify((function() {{ return {expr}; }})()); }} catch (e) {{ __r = JSON.stringify({{__error: String(e)}}); }}\n\
          callDBus({me:?}, {SINK_PATH:?}, \"org.cube.Sink\", \"Put\", {token:?}, __r);\n"
     );
-    let dir = script_dir();
+    let dir = crate::portal::runtime_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let file = dir.join(format!("{plugin}.js"));
     std::fs::write(&file, js).map_err(|e| format!("{}: {e}", file.display()))?;

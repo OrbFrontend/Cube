@@ -129,3 +129,10 @@ pub(crate) fn config_home() -> Option<std::path::PathBuf> {
 pub(crate) fn state_dir() -> std::path::PathBuf {
     config_home().unwrap_or_else(std::env::temp_dir).join("cube")
 }
+
+/// Where Cube puts files only for this session (scripts for KWin, a
+/// screenshot spectacle took): `$XDG_RUNTIME_DIR/cube`, which is in memory
+/// and only yours, else the temporary folder.
+pub(crate) fn runtime_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("cube")
+}

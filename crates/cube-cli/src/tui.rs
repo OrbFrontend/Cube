@@ -61,12 +61,11 @@ pub fn run() -> Result<(), String> {
     ui.join().map_err(|_| "the TUI crashed".to_string())?
 }
 
-/// Send stderr to Cube's log file while the TUI owns the terminal.
+/// Send stderr to Cube's log file while the TUI owns the terminal (capped by
+/// `config::open_log`).
 fn redirect_stderr() -> String {
-    let dir = cube_core::config::dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("cube.log");
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    let path = cube_core::config::dir().join("cube.log");
+    if let Some(f) = cube_core::config::open_log("cube.log") {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
