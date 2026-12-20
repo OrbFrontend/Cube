@@ -2,6 +2,10 @@
 
 Cube lets an AI model look at your screen and use your apps the way you do: it reads what's on screen, then clicks, types and scrolls. Give it a task, or leave it running and talk to it while you work. It runs on macOS, Linux and Windows.
 
+<div align="center">
+  <img src="cube.png" alt="Cube's terminal UI after a task" width="800">
+</div>
+
 ## Solution Overview
 
 Cube works **vision first**. Every step it takes a screenshot, reads the text in it with local OCR, and asks the model what to do. When an app exposes its accessibility tree, Cube uses it as a shortcut for more precise targets, but it never depends on it. That is why it works in a video game as well as in a text editor.
