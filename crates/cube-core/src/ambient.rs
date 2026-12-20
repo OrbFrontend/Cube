@@ -2010,7 +2010,7 @@ impl Engine<'_> {
             self.transcript.note("Your text was shown to the user.");
         }
         let note = call.args["note"].as_str().unwrap_or("").trim();
-        let line = || format!("{note}  ({} ms, {})", t0.elapsed().as_millis(), call.cache_note());
+        let line = || format!("{note}  ({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
         // Only the tools it was given: one that's off is refused, and it hears why.
         if !on.contains(&call.name.as_str()) {
             let why = if crate::config::TOOLS.iter().any(|t| t.0 == call.name) {
@@ -2104,7 +2104,15 @@ impl Engine<'_> {
                     self.transcript.note(summary);
                     self.transcript.note(PAUSED_BEFORE);
                 } else {
+                    // Output doesn't change the screen: without a look of its
+                    // own, the model might never read it. The time between
+                    // looks still holds, so commands can't chain unpaced.
+                    let ran = result.is_some();
                     agent::note_shell(&mut self.transcript, summary, result);
+                    if ran {
+                        self.relook_view(view);
+                        self.next_check = Instant::now();
+                    }
                 }
             }
             other => {
@@ -2298,8 +2306,14 @@ impl Engine<'_> {
                 }
                 self.sync_pause();
             }
-            // With nothing to show for it, a slow app gets the usual time to react.
-            BatchEnd::Finished(changed) => self.follow_up = changed,
+            // At once, not at the check planned before the model call. With
+            // nothing to show for it, a slow app gets the usual time to react.
+            BatchEnd::Finished(changed) => {
+                self.follow_up = changed;
+                if changed {
+                    self.next_check = Instant::now();
+                }
+            }
             BatchEnd::Stop => {}
         }
         Ok(())
@@ -2634,7 +2648,7 @@ mod tests {
         let mut heard = vec![(look.id, said[0].0.clone(), said[0].1.clone())];
         let mut earlier = vec![];
         let call = cube_llm::ToolCall {
-            name: "computer".into(), args: json!({"note":"save draft","steps":[]}), cost: None, prompt_tokens: 0, cached_tokens: 0,
+            name: "computer".into(), args: json!({"note":"save draft","steps":[]}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
             message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(),
         };
         t.push(&c, look, &call);
@@ -2847,7 +2861,7 @@ mod tests {
 
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {
         cube_llm::ToolCall {
-            name: name.into(), args, cost: None, prompt_tokens: 0, cached_tokens: 0,
+            name: name.into(), args, cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
             message: json!({"role":"assistant"}), reasoning: String::new(), text: text.into(),
         }
     }

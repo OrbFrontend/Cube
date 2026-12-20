@@ -149,6 +149,11 @@ pub struct ToolCall {
     /// Prompt tokens in all, and how many of them were read from the cache.
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
+    /// Tokens the model wrote, reasoning included.
+    pub output_tokens: u64,
+    /// Bytes of the request bodies sent for this call (the screenshots
+    /// kept in the conversation go up again with every request).
+    pub sent_bytes: usize,
     /// The assistant message to replay: content, reasoning under the names
     /// the provider used, and this one call.
     pub message: Value,
@@ -160,9 +165,9 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
-    /// "· 1830/4102 cached" for logs.
-    pub fn cache_note(&self) -> String {
-        format!("{}/{} tokens cached", self.cached_tokens, self.prompt_tokens)
+    /// "1830/4102 tokens cached, 96 out, 412 KB sent" for logs.
+    pub fn usage_note(&self) -> String {
+        format!("{}/{} tokens cached, {} out, {} KB sent", self.cached_tokens, self.prompt_tokens, self.output_tokens, self.sent_bytes.div_ceil(1024))
     }
 }
 
@@ -173,6 +178,7 @@ struct Reply {
     cost: Option<f64>,
     prompt_tokens: u64,
     cached_tokens: u64,
+    output_tokens: u64,
     message: Value,
     reasoning: String,
 }
@@ -338,12 +344,14 @@ impl Client {
         }
     }
 
-    /// POST, retrying dropped connections. Any HTTP status comes back with its body.
-    fn post(&self, r: &Route, auth: Auth, body: Vec<u8>) -> Result<(u16, String), String> {
+    /// POST, retrying dropped connections. Any HTTP status comes back with
+    /// its body. `sent` counts the bytes of every attempt.
+    fn post(&self, r: &Route, auth: Auth, body: Vec<u8>, sent: &mut usize) -> Result<(u16, String), String> {
         let body: Arc<[u8]> = body.into();
         let mut attempt = 0;
         loop {
             attempt += 1;
+            *sent += body.len();
             let (url, headers, body) = (r.url.clone(), self.headers(r, auth), body.clone());
             let res = self.exchange(move |http| {
                 let mut req = http.post(&url).header("Content-Type", "application/json");
@@ -369,7 +377,8 @@ impl Client {
     /// 401/403 where the route is ambiguous, move to the next route on a
     /// 404/405, and as a last resort drop the cache markers. Only status codes
     /// decide; the provider's words go into the error as they are.
-    fn request(&self, messages: &[Value], tools: &Value) -> Result<(Value, Protocol), String> {
+    /// Ok: the answer, its protocol and the bytes sent for it, retries included.
+    fn request(&self, messages: &[Value], tools: &Value) -> Result<(Value, Protocol, usize), String> {
         let model = self.model.clone();
         if model.is_empty() {
             return Err("No model is selected. Pick one in Settings › Model.".into());
@@ -381,11 +390,12 @@ impl Client {
         let mut withdrawn = false;
         // The configured URL's own answer: the one to show if no route works.
         let mut first: Option<String> = None;
+        let mut sent = 0;
         'routes: for (i, r) in routes.iter().enumerate() {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
                 let body = self.body(r, messages, tools, markers)?;
-                let (status, text) = self.post(r, auth, body)?;
+                let (status, text) = self.post(r, auth, body, &mut sent)?;
                 let (status, text) = if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
                         return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
@@ -398,7 +408,7 @@ impl Client {
                                 f.cache_markers_refused |= withdrawn;
                                 f.route = Some(r.clone());
                             });
-                            return Ok((v, r.protocol));
+                            return Ok((v, r.protocol, sent));
                         }
                     }
                 } else {
@@ -453,7 +463,7 @@ impl Client {
     /// One request; the model must answer with exactly one tool call. A model
     /// that answers in prose is asked once more.
     pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
-        let (v, protocol) = self.request(messages, tools)?;
+        let (v, protocol, mut sent_bytes) = self.request(messages, tools)?;
         let mut reply = parse(&v, protocol)?;
         if reply.call.is_none() {
             eprintln!("{} answered without a tool call; asking again.", self.model);
@@ -467,17 +477,21 @@ impl Client {
                 again.push(reply.message);
             }
             again.push(json!({"role":"user","content":NUDGE}));
-            let (v, protocol) = self.request(&again, tools)?;
+            let (v, protocol, sent) = self.request(&again, tools)?;
+            sent_bytes += sent;
             let mut second = parse(&v, protocol)?;
             second.prepend_prose(&reply.text);
             let cost = reply.cost.zip(second.cost).map(|(a, b)| a + b);
-            reply = Reply { cost, ..second };
+            reply = Reply { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
         }
         let Some((name, args)) = reply.call else {
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
         };
-        Ok(ToolCall { name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, message: reply.message, reasoning: reply.reasoning, text: reply.text })
+        Ok(ToolCall {
+            name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens,
+            sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text,
+        })
     }
 
     /// Only trimming needs the context, so the first look can ask for it
@@ -696,6 +710,7 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
         cost: usage["cost"].as_f64(),
         prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
         cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
         message,
         reasoning,
     })
@@ -908,9 +923,9 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn prose_answer_is_asked_again() {
-        let prose = json!({"choices":[{"message":{"content":"I'd idle.","reasoning_content":"Nothing changed."}}],"usage":{"cost":0.001}});
+        let prose = json!({"choices":[{"message":{"content":"I'd idle.","reasoning_content":"Nothing changed."}}],"usage":{"cost":0.001,"completion_tokens":30}});
         let mut call = serde_json::from_str::<Value>(&tool("idle")).unwrap();
-        call["usage"] = json!({"cost":0.002});
+        call["usage"] = json!({"cost":0.002,"completion_tokens":12});
         let (addr, server) = serve(vec![(200, prose.to_string()), (200, call.to_string())]);
         let c = test_client(format!("{addr}/v1"));
         let got = c.one_tool_call(&turn(), &json!([])).unwrap();
@@ -920,6 +935,9 @@ mod tests {
         let seen = server.join().unwrap();
         assert_eq!(seen[1].2["messages"][2], json!({"role":"assistant","content":"I'd idle.","reasoning_content":"Nothing changed."}));
         assert_eq!(seen[1].2["messages"][3], json!({"role":"user","content":NUDGE}));
+        // Both requests count: what was written and what went up.
+        assert_eq!(got.output_tokens, 42);
+        assert_eq!(got.sent_bytes, seen.iter().map(|s| s.2.to_string().len()).sum::<usize>());
     }
 
     #[test]

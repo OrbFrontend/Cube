@@ -161,7 +161,8 @@ impl Overlay {
             look.text = text.encode_utf16().collect();
         }
         let (fx, fy) = self.pos.unwrap_or((x, y));
-        let frames = if self.pos.is_some() { 14 } else { 1 };
+        // Glide and beat come before every borrowed action: ~170 ms in all.
+        let frames = if self.pos.is_some() { 8 } else { 1 };
         for i in 1..=frames {
             let t = i as f64 / frames as f64;
             let e = 1.0 - (1.0 - t).powi(3); // ease out
@@ -170,7 +171,7 @@ impl Overlay {
             pump(0.014);
         }
         self.pos = Some((x, y));
-        pump(0.12); // a beat so the user can see where it is going
+        pump(0.06); // a beat so the user can see where it is going
     }
 
     /// A short flash at the click.

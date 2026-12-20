@@ -1164,12 +1164,15 @@ impl Ctx {
             return refused(frame, "ERROR open_app is not available: you work in the window the user is in");
         }
         let before = ax::frontmost_pid().ok();
+        // Already in front (named as `open_app` matches it): no switch is
+        // coming, so don't wait for one.
+        let here = before.and_then(ax::app_name).is_some_and(|n| n.eq_ignore_ascii_case(name.trim()));
         if name.trim().is_empty() || !open_app(name.trim()) {
             return refused(frame, format!("ERROR no app named {name:?}"));
         }
         // Wait for it to come forward (a launch takes longer).
         let t = Instant::now();
-        while ax::frontmost_pid().ok() == before && t.elapsed() < Duration::from_secs(5) {
+        while !here && ax::frontmost_pid().ok() == before && t.elapsed() < Duration::from_secs(5) {
             sleep(Duration::from_millis(100));
         }
         sleep(Duration::from_millis(500));
@@ -1799,7 +1802,7 @@ impl Task<'_> {
         }
         self.transcript.trim();
         let model_ms = t0.elapsed().as_millis();
-        let timing = format!("turn {turn}: {n_ocr} OCR marks in {ocr_ms} ms, {n_ax} AX controls in {ax_ms} ms, model {model_ms} ms, {}", call.cache_note());
+        let timing = format!("turn {turn}: {n_ocr} OCR marks in {ocr_ms} ms, {n_ax} AX controls in {ax_ms} ms, model {model_ms} ms, {}", call.usage_note());
         if call.name != "computer" {
             say!(self.ctx.console, "{timing}");
         }
@@ -2529,7 +2532,7 @@ pub(crate) mod tests {
         for turn in 1..=3 {
             let look = Look { text: "In front: Preview · window \"blank\"".into(), caption: format!("Above: screenshot of the window, 64x48 px (turn {turn})."), jpeg: Some(jpeg.clone()), ..Default::default() };
             let call = client.one_tool_call(&t.messages(&client, &system, &look), &tools).unwrap();
-            eprintln!("turn {turn}: {} {}", call.name, call.cache_note());
+            eprintln!("turn {turn}: {} {}", call.name, call.usage_note());
             seen.push((call.prompt_tokens, call.cached_tokens));
             t.push(&client, look, &call);
             t.note(format!("the window looks blank ({turn}); {}", "checked every corner of it carefully. ".repeat(20)));

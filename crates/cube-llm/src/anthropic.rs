@@ -164,6 +164,7 @@ pub(crate) fn reply(v: &Value) -> Reply {
         cost: None,
         prompt_tokens: n("input_tokens") + cached + n("cache_creation_input_tokens"),
         cached_tokens: cached,
+        output_tokens: n("output_tokens"),
         message,
         reasoning: reasoning.join("\n\n"),
     }
