@@ -1,6 +1,7 @@
 # Cube
 
-Cube is a Rust AI computer use harness that operates desktop apps using screenshots, accessibility APIs, and simulated input.
+Cube is a Rust computer use AI harness that operates desktop using screenshots, accessibility APIs, and simulated input.
+It has fullscreen mode and active-window mode, bidirectional voice integration and Tauri stub for user interactivity.
 
 ## Architecture
 
