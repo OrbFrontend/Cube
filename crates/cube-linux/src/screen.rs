@@ -1,8 +1,9 @@
 //! Window listing and capture, over the desktop route (`desk`).
 //!
-//! Bounds are the *client* area (no title bar), in global logical pixels,
-//! because captures exclude decorations and AT-SPI positions are relative to
-//! the client area. In screen mode (generic route) they are the monitor's.
+//! Bounds are the *client* area (no title bar, no shadow), in global logical
+//! pixels, because captures exclude both. AT-SPI positions are placed from
+//! the box each app counts from (`Win::origin`). In screen mode (generic
+//! route) bounds are the monitor's.
 //!
 //! Capture per route:
 //! - KDE: KWin's `org.kde.KWin.ScreenShot2.CaptureWindow`, which renders one

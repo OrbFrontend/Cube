@@ -28,6 +28,7 @@ pub(crate) fn desk() -> Result<Desk, String> {
         h: m.h,
         active,
         exact: false,
+        boxes: vec![],
     };
     // The active window first (front to back is unknown beyond that).
     let active = frames.iter().find(|f| f.active);

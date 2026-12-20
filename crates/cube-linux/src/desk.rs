@@ -89,7 +89,8 @@ pub(crate) struct Win {
     pub class: String,
     pub desktop: String,
     pub caption: String,
-    /// Client area (no title bar), global logical pixels. In screen mode
+    /// Client area (no title bar, no shadow): what a capture shows, global
+    /// logical pixels. In screen mode
     /// (`exact` false): the monitor, since the window's place is unknown.
     pub x: f64,
     pub y: f64,
@@ -98,9 +99,28 @@ pub(crate) struct Win {
     pub active: bool,
     /// The bounds are the window's own.
     pub exact: bool,
+    /// Other boxes (x, y, w, h) the app may count its window coordinates
+    /// from, where the route knows them: KWin's frame (title bar included)
+    /// and buffer (shadow included), or the window manager's frame on X11.
+    #[serde(default)]
+    pub boxes: Vec<[f64; 4]>,
 }
 
 impl Win {
+    /// The global point of the app's window coordinate (0, 0) (AT-SPI WINDOW),
+    /// from where its top-level accessible says it is in those coordinates.
+    /// Toolkits differ (lab 47): Qt and GTK 4 count from the client area;
+    /// GTK 3 and Chromium from the buffer, shadow included, and make the top
+    /// level that big; Firefox on Wayland from the buffer too, with a
+    /// client-sized top level placed inside the shadow; GTK 3 under XWayland
+    /// and X11 from the window manager's frame, title bar included. So: the
+    /// first box the top level's size fits, less the top level's own position.
+    pub fn origin(&self, top: Option<(f64, f64, f64, f64)>) -> (f64, f64) {
+        let Some((tx, ty, tw, th)) = top else { return (self.x, self.y) };
+        let fits = |&[_, _, w, h]: &[f64; 4]| (tw - w).abs() < 2.0 && (th - h).abs() < 2.0;
+        let [x, y, ..] = std::iter::once([self.x, self.y, self.w, self.h]).chain(self.boxes.iter().copied()).find(fits).unwrap_or([self.x, self.y, self.w, self.h]);
+        (x - tx, y - ty)
+    }
     pub fn rect(&self) -> Rect {
         Rect { x: self.x, y: self.y, w: self.w, h: self.h }
     }
@@ -181,5 +201,39 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
         Route::Hypr => hypr::cursor(),
         Route::X11 => x11::cursor(),
         Route::Generic => cast::cursor(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Win;
+
+    fn win(client: [f64; 4], boxes: &[[f64; 4]]) -> Win {
+        let boxes = boxes.to_vec();
+        let [x, y, w, h] = client;
+        Win { key: String::new(), pid: 1, class: String::new(), desktop: String::new(), caption: String::new(), x, y, w, h, active: true, exact: true, boxes }
+    }
+
+    /// KWin geometries and top-level extents measured in lab 47.
+    #[test]
+    fn origin_per_toolkit() {
+        // Qt under KWin's title bar: from the client area.
+        assert_eq!(win([274.0, 119.0, 1423.0, 747.0], &[]).origin(Some((0.0, 0.0, 1423.0, 747.0))), (274.0, 119.0));
+        // GTK 4: counts from the client area.
+        assert_eq!(win([600.0, 350.0, 400.0, 300.0], &[[586.0, 338.0, 428.0, 329.0]]).origin(Some((0.0, 0.0, 400.0, 300.0))), (600.0, 350.0));
+        // GTK 3: from the buffer, top level as big as it.
+        assert_eq!(win([600.0, 326.0, 400.0, 347.0], &[[574.0, 303.0, 452.0, 399.0]]).origin(Some((0.0, 0.0, 452.0, 399.0))), (574.0, 303.0));
+        // Chromium: the same.
+        assert_eq!(win([79.0, 79.0, 1762.0, 877.0], &[[63.0, 69.0, 1794.0, 919.0]]).origin(Some((0.0, 0.0, 1794.0, 919.0))), (63.0, 69.0));
+        // Firefox: from the buffer, client-sized top level inside the shadow.
+        assert_eq!(win([43.0, 6.0, 1833.0, 1023.0], &[[-2.0, -39.0, 1923.0, 1113.0]]).origin(Some((45.0, 45.0, 1833.0, 1023.0))), (-2.0, -39.0));
+        // Under XWayland, GTK 3 with KWin's title bar: from the frame.
+        assert_eq!(win([600.0, 368.0, 400.0, 300.0], &[[600.0, 332.0, 400.0, 336.0]]).origin(Some((0.0, 0.0, 400.0, 336.0))), (600.0, 332.0));
+        // Under XWayland, GTK 3 drawing its own frame: from the whole X window (the buffer).
+        assert_eq!(win([633.0, 353.0, 400.0, 347.0], &[[607.0, 330.0, 452.0, 399.0]]).origin(Some((0.0, 0.0, 452.0, 399.0))), (607.0, 330.0));
+        // Under XWayland, Firefox: from the visible window.
+        assert_eq!(win([160.0, 50.0, 1280.0, 900.0], &[[134.0, 27.0, 1332.0, 952.0]]).origin(Some((0.0, 0.0, 1280.0, 900.0))), (160.0, 50.0));
+        // Nothing known about the top level: the client area.
+        assert_eq!(win([10.0, 20.0, 300.0, 200.0], &[[0.0, 0.0, 320.0, 230.0]]).origin(None), (10.0, 20.0));
     }
 }

@@ -8,8 +8,9 @@
 //!
 //! Wayland specifics (lab note 12):
 //! - AT-SPI must be switched on (`org.a11y.Status.IsEnabled`); `enable` does it.
-//! - Positions come back relative to the window: they are offset by the
-//!   window's client origin (from the desktop route) to give global
+//! - Positions come back relative to the window: they are offset by where
+//!   the app's window coordinates start (`Win::origin`: the client area,
+//!   KWin's frame or the shadowed buffer, per toolkit) to give global
 //!   coordinates. In screen mode (generic route) that origin is unknown, so
 //!   elements have no on-screen frame there; actions still work.
 //! - Chromium/Electron need `--force-renderer-accessibility` (or a11y on before
@@ -555,25 +556,32 @@ fn app_of(pid: i32) -> Result<Element, Error> {
     candidates.into_iter().next().ok_or(Error::NoApp(pid))
 }
 
-/// The global client-area origin of a top-level accessible (frame/dialog),
-/// matched to one of `pid`'s windows (only where the route knows positions).
+/// The global point of a top-level accessible's (frame/dialog) window
+/// coordinate (0, 0), from the one of `pid`'s windows it is (only where the
+/// route knows positions).
 fn origin_of(pid: i32, info: &Info) -> Option<(f64, f64)> {
     origin_in(&screen::desk().ok()?.windows, pid, info)
 }
 
 /// `origin_of` against a window list read earlier.
 fn origin_in(windows: &[Win], pid: i32, info: &Info) -> Option<(f64, f64)> {
+    window_in(windows, pid, info).map(|w| w.origin(info.extents))
+}
+
+/// Which of `pid`'s windows a top-level accessible is.
+fn window_in<'a>(windows: &'a [Win], pid: i32, info: &Info) -> Option<&'a Win> {
     let mine: Vec<&Win> = windows.iter().filter(|w| w.pid == pid && w.exact).collect();
     if mine.is_empty() || info.states & ST_SHOWING == 0 {
         return None;
     }
     let name = info.name.trim();
-    let by = |pred: &dyn Fn(&Win) -> bool| mine.iter().find(|w| pred(w)).map(|w| (w.x, w.y));
+    let by = |pred: &dyn Fn(&Win) -> bool| mine.iter().find(|w| pred(w)).copied();
+    let fits = |w: f64, h: f64, (_, _, ew, eh): (f64, f64, f64, f64)| (w - ew).abs() < 2.0 && (h - eh).abs() < 2.0;
     by(&|w| !name.is_empty() && w.caption == name)
         .or_else(|| by(&|w| !name.is_empty() && w.caption.starts_with(name)))
         .or_else(|| if info.states & ST_ACTIVE != 0 { by(&|w| w.active) } else { None })
-        .or_else(|| info.extents.and_then(|(_, _, ew, eh)| by(&|w| (w.w - ew).abs() < 2.0 && (w.h - eh).abs() < 2.0)))
-        .or_else(|| (mine.len() == 1).then(|| (mine[0].x, mine[0].y)))
+        .or_else(|| info.extents.and_then(|e| by(&|w| fits(w.w, w.h, e) || w.boxes.iter().any(|&[_, _, bw, bh]| fits(bw, bh, e)))))
+        .or_else(|| (mine.len() == 1).then(|| mine[0]))
 }
 
 // ---- snapshot -----------------------------------------------------------------
@@ -1008,9 +1016,11 @@ fn element_at(pid: i32, x: f64, y: f64) -> Option<(Element, (f64, f64))> {
     // Like macOS's per-app hit test: the app's own front-most window at the
     // point, even if another app's window covers it.
     let win = d.windows.iter().filter(|w| w.pid == pid && w.exact).find(|w| w.contains(x, y))?;
-    let origin = (win.x, win.y);
     let app = app_of(pid).ok()?;
-    let top = app.children().into_iter().find(|t| read_info(t).ok().is_some_and(|i| origin_of(pid, &i) == Some(origin)))?;
+    let (top, origin) = app.children().into_iter().find_map(|t| {
+        let info = read_info(&t).ok()?;
+        (window_in(&d.windows, pid, &info)?.key == win.key).then(|| (t, win.origin(info.extents)))
+    })?;
     Some((hit_test(top, x - origin.0, y - origin.1), origin))
 }
 
@@ -1058,7 +1068,7 @@ const CHROME_ROLES: [&str; 3] = ["AXToolbar", "AXTabGroup", "AXMenuBar"];
 /// observation. Actual clicks still use fresh, independent hit tests.
 pub struct ChromeMap {
     windows: Vec<Win>,
-    tops: Vec<((f64, f64), Element)>,
+    tops: Vec<(String, (f64, f64), Element)>,
     known: HashMap<Element, bool>,
 }
 
@@ -1070,8 +1080,10 @@ impl ChromeMap {
         let mut tops = vec![];
         if !windows.is_empty() && let Ok(app) = app_of(pid) {
             for top in app.children() {
-                if let Some(origin) = read_info(&top).ok().and_then(|info| origin_of(pid, &info)) {
-                    tops.push((origin, top));
+                if let Some(info) = read_info(&top).ok()
+                    && let Some(w) = window_in(&windows, pid, &info)
+                {
+                    tops.push((w.key.clone(), w.origin(info.extents), top));
                 }
             }
         }
@@ -1080,8 +1092,8 @@ impl ChromeMap {
 
     pub fn at(&mut self, x: f64, y: f64) -> Option<bool> {
         let win = self.windows.iter().find(|w| w.contains(x, y))?;
-        let (_, top) = self.tops.iter().find(|(origin, _)| *origin == (win.x, win.y))?;
-        let el = hit_test(top.clone(), x - win.x, y - win.y);
+        let (_, origin, top) = self.tops.iter().find(|(key, _, _)| *key == win.key)?;
+        let el = hit_test(top.clone(), x - origin.0, y - origin.1);
         self.classify(el, 24)
     }
 

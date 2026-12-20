@@ -39,6 +39,7 @@ struct Atoms {
     wm_desktop: u32,
     wm_pid: u32,
     wm_name: u32,
+    frame_extents: u32,
     utf8: u32,
     wm_window_type: u32,
     type_normal: u32,
@@ -60,6 +61,7 @@ fn connect() -> Result<X, String> {
         wm_desktop: atom("_NET_WM_DESKTOP")?,
         wm_pid: atom("_NET_WM_PID")?,
         wm_name: atom("_NET_WM_NAME")?,
+        frame_extents: atom("_NET_FRAME_EXTENTS")?,
         utf8: atom("UTF8_STRING")?,
         wm_window_type: atom("_NET_WM_WINDOW_TYPE")?,
         type_normal: atom("_NET_WM_WINDOW_TYPE_NORMAL")?,
@@ -146,18 +148,29 @@ pub(crate) fn desk() -> Result<Desk, String> {
         }
         let caption = x.text(w, a.wm_name, a.utf8).or_else(|| x.text(w, AtomEnum::WM_NAME.into(), AtomEnum::ANY)).unwrap_or_default();
         let class = x.text(w, AtomEnum::WM_CLASS.into(), AtomEnum::STRING).and_then(|c| c.split('\0').nth(1).map(str::to_string)).unwrap_or_default();
+        let (x0, y0, ww, wh) = (p.dst_x as f64, p.dst_y as f64, g.width as f64, g.height as f64);
+        // The window manager's frame (left, right, top, bottom): GTK 3 counts
+        // its window coordinates from there (lab 47).
+        let boxes = match x.u32s(w, a.frame_extents, AtomEnum::CARDINAL)[..] {
+            [l, r, t, b] if l + r + t + b > 0 => {
+                let [l, r, t, b] = [l, r, t, b].map(f64::from);
+                vec![[x0 - l, y0 - t, ww + l + r, wh + t + b]]
+            }
+            _ => vec![],
+        };
         windows.push(Win {
             key: format!("x11:{w}"),
             pid,
             class,
             desktop: String::new(),
             caption,
-            x: p.dst_x as f64,
-            y: p.dst_y as f64,
-            w: g.width as f64,
-            h: g.height as f64,
+            x: x0,
+            y: y0,
+            w: ww,
+            h: wh,
             active: Some(w) == active,
             exact: true,
+            boxes,
         });
     }
     Ok(Desk { windows, cursor: cursor(), active_pid })

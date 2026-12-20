@@ -172,6 +172,7 @@ pub(crate) fn desk() -> Result<Desk, String> {
             w: c.size.0,
             h: c.size.1,
             exact: true,
+            boxes: vec![],
         })
         .collect();
     Ok(Desk { windows, cursor, active_pid: active.pid.filter(|p| *p > 0) })

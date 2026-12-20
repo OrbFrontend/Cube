@@ -96,7 +96,20 @@ pub fn available() -> bool {
 
 // ---- the KDE desktop route ----------------------------------------------------
 
+/// The part of a window that is the app's and on screen: client and frame
+/// overlap. That is the client area under KWin's title bar, and the frame
+/// without the shadow around an XWayland window that draws its own (where
+/// the client is the whole X window); ScreenShot2 captures the same (lab 47).
+const VISIBLE_JS: &str = r#"function vis(w) {
+    var g = w.clientGeometry, f = w.frameGeometry;
+    var x = Math.max(g.x, f.x), y = Math.max(g.y, f.y);
+    return {x: x, y: y, width: Math.min(g.x + g.width, f.x + f.width) - x, height: Math.min(g.y + g.height, f.y + f.height) - y};
+  }"#;
+
 const DESK_JS: &str = r#"(function() {
+  VIS
+  function box(r) { return [r.x, r.y, r.width, r.height]; }
+  function same(p, q) { return p.x === q.x && p.y === q.y && p.width === q.width && p.height === q.height; }
   var cur = workspace.currentDesktop;
   var a = workspace.activeWindow;
   var out = [];
@@ -105,10 +118,15 @@ const DESK_JS: &str = r#"(function() {
     var w = order[i];
     if (!(w.normalWindow || w.dialog) || w.minimized || w.deleted || w.hidden) continue;
     if (!w.onAllDesktops && !w.desktops.some(function(d) { return d.id === cur.id; })) continue;
-    var g = w.clientGeometry;
+    var g = vis(w), f = w.frameGeometry, b = w.bufferGeometry;
     if (g.width < 40 || g.height < 40) continue;
+    // Where else the app may count its window coordinates from: the frame
+    // (KWin's title bar included) and the buffer (the shadow included).
+    var boxes = [];
+    if (!same(f, g)) boxes.push(box(f));
+    if (!same(b, g) && !same(b, f)) boxes.push(box(b));
     out.push({key: w.internalId.toString(), pid: w.pid, class: String(w.resourceClass), desktop: String(w.desktopFileName || ""),
-      caption: String(w.caption), x: g.x, y: g.y, w: g.width, h: g.height, active: w === a, exact: true});
+      caption: String(w.caption), x: g.x, y: g.y, w: g.width, h: g.height, active: w === a, exact: true, boxes: boxes});
   }
   var c = workspace.cursorPos;
   return {windows: out, cursor: [c.x, c.y], active_pid: a ? a.pid : null};
@@ -116,17 +134,17 @@ const DESK_JS: &str = r#"(function() {
 
 /// Windows of the current virtual desktop, front to back, with the pointer.
 pub(crate) fn desk() -> Result<crate::desk::Desk, String> {
-    serde_json::from_str(&eval(DESK_JS)?).map_err(|e| format!("window list: {e}"))
+    serde_json::from_str(&eval(&DESK_JS.replace("VIS", VISIBLE_JS))?).map_err(|e| format!("window list: {e}"))
 }
 
-/// Activate `pid`'s front-most window (or the one whose client area is `bounds`).
+/// Activate `pid`'s front-most window (or the one whose visible area is `bounds`).
 pub(crate) fn activate(pid: i32, bounds: Option<crate::ax::Rect>) -> bool {
     let cond = match bounds {
         Some(b) => format!("Math.abs(g.x - {}) < 2 && Math.abs(g.y - {}) < 2 && Math.abs(g.width - {}) < 2 && Math.abs(g.height - {}) < 2", b.x, b.y, b.w, b.h),
         None => "true".into(),
     };
     let js = format!(
-        "(function() {{ var o = workspace.stackingOrder; for (var i = o.length - 1; i >= 0; i--) {{ var w = o[i]; var g = w.clientGeometry; \
+        "(function() {{ {VISIBLE_JS} var o = workspace.stackingOrder; for (var i = o.length - 1; i >= 0; i--) {{ var w = o[i]; var g = vis(w); \
          if (w.pid === {pid} && (w.normalWindow || w.dialog) && !w.deleted && ({cond})) {{ if (w.minimized) w.minimized = false; workspace.activeWindow = w; return true; }} }} return false; }})()"
     );
     eval(&js).map(|r| r == "true").unwrap_or(false)
