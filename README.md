@@ -19,7 +19,7 @@ When it acts, Cube uses the **gentlest way that works**:
 
 1. Press the control directly through accessibility, without moving the cursor
 2. Send the click or keystroke to that one app, so your cursor and focus stay where they are
-3. Only if you allow it, borrow your real cursor for a moment and put it back
+3. Only if you allow it, borrow your real cursor while Cube works and put it back when it hands control back, unless you've used the mouse or keyboard since
 
 After each action Cube checks whether the screen changed. If nothing happened, it tells the model instead of blindly trying again.
 

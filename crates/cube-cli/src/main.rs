@@ -388,6 +388,14 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console)
 }
 
+/// Avoid reopening a failed input portal just to restore an unmoved cursor.
+fn restore_if_moved(bx: f64, by: f64) {
+    let (x, y) = platform::input::cursor_location();
+    if bx.is_finite() && by.is_finite() && x.is_finite() && y.is_finite() && (x, y) != (bx, by) {
+        platform::input::warp(bx, by);
+    }
+}
+
 /// `cube click [TARGET] X Y [--global] [--no-window] [--borrow-focus]`
 /// (0–1000 grid on the front window; debug).
 fn click(mut a: Args) -> Result<(), String> {
@@ -414,7 +422,12 @@ fn click(mut a: Args) -> Result<(), String> {
         eprintln!("frontmost before click: {:?} (target {pid})", ax::frontmost_pid());
     }
     let (bx, by) = platform::input::cursor_location();
-    ax::keep_focus(|| platform::input::click(route, gx, gy, platform::input::Button::Left, 1));
+    ax::keep_focus(|| {
+        platform::input::click(route, gx, gy, platform::input::Button::Left, 1);
+        if global {
+            restore_if_moved(bx, by);
+        }
+    });
     let (ax_, ay_) = platform::input::cursor_location();
     eprintln!("cursor before {bx:.0},{by:.0} after {ax_:.0},{ay_:.0}");
     if borrow_focus {
@@ -479,7 +492,9 @@ fn scroll(mut a: Args) -> Result<(), String> {
     let pid = target_pid(&mut a)?;
     let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
     let (gx, gy) = platform::screen::to_global(win.bounds, x, y);
+    let (bx, by) = platform::input::cursor_location();
     platform::input::scroll(platform::input::Route::Global, gx, gy, dy);
+    restore_if_moved(bx, by);
     eprintln!("scrolled dy={dy} at global {gx:.0},{gy:.0} (window {})", win.id);
     Ok(())
 }

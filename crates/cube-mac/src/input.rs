@@ -204,11 +204,9 @@ pub fn cursor_location() -> (f64, f64) {
     }
 }
 
-/// Click (count 1 or 2) at a global point. With `Route::Global` the real
-/// cursor is borrowed and put back afterwards.
+/// Click once or twice. `Route::Global` leaves the cursor at the point.
 pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) {
     let src = &Source::new();
-    let restore = (route == Route::Global).then(cursor_location);
     let (down, up) = if button == Button::Left { (1, 2) } else { (3, 4) };
     mouse(route, src, 5 /* moved */, x, y, button, 0);
     sleep(Duration::from_millis(30));
@@ -216,19 +214,19 @@ pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) {
         mouse(route, src, down, x, y, button, n);
         sleep(Duration::from_millis(40));
         mouse(route, src, up, x, y, button, n);
-        sleep(Duration::from_millis(60));
+        if n < count || route != Route::Global {
+            sleep(Duration::from_millis(60));
+        }
     }
-    if let Some((ox, oy)) = restore {
-        sleep(Duration::from_millis(30));
-        warp(ox, oy);
+    if route == Route::Global {
+        mark_our_input();
     }
 }
 
-/// Press at (x1, y1), drag to (x2, y2) in small steps, release. Global only
-/// (pid-posted mouse events are ignored on macOS 27); the cursor is put back.
+/// Drag in small steps, leaving the cursor at (x2, y2).
+/// Global only: pid-posted mouse events are ignored on macOS 27.
 pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
     let src = &Source::new();
-    let restore = cursor_location();
     let r = Route::Global;
     mouse(r, src, 5, x1, y1, Button::Left, 0);
     sleep(Duration::from_millis(40));
@@ -242,8 +240,7 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
     }
     sleep(Duration::from_millis(60));
     mouse(r, src, 2, x2, y2, Button::Left, 1);
-    sleep(Duration::from_millis(40));
-    warp(restore.0, restore.1);
+    mark_our_input();
 }
 
 /// Move the real cursor to a global point (hover). Returns where it was, for `warp`.
@@ -263,10 +260,10 @@ pub fn warp(x: f64, y: f64) {
     mark_our_input();
 }
 
-/// Scroll at a point; positive `dy` scrolls content down (like the wheel toward you).
+/// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).
+/// `Route::Global` leaves the cursor there.
 pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
     let src = &Source::new();
-    let restore = (route == Route::Global).then(cursor_location);
     mouse(route, src, 5, x, y, Button::Left, 0);
     // Pixel units, in a few chunks so apps see a gesture rather than a jump.
     let chunks = 6;
@@ -278,8 +275,8 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
         }
         sleep(Duration::from_millis(16));
     }
-    if let Some((ox, oy)) = restore {
-        warp(ox, oy);
+    if route == Route::Global {
+        mark_our_input();
     }
 }
 
@@ -297,10 +294,19 @@ fn mark_our_input() {
     *LAST_POST.lock().unwrap() = Some(std::time::Instant::now());
 }
 
-/// Seconds since the *user* last touched the mouse or keyboard (a lower bound
-/// when our own posted events are the most recent input).
+/// Before the first user event, the tap only knows a lower bound.
+fn tap_idle_secs(now: u64, start: u64, last: u64, hid: impl FnOnce() -> f64) -> f64 {
+    let since = |ms| now.saturating_sub(ms) as f64 / 1000.0;
+    if last == 0 { since(start).max(hid()) } else { since(last) }
+}
+
+/// Seconds since the *user* last touched the mouse or keyboard.
 pub fn user_idle_secs() -> f64 {
-    let hid = unsafe { CGEventSourceSecondsSinceLastEventType(1 /* HIDSystemState */, u32::MAX /* any input */) };
+    let hid = || unsafe { CGEventSourceSecondsSinceLastEventType(1 /* HIDSystemState */, u32::MAX /* any input */) };
+    if let Some((start, last)) = crate::watch::tap_times() {
+        return tap_idle_secs(crate::watch::now(), start, last, hid);
+    }
+    let hid = hid();
     match *LAST_POST.lock().unwrap() {
         // The latest HID event is newer than our last post (with slack): it's the user's.
         Some(t) if hid + 0.05 < t.elapsed().as_secs_f64() => hid,
@@ -317,6 +323,14 @@ pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tap_idle_ignores_our_posts() {
+        assert_eq!(tap_idle_secs(3000, 1000, 0, || 0.01), 2.0);
+        assert_eq!(tap_idle_secs(3000, 1000, 0, || 8.0), 8.0);
+        assert_eq!(tap_idle_secs(3000, 1000, 1500, || unreachable!()), 1.5);
+        assert_eq!(tap_idle_secs(3000, 1000, 2900, || unreachable!()), 0.1);
+    }
 
     #[test]
     fn combos() {

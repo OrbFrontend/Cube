@@ -455,7 +455,21 @@ pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+struct Lease {
+    home: (f64, f64),
+    at: (f64, f64),
+    since: u64,
+}
+
+impl Lease {
+    /// Allow for rounding and display scaling. Some Wayland routes only have the watch.
+    fn still_owned(&self, user_input: bool, (x, y): (f64, f64)) -> bool {
+        !user_input && (x.is_nan() || y.is_nan() || (x - self.at.0).hypot(y - self.at.1) <= 3.0)
+    }
+}
+
 pub(crate) struct Ctx {
+    lease: Option<Lease>,
     pub(crate) ghost: Option<platform::overlay::Overlay>,
     /// The terminal Cube was started from: never worked in, focus returns there.
     pub(crate) home: Option<i32>,
@@ -483,11 +497,18 @@ pub(crate) struct Ctx {
     pub(crate) console: Arc<dyn Console>,
 }
 
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.release_cursor();
+    }
+}
+
 impl Ctx {
     /// No app or window chosen yet: call `retarget` (or set both) before use.
     pub(crate) fn new(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
         Self {
             console,
+            lease: None,
             ghost: platform::overlay::Overlay::new(),
             home,
             pid: 0,
@@ -1341,13 +1362,45 @@ impl Ctx {
         Ok(())
     }
 
-    /// Return when the input was delivered, before the post-click animation.
-    fn borrowed(&self, act: impl FnOnce()) -> Instant {
+    pub(crate) fn release_cursor(&mut self) {
+        if let Some(lease) = self.lease.take()
+            && lease.still_owned(platform::watch::user_input_since(lease.since), input::cursor_location()) {
+            platform::watch::set_borrowing(true);
+            input::warp(lease.home.0, lease.home.1);
+            platform::watch::set_borrowing(false);
+        }
+    }
+
+    /// Hand back the cursor if the shell will ask for approval.
+    pub(crate) fn prepare_shell(&mut self) -> &mut crate::tools::Tools {
+        if !self.opts.code.as_ref().expect("checked").session_approved {
+            self.release_cursor();
+        }
+        self.opts.code.as_mut().expect("checked")
+    }
+
+    /// Hover itself returns the pre-move position, so it needs no separate query.
+    fn begin_borrow(&mut self, start: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
+        let lease = self.lease.take();
+        let user_input = lease.as_ref().is_some_and(|l| platform::watch::user_input_since(l.since));
         platform::watch::set_borrowing(true);
-        act();
+        let current = start();
+        lease.filter(|l| l.still_owned(user_input, current)).map_or(current, |l| l.home)
+    }
+
+    fn finish_borrow(&mut self, home: (f64, f64), at: (f64, f64)) -> Instant {
         let sent = Instant::now();
         platform::overlay::pump(0.05); // let our own events drain past the tap
         platform::watch::set_borrowing(false);
+        self.lease = Some(Lease { home, at, since: platform::watch::now() });
+        sent
+    }
+
+    /// Return when the input was delivered, before the post-click animation.
+    fn borrowed(&mut self, at: (f64, f64), act: impl FnOnce()) -> Instant {
+        let home = self.begin_borrow(input::cursor_location);
+        act();
+        let sent = self.finish_borrow(home, at);
         if let Some(g) = self.ghost.as_ref() {
             g.pulse();
         }
@@ -1434,7 +1487,7 @@ impl Ctx {
             _ => unreachable!(),
         };
         let sent = if route == Route::Global {
-            self.borrowed(act)
+            self.borrowed((gx, gy), act)
         } else {
             act();
             Instant::now()
@@ -1454,8 +1507,7 @@ impl Ctx {
         Ok((after, format!("{tier} · {what}"), ok))
     }
 
-    /// Hover over grid point (x, y): the cursor stays there until the frame
-    /// is captured, then goes back.
+    /// Leave the cursor over grid point (x, y) for the next step.
     fn hover(&mut self, before: &Frame, x: f64, y: f64) -> Result<Outcome, String> {
         if !self.opts.allow_cursor {
             return refused(before, "Hover requires Borrow cursor");
@@ -1464,13 +1516,12 @@ impl Ctx {
         if let Err(why) = self.prepare_borrow(&[(gx, gy)]) {
             return refused(before, why);
         }
-        platform::watch::set_borrowing(true);
-        let was = input::hover(gx, gy);
-        let r = self.observe(before, Some((x, y)));
-        input::warp(was.0, was.1);
-        platform::overlay::pump(0.05);
-        platform::watch::set_borrowing(false);
-        let (after, what, ok) = r?;
+        let home = self.begin_borrow(|| input::hover(gx, gy));
+        let sent = self.finish_borrow(home, (gx, gy));
+        let (after, mut what, ok) = self.observe_since(before, Some((x, y)), sent)?;
+        if !ok {
+            what += " · cursor stays here, use `wait` for a slow tooltip";
+        }
         self.tiers[2] += 1;
         Ok((after, format!("hover with borrowed cursor · {what}"), ok))
     }
@@ -1485,7 +1536,7 @@ impl Ctx {
         if let Err(why) = self.prepare_borrow(&[ga, gb]) {
             return refused(before, why);
         }
-        let sent = self.borrowed(|| input::drag(ga.0, ga.1, gb.0, gb.1));
+        let sent = self.borrowed(gb, || input::drag(ga.0, ga.1, gb.0, gb.1));
         let near_a = screen::diff_near(before, &self.capture()?, a) > 0.02;
         let (after, what, ok) = self.observe_since(before, Some(b), sent)?;
         self.tiers[2] += 1;
@@ -1793,8 +1844,8 @@ impl Task<'_> {
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 self.acted = turn;
-                let code = self.ctx.opts.code.as_mut().expect("checked");
                 let console = self.ctx.console.clone();
+                let code = self.ctx.prepare_shell();
                 // Answering is your own input, not a takeover; what you do once
                 // the command runs still is.
                 let quiet = std::cell::Cell::new(self.quiet_since);
@@ -1860,6 +1911,7 @@ impl Task<'_> {
         let plan = Plan::new(args, marks, &self.frame, &self.ctx, self.ctx.opts.approval_policy);
         let note = args["note"].as_str().unwrap_or("").trim();
         let approved = !plan.needs_ok || {
+            self.ctx.release_cursor();
             let yes = self.ctx.console.choose(&plan.question("", note), crate::ambient::ApprovalScope::ActionBatch.choices()) == 'y';
             self.quiet_since = platform::watch::now(); // the answer is not a takeover
             yes
@@ -1913,6 +1965,7 @@ impl Task<'_> {
     /// Put the model's question (or `own`: Cube's) to the user; the answer
     /// is the result of the call that led to it. False: the task is over.
     fn ask(&mut self, question: &str, own: bool) -> Result<bool, String> {
+        self.ctx.release_cursor();
         let Some(answer) = self.ctx.console.answer(question) else {
             if self.stalled >= STUCK_AFTER {
                 say!(self.ctx.console, "Task ended · no visible progress for {} turns and no way to ask for help", self.stalled);
@@ -2651,11 +2704,24 @@ pub(crate) mod tests {
         assert!(system(false).contains("lists evidence"));
     }
 
+    #[test]
+    fn cursor_lease_checks_input_and_position() {
+        let lease = Lease { home: (-25.0, 80.0), at: (10.5, 20.5), since: 100 };
+        assert!(lease.still_owned(false, lease.at));
+        assert!(lease.still_owned(false, (12.0, 22.0)));
+        assert!(!lease.still_owned(true, lease.at));
+        assert!(!lease.still_owned(false, (10.5, 24.0)));
+        assert!(!lease.still_owned(false, lease.home));
+        let unknown = (f64::NAN, f64::NAN);
+        assert!(lease.still_owned(false, unknown));
+        assert!(!lease.still_owned(true, unknown));
+    }
+
     fn zoom_fixture() -> (Ctx, Frame) {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
-            ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
+            lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),

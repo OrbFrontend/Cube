@@ -110,6 +110,8 @@ fn contract() {
     // Window the next pid-routed clicks name (macOS; elsewhere a no-op).
     let _: () = input::set_target_window(0);
     let _: (f64, f64) = input::cursor_location();
+    // Global clicks and scrolls, drags and hovers leave the real pointer
+    // at the target. The caller owns the borrow and restores it with warp.
     let _: () = input::click(input::Route::Pid(0), 0.0, 0.0, input::Button::Left, 1);
     let _: () = input::drag(0.0, 0.0, 1.0, 1.0);
     // Move the pointer there; returns where it was.

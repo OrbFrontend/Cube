@@ -255,12 +255,6 @@ fn step(from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
     motion(to.0, to.1)
 }
 
-/// Put the pointer back where it was, if that was known (the generic route
-/// may not know it: then it stays where Cube left it).
-fn put_back(was: Option<(f64, f64)>) -> Result<(), String> {
-    was.map_or(Ok(()), |(x, y)| motion(x, y))
-}
-
 /// Refuse to press anything on a consent or password prompt (`screen::is_protected`):
 /// the pointer's window for buttons, the active window for keys. Checked on
 /// every press, against fresh window state.
@@ -503,31 +497,29 @@ fn borrowed(what: &str, f: impl FnOnce() -> Result<(), String>) {
     }
 }
 
-/// Click (count 1 or 2) at a global point. With `Route::Global` the real
-/// pointer is borrowed and put back afterwards.
+/// Click once or twice. `Route::Global` leaves the cursor at the point.
 pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) {
     if route != Route::Global {
         return;
     }
-    let restore = desk::cursor();
     let code = if button_ == Button::Left { BTN_LEFT } else { BTN_RIGHT };
     borrowed("click", || {
         motion(x, y)?;
         sleep(Duration::from_millis(30));
-        for _ in 0..count.max(1) {
+        for n in 1..=count.max(1) {
+            if n > 1 {
+                sleep(Duration::from_millis(60));
+            }
             button(code, true)?;
             sleep(Duration::from_millis(40));
             button(code, false)?;
-            sleep(Duration::from_millis(60));
         }
-        sleep(Duration::from_millis(30));
-        put_back(restore)
+        Ok(())
     });
 }
 
-/// Press at (x1, y1), drag to (x2, y2) in small steps, release; the pointer is put back.
+/// Drag in small steps, leaving the cursor at (x2, y2).
 pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
-    let restore = desk::cursor();
     borrowed("drag", || {
         motion(x1, y1)?;
         sleep(Duration::from_millis(40));
@@ -543,9 +535,7 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
             sleep(Duration::from_millis(16));
         }
         sleep(Duration::from_millis(60));
-        button(BTN_LEFT, false)?;
-        sleep(Duration::from_millis(40));
-        put_back(restore)
+        button(BTN_LEFT, false)
     });
 }
 
@@ -564,19 +554,18 @@ pub fn warp(x: f64, y: f64) {
     borrowed("warp", || motion(x, y));
 }
 
-/// Scroll at a point; positive `dy` scrolls content down (like the wheel toward you).
+/// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).
+/// `Route::Global` leaves the cursor there.
 pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
     if route != Route::Global {
         return;
     }
-    let restore = desk::cursor();
     borrowed("scroll", || {
         motion(x, y)?;
         sleep(Duration::from_millis(30));
         guard(true)?;
         if via() == Via::X11 {
-            crate::x11::wheel(wheel_clicks(dy))?;
-            return put_back(restore);
+            return crate::x11::wheel(wheel_clicks(dy));
         }
         if desk::route() == DeskRoute::Kwin && !wlr() {
             // KDE's portal (lab 25, Firefox): a unit scrolls about 13.8 px and a
@@ -587,7 +576,7 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
                 call("NotifyPointerAxis", |s, _| Ok((s, no_opts(), 0.0f64, -(dy as f64) / n as f64 / 13.8)))?;
                 sleep(Duration::from_millis(16));
             }
-            return put_back(restore);
+            return Ok(());
         }
         // Everywhere else: wheel clicks of about 110 px. Pixels arrive as a
         // touchpad swipe, which toolkits scale and glide on (GNOME, lab 27:
@@ -602,7 +591,7 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
             }
             sleep(Duration::from_millis(16));
         }
-        put_back(restore)
+        Ok(())
     });
 }
 

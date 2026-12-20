@@ -1252,6 +1252,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         link.log(Kind::Info, format!("watching · model {}", e.client.model));
     }
     e.main_loop();
+    e.ctx.release_cursor();
     if let Some(g) = e.ctx.ghost.as_mut() {
         g.hide();
     }
@@ -1291,6 +1292,7 @@ impl Engine<'_> {
             }
             self.next_check = now + CHEAP_CHECKS; // tick() may push it further
             if let Err(e) = self.tick() {
+                self.ctx.release_cursor();
                 self.link.log(Kind::Error, e);
                 self.next_check = Instant::now() + Duration::from_secs(1);
             }
@@ -1518,6 +1520,7 @@ impl Engine<'_> {
         self.paused = on;
         let how = self.link.pause.how();
         if on {
+            self.ctx.release_cursor();
             self.link.set_state(State::Paused(how.clone()));
             self.link.log(Kind::Pause, format!("paused ({how})"));
             if let Some(g) = self.ctx.ghost.as_mut() {
@@ -1556,6 +1559,7 @@ impl Engine<'_> {
         }
         match &why {
             Some(w) => {
+                self.ctx.release_cursor();
                 self.link.set_state(State::Held(w.clone()));
                 self.link.log(Kind::Hold, w.clone());
             }
@@ -1946,6 +1950,7 @@ impl Engine<'_> {
         // again after you resume.
         let paused = self.sync_pause();
         if (result.is_err() && paused) || self.link.pause.flips.load(Ordering::SeqCst) != flips {
+            self.ctx.release_cursor();
             self.link.log(Kind::Pause, "Dropped the look in progress");
             self.relook_view(view);
             return Ok(());
@@ -2040,6 +2045,7 @@ impl Engine<'_> {
             return Ok(());
         }
         if matches!(call.name.as_str(), "idle" | "tell" | "end") {
+            self.ctx.release_cursor();
             self.ctx.leave_zoom("you handed control back");
         }
         match call.name.as_str() {
@@ -2060,6 +2066,7 @@ impl Engine<'_> {
             }
             "end" => self.end(call.args["reason"].as_str().unwrap_or("")),
             "ask" => {
+                self.ctx.release_cursor();
                 let q = call.args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, view);
             }
@@ -2086,7 +2093,7 @@ impl Engine<'_> {
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let link = self.link;
                 let notify = self.notify(Notice::Approval);
-                let code = self.ctx.opts.code.as_mut().expect("checked");
+                let code = self.ctx.prepare_shell();
                 // Pausing or quitting stops a command that is running.
                 let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst);
                 let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify), &halt);
@@ -2181,6 +2188,7 @@ impl Engine<'_> {
         let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
         let steps = plan.summary.join(" → ");
         let approved = !plan.needs_ok || {
+            self.ctx.release_cursor();
             let front = self.link.shared.lock().front.clone();
             let q = plan.question(&format!(" in {front}"), args["note"].as_str().unwrap_or(""));
             self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval)) == 'y'

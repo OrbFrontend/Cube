@@ -381,30 +381,27 @@ fn post_click(pid: i32, x: f64, y: f64, button: Button, count: i64) -> bool {
     true
 }
 
-/// Click (count 1 or 2) at a global point. With `Route::Global` the real
-/// pointer is borrowed and put back afterwards.
+/// Click once or twice. `Route::Global` leaves the cursor at the point.
 pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) {
     if let Route::Pid(pid) = route {
         post_click(pid, x, y, button, count);
         return;
     }
-    let restore = cursor_location();
     move_to(x, y);
     sleep(Duration::from_millis(30));
-    for _ in 0..count.max(1) {
+    for n in 1..=count.max(1) {
+        if n > 1 {
+            sleep(Duration::from_millis(60));
+        }
         press(button, true);
         sleep(Duration::from_millis(40));
         press(button, false);
-        sleep(Duration::from_millis(60));
     }
-    sleep(Duration::from_millis(30));
-    warp(restore.0, restore.1);
 }
 
-/// Press at (x1, y1), drag to (x2, y2) in small steps, release; the pointer
-/// is put back. Real input only: drag-and-drop reads the button state.
+/// Drag in small steps, leaving the cursor at (x2, y2).
+/// Real input only: drag-and-drop reads the button state.
 pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
-    let restore = cursor_location();
     move_to(x1, y1);
     sleep(Duration::from_millis(40));
     press(Button::Left, true);
@@ -417,8 +414,6 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
     }
     sleep(Duration::from_millis(60));
     press(Button::Left, false);
-    sleep(Duration::from_millis(40));
-    warp(restore.0, restore.1);
 }
 
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.
@@ -441,7 +436,8 @@ pub fn warp(x: f64, y: f64) {
 /// scrolls three lines in most apps.
 const PIXELS_PER_NOTCH: f64 = 100.0;
 
-/// Scroll at a point; positive `dy` scrolls content down (like the wheel toward you).
+/// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).
+/// `Route::Global` leaves the cursor there.
 pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
     let total = (-(dy as f64) / PIXELS_PER_NOTCH * 120.0).round() as i32;
     // A few chunks, so apps see a gesture rather than a jump.
@@ -457,14 +453,12 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
         }
         return;
     }
-    let restore = cursor_location();
     move_to(x, y);
     sleep(Duration::from_millis(30));
     for _ in 0..chunks {
         send(&[mouse_input(MOUSEEVENTF_WHEEL, 0, 0, step)]);
         sleep(Duration::from_millis(16));
     }
-    warp(restore.0, restore.1);
 }
 
 // ---- user activity ------------------------------------------------------------

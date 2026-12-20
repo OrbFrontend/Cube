@@ -40,6 +40,7 @@ unsafe extern "C" {
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static BORROWING: AtomicBool = AtomicBool::new(false);
+static TAP_START_MS: AtomicU64 = AtomicU64::new(0);
 /// Unix millis of the user's last real input seen by the tap (0 = none).
 static LAST_USER_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -124,8 +125,9 @@ extern "C" fn on_event(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
 pub fn start() -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
-        // key down, modifier changes, left/right mouse down, mouse moved, left/right dragged, scroll
-        let mask: u64 = (1 << KEY_DOWN) | (1 << FLAGS_CHANGED) | (1 << LEFT_MOUSE_DOWN) | (1 << RIGHT_MOUSE_DOWN) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 22);
+        // Key down, modifiers, left/right down, move, left/right drag, scroll, other button down and drag.
+        let mask: u64 = (1 << KEY_DOWN) | (1 << FLAGS_CHANGED) | (1 << LEFT_MOUSE_DOWN) | (1 << RIGHT_MOUSE_DOWN)
+            | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 22) | (1 << 25) | (1 << 27);
         let tap = CGEventTapCreate(1 /* session */, 0 /* head */, 1 /* listen only */, mask, on_event, std::ptr::null_mut());
         if tap.is_null() {
             let _ = tx.send(false);
@@ -135,10 +137,17 @@ pub fn start() -> bool {
         let src = CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0);
         CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
         CGEventTapEnable(tap, true);
+        TAP_START_MS.store(now(), Ordering::Relaxed);
         let _ = tx.send(true);
         CFRunLoopRun();
     });
     rx.recv().unwrap_or(false)
+}
+
+/// When the tap started and the last user input it saw, if running.
+pub(crate) fn tap_times() -> Option<(u64, u64)> {
+    let start = TAP_START_MS.load(Ordering::Relaxed);
+    (start != 0).then(|| (start, LAST_USER_INPUT_MS.load(Ordering::Relaxed)))
 }
 
 /// Esc was pressed since the run started.
