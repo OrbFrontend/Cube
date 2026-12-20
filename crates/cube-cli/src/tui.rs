@@ -2754,7 +2754,7 @@ mod tests {
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
         let start = at(&a, 20);
-        assert!(start.contains("Checks and looks") && start.contains("lines 1–15 of ") && !start.contains("Mouse"), "{start}");
+        assert!(start.contains("Checks and looks") && start.contains("lines 1–15 of ") && !start.contains("Click a reply"), "{start}");
         assert!(start.contains("↑↓ scroll") && start.contains("any other key back"), "{start}");
         press(&mut a, KeyCode::Up);
         assert_eq!(at(&a, 20), start, "already at the top");
@@ -2767,7 +2767,7 @@ mod tests {
             press(&mut a, KeyCode::PageDown);
         }
         let end = at(&a, 20);
-        assert!(end.contains("Mouse") && end.contains(last) && !end.contains("Checks and looks"), "{end}");
+        assert!(end.contains("Click a reply") && end.contains(last) && !end.contains("Checks and looks"), "{end}");
         press(&mut a, KeyCode::Up);
         assert_ne!(at(&a, 20), end, "one press up from the end moves at once");
         // Back, and it opens at the top again.

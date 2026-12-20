@@ -6,7 +6,7 @@ Probes that replayed saved captures of the author's screen (ambient-replay, stil
 
 ## Failure categories
 
-From lab 41 on, a replay lab or task eval puts every failed run in exactly one of these categories, taken from NVIDIA NOCA's failure triage. The list stays fixed, so results can be compared across labs (`crates/cube-cli/src/triage.rs`):
+From lab 41 on, a replay lab or task eval puts every failed run in exactly one of these categories, taken from NVIDIA NOCA's failure triage. The list stays fixed, so results can be compared across labs (`crates/cube-core/src/triage.rs`):
 
 | Category | When |
 |---|---|
