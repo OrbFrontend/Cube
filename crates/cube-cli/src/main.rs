@@ -18,6 +18,7 @@ const USAGE: &str = r#"Cube operates desktop apps through screenshots, accessibi
 
 Usage
   cube                       Open the terminal UI
+  cube --version             Print Cube's version
   cube ambient [--paused] [MESSAGE...]
                              Run the watcher with activity on stderr.
                              Send messages on stdin, one per line.
@@ -191,6 +192,11 @@ fn run() -> Result<(), String> {
         return tui::run();
     }
     let sub = a.rest.remove(0);
+    if matches!(sub.as_str(), "--version" | "-V" | "version") {
+        // Release builds get the release's tag (.github/workflows/release.yml).
+        println!("cube {}", option_env!("CUBE_VERSION").unwrap_or("dev"));
+        return Ok(());
+    }
     if matches!(sub.as_str(), "--help" | "-h" | "help") || a.rest.len() == 1 && matches!(a.rest[0].as_str(), "--help" | "-h") {
         println!("{}", usage());
         return Ok(());

@@ -45,12 +45,17 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 1. A model that accepts images and can call tools
 2. An API key for an OpenAI-compatible or Anthropic endpoint (OpenRouter by default), or a local model server
-3. [Rust](https://rustup.rs), to build Cube
-4. **macOS**: permission for your terminal app under Accessibility, Screen Recording and Input Monitoring
-5. **Linux**: KDE, GNOME, Hyprland, Sway or X11, and ONNX Runtime 1.17+ for OCR and voice (`sudo apt install libonnxruntime-dev`)
-6. **Windows**: tested on Windows 10
+3. **macOS**: permission for your terminal app under Accessibility, Screen Recording and Input Monitoring. On an Intel Mac, ONNX Runtime for OCR and voice (`brew install onnxruntime`)
+4. **Linux**: KDE, GNOME, Hyprland, Sway or X11
+5. **Windows**: tested on Windows 10
 
 ## Getting Started
+
+Download the archive for your system from [Releases](../../releases): macOS (Apple Silicon or Intel), Linux and Windows (x86_64 or ARM64). Unpack it and keep `cube` together with the library beside it (ONNX Runtime, for OCR and voice). Then run `cube` to open the terminal UI.
+
+The builds aren't signed. macOS stops a `cube` downloaded in a browser: run `xattr -d com.apple.quarantine cube` once, or allow it in System Settings → Privacy & Security. Windows may show SmartScreen: More info → Run anyway.
+
+To build it yourself instead, with [Rust](https://rustup.rs) (on Linux, also ONNX Runtime 1.17+: `sudo apt install libonnxruntime-dev`):
 
 ```sh
 cargo install --path crates/cube-cli   # builds the `cube` command

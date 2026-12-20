@@ -63,20 +63,23 @@ fn load() -> Result<(Environment, String), String> {
 }
 
 #[cfg(target_os = "linux")]
-const RUNTIME_HINT: &str = "install ONNX Runtime 1.17 or newer (Debian/Ubuntu: sudo apt install libonnxruntime-dev), or set ORT_DYLIB_PATH to libonnxruntime.so";
+const RUNTIME_HINT: &str = "install ONNX Runtime 1.17 or newer (Debian/Ubuntu: sudo apt install libonnxruntime-dev), put libonnxruntime.so.1 next to cube, or set ORT_DYLIB_PATH to libonnxruntime.so";
 #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
 const RUNTIME_HINT: &str = "install ONNX Runtime 1.17 or newer (brew install onnxruntime), or set ORT_DYLIB_PATH to libonnxruntime.dylib";
 #[cfg(windows)]
 const RUNTIME_HINT: &str = "put onnxruntime.dll (ONNX Runtime 1.17 or newer, from its GitHub releases) next to cube.exe, or set ORT_DYLIB_PATH to it";
 
-/// The linker's `libonnxruntime.so(.1)`, then the newest `libonnxruntime.so.1.*` in the usual
-/// library folders (Debian ships only versioned names).
+/// `libonnxruntime.so.1` next to cube (release archives ship one), the linker's
+/// `libonnxruntime.so(.1)`, then the newest `libonnxruntime.so.1.*` in the usual library folders
+/// (Debian ships only versioned names).
 #[cfg(target_os = "linux")]
 fn runtime_candidates() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
         return vec![p.into()];
     }
-    let mut out: Vec<PathBuf> = vec!["libonnxruntime.so".into(), "libonnxruntime.so.1".into()];
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("libonnxruntime.so.1")));
+    let mut out: Vec<PathBuf> = beside.into_iter().collect();
+    out.extend(["libonnxruntime.so".into(), "libonnxruntime.so.1".into()]);
     let mut dirs: Vec<PathBuf> = std::env::var("LD_LIBRARY_PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
     let arch = format!("{}-linux-gnu", std::env::consts::ARCH);
     for d in ["/usr/local/lib", "/usr/local/lib64", "/usr/lib64", "/usr/lib"] {
