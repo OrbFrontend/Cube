@@ -2763,9 +2763,10 @@ mod tests {
         let t = tools(&Config::default().tools_on());
         let s = t.to_string();
         assert!(!s.contains("open_app"));
-        let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap();
-        assert_eq!(branches[0]["required"], json!(["action", "dy"]));
-        assert!(branches[1]["properties"]["action"]["enum"].as_array().unwrap().iter().any(|a| a == "zoom"));
+        let actions = agent::tests::step_actions(&t);
+        assert!(actions.iter().any(|a| a == "scroll") && actions.iter().any(|a| a == "zoom"));
+        let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap().as_array().unwrap();
+        assert!(branches.iter().filter(|b| b["properties"]["action"]["enum"] == json!(["scroll"])).all(|b| b["required"].to_string().contains("\"dy\"")));
         assert!(s.contains("\"idle\"") && s.contains("\"tell\""));
         let has_wake = |i: usize| t[i]["function"]["parameters"]["properties"]["wake"]["properties"]["minutes"].is_object();
         assert!(has_wake(0) && has_wake(2), "computer and idle take a wake");
@@ -2852,7 +2853,7 @@ mod tests {
     /// live model and print what Cube would show.
     /// `CUBE_LOOK=~/.config/cube/looks/<id>.json`, optionally
     /// `CUBE_ENDPOINT` (default http://localhost:5000/v1) and `CUBE_MODEL`
-    /// (default: the look's model).
+    /// (default: the look's model), `CUBE_API_KEY`, `CUBE_TIMES` (default 1).
     #[test]
     #[ignore = "needs a saved look and a model endpoint"]
     fn replay_look() {
@@ -2875,7 +2876,10 @@ mod tests {
         }
         let endpoint = std::env::var("CUBE_ENDPOINT").unwrap_or("http://localhost:5000/v1".into());
         let model = std::env::var("CUBE_MODEL").unwrap_or(saved["model"].as_str().unwrap().into());
-        let call = Client::new(&endpoint, "", &model).one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"])).unwrap();
-        println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
+        let client = Client::new(&endpoint, &std::env::var("CUBE_API_KEY").unwrap_or_default(), &model);
+        for _ in 0..std::env::var("CUBE_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
+            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"])).unwrap();
+            println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
+        }
     }
 }

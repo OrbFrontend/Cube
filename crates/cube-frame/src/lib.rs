@@ -324,6 +324,37 @@ pub fn diff_near(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> f64 {
     count as f64 / ((x1 - x0) * (y1 - y0)) as f64
 }
 
+/// Change in a band along the segment between two 0–1000 grid points: what
+/// a drag drew. A stroke a few pixels wide is under 2% of the box around
+/// either end and a fraction of a percent of the frame (lab 50), but a large
+/// share of a narrow band that follows it. Boxes stepped along the segment;
+/// where they overlap, pixels count once per box, on both sides of the ratio.
+pub fn diff_along(a: &Frame, b: &Frame, from: (f64, f64), to: (f64, f64)) -> f64 {
+    if a.width != b.width || a.height != b.height {
+        return 1.0;
+    }
+    let px = |(nx, ny): (f64, f64)| (nx / 1000.0 * a.width as f64, ny / 1000.0 * a.height as f64);
+    let ((x0, y0), (x1, y1)) = (px(from), px(to));
+    let half = (a.width.max(a.height) / 150).max(4) as f64;
+    let n = ((x1 - x0).hypot(y1 - y0) / half).ceil().max(1.0) as usize;
+    let (mut count, mut total) = (0, 0);
+    for i in 0..=n {
+        let t = i as f64 / n as f64;
+        let (cx, cy) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        let xs = ((cx - half).max(0.0) as usize, ((cx + half) as usize).min(a.width));
+        let ys = ((cy - half).max(0.0) as usize, ((cy + half) as usize).min(a.height));
+        for y in ys.0..ys.1.max(ys.0) {
+            if xs.1 <= xs.0 {
+                break;
+            }
+            let range = (y * a.width + xs.0) * 4..(y * a.width + xs.1) * 4;
+            count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
+            total += xs.1 - xs.0;
+        }
+    }
+    if total == 0 { 0.0 } else { count as f64 / total as f64 }
+}
+
 pub fn diff(a: &Frame, b: &Frame, at: Option<(f64, f64)>) -> Change {
     if a.width != b.width || a.height != b.height {
         return Change { global: 1.0, near: at.map(|_| 1.0) };
@@ -419,6 +450,29 @@ mod tests {
         let far = diff(&a, &b, Some((900.0, 900.0)));
         assert_eq!(far.near, Some(0.0));
         assert_eq!(diff(&a, &a, None).global, 0.0);
+    }
+
+    /// Lab 50: a 3 px brush stroke in JS Paint was 1% of the box around
+    /// either end and 0.06% of the window, so the drag read as no change.
+    #[test]
+    fn a_thin_stroke_shows_along_the_drag() {
+        let (w, h) = (1440, 804);
+        let blank = frame(w, h, |_, _| 255);
+        // A 3 px line from (500,220) to (320,360) in pixels.
+        let line = |x: usize, y: usize| {
+            let (x, y) = (x as f64, y as f64);
+            let d = ((360.0 - 220.0) * x - (320.0 - 500.0) * y + 320.0 * 220.0 - 360.0 * 500.0).abs() / 140f64.hypot(180.0);
+            if d <= 1.5 && (320.0..=500.0).contains(&x) { 0 } else { 255 }
+        };
+        let drawn = frame(w, h, line);
+        let grid = |x: f64, y: f64| (x / w as f64 * 1000.0, y / h as f64 * 1000.0);
+        let (from, to) = (grid(500.0, 220.0), grid(320.0, 360.0));
+        let c = diff(&blank, &drawn, Some(to));
+        assert!(c.near.unwrap() < 0.02 && c.global < 0.003, "{c:?}: too small for the point checks");
+        assert!(diff_along(&blank, &drawn, from, to) > 0.1);
+        assert_eq!(diff_along(&blank, &blank, from, to), 0.0);
+        assert!(diff_along(&blank, &drawn, grid(700.0, 500.0), grid(900.0, 600.0)) < 0.001, "elsewhere");
+        assert_eq!(diff_along(&blank, &drawn, (1000.0, 1000.0), (1000.0, 1000.0)), 0.0, "a corner, clipped");
     }
 
     #[test]

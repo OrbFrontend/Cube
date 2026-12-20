@@ -93,20 +93,56 @@ pub(crate) fn flat_tools(screen: bool) -> Value {
     t
 }
 
-/// The `computer` tool's steps as two branches, so a scroll requires `dy`
-/// (lab 31: once it had scrolled, muse-glimmer left `dy` out of every later
-/// scroll; with `dy` required, 16 of 16 replays carried it, which llama.cpp
-/// enforces as a grammar).
+/// Step shapes: the actions that take them and their keys, `effect` aside.
+const SHAPES: [(&[&str], &[&str]); 12] = [
+    (&["click", "double_click", "right_click", "hover"], &["target"]),
+    (&["click", "double_click", "right_click", "hover"], &["x", "y"]),
+    (&["drag"], &["target", "to_target"]),
+    (&["drag"], &["target", "x2", "y2"]),
+    (&["drag"], &["x", "y", "to_target"]),
+    (&["drag"], &["x", "y", "x2", "y2"]),
+    (&["scroll"], &["target", "dy"]),
+    (&["scroll"], &["x", "y", "dy"]),
+    (&["type_text", "key", "menu", "open_app", "display"], &["text"]),
+    (&["wait"], &["seconds"]),
+    (&["zoom"], &[]),
+    (&["zoom"], &["x", "y", "x2", "y2"]),
+];
+
+/// The `computer` tool's steps as one branch per shape, every key in it
+/// required. Decoders that constrain arguments let a model write a nested
+/// object's optional keys in one order only: llama.cpp the schema's,
+/// Google's Vertex alphabetical (lab 50: after `x, y` Ember could not write
+/// `x2` and wrote `"x2 "`; lab 49 the same on llama.cpp). With every key
+/// required the decoder lays out the keys and the model fills in values, in
+/// any such order. It also keeps `dy` on scrolls (lab 31) and `effect` on
+/// every step. Callers edit the flat schema (`flat_tools`) first.
 pub(crate) fn split_steps(computer: &mut Value) {
     let Some(items) = computer.pointer_mut("/function/parameters/properties/steps/items") else { return };
-    let mut scroll = items.clone();
-    scroll["properties"]["action"] = json!({"type":"string","enum":["scroll"]});
-    scroll["required"] = json!(["action", "dy"]);
-    let mut other = items.take();
-    if let Some(Value::Array(actions)) = other.pointer_mut("/properties/action/enum") {
-        actions.retain(|a| a != "scroll");
-    }
-    *items = json!({"anyOf": [scroll, other]});
+    let flat = items.take();
+    let props = &flat["properties"];
+    let actions: Vec<&Value> = props["action"]["enum"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let branches: Vec<Value> = SHAPES
+        .iter()
+        .filter_map(|(names, keys)| {
+            let on: Vec<&Value> = actions.iter().copied().filter(|a| a.as_str().is_some_and(|a| names.contains(&a))).collect();
+            if on.is_empty() {
+                return None;
+            }
+            let mut action = json!({"type":"string","enum":on});
+            if names == &["zoom"] {
+                action["description"] = props["action"]["description"].clone();
+            }
+            let mut branch = serde_json::Map::new();
+            branch.insert("action".into(), action);
+            for k in keys.iter().copied().chain(["effect"]) {
+                branch.insert(k.into(), props[k].clone());
+            }
+            let required: Vec<&String> = branch.keys().collect();
+            Some(json!({"type":"object","required":required,"properties":branch}))
+        })
+        .collect();
+    *items = json!({"anyOf": branches});
 }
 
 pub(crate) fn ask_tool() -> Value {
@@ -137,7 +173,7 @@ fn base_tools() -> Value {
                     "x":{"type":"number"},
                     "y":{"type":"number"},
                     "to_target":{"type":"string","description":"drag: release id"},
-                    "x2":{"type":"number","description":"drag: release point"},
+                    "x2":{"type":"number","description":"drag: release point; zoom: bottom-right"},
                     "y2":{"type":"number"},
                     "text":{"type":"string","description":text},
                     "dy":{"type":"integer","description":"scroll: how far the content moves, in screenshot pixels; positive shows what is below"},
@@ -1030,6 +1066,9 @@ fn moves_caret(combo: &str) -> bool {
 impl Ctx {
     /// Do one step of a batch planned on `frame`.
     fn step(&mut self, st: &Value, aim: &Aim, frame: &Frame, dead: &mut DeadSpots) -> Result<Outcome, String> {
+        if let Some(key) = unknown_key(st) {
+            return refused(frame, format!("ERROR unknown key {key:?}: nothing done. A step's keys are {}", step_keys().join(", ")));
+        }
         let text = st["text"].as_str().unwrap_or("");
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
@@ -1084,12 +1123,16 @@ impl Ctx {
             ("scroll", None | Some(0)) => return refused(frame, "ERROR scroll needs dy (screenshot pixels; positive shows what is below)"),
             (_, dy) => screen_dy(frame, dy.unwrap_or(0)),
         };
-        if dead.iter().any(|(a, dx, dy)| a == action && (dx - x).abs() <= 5.0 && (dy - y).abs() <= 5.0) {
+        // A drag is the same only with the same end too: two roof lines
+        // from one apex are two strokes (lab 50).
+        let end = if action == "drag" { to } else { (x, y) };
+        let close = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() <= 5.0 && (p.1 - q.1).abs() <= 5.0;
+        if dead.iter().any(|(a, start, stop)| a == action && close(*start, (x, y)) && close(*stop, end)) {
             return refused(frame, "BLOCKED: the same action at this spot already had no visible effect; try something different");
         }
         let r = if action == "drag" { self.drag(frame, (x, y), to)? } else { self.pointer(frame, action, x, y, dy)? };
         if !r.2 && r.1 != CURSOR_WAIT_EXPIRED && !r.0.maybe_old {
-            dead.push((action.to_string(), x, y));
+            dead.push((action.to_string(), (x, y), end));
         }
         Ok(r)
     }
@@ -1446,15 +1489,42 @@ impl Ctx {
         let near_a = screen::diff_near(before, &self.capture()?, a) > 0.02;
         let (after, what, ok) = self.observe_since(before, Some(b), sent)?;
         self.tiers[2] += 1;
-        let ok = ok || near_a;
-        let what = if near_a && !what.contains("near the point") { format!("screen changed at the start point · {what}") } else { what };
+        // A drawn stroke is too thin for the boxes at either end (lab 50).
+        let along = if ok || near_a { 0.0 } else { screen::diff_along(before, &after, a, b) };
+        let what = if near_a && !what.contains("near the point") {
+            format!("screen changed at the start point · {what}")
+        } else if along > 0.02 {
+            format!("screen changed along the drag ({:.0}% of a band around its path)", along * 100.0)
+        } else {
+            what
+        };
+        let ok = ok || near_a || along > 0.02;
         Ok((after, format!("drag with borrowed cursor · {what}"), ok))
     }
 }
 
-/// Pointer steps that had no visible effect, as (action, x, y) on the grid:
-/// refused if repeated until something works.
-pub(crate) type DeadSpots = Vec<(String, f64, f64)>;
+/// The keys a step may have: the `computer` schema's.
+fn step_keys() -> &'static [String] {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let t = flat_tools(true);
+        let mut keys: Vec<String> = t.pointer("/0/function/parameters/properties/steps/items/properties").and_then(Value::as_object).map(|p| p.keys().cloned().collect()).unwrap_or_default();
+        keys.sort();
+        keys
+    })
+}
+
+/// A key the schema doesn't have. Refused rather than ignored (lab 50): a
+/// decoder that barred `effect` made a model write `"effect "`, and dropped,
+/// a declared send would have gone out as no effect, without approval.
+fn unknown_key(st: &Value) -> Option<&str> {
+    st.as_object()?.keys().map(String::as_str).find(|k| !step_keys().iter().any(|s| s == k))
+}
+
+/// Pointer steps that had no visible effect, as (action, point, end) on the
+/// grid, the end being the point but for drags: refused if repeated until
+/// something works.
+pub(crate) type DeadSpots = Vec<(String, (f64, f64), (f64, f64))>;
 
 /// A task run: what it knows between turns.
 struct Task<'a> {
@@ -2324,7 +2394,7 @@ pub(crate) fn run_batch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn change(global: f64, near: Option<f64>) -> screen::Change {
@@ -2414,11 +2484,11 @@ mod tests {
         assert!(!whole.contains("screenshots of the window in front"));
         // Everything after the first line is shared.
         assert!(whole.ends_with(window.split_once('\n').unwrap().1));
-        let actions = |t: &Value| t.pointer("/0/function/parameters/properties/steps/items/anyOf/1/properties/action/enum").unwrap().to_string();
+        let actions = |t: &Value| step_actions(t).join(",");
         assert!(!actions(&tools(false)).contains("display"));
-        assert!(actions(&tools(true)).contains("\"display\""));
+        assert!(actions(&tools(true)).contains("display"));
         for screen in [false, true] {
-            assert!(actions(&tools(screen)).contains("\"zoom\""));
+            assert!(actions(&tools(screen)).contains("zoom"));
             assert!(system(screen).contains("`zoom`"));
         }
         assert_eq!(flat_tools(false), base_tools());
@@ -2460,27 +2530,53 @@ mod tests {
         assert!(shot_caption("the window", &frame.maybe_old()).starts_with(&format!("{plain} It may be out of date")));
     }
 
-    #[test]
-    fn scroll_steps_require_dy() {
-        let t = tools(false);
-        let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap();
-        assert_eq!((&branches[0]["properties"]["action"]["enum"], &branches[0]["required"]), (&json!(["scroll"]), &json!(["action", "dy"])));
-        assert_eq!(branches[1]["required"], json!(["action"]));
-        let others = branches[1]["properties"]["action"]["enum"].as_array().unwrap();
-        assert!(others.iter().all(|a| a != "scroll") && others.iter().any(|a| a == "click"));
+    /// Every action a step branch takes, in branch order.
+    pub(crate) fn step_actions(t: &Value) -> Vec<String> {
+        let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap().as_array().unwrap();
+        let mut out: Vec<String> = vec![];
+        for b in branches {
+            for a in b["properties"]["action"]["enum"].as_array().unwrap() {
+                let a = a.as_str().unwrap().to_string();
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+        out
     }
 
-    /// Grammar-constrained servers (llama.cpp) take properties in the order
-    /// the schema lists them: sorted keys (x, x2, y, y2) left no `x2` after
-    /// `x, y`, and every drag came without an end.
+    /// Lab 50: one branch per step shape, every key required (decoders that
+    /// fix the order of optional keys garbled `x2` and `effect`); lab 31: a
+    /// scroll always has `dy`.
     #[test]
-    fn schemas_keep_the_written_order() {
-        let t = tools(false);
-        let step = t.pointer("/0/function/parameters/properties/steps/items/anyOf/1/properties").unwrap();
-        let keys: Vec<&str> = step.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys[..8], ["action", "effect", "target", "x", "y", "to_target", "x2", "y2"]);
-        let sent = t[0].to_string();
-        assert!(sent.find("\"note\"").unwrap() < sent.find("\"steps\"").unwrap());
+    fn steps_have_a_branch_per_shape_with_every_key_required() {
+        for screen in [false, true] {
+            let t = tools(screen);
+            let flat = flat_tools(screen);
+            let all: Vec<&str> = flat.pointer("/0/function/parameters/properties/steps/items/properties/action/enum").unwrap().as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+            let mut covered = step_actions(&t);
+            covered.sort();
+            let mut want: Vec<String> = all.iter().map(|a| a.to_string()).collect();
+            want.sort();
+            assert_eq!(covered, want, "every action has a shape");
+            let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap().as_array().unwrap();
+            for b in branches {
+                let keys: Vec<&str> = b["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+                assert_eq!(b["required"], json!(keys), "all required, in the order listed");
+                assert_eq!((keys[0], keys[keys.len() - 1]), ("action", "effect"));
+                let actions = b["properties"]["action"]["enum"].as_array().unwrap();
+                if actions.iter().any(|a| a == "scroll") {
+                    assert!(keys.contains(&"dy"));
+                }
+            }
+            let drags: Vec<Vec<&str>> = branches
+                .iter()
+                .filter(|b| b["properties"]["action"]["enum"] == json!(["drag"]))
+                .map(|b| b["properties"].as_object().unwrap().keys().map(String::as_str).collect())
+                .collect();
+            assert_eq!(drags.len(), 4);
+            assert!(drags.contains(&vec!["action", "x", "y", "x2", "y2", "effect"]));
+        }
     }
 
     #[test]
@@ -2557,6 +2653,29 @@ mod tests {
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
         };
         (ctx, frame)
+    }
+
+    /// Lab 50: a mangled key (`"x2 "`, `"effect "`) is refused by name,
+    /// before anything runs; a drag repeats one that did nothing only with
+    /// the same end.
+    #[test]
+    fn steps_with_unknown_keys_and_repeated_drags() {
+        let (mut ctx, frame) = zoom_fixture();
+        let mut dead = DeadSpots::new();
+        let mut run = |st: Value, dead: &mut DeadSpots| {
+            let aim = Aim::new(&st, &[], &frame);
+            ctx.step(&st, &aim, &frame, dead).unwrap().1
+        };
+        let mangled = run(json!({"action":"type_text","text":"hi","effect ":"send"}), &mut dead);
+        assert!(mangled.starts_with("ERROR unknown key \"effect \"") && mangled.contains("effect, seconds, target"), "{mangled}");
+        assert!(run(json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360}), &mut dead).contains("\"x2 \""));
+        let apex = |x2| json!({"action":"drag","x":500,"y":220,"x2":x2,"y2":360,"effect":"none"});
+        let (start, end) = (Aim::new(&apex(320), &[], &frame).at(), Aim::new(&apex(320), &[], &frame).to());
+        dead.push(("drag".into(), start, end));
+        assert!(run(apex(320), &mut dead).starts_with("BLOCKED"));
+        assert_eq!(run(apex(680), &mut dead), "Drag requires Borrow cursor", "the other roof line");
+        dead.push(("click".into(), start, start));
+        assert!(run(json!({"action":"click","x":500,"y":220}), &mut dead).starts_with("BLOCKED"));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use objc2_core_graphics::CGImage;
 use std::ffi::{CStr, c_char, c_void};
 
 use crate::ax::Rect;
-pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, changed_more_than, diff, diff_near, display_for, to_global, to_grid};
+pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, changed_more_than, diff, diff_along, diff_near, display_for, to_global, to_grid};
 
 type CFTypeRef = *const c_void;
 
