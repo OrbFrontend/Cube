@@ -802,7 +802,7 @@ const CLICK_GUARD: Duration = Duration::from_millis(600);
 /// Replies, looks and your messages can be long; ↑↓ or a click opens
 /// them in full.
 fn expands(k: Kind) -> bool {
-    matches!(k, Kind::Tell | Kind::Look | Kind::Idle | Kind::User)
+    matches!(k, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User)
 }
 
 /// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
@@ -945,6 +945,7 @@ fn kind_style(k: Kind) -> Style {
         Kind::Act => Style::new().light_red().bold(),
         Kind::Step => Style::new().red(),
         Kind::Tell => Style::new().light_yellow().bold(),
+        Kind::End => Style::new().yellow(),
         Kind::Yield => Style::new().cyan(),
         Kind::Hold => Style::new().blue(),
         Kind::Pause => Style::new().yellow(),

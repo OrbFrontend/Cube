@@ -57,7 +57,7 @@ pub fn system_message(text: &str, ttl: Ttl) -> Value {
 }
 
 /// A screenshot as an `image_url` part, its data URL built in its final buffer.
-fn image_part(jpeg: &[u8]) -> Value {
+pub fn image_part(jpeg: &[u8]) -> Value {
     const PREFIX: &str = "data:image/jpeg;base64,";
     let mut url = String::with_capacity(PREFIX.len() + jpeg.len().div_ceil(3) * 4);
     url.push_str(PREFIX);
@@ -149,6 +149,9 @@ pub struct ToolCall {
     pub message: Value,
     /// The reasoning as text, where the provider sent it readable.
     pub reasoning: String,
+    /// What the model wrote outside the call: text beside it, and the prose
+    /// of an answer that came without one.
+    pub text: String,
 }
 
 impl ToolCall {
@@ -174,7 +177,8 @@ impl Reply {
     /// belongs to the tool call.
     fn prepend_prose(&mut self, prose: &str) {
         let parts = [prose, &self.text];
-        self.message["content"] = parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n").into();
+        self.text = parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+        self.message["content"] = self.text.clone().into();
     }
 }
 
@@ -443,7 +447,7 @@ impl Client {
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
         };
-        Ok(ToolCall { name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, message: reply.message, reasoning: reply.reasoning })
+        Ok(ToolCall { name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, message: reply.message, reasoning: reply.reasoning, text: reply.text })
     }
 
     /// Only trimming needs the context, so the first look can ask for it
@@ -859,7 +863,7 @@ mod tests {
         let c = test_client(format!("{addr}/v1"));
         let got = c.one_tool_call(&turn(), &json!([])).unwrap();
         assert_eq!((got.name.as_str(), got.cost), ("idle", Some(0.003)));
-        assert_eq!(got.message["content"], "I'd idle.");
+        assert_eq!((got.message["content"].as_str(), got.text.as_str()), (Some("I'd idle."), "I'd idle."));
         assert!(got.message.get("reasoning_content").is_none());
         let seen = server.join().unwrap();
         assert_eq!(seen[1].2["messages"][2], json!({"role":"assistant","content":"I'd idle.","reasoning_content":"Nothing changed."}));
@@ -889,6 +893,7 @@ mod tests {
         ]}));
         second.prepend_prose(&first.text);
         assert_eq!(second.message["content"], "Ready.\n\nWaiting.");
+        assert_eq!(second.text, "Ready.\n\nWaiting.");
         let replay = [look, second.message, json!({"role":"tool","tool_call_id":"t","content":"ok"})];
         assert_eq!(body(&replay)["messages"][1], json!({"role":"assistant","content":[
             {"type":"thinking","thinking":"Second","signature":"two"},

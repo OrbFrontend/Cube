@@ -322,7 +322,7 @@ pub(crate) fn look_id() -> u128 {
 pub(crate) fn save_look(look: &Look, conversation: Vec<Value>, reply: &Result<cube_llm::ToolCall, String>, model: &str, timing: Value) {
     let ms = look.id;
     let reply = match reply {
-        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning}),
+        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text}),
         Err(e) => json!({"error": e}),
     };
     let text = conversation.last().and_then(|m| m["content"].as_array()).into_iter().flatten()

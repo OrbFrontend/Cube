@@ -44,7 +44,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `paused` | how | Paused by the user, until they resume |
 | `pausing`, `resuming` | | Switching |
 | `held` | why | Waiting on its own: screen locked, password field, Cube's window in front… |
-| `ended` | why | The model ended the conversation; Cube looks again when the user writes. The reason is also logged as a `reply` |
+| `ended` | why | The model ended the conversation; Cube looks again when the user writes. The reason is also logged, as `ended` |
 | `watching` | | Waiting for something worth a look |
 | `yielding` | | The user is busy; Cube waits for a quiet moment |
 | `looking` | what | A model call with a screenshot |
@@ -70,7 +70,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 {"type": "log", "seq": 118, "clock": "14:02:15", "kind": "reply", "text": "Skipped the tutorial."}
 ```
 
-`kind`: `reply` (Cube talking to the user, including its questions and why it ended the conversation), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`.
+`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`.
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 
