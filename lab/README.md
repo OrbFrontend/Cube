@@ -62,6 +62,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [40-zoom.md](40-zoom.md) · Zoom into a window or display and point in the enlarged screenshot. Crop before scaling, keep whole thumbnails for always-on. Synthetic tests only so far.
 - [41-apps-socket.md](41-apps-socket.md) · Apps (a pet, a voice loop, a script) see and steer Cube over a local socket, with no permissions of their own. Approvals have ids; a connected app's windows count as Cube's own; notifications skip what an app shows.
 - [42-voice.md](42-voice.md) · Talk to Cube (Ctrl+T, socket `listen`) and hear its replies: Whisper on ONNX Runtime ported from Orb, matching it exactly; the system voice or an OpenAI-compatible speech endpoint.
+- [43-tauri-pet.md](43-tauri-pet.md) · A Tauri pet window on KDE Wayland: natively KWin ignores position, keep-above and no-focus; under XWayland a dock-type window with focus-on-map off does all three, with an input shape for clicks. Built as `pet/`: a Rust shell and a restylable page.
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

@@ -1,6 +1,6 @@
 # Talking to Cube from your own app
 
-Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a script can do the same over a local socket, while the TUI is open or not. `client.py` here is the smallest working app.
+Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a script can do the same over a local socket, while the TUI is open or not. `client.py` here is the smallest working app; [`pet/`](../pet/README.md) is a whole desktop pet to build on.
 
 ## Connecting
 
