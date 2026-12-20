@@ -1,27 +1,17 @@
 //! Cube’s terminal UI, ambient and task modes, and desktop diagnostics.
 
-// One name for the platform layer, in every module (extern prelude).
-#[cfg(target_os = "macos")]
-extern crate cube_mac as platform;
-#[cfg(target_os = "linux")]
-extern crate cube_linux as platform;
-#[cfg(windows)]
-extern crate cube_windows as platform;
-
 use std::process::ExitCode;
 use std::time::Duration;
 
-mod agent;
-mod ambient;
-mod config;
-mod contract;
-mod os;
 #[cfg(windows)]
 mod paste;
-mod tools;
-mod triage;
+mod serve;
 mod tui;
+mod voice;
 
+use cube_core::{agent, ambient, config, tools};
+#[cfg(not(target_os = "macos"))]
+use cube_core::os;
 use platform::ax::{self, Node, WalkOptions};
 
 const USAGE: &str = r#"Cube operates desktop apps through screenshots, accessibility, and input.
@@ -75,6 +65,15 @@ Target options
   --delay SECS               Wait before choosing the active app
   With no target option, Cube uses the active app.
   PATH is a dotted child path from ax dump, or '#identifier' when the app provides one.
+
+Voice
+  cube hear [FILE.wav]       Print what Whisper hears: what you say now (until you
+                             pause), or a 16-bit WAV. The first use downloads it (250 MB).
+  cube speak TEXT...         Say TEXT in the voice set in Settings
+  In the TUI, Ctrl+T talks to Cube instead of typing; Speak replies says its replies aloud.
+
+Apps (a desktop pet, a voice loop, a script) connect to a running cube or
+cube ambient at cube.sock in Cube's settings folder (macOS and Linux).
 
 Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
 Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
@@ -203,6 +202,8 @@ fn run() -> Result<(), String> {
         "watch" => watch(a),
         "ghost" => ghost(),
         "ocr" => ocr(a),
+        "hear" => voice::hear_cmd(a.rest.first().map(String::as_str)),
+        "speak" => voice::speak_cmd(&a.rest.join(" ")),
         #[cfg(not(target_os = "macos"))]
         "setup" => setup(),
         #[cfg(target_os = "linux")]
@@ -251,23 +252,41 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let cfg = config::Config::load();
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(ambient::Shared::new()));
-    if let Some(cmd) = ambient::say(&shared, &a.rest.join(" "), true) {
+    if let Some(cmd) = ambient::say(&shared, &a.rest.join(" ")) {
         let _ = tx.send(cmd);
     }
-    let link = ambient::Link::new(shared.clone(), rx, true);
+    let link = ambient::Link::new(shared.clone(), rx);
+    let voice = voice::start(shared.clone(), tx.clone(), &cfg);
+    let _serving = serve::open(&link, tx.clone(), voice);
+    // What Cube shows goes to stderr, from what it writes in `shared`.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let printer = {
+        let (shared, done) = (shared.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut echo = Echo::default();
+            loop {
+                let last = done.load(std::sync::atomic::Ordering::SeqCst);
+                eprint!("{}", echo.news(&shared.lock().unwrap()));
+                if last {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
     // Each line on stdin is a message to Cube, or the answer while an approval is open.
     let lines = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let (question, pending) = {
                 let s = shared.lock().unwrap();
-                (matches!(s.state, ambient::State::Question(_)), s.pending.is_some())
+                (matches!(s.state, ambient::State::Question(_)), s.pending.as_ref().map(|a| a.id))
             };
             let cmd = if question {
                 ambient::Cmd::Reply(line)
-            } else if pending {
-                ambient::Cmd::Answer(line.trim().chars().next().map_or('n', |c| c.to_ascii_lowercase()))
-            } else if let Some(cmd) = ambient::say(&shared, &line, true) {
+            } else if let Some(id) = pending {
+                ambient::Cmd::Answer(id, line.trim().chars().next().map_or('n', |c| c.to_ascii_lowercase()))
+            } else if let Some(cmd) = ambient::say(&shared, &line) {
                 cmd
             } else {
                 continue;
@@ -279,7 +298,44 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
         shared.lock().unwrap().input_closed = true;
     });
     let _keep = tx; // stdin may close; approvals then wait out their two minutes
-    ambient::run(cfg, &link, paused)
+    let ran = ambient::run(cfg, &link, paused);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = printer.join();
+    ran
+}
+
+/// What `cube ambient` has printed so far.
+#[derive(Default)]
+struct Echo {
+    /// Log entries before this number are printed.
+    seen: u64,
+    asked: Option<ambient::Approval>,
+    question: bool,
+}
+
+impl Echo {
+    /// What's new since the last call: log lines, then how to answer an
+    /// approval or a question that just opened.
+    fn news(&mut self, s: &ambient::Shared) -> String {
+        let mut out = String::new();
+        for (_, e) in s.entries_from(self.seen) {
+            out += &format!("{} {:<7} {}\n", e.clock, e.kind.label(), e.text);
+        }
+        self.seen = s.log_end();
+        if s.pending != self.asked {
+            if let Some(a) = &s.pending {
+                let mins = ambient::APPROVAL_TIMEOUT.as_secs() / 60;
+                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, a.scope.terminal_choices());
+            }
+            self.asked = s.pending.clone();
+        }
+        let question = matches!(s.state, ambient::State::Question(_));
+        if question && !self.question {
+            out += "Type your answer or press Enter to dismiss.\n";
+        }
+        self.question = question;
+        out
+    }
 }
 
 /// `cube agent [OPTIONS] GOAL...`: works in the window in front, re-chosen every turn.
@@ -641,5 +697,32 @@ mod tests {
         // What `cube type --pid $EMPTY TEXT` leaves once TEXT is taken.
         assert_eq!(target_pid(&mut args(&["--pid"])), Err("--pid needs a value".into()));
         assert_eq!(target_pid(&mut args(&["--app"])), Err("--app needs a value".into()));
+    }
+
+    /// `cube ambient` prints each log line once, even after older ones fall
+    /// off the log, and each approval and question prompt once.
+    #[test]
+    fn headless_prints_each_thing_once() {
+        use ambient::{Approval, ApprovalScope, Entry, Kind, Shared, State};
+        let entry = |text: &str| Entry { clock: "14:00:00".into(), kind: Kind::Tell, text: text.into() };
+        let mut s = Shared::new();
+        let mut echo = Echo::default();
+        s.push_log(entry("one"));
+        assert_eq!(echo.news(&s), "14:00:00 reply   one\n");
+        assert_eq!(echo.news(&s), "");
+        for i in 0..600 {
+            s.push_log(entry(&i.to_string()));
+        }
+        let news = echo.news(&s);
+        assert_eq!(news.lines().count(), 500, "only what's still in the log");
+        assert!(news.lines().next().unwrap().ends_with(" 100") && !news.contains(" one"));
+        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send?".into() });
+        let asked = echo.news(&s);
+        assert!(asked.contains("Click Send?\n[y] Allow once  [n] Decline\nRequest expires after 2 min"), "{asked}");
+        assert_eq!(echo.news(&s), "");
+        s.pending = None;
+        s.state = State::Question("Which one?".into());
+        assert_eq!(echo.news(&s), "Type your answer or press Enter to dismiss.\n");
+        assert_eq!(echo.news(&s), "");
     }
 }

@@ -12,18 +12,8 @@ cube-frame = { path = "../cube-frame" }
 serde_json.workspace = true
 zune-jpeg = "0.5"
 zune-core = "0.5"
-ureq = "3.6"
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-libc = "0.2"
-
-# ONNX Runtime. Linux: the system's, loaded at run time, so building needs no system libraries.
-# Apple Silicon: pyke's static build (1.31), downloaded once at build time and linked in, so the
-# Mac needs nothing installed. Intel Macs have no static build: ONNX Runtime is loaded at run time.
-[target.'cfg(any(target_os = "linux", all(target_os = "macos", not(target_arch = "aarch64"))))'.dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
-
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "coreml", "tls-rustls"] }
+# ONNX Runtime and the pinned weights: cube-onnx.
+cube-onnx = { path = "../cube-onnx" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 jpeg-encoder = "0.6"

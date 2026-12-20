@@ -1,6 +1,6 @@
 //! Windows platform layer for Cube: the same modules and functions as
 //! cube-mac and cube-linux, so cube-cli works on top of any of them (the
-//! contract: cube-cli's `contract.rs`). Win32 for windows, capture and input,
+//! contract: cube-platform's `contract.rs`). Win32 for windows, capture and input,
 //! UI Automation for the accessibility tree, WinRT for OCR. Lab note 20.
 //!
 //! Coordinates are physical pixels of the virtual screen: Cube is per-monitor

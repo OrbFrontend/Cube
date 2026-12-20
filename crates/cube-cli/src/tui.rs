@@ -29,11 +29,13 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::ambient::{self, Approval, Cmd, Kind, Link, Shared, State};
-use crate::agent::ApprovalPolicy;
-use crate::config::{Config, KeySource};
+use cube_core::ambient::{self, Approval, Cmd, Hearing, Kind, Link, Shared, State};
+use cube_core::agent::ApprovalPolicy;
+use cube_core::config::{Config, KeySource};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
 use cube_llm::route::PRESETS;
+
+use crate::voice::Voice;
 
 pub fn run() -> Result<(), String> {
     let cfg = Config::load();
@@ -41,13 +43,15 @@ pub fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     // Anything printed to stderr would scribble over the screen.
     let log_path = redirect_stderr();
-    let link = Link::new(shared.clone(), rx, false);
+    let link = Link::new(shared.clone(), rx);
+    let voice = crate::voice::start(shared.clone(), tx.clone(), &cfg);
+    let _serving = crate::serve::open(&link, tx.clone(), voice.clone());
     let ui = {
         let shared = shared.clone();
         let cfg = cfg.clone();
         let tx = tx.clone();
         let abort = link.abort.clone();
-        std::thread::spawn(move || ui_main(shared, tx, cfg, log_path, abort))
+        std::thread::spawn(move || ui_main(shared, tx, voice, cfg, log_path, abort))
     };
     let mut cfg = cfg;
     let mut said = String::new();
@@ -82,7 +86,7 @@ pub fn run() -> Result<(), String> {
 
 /// Send stderr to Cube's log file while the TUI owns the terminal.
 fn redirect_stderr() -> String {
-    let dir = crate::config::dir();
+    let dir = cube_core::config::dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("cube.log");
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -332,15 +336,16 @@ enum Field {
     Budget,
     Excluded,
     Notify,
+    Speak,
 }
 
 /// Each setting, with its label and help.
-const FIELDS: [(Field, &str, &str); 14] = [
+const FIELDS: [(Field, &str, &str); 15] = [
     (Field::Endpoint, "Endpoint", "Where model requests go. ←→ choose a provider; Enter types any OpenAI-compatible or Anthropic URL, which is kept with the providers. A base URL is probed for its chat route; one ending in /chat/completions or /messages is used as is. Del twice forgets the selected URL, if it’s one you added."),
     (Field::ApiKey, "  API key", "The key for the endpoint above: each endpoint keeps its own, and choosing one switches to its key. Saved in config.json, readable only by you. Left empty, Cube uses the provider’s environment variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or CUBE_API_KEY. Servers on this machine usually need none."),
     (Field::Model, "Model", "Enter lists the models the endpoint offers (OpenRouter: only those that take images); type to filter. If it can’t list them, Enter uses what you type."),
     (Field::Options, "  Request options", "What each request sends besides the conversation, for the endpoint and model above: temperature, top_p, max tokens, reasoning effort, tool choice, whether reasoning is kept, and any extra field. Enter opens them. When a provider refuses a field, the log shows its words: change that field here."),
-    (Field::Screen, "Capture scope", crate::os::SCREEN_HELP),
+    (Field::Screen, "Capture scope", cube_core::os::SCREEN_HELP),
     (Field::Cursor, "Borrow cursor", "Lets Cube move your pointer for hover, drag, and pointer actions it can’t perform through accessibility. Cube waits for idle input before using it."),
     (Field::Tools, "Tools", "Which tools the model has while Cube is always on. One that’s on is in the model’s tools and allowed; one that’s off is left out, and refused if the model calls it anyway. Enter opens them."),
     (Field::Approval, "Approval", "Changes only asks about actions like sending a message or deleting a file. Always asks before desktop actions. Off skips prompts, even for enabled shell commands."),
@@ -348,8 +353,9 @@ const FIELDS: [(Field, &str, &str); 14] = [
     (Field::MinLook, "Minimum time between looks", "Sets the shortest interval between looks, including looks prompted by a message. After its own step changes the screen, Cube looks right away. Each look is one model call."),
     (Field::BusyLook, "Look interval while active", "After this interval, a change on screen can trigger a look while you work. A new message also triggers a look."),
     (Field::Budget, "Hourly model budget", "Cube holds when model costs over the past 60 minutes reach this amount, across endpoints. Endpoints that don’t report cost aren’t counted, and Cube warns when that happens."),
-    (Field::Excluded, "Excluded apps", crate::os::EXCLUDED_HELP),
-    (Field::Notify, "Desktop notifications", crate::os::NOTIFY_HELP),
+    (Field::Excluded, "Excluded apps", cube_core::os::EXCLUDED_HELP),
+    (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
+    (Field::Speak, "Speak replies", "Says aloud what Cube tells you and asks, in the system voice. For another voice, set speech_url in config.json to an OpenAI-compatible server (…/v1) with speech_key, speech_model and speech_voice. Ctrl+T talks to Cube instead of typing: it listens until you pause, or until you press it again. Whisper (250 MB, downloaded the first time) turns what you say into text on this computer; set voice_language in config.json (\"en\", \"vi\", …) if it mistakes your language."),
 ];
 
 impl Field {
@@ -393,7 +399,7 @@ impl Field {
                 let on = c.tools_on();
                 match on.len() {
                     0 => "None".into(),
-                    n if n == crate::config::TOOLS.len() => format!("All · {}", on.join(", ")),
+                    n if n == cube_core::config::TOOLS.len() => format!("All · {}", on.join(", ")),
                     _ => on.join(", "),
                 }
             }
@@ -404,6 +410,7 @@ impl Field {
             Field::Budget => if c.budget_per_hour <= 0.0 { "No limit".into() } else { format!("${:.2}", c.budget_per_hour) },
             Field::Excluded => c.excluded_apps.join(", "),
             Field::Notify => onoff(c.notify),
+            Field::Speak => onoff(c.speak),
         }
     }
     /// Left/right (dir -1/+1) or enter (dir 0, toggles).
@@ -428,6 +435,7 @@ impl Field {
                 c.approval_policy = ORDER[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
             }
             Field::Notify => c.notify = !c.notify,
+            Field::Speak => c.speak = !c.speak,
             Field::Quiet => c.quiet_secs = (c.quiet_secs + 0.5 * d).clamp(0.5, 10.0),
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
@@ -488,6 +496,7 @@ fn wrap_hard(text: &str, width: usize) -> Vec<String> {
 struct App {
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Cmd>,
+    voice: Voice,
     cfg: Config,
     screen: Screen,
     perms: Perms,
@@ -662,7 +671,7 @@ fn tool_help(name: &str) -> &'static str {
         "idle" => "Say there’s nothing to do on this look. Off, every look must act, talk or end.",
         "tell" => "Show you a short message here, and as a desktop notification while Cube isn’t in front.",
         "end" => "End the conversation once everything you asked is finished: Cube stops looking until you write again.",
-        crate::tools::NAME => crate::os::CODE_HELP,
+        cube_core::tools::NAME => cube_core::os::CODE_HELP,
         _ => "",
     }
 }
@@ -818,7 +827,7 @@ fn expands(k: Kind) -> bool {
 /// the tag in seven columns, and a space.
 const ENTRY_INDENT: usize = 17;
 
-fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, cfg: Config, log_path: String, abort: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, voice: Voice, cfg: Config, log_path: String, abort: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
     let mut term = ratatui::init();
     // ratatui's panic hook restores the terminal but not the mouse.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -833,7 +842,7 @@ fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, cfg: Config, log_path: S
         let _ = execute!(std::io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
-    let mut app = App::new(shared, tx, cfg, log_path);
+    let mut app = App::new(shared, tx, voice, cfg, log_path);
     let mut last_age = None;
     let mut input = true;
     let mut wide = vec![];
@@ -933,7 +942,7 @@ fn state_line(st: &State) -> String {
         State::Starting => "Loading settings and starting the desktop session.".into(),
         State::Unavailable(why) | State::Held(why) => why.clone(),
         State::WaitingForApp(app) => format!("Switch back to {app} to continue the plan."),
-        State::Paused(how) => format!("Paused ({how}). Resume with Esc or {}.", crate::os::PAUSE_SHORT),
+        State::Paused(how) => format!("Paused ({how}). Resume with Esc or {}.", cube_core::os::PAUSE_SHORT),
         State::Pausing => "Stopping: nothing more goes to the model or the screen.".into(),
         State::Resuming => "Resuming.".into(),
         State::Watching => "Checking the screen for changes worth a look.".into(),
@@ -941,7 +950,7 @@ fn state_line(st: &State) -> String {
         State::Looking(view) => format!("Looking at a screenshot of {view} with the model."),
         State::Question(_) => "Waiting for your answer.".into(),
         State::Approval => "Answer the request below.".into(),
-        State::Acting => crate::os::ACTING_NOTE.into(),
+        State::Acting => cube_core::os::ACTING_NOTE.into(),
     }
 }
 
@@ -1026,9 +1035,9 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph
 }
 
 impl App {
-    fn new(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, cfg: Config, log_path: String) -> Self {
+    fn new(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared, tx, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None }
+        Self { shared, tx, voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1145,13 +1154,13 @@ impl App {
 
     fn tools_key(&mut self, k: KeyEvent) {
         let Some(sel) = &mut self.tool_sel else { return };
-        let n = crate::config::TOOLS.len();
+        let n = cube_core::config::TOOLS.len();
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => self.tool_sel = None,
             KeyCode::Up | KeyCode::Char('k') => *sel = (*sel + n - 1) % n,
             KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1) % n,
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
-                let name = crate::config::TOOLS[*sel].0;
+                let name = cube_core::config::TOOLS[*sel].0;
                 let mut cfg = self.cfg.clone();
                 cfg.set_tool(name, !cfg.tool_on(name));
                 if cfg.tools_on().is_empty() {
@@ -1184,7 +1193,8 @@ impl App {
         if cfg == self.cfg {
             return;
         }
-        let saved = cfg.save();
+        // Tests change settings here: never over yours.
+        let saved = if cfg!(test) { Ok(()) } else { cfg.save() };
         let moved = !cfg.same_endpoint(&self.cfg);
         self.flash = Some(match saved {
             Err(e) => (format!("Could not save settings: {e}"), Color::LightRed),
@@ -1196,6 +1206,7 @@ impl App {
         if moved {
             self.perms = Perms::check(&cfg);
         }
+        self.voice.set(&cfg);
         self.cfg = cfg.clone();
         let _ = self.tx.send(Cmd::Config(Box::new(cfg)));
     }
@@ -1207,6 +1218,12 @@ impl App {
         let delete_armed = std::mem::take(&mut self.delete_armed);
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
+        }
+        // Talk instead of typing: a message, or the answer to a question.
+        // An approval takes only its keys.
+        if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) && self.shared.lock().unwrap().pending.is_none() {
+            self.voice.listen();
+            return true;
         }
         if matches!(self.shared.lock().unwrap().state, State::Question(_)) {
             match k.code {
@@ -1226,10 +1243,10 @@ impl App {
         if let Some(q) = pending {
             match k.code {
                 KeyCode::Char(c) if q.scope.choices().iter().any(|(key, _)| *key == c.to_ascii_lowercase()) => {
-                    let _ = self.tx.send(Cmd::Answer(c.to_ascii_lowercase()));
+                    let _ = self.tx.send(Cmd::Answer(q.id, c.to_ascii_lowercase()));
                 }
                 KeyCode::Esc => {
-                    let _ = self.tx.send(Cmd::Answer('n'));
+                    let _ = self.tx.send(Cmd::Answer(q.id, 'n'));
                 }
                 // Only what has been drawn scrolls.
                 code => {
@@ -1325,7 +1342,7 @@ impl App {
                 s.pause.toggle("Esc in Cube");
             }
             KeyCode::Enter => {
-                if let Some(cmd) = ambient::say(&self.shared, &self.input.value(), false) {
+                if let Some(cmd) = ambient::say(&self.shared, &self.input.value()) {
                     let _ = self.tx.send(cmd);
                     self.input = Editor::default();
                     self.log_view.get_mut().hold = None;
@@ -1442,7 +1459,7 @@ impl App {
                 }
                 let (sel, all, list) = match (&self.opts, self.tool_sel) {
                     (Some(p), _) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
-                    (None, Some(t)) => (t, crate::config::TOOLS.len(), self.opt_list.get_mut()),
+                    (None, Some(t)) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
                     (None, None) => (*sel, FIELDS.len(), self.list.get_mut()),
                 };
                 // It stops at the ends, where the keys go around.
@@ -1557,10 +1574,21 @@ impl App {
         let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
         let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
         let right = if s.cost_unknown { format!("{model} · spend unknown ") } else { format!("{model} · ${:.3}{budget} past hour ", s.spent_hour) };
-        let left = vec![
-            Span::styled(format!(" {} Cube ", crate::os::LOGO), Style::new().bold()),
+        let mut left = vec![
+            Span::styled(format!(" {} Cube ", cube_core::os::LOGO), Style::new().bold()),
             Span::styled(format!(" ● {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
         ];
+        let voice = match s.hearing {
+            Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),
+            Hearing::Off => None,
+            Hearing::Preparing => Some(("GETTING READY TO LISTEN", Color::Blue)),
+            Hearing::Listening => Some(("LISTENING", Color::LightRed)),
+            Hearing::Transcribing => Some(("TRANSCRIBING", Color::Magenta)),
+        };
+        if let Some((what, color)) = voice {
+            left.push(Span::raw(" "));
+            left.push(Span::styled(format!(" {what} "), Style::new().fg(Color::Black).bg(color).bold()));
+        }
         let used: usize = left.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
         let mut spans = left;
         spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
@@ -1575,7 +1603,7 @@ impl App {
             asked.show(q);
             text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
             f.render_widget(reply, answer);
-            f.render_widget(Line::from(" Enter  reply    Esc or empty answer  dismiss"), foot);
+            f.render_widget(Line::from(" Enter  reply    Ctrl+T  talk    Esc or empty answer  dismiss"), foot);
             return;
         }
         match &self.screen {
@@ -1592,7 +1620,8 @@ impl App {
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
-                (crate::os::PAUSE_KEYS, "pause/resume", Some((KeyCode::Esc, NONE))),
+                ("Ctrl+T", if s.hearing == Hearing::Listening { "done talking" } else { "talk" }, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
+                (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
                 ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
                 ("Ctrl+C", "quit", None),
@@ -1906,7 +1935,7 @@ impl App {
             self.setup.take();
             let (of, title, hit): (&str, String, fn(usize) -> Hit) = match (&self.opts, self.tool_sel) {
                 (Some(p), _) => (OPTS[p.sel].2, format!("Request options{{}} · {} at {}", self.cfg.model(), self.cfg.endpoint()), Hit::Opt),
-                (None, Some(i)) => (tool_help(crate::config::TOOLS[i].0), "Tools{} · always on".into(), Hit::Tool),
+                (None, Some(i)) => (tool_help(cube_core::config::TOOLS[i].0), "Tools{} · always on".into(), Hit::Tool),
                 (None, None) => unreachable!("a panel is open"),
             };
             about.show(of);
@@ -1922,16 +1951,16 @@ impl App {
     /// What Cube can reach, with how to fix it, wrapped.
     fn setup_text(&self, width: usize) -> Vec<Line<'static>> {
         let mark = |ok: bool| {
-            let (mark, style) = if ok { (crate::os::YES, Style::new().green()) } else { (crate::os::NO, Style::new().light_red()) };
+            let (mark, style) = if ok { (cube_core::os::YES, Style::new().green()) } else { (cube_core::os::NO, Style::new().light_red()) };
             Span::styled(format!("{mark} "), style.bold())
         };
         let p = &self.perms;
         let mut lines = vec![
-            Line::from(vec![mark(p.ax), Span::raw(crate::os::PERM_AX)]),
-            Line::from(vec![mark(p.screen), Span::raw(crate::os::PERM_SCREEN)]),
-            Line::from(vec![mark(p.input), Span::raw(crate::os::PERM_INPUT)]),
+            Line::from(vec![mark(p.ax), Span::raw(cube_core::os::PERM_AX)]),
+            Line::from(vec![mark(p.screen), Span::raw(cube_core::os::PERM_SCREEN)]),
+            Line::from(vec![mark(p.input), Span::raw(cube_core::os::PERM_INPUT)]),
             Line::from(vec![mark(p.key != KeySource::Missing), Span::raw(p.key.describe())]),
-            Line::from(Span::styled(crate::os::PERM_NOTE, Style::new().dark_gray())),
+            Line::from(Span::styled(cube_core::os::PERM_NOTE, Style::new().dark_gray())),
             Line::from(Span::styled(format!("Log: {}", self.log_path), Style::new().dark_gray())),
         ];
         if let Some(cmd) = &p.capture_fix {
@@ -1993,7 +2022,7 @@ impl App {
     fn tools_text(&self, sel: usize, width: usize) -> OptsText {
         const LABEL: usize = 14;
         let mut rows = vec![];
-        for (i, &(name, _)) in crate::config::TOOLS.iter().enumerate() {
+        for (i, &(name, _)) in cube_core::config::TOOLS.iter().enumerate() {
             let on = i == sel;
             let value = if self.cfg.tool_on(name) { "On" } else { "Off" };
             let value = if on { format!("‹ {value} ›") } else { value.into() };
@@ -2002,10 +2031,10 @@ impl App {
         }
         let dim = Style::new().dark_gray();
         let note = "On: in the model’s tools and allowed. Off: left out, and refused if the model calls it anyway.";
-        let mut about: Vec<Line> = wrap(tool_help(crate::config::TOOLS[sel].0), width).into_iter().map(|l| Line::styled(l, dim)).collect();
+        let mut about: Vec<Line> = wrap(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Line::styled(l, dim)).collect();
         about.push(Line::default());
         about.extend(wrap(note, width).into_iter().map(|l| Line::styled(l, dim)));
-        let most = tallest(crate::config::TOOLS.iter().map(|t| tool_help(t.0)), width) + 1 + wrap(note, width).len();
+        let most = tallest(cube_core::config::TOOLS.iter().map(|t| tool_help(t.0)), width) + 1 + wrap(note, width).len();
         OptsText { rows, at: sel..sel + 1, about, most }
     }
 
@@ -2058,7 +2087,7 @@ impl App {
                     .take(room)
                     .map(|(i, m)| {
                         self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Model(i));
-                        let mark = if **m == current { crate::os::YES } else { " " };
+                        let mark = if **m == current { cube_core::os::YES } else { " " };
                         let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
                         Line::from(Span::styled(format!("{mark} {m}"), style))
                     })
@@ -2081,13 +2110,13 @@ impl App {
             Line::from(""),
             h("Desktop actions"),
             Line::from("Cube waits for idle input and checks the capture again before acting. A change in the target or a large change in the image cancels the plan."),
-            Line::from(crate::os::INPUT_STOPS_ACTIONS),
+            Line::from(cube_core::os::INPUT_STOPS_ACTIONS),
             Line::from("One approval covers all the desktop actions listed in that request. For shell commands, you can approve one command or the current shell session."),
             Line::from(""),
             h("Pause and resume"),
-            Line::from(format!("Press Esc on the main screen or {}.", crate::os::PAUSE_LONG)),
+            Line::from(format!("Press Esc on the main screen or {}.", cube_core::os::PAUSE_LONG)),
             Line::from("It takes effect at once: a look in progress is dropped (your message waits for the next), an open request closes, and desktop actions stop before the next step."),
-            Line::from(crate::os::ESC_PAUSES),
+            Line::from(cube_core::os::ESC_PAUSES),
             Line::from("Cube also holds while a blocker is present, such as a locked screen, an excluded app in front, or the hourly model budget being reached."),
             Line::from(""),
             h("Typing"),
@@ -2098,7 +2127,7 @@ impl App {
             Line::from(""),
             h("Mouse"),
             Line::from("Click a reply, look or message of yours in the activity log to open or close it, and a long one under Your messages too. Click a setting to choose it and again to change it, and the keys at the bottom to press them."),
-            Line::from(crate::os::SELECT_TEXT),
+            Line::from(cube_core::os::SELECT_TEXT),
         ];
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
         let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
@@ -2180,7 +2209,7 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
 /// One activity entry: a line, or when `open`, its full text wrapped
 /// under the tag. A collapsed line that doesn't fit ends in "…".
 fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Line<'static>> {
-    let step = format!("  {}", crate::os::STEP);
+    let step = format!("  {}", cube_core::os::STEP);
     let tag = match e.kind {
         Kind::Act => "actions",
         Kind::Step => &step,
@@ -2343,7 +2372,8 @@ mod tests {
         }
         shared.lock().unwrap().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
         let (tx, _rx) = mpsc::channel();
-        App { screen, ..App::new(shared, tx, Config::default(), String::new()) }
+        let voice = Voice::idle(shared.clone());
+        App { screen, ..App::new(shared, tx, voice, Config::default(), String::new()) }
     }
 
     fn render(a: &App) -> String {
@@ -2419,6 +2449,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         a.tx = tx;
         a.shared.lock().unwrap().pending = Some(Approval {
+            id: 7,
             scope: ambient::ApprovalScope::ActionBatch,
             question: "Run these desktop actions in Slack?\nclick t3 \"Send\"".into(),
         });
@@ -2428,10 +2459,11 @@ mod tests {
         a.key(KeyEvent::from(KeyCode::Char('s')));
         assert!(rx.try_recv().is_err());
         a.key(KeyEvent::from(KeyCode::Char('y')));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('y'))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 'y'))));
         // A command longer than the screen scrolls; the answer keys stay.
         let long: String = (1..=80).map(|i| format!("echo line {i}\n")).collect();
         a.shared.lock().unwrap().pending = Some(Approval {
+            id: 7,
             scope: ambient::ApprovalScope::ShellCommand,
             question: format!("Run this shell command?\n{long}"),
         });
@@ -2448,7 +2480,7 @@ mod tests {
         assert!(narrow.contains("Allow shell for this session") && narrow.contains("Decline"), "{narrow}");
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
         a.key(KeyEvent::from(KeyCode::Char('s')));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('s'))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         assert!(wrap_hard("abcdef\n\nxy", 4) == ["abcd", "ef", "", "xy"]);
         {
             let mut s = a.shared.lock().unwrap();
@@ -2484,7 +2516,7 @@ mod tests {
         (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false);
         screens.push(a);
         let a = app(Screen::Home);
-        a.shared.lock().unwrap().pending = Some(Approval { scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60) });
+        a.shared.lock().unwrap().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60) });
         screens.push(a);
         let mut a = app(Screen::Settings { sel: 0, edit: None });
         a.opts = Some(OptsPanel { sel: 0, edit: None });
@@ -2650,7 +2682,7 @@ mod tests {
         tap(&mut a, "Stopped desktop actions");
         assert_eq!(a.expanded, None);
         // Footer keys press; quit and ↑↓ don't take clicks.
-        tap(&mut a, "pause/resume");
+        tap(&mut a, "pause   Tab");
         assert!(a.shared.lock().unwrap().pause.is_on());
         tap(&mut a, "Ctrl+C quit");
         tap(&mut a, "Ctrl+L clear");
@@ -2674,7 +2706,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
         // An approval takes clicks only on its buttons, after a moment.
         a.shared.lock().unwrap().pending =
-            Some(Approval { scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into() });
+            Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into() });
         let allow = spot(&a, " s  Allow shell");
         tap(&mut a, "Model");
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
@@ -2682,9 +2714,9 @@ mod tests {
         assert!(rx.try_recv().is_err(), "too soon after it appeared");
         a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
         click(&mut a, (allow.0 + 6, allow.1));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('s'))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         tap(&mut a, "Decline");
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer('n'))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 'n'))));
         a.shared.lock().unwrap().pending = None;
         // Help: a click anywhere goes back.
         a.screen = Screen::Help;
@@ -2702,7 +2734,7 @@ mod tests {
             t.draw(|f| a.draw(f)).unwrap();
             format!("{}", t.backend())
         };
-        let last = crate::os::SELECT_TEXT.split_whitespace().last().unwrap();
+        let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
         let start = at(&a, 20);
         assert!(start.contains("Checks and looks") && start.contains("lines 1–15 of ") && !start.contains("Mouse"), "{start}");
@@ -2758,7 +2790,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 14") && top.contains("▸ Endpoint") && !top.contains("Excluded apps"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 15") && top.contains("▸ Endpoint") && !top.contains("Excluded apps"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -2768,10 +2800,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 8–14 of 14") && end.contains("▸ Desktop notifications") && !end.contains("Endpoint"), "{end}");
+        assert!(end.contains("lines 9–15 of 15") && end.contains("▸ Speak replies") && !end.contains("Endpoint"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 8–14 of 14"));
+        assert!(sized(&a, w, h).contains("lines 9–15 of 15"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
@@ -2779,7 +2811,7 @@ mod tests {
             press(&mut a, KeyCode::PageDown);
         }
         let out = sized(&a, w, h);
-        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Excluded apps"), "{out}");
+        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Desktop notifications"), "{out}");
         for _ in 0..4 {
             press(&mut a, KeyCode::PageUp);
         }
@@ -2888,8 +2920,8 @@ mod tests {
         // Shell, the last row: on.
         press(&mut a, KeyCode::Up);
         press(&mut a, KeyCode::Right);
-        assert!(a.cfg.tool_on(crate::tools::NAME));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(crate::tools::NAME)));
+        assert!(a.cfg.tool_on(cube_core::tools::NAME));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::tools::NAME)));
         assert!(sized(&a, 116, 30).contains("▸ shell      ‹ On ›"));
         // Idle by a click: select, then toggle.
         tap(&mut a, "idle   ");
@@ -2898,13 +2930,13 @@ mod tests {
         assert!(!a.cfg.tool_on("idle"));
         // All off but one: that one stays.
         for name in ["computer", "ask", "tell", "end"] {
-            a.tool_sel = Some(crate::config::TOOLS.iter().position(|t| t.0 == name).unwrap());
+            a.tool_sel = Some(cube_core::config::TOOLS.iter().position(|t| t.0 == name).unwrap());
             press(&mut a, KeyCode::Enter);
         }
-        assert_eq!(a.cfg.tools_on(), [crate::tools::NAME]);
+        assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME]);
         press(&mut a, KeyCode::Down);
         press(&mut a, KeyCode::Enter);
-        assert_eq!(a.cfg.tools_on(), [crate::tools::NAME], "the last tool stays on");
+        assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME], "the last tool stays on");
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least one tool")));
         press(&mut a, KeyCode::Esc);
         assert!(a.tool_sel.is_none() && sized(&a, 116, 30).contains("▸ Tools"));
@@ -3397,7 +3429,7 @@ mod tests {
         *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(models) };
         press(&mut a, KeyCode::Enter);
         let open = render(&a);
-        assert!(open.contains("Models · 4 of 4") && open.contains(&format!("{} anthropic/claude-haiku-5.5", crate::os::YES)) && open.contains("Esc cancel"), "{open}");
+        assert!(open.contains("Models · 4 of 4") && open.contains(&format!("{} anthropic/claude-haiku-5.5", cube_core::os::YES)) && open.contains("Esc cancel"), "{open}");
         type_text(&mut a, "son 5.5");
         assert!(render(&a).contains("Models · 1 of 4"));
         press(&mut a, KeyCode::Enter);

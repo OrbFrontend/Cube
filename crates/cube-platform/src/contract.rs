@@ -1,4 +1,4 @@
-//! The platform contract: everything cube-cli needs from a platform layer
+//! The platform contract: everything Cube needs from a platform layer
 //! (cube-mac, cube-linux, cube-windows), with exact types. Never called; it
 //! only has to compile, so a platform that drifts from the others fails here,
 //! on its own OS, before any caller does. A new platform starts by making
@@ -21,12 +21,12 @@
 
 use std::time::Duration;
 
-use platform::{ax, input, ocr, overlay, screen, session, watch};
+use crate::{ax, input, ocr, overlay, screen, session, watch};
 
 fn contract() {
     // ---- startup -----------------------------------------------------------
     // Once, first thing in main (Windows: per-monitor DPI awareness).
-    let _: () = platform::init();
+    let _: () = crate::init();
 
     // ---- ax: the accessibility tree, tier 1 -------------------------------
     let _: bool = ax::is_trusted();

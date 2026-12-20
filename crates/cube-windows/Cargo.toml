@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 # Windows platform layer: the same modules and functions as cube-mac and
-# cube-linux (the contract is cube-cli's contract.rs). Win32 and WinRT through
+# cube-linux (the contract is cube-platform's contract.rs). Win32 and WinRT through
 # the `windows` crate, UI Automation through `uiautomation`; all pure Rust, no
 # C build. Survey and choices: lab/20-cross-platform.md.
 [target.'cfg(windows)'.dependencies]

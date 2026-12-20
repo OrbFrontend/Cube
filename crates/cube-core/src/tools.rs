@@ -136,7 +136,7 @@ impl Tools {
         let workdir = workdir.canonicalize().map_err(|e| e.to_string())?;
         // Without the `\\?\` that canonicalize adds: approvals show this path.
         #[cfg(windows)]
-        let workdir = cube_windows::sandbox::plain_path(&workdir);
+        let workdir = platform::sandbox::plain_path(&workdir);
         Ok(Self { workdir, allow_net, session_approved })
     }
 
@@ -176,7 +176,7 @@ impl Tools {
 
     #[cfg(windows)]
     fn run_shell(&self, cmd: &str, timeout: f64) -> String {
-        match cube_windows::sandbox::run(cmd, &self.workdir, self.allow_net, Duration::from_secs_f64(timeout)) {
+        match platform::sandbox::run(cmd, &self.workdir, self.allow_net, Duration::from_secs_f64(timeout)) {
             Ok(o) => report(o.code.map(|c| c.to_string()), timeout, &o.stdout, &o.stderr),
             Err(e) => e,
         }

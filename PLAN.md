@@ -2,7 +2,7 @@
 
 ## Decisions so far
 - Everything is native Rust. No sidecars and no Node.
-- Mac came first, then Linux (labs 12–15) and Windows (lab 20). The platform interface is `cube-cli/src/contract.rs`, with shared types in `cube-frame`. Desktop only: no mobile.
+- Mac came first, then Linux (labs 12–15) and Windows (lab 20). The platform interface is `cube-platform/src/contract.rs`, with shared types in `cube-frame`. Desktop only: no mobile.
 - Models: any OpenAI-compatible `/v1/chat/completions` endpoint, without streaming. That covers llama.cpp server, Ollama, LM Studio and cloud providers alike.
 - From pi we take one thing: the model can write and run code on the system, not only click.
 

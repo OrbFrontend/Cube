@@ -10,23 +10,13 @@ name = "cube"
 path = "src/main.rs"
 
 [dependencies]
+cube-core = { path = "../cube-core" }
+cube-voice = { path = "../cube-voice" }
+platform = { package = "cube-platform", path = "../cube-platform" }
 cube-llm = { path = "../cube-llm" }
 serde_json.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-serde = { workspace = true, features = ["derive"] }
 unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-
-# The platform layer: the same modules and functions on each OS, imported as
-# `platform` in main.rs.
-[target.'cfg(target_os = "macos")'.dependencies]
-cube-mac = { path = "../cube-mac" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-cube-linux = { path = "../cube-linux" }
-
-[target.'cfg(windows)'.dependencies]
-cube-windows = { path = "../cube-windows" }
-notify-rust = "4.19"

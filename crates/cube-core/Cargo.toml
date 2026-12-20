@@ -1,0 +1,18 @@
+[package]
+name = "cube-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+platform = { package = "cube-platform", path = "../cube-platform" }
+cube-llm = { path = "../cube-llm" }
+serde_json.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+notify-rust = "4.19"

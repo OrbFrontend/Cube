@@ -61,9 +61,9 @@ pub(crate) fn system(screen: bool) -> String {
     if screen {
         let (_, rest) = s.split_once('\n').expect("more than one line");
         let own = if screen::HIDES_WINDOWS {
-            "- Cube's own window is hidden from your screenshots (you see what is behind it); pointer actions there are refused."
+            "- Cube's own windows are hidden from your screenshots (you see what is behind them); pointer actions there are refused."
         } else {
-            "- One of the windows is Cube's own (the terminal it runs in): never act on it; pointer actions there are refused."
+            "- Some windows are Cube's own (the terminal it runs in, and apps connected to Cube such as a desktop pet): never act on them; pointer actions there are refused."
         };
         s = format!("{SCREEN_VIEW}\n{SCREEN_DISPLAYS}\n{own}\n{rest}");
     }
@@ -202,7 +202,7 @@ pub struct Options {
 const CODE_PROMPT: &str = "\n- Use `shell` to run commands. Never retry a declined command.";
 
 /// Long side of the frames the model sees.
-pub(crate) const MAX_SIDE: usize = 1440;
+pub const MAX_SIDE: usize = 1440;
 
 pub(crate) const NO_ANSWER: &str = "the user can't answer questions in this mode; decide yourself";
 
@@ -376,7 +376,7 @@ fn risky_word(text: &str) -> Option<&'static str> {
     RISKY.iter().copied().find(|w| t.contains(&format!(" {w} ")))
 }
 
-pub(crate) fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -617,7 +617,7 @@ pub(crate) fn no_window(pid: i32) -> WindowInfo {
 }
 
 /// Cube itself (its ghost) and the terminal it runs in.
-pub(crate) fn own_pids(home: Option<i32>) -> Vec<i32> {
+pub fn own_pids(home: Option<i32>) -> Vec<i32> {
     let mut v = vec![std::process::id() as i32];
     v.extend(home);
     v
@@ -625,7 +625,7 @@ pub(crate) fn own_pids(home: Option<i32>) -> Vec<i32> {
 
 /// The terminal Cube runs from. None (over SSH, say) is better than a
 /// guess: the app taken for it is one Cube never acts on.
-pub(crate) fn home_pid() -> Option<i32> {
+pub fn home_pid() -> Option<i32> {
     platform::session::terminal_pid()
 }
 

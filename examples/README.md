@@ -1,0 +1,97 @@
+# Talking to Cube from your own app
+
+Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a script can do the same over a local socket, while the TUI is open or not. `client.py` here is the smallest working app.
+
+## Connecting
+
+While `cube` or `cube ambient` runs, it listens on a Unix socket in its settings folder:
+
+| OS | Socket |
+|---|---|
+| macOS | `~/Library/Application Support/Cube/cube.sock` |
+| Linux | `$XDG_CONFIG_HOME/cube/cube.sock` (else `~/.config/cube/cube.sock`) |
+| Windows | not yet |
+
+Only your user can open it. Anything that connects can do what you can in the TUI, approving shell commands included.
+
+Messages are JSON objects, one per line, both ways. Your app needs no permissions of its own (Screen Recording, Accessibility): Cube has them.
+
+## What Cube sends
+
+On connect: one `status`, then the last 100 `log` entries. After that, a `status` whenever anything in it changes, and each new `log` entry.
+
+**`status`**: the whole picture. Re-render from it; there's nothing to merge.
+
+```json
+{"type": "status",
+ "state": "watching", "detail": null,
+ "front": "Safari · Inbox", "note": "",
+ "model": "anthropic/claude-haiku-5.5",
+ "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false,
+ "looks": 14, "action_batches": 2,
+ "approval": null,
+ "said": [{"clock": "14:02:11", "text": "skip the tutorial"}], "unread": 0,
+ "wake": {"at": "14:30:00", "check": "whether the download finished"},
+ "voice": {"hearing": "off", "speaking": false}}
+```
+
+| `state` | `detail` | Meaning |
+|---|---|---|
+| `starting` | | Loading settings |
+| `unavailable` | why | No engine, e.g. no API key |
+| `paused` | how | Paused by the user, until they resume |
+| `pausing`, `resuming` | | Switching |
+| `held` | why | Waiting on its own: screen locked, password field, Cube's window in front… |
+| `watching` | | Waiting for something worth a look |
+| `yielding` | | The user is busy; Cube waits for a quiet moment |
+| `looking` | what | A model call with a screenshot |
+| `acting` | | Clicking and typing. **Get out of the way** (see below) |
+| `approval` | | Waiting on `approval` |
+| `question` | the question | Waiting for the user's answer |
+| `waiting_for_app` | app | Waiting for the user to switch back to it |
+
+`approval`, while one is open:
+
+```json
+{"id": 4, "scope": "actions", "question": "Click Send in Mail?",
+ "choices": [{"key": "y", "label": "Allow once"}, {"key": "n", "label": "Decline"}]}
+```
+
+`voice.hearing` is `off`, `preparing` (loading Whisper, or downloading it the first time), `listening` or `transcribing`; `speaking` is true while a reply is being said aloud.
+
+`scope` is `actions` or `shell`. Shell approvals also offer `s`: allow shell for this session. No answer in two minutes means no.
+
+**`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
+
+```json
+{"type": "log", "seq": 118, "clock": "14:02:15", "kind": "reply", "text": "Skipped the tutorial."}
+```
+
+`kind`: `reply` (Cube talking to the user, including its questions), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`.
+
+**`error`**: a line you sent that Cube couldn't use, with why: `{"type": "error", "text": "unknown type \"dance\"", "line": "…"}`.
+
+## What you send
+
+| Message | Does |
+|---|---|
+| `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are. All fields optional; a later hello replaces it |
+| `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this |
+| `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
+| `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys. The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
+| `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
+| `{"type": "forget"}` | Clears everything the user said, as Ctrl+L in the TUI |
+| `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it |
+| `{"type": "hush"}` | Stop saying what's being said aloud |
+
+What `hello` does:
+
+- **`pid`**: the process whose windows are yours, if it isn't the one connected (Cube asks the socket for that one). From the moment you connect, Cube treats those windows as its own, as it does its terminal: the model can't click them, and Cube holds while your app has focus. On macOS they're also left out of screenshots. Linux and Windows can't leave a window out of a whole-display capture, so there the model may see yours.
+- **`shows`**: what your app shows the user itself: `reply` (Cube's messages), `question`, `approval`. Cube sends no desktop notification for those while you're connected. It still notifies about the rest.
+- **`name`**: how pausing from your app is described.
+
+## For an always-on-top pet
+
+- **Never take focus when you show or animate.** While your window has focus Cube holds, which is right while the user types into it and wrong otherwise. Use a non-activating panel (macOS), `WS_EX_NOACTIVATE` (Windows), or your toolkit's "don't focus on show".
+- **While `state` is `acting`, let clicks through** (or move aside). Cube sometimes clicks with the real cursor, and a click that lands on your window is lost.
+- Connect before you open a window.

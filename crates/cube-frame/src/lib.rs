@@ -1,5 +1,5 @@
 //! What the platform layers (cube-mac, cube-linux, cube-windows) share: the
-//! types of the platform contract (see cube-cli's `contract.rs`), window and
+//! types of the platform contract (see cube-platform's `contract.rs`), window and
 //! display geometry, RGBA scaling and change detection.
 
 use std::sync::Arc;

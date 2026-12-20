@@ -56,6 +56,17 @@ pub struct Config {
     pub excluded_apps: Vec<String>,
     /// Desktop notification for messages and approvals while you're elsewhere.
     pub notify: bool,
+    /// Say aloud what Cube tells you and asks.
+    pub speak: bool,
+    /// Where speech comes from: an OpenAI-compatible base URL (`…/v1`) that
+    /// serves `/audio/speech`. Empty: the system voice.
+    pub speech_url: String,
+    pub speech_key: String,
+    pub speech_model: String,
+    pub speech_voice: String,
+    /// The language you talk to Cube in, as a Whisper code ("en", "vi").
+    /// Empty: whichever it hears.
+    pub voice_language: String,
     /// Use only what's saved here, never the environment (task mode).
     #[serde(skip)]
     pub settings_only: bool,
@@ -89,6 +100,12 @@ impl Default for Config {
                 ["1Password", "Bitwarden", "Keychain Access", "Passwords"].map(String::from).to_vec()
             },
             notify: true,
+            speak: false,
+            speech_url: String::new(),
+            speech_key: String::new(),
+            speech_model: "tts-1".into(),
+            speech_voice: "alloy".into(),
+            voice_language: String::new(),
             settings_only: false,
         }
     }
@@ -284,10 +301,6 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        // Tests change settings through the TUI: never over yours.
-        if cfg!(test) {
-            return Ok(());
-        }
         write(&path(), self)
     }
 

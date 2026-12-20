@@ -7,9 +7,10 @@
 //! (macOS: `~/Library/Application Support/Cube/myna-1.0.0`; `CUBE_MYNA_MODELS` names another folder).
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-use ort::environment::Environment;
+use cube_onnx::Pinned;
+use cube_onnx::ort;
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -18,18 +19,17 @@ use super::read::{Frames, Nets};
 
 /// An unmodified copy of these four files from greasebird/myna-ocr at cb972d4a (Apache-2.0, with
 /// its LICENSE, NOTICE and DATA.md), kept so the pinned files can't go away with the upstream repo.
-const REPO: &str = "chartreuse-verte/myna-ocr-min";
-const REVISION: &str = "a617ff88ab0e5c294699a2867f096162ad4d1487";
-const FILES: [(&str, &str); 4] = [
-    ("det.onnx", "2eb4cbd4a7e4bc1b084e5f247663270d04b72d07f2a62f3aa2e175866f5e136a"),
-    ("refine.onnx", "e81008881065530d693a0f8961e16ec1bc35b0ead998ca29da1c1499989c90ba"),
-    ("rec_topk.onnx", "8b990e7657aa1a582875c0448d237abe002d7fedf6ba07c31eac6f79ecf39f0d"),
-    ("meta.json", "675193e9ca3e08cc2c3d546c7c5b97fef8fcc6b5d111e377108865e32b9e352e"),
-];
-#[cfg(target_os = "linux")]
-const RUNTIME_HINT: &str = "install ONNX Runtime 1.17 or newer (Debian/Ubuntu: sudo apt install libonnxruntime-dev), or set ORT_DYLIB_PATH to libonnxruntime.so";
-#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
-const RUNTIME_HINT: &str = "install ONNX Runtime 1.17 or newer (brew install onnxruntime), or set ORT_DYLIB_PATH to libonnxruntime.dylib";
+const WEIGHTS: Pinned = Pinned {
+    what: "Myna OCR",
+    repo: "chartreuse-verte/myna-ocr-min",
+    revision: "a617ff88ab0e5c294699a2867f096162ad4d1487",
+    files: &[
+        ("det.onnx", "2eb4cbd4a7e4bc1b084e5f247663270d04b72d07f2a62f3aa2e175866f5e136a"),
+        ("refine.onnx", "e81008881065530d693a0f8961e16ec1bc35b0ead998ca29da1c1499989c90ba"),
+        ("rec_topk.onnx", "8b990e7657aa1a582875c0448d237abe002d7fedf6ba07c31eac6f79ecf39f0d"),
+        ("meta.json", "675193e9ca3e08cc2c3d546c7c5b97fef8fcc6b5d111e377108865e32b9e352e"),
+    ],
+};
 
 pub(crate) struct Myna {
     det: Session,
@@ -38,8 +38,6 @@ pub(crate) struct Myna {
     chars: Vec<char>,
 }
 
-/// The environment, and which ONNX Runtime it runs on.
-static ENV: OnceLock<(Environment, String)> = OnceLock::new();
 static MYNA: Mutex<Loaded> = Mutex::new(Loaded::No);
 /// How long a failed load is reported again before the next try: every look calls in, and a
 /// download that hangs would hold each one for up to two minutes.
@@ -85,33 +83,14 @@ fn use_nets<T>(retry: bool, f: impl FnOnce(&mut Myna) -> Result<T, String>) -> R
 /// Load everything now (again, if it failed before); describes what was loaded.
 pub(crate) fn prepare() -> Result<String, String> {
     use_nets(true, |_| Ok(()))?;
-    let lib = ENV.get().map(|(_, p)| p.as_str()).unwrap_or_default();
-    Ok(format!("Myna OCR 1.0.0 on {lib}"))
+    Ok(format!("Myna OCR 1.0.0 on {}", cube_onnx::runtime().unwrap_or_default()))
 }
 
 fn load() -> Result<Myna, String> {
-    let env = environment()?;
-    let dir = models()?;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
-    let open = |name: &str| -> Result<Session, String> {
-        Session::builder(env)
-            .map_err(err)?
-            .with_intra_threads(threads)
-            .map_err(err)?
-            .with_inter_threads(1)
-            .map_err(err)?
-            .with_intra_op_spinning(false)
-            .map_err(err)?
-            // No arena: what a big page's detector pass grows would otherwise stay in Cube's process.
-            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
-            .map_err(err)?
-            .with_memory_pattern(false)
-            .map_err(err)?
-            .commit_from_file(dir.join(name))
-            .map_err(|e| format!("{name}: {e}"))
-    };
-    // Some distro builds (Ubuntu's 1.23) print hundreds of "Schema error" lines while the first session loads.
-    let (det, refine, rec) = quiet_stderr(|| Ok::<_, String>((open("det.onnx")?, open("refine.onnx")?, open("rec_topk.onnx")?)))?;
+    let dir = models_dir()?;
+    WEIGHTS.fetch(&dir)?;
+    let open = |name: &str| cube_onnx::session(&dir.join(name));
+    let (det, refine, rec) = (open("det.onnx")?, open("refine.onnx")?, open("rec_topk.onnx")?);
     let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("meta.json")).map_err(err)?).map_err(err)?;
     let vocab = match &meta["vocab"] {
         serde_json::Value::String(s) => serde_json::from_str(s).map_err(err)?,
@@ -126,152 +105,12 @@ fn load() -> Result<Myna, String> {
     Ok(Myna { det, refine, rec, chars })
 }
 
-/// Hide stderr (fd 2) while `f` runs. Other threads' stderr is hidden for that moment too.
-fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: plain fd calls; fd 2 is restored before returning.
-    unsafe {
-        let saved = libc::dup(2);
-        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if saved >= 0 && null >= 0 {
-            libc::dup2(null, 2);
-        }
-        let r = f();
-        if saved >= 0 {
-            libc::dup2(saved, 2);
-            libc::close(saved);
-        }
-        if null >= 0 {
-            libc::close(null);
-        }
-        r
-    }
-}
-
-/// ONNX Runtime, linked in (Apple Silicon: pyke's static build).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn environment() -> Result<&'static Environment, String> {
-    if let Some((env, _)) = ENV.get() {
-        return Ok(env);
-    }
-    let env = ort::init().with_name("cube").build().map_err(err)?;
-    let _ = ENV.set((env, "ONNX Runtime (linked in)".into()));
-    Ok(&ENV.get().expect("set").0)
-}
-
-/// ONNX Runtime, loaded once: `ORT_DYLIB_PATH`, else the first library `runtime_candidates` names that loads.
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn environment() -> Result<&'static Environment, String> {
-    if let Some((env, _)) = ENV.get() {
-        return Ok(env);
-    }
-    let mut tried = vec![];
-    for path in runtime_candidates() {
-        match ort::init_from(&path) {
-            Ok(b) => {
-                let env = b.with_name("cube").build().map_err(err)?;
-                let _ = ENV.set((env, path.display().to_string()));
-                return Ok(&ENV.get().expect("set").0);
-            }
-            // A library that isn't there says nothing; one that is (too old, broken) says why.
-            Err(ort::LoadDynamicError::Dlopen { .. }) if std::env::var_os("ORT_DYLIB_PATH").is_none() => {}
-            Err(e) => tried.push(e.to_string()),
-        }
-    }
-    let why = tried.into_iter().next().map(|t| format!(" ({t})")).unwrap_or_default();
-    Err(format!("ONNX Runtime not found{why}: {RUNTIME_HINT}"))
-}
-
-/// The linker's `libonnxruntime.so(.1)`, then the newest `libonnxruntime.so.1.*` in the usual
-/// library folders (Debian ships only versioned names).
-#[cfg(target_os = "linux")]
-fn runtime_candidates() -> Vec<PathBuf> {
-    use std::path::Path;
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
-        return vec![p.into()];
-    }
-    let mut out: Vec<PathBuf> = vec!["libonnxruntime.so".into(), "libonnxruntime.so.1".into()];
-    let mut dirs: Vec<PathBuf> = std::env::var("LD_LIBRARY_PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
-    let arch = format!("{}-linux-gnu", std::env::consts::ARCH);
-    for d in ["/usr/local/lib", "/usr/local/lib64", "/usr/lib64", "/usr/lib"] {
-        dirs.push(d.into());
-    }
-    dirs.push(Path::new("/usr/lib").join(&arch));
-    dirs.push(Path::new("/lib").join(&arch));
-    let mut found: Vec<(Vec<u32>, PathBuf)> = vec![];
-    for d in dirs {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(v) = name.strip_prefix("libonnxruntime.so.")
-                && let Ok(ver) = v.split('.').map(str::parse).collect::<Result<Vec<u32>, _>>()
-            {
-                found.push((ver, e.path()));
-            }
-        }
-    }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    out.extend(found.into_iter().map(|(_, p)| p));
-    out
-}
-
-/// Intel Macs: the linker's `libonnxruntime.dylib`, then Homebrew's.
-#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
-fn runtime_candidates() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
-        return vec![p.into()];
-    }
-    ["libonnxruntime.dylib", "/usr/local/lib/libonnxruntime.dylib", "/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib"].map(PathBuf::from).to_vec()
-}
-
+/// `CUBE_MYNA_MODELS`, else `myna-1.0.0` in Cube's data folder.
 fn models_dir() -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("CUBE_MYNA_MODELS").filter(|d| !d.is_empty()) {
         return Ok(d.into());
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-    if cfg!(target_os = "macos") {
-        // Beside Cube's settings (cube-cli config::dir).
-        return Ok(home.ok_or("no HOME")?.join("Library/Application Support/Cube/myna-1.0.0"));
-    }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".local/share")))
-        .ok_or("no HOME or XDG_DATA_HOME")?;
-    Ok(data.join("cube/myna-1.0.0"))
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The weights folder, every file present and verified; missing or damaged files are fetched.
-fn models() -> Result<PathBuf, String> {
-    let dir = models_dir()?;
-    for (name, want) in FILES {
-        let path = dir.join(name);
-        if std::fs::read(&path).is_ok_and(|b| sha256(&b) == want) {
-            continue;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let url = format!("https://huggingface.co/{REPO}/resolve/{REVISION}/{name}");
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(120))).build().into();
-        let bytes = agent
-            .get(&url)
-            .call()
-            .map_err(|e| format!("downloading Myna OCR's {name}: {e}"))?
-            .body_mut()
-            .with_config()
-            .limit(64 << 20)
-            .read_to_vec()
-            .map_err(|e| format!("downloading Myna OCR's {name}: {e}"))?;
-        let got = sha256(&bytes);
-        if got != want {
-            return Err(format!("Myna OCR's {name} from {url} has SHA-256 {got}, expected {want}"));
-        }
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(dir)
+    Ok(cube_onnx::data_dir()?.join("myna-1.0.0"))
 }
 
 impl detect::Net for Myna {

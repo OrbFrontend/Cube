@@ -49,7 +49,7 @@
 //! look for good.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Weak;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -104,13 +104,6 @@ pub struct Entry {
     pub text: String,
 }
 
-impl Entry {
-    /// The entry as a line on stderr, for the headless mode.
-    fn echo(&self) {
-        eprintln!("{} {:<7} {}", self.clock, self.kind.label(), self.text);
-    }
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum State {
     Starting,
@@ -136,7 +129,8 @@ pub enum State {
     Acting,
 }
 
-/// What the TUI shows; the engine writes it.
+/// What Cube shows: the engine writes it, and the TUI, `cube ambient`'s
+/// printer and the app socket read it.
 pub struct Shared {
     /// Consumed by the UI thread. Repeated polls in the same state do not repaint.
     pub dirty: bool,
@@ -169,9 +163,38 @@ pub struct Shared {
     pub wake: Option<(String, String)>,
     /// The pause switch: the TUI flips it on Esc, without waiting for the engine.
     pub pause: Arc<Pause>,
+    /// What the microphone is doing; cube-cli's voice writes it.
+    pub hearing: Hearing,
+    /// Cube's words are being said aloud.
+    pub speaking: bool,
+}
+
+/// What the microphone is doing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Hearing {
+    #[default]
+    Off,
+    /// Getting Whisper ready: loading it, or downloading it the first time.
+    Preparing,
+    /// Recording until you pause.
+    Listening,
+    /// Turning what you said into text.
+    Transcribing,
+}
+
+impl Hearing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Hearing::Off => "off",
+            Hearing::Preparing => "preparing",
+            Hearing::Listening => "listening",
+            Hearing::Transcribing => "transcribing",
+        }
+    }
 }
 
 impl Shared {
+    #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
             dirty: true,
@@ -194,6 +217,8 @@ impl Shared {
             model: String::new(),
             wake: None,
             pause: Arc::new(Pause::default()),
+            hearing: Hearing::Off,
+            speaking: false,
         }
     }
 
@@ -205,6 +230,17 @@ impl Shared {
             self.log.pop_front();
             self.log_dropped += 1;
         }
+    }
+
+    /// The number the next log entry gets.
+    pub fn log_end(&self) -> u64 {
+        self.log_dropped + self.log.len() as u64
+    }
+
+    /// The entries numbered `from` on that are still in the log, numbered.
+    pub fn entries_from(&self, from: u64) -> impl Iterator<Item = (u64, &Entry)> {
+        let skip = from.saturating_sub(self.log_dropped) as usize;
+        self.log.iter().enumerate().skip(skip).map(|(i, e)| (self.log_dropped + i as u64, e))
     }
 
     /// The state as you see it: a pause or resume shows the moment you ask,
@@ -282,6 +318,8 @@ fn follow_gesture(pause: Weak<Pause>) {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Approval {
+    /// Answers name it: one for an approval that has closed is dropped.
+    pub id: u64,
     pub scope: ApprovalScope,
     pub question: String,
 }
@@ -311,8 +349,8 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum Cmd {
     Quit,
     Config(Box<Config>),
-    /// Reply to the pending approval.
-    Answer(char),
+    /// Reply to the approval with this id, if it's still open.
+    Answer(u64, char),
     Reply(String),
     /// Something the user tells Cube: what to do, a correction, a question;
     /// and when it was sent. Made by `say`, which logs it.
@@ -321,18 +359,41 @@ pub enum Cmd {
     Forget,
 }
 
-/// The engine's side of the TUI: state it writes, commands it reads.
+/// What a connected app shows the user itself: Cube doesn't notify for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Notice {
+    /// `tell`, and the conversation ending.
+    Reply,
+    Question,
+    Approval,
+}
+
+/// An app connected to Cube (a pet, a voice loop). Its windows count as
+/// Cube's own: left out of captures and actions, and Cube holds while one
+/// has focus, as for its terminal.
+#[derive(Clone, Debug)]
+pub struct Frontend {
+    /// Unique while connected, to remove it when it goes.
+    pub id: u64,
+    pub pid: Option<i32>,
+    pub shows: Vec<Notice>,
+}
+
+/// The engine's side of its frontends (the TUI, `cube ambient`, connected
+/// apps): state it writes, commands it reads.
 pub struct Link {
     pub shared: Arc<Mutex<Shared>>,
     pub rx: Receiver<Cmd>,
-    /// No TUI: log lines go to stderr, approvals to the terminal.
-    pub headless: bool,
     /// Commands that arrived while an approval was open.
     deferred: Mutex<Vec<Cmd>>,
     /// Set by `interrupt` when Cube quits: the engine's model calls end at once.
     pub abort: Arc<AtomicBool>,
     /// The same switch as `Shared::pause`.
     pub pause: Arc<Pause>,
+    /// The apps connected now.
+    pub frontends: Arc<Mutex<Vec<Frontend>>>,
+    /// The last approval's id.
+    asked: AtomicU64,
 }
 
 /// Quitting, from the thread that took the key: end what the engine may be
@@ -343,11 +404,26 @@ pub fn interrupt(abort: &AtomicBool) {
 }
 
 impl Link {
-    pub fn new(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>, headless: bool) -> Self {
+    pub fn new(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>) -> Self {
         let pause = shared.lock().unwrap().pause.clone();
         let gesture = Arc::downgrade(&pause);
         std::thread::spawn(move || follow_gesture(gesture));
-        Self { shared, rx, headless, deferred: Mutex::new(vec![]), abort: Default::default(), pause }
+        Self { shared, rx, deferred: Mutex::new(vec![]), abort: Default::default(), pause, frontends: Default::default(), asked: AtomicU64::new(0) }
+    }
+
+    /// The processes of the connected apps.
+    fn app_pids(&self) -> Vec<i32> {
+        self.frontends.lock().unwrap().iter().filter_map(|f| f.pid).collect()
+    }
+
+    /// Whether an app is connected, to answer questions if stdin can't.
+    fn apps_connected(&self) -> bool {
+        !self.frontends.lock().unwrap().is_empty()
+    }
+
+    /// Whether a connected app shows this to the user.
+    fn shown_by_app(&self, n: Notice) -> bool {
+        self.frontends.lock().unwrap().iter().any(|f| f.shows.contains(&n))
     }
 
     /// A model client that ends its calls when Cube quits or pauses.
@@ -356,11 +432,7 @@ impl Link {
     }
 
     fn log(&self, kind: Kind, text: impl Into<String>) {
-        let e = Entry { clock: clock(), kind, text: text.into() };
-        if self.headless {
-            e.echo();
-        }
-        self.shared.lock().unwrap().push_log(e);
+        self.shared.lock().unwrap().push_log(Entry { clock: clock(), kind, text: text.into() });
     }
 
     fn set_state(&self, st: State) {
@@ -375,32 +447,32 @@ impl Link {
     /// Waits up to two minutes, then declines.
     fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> char {
         let before = self.shared.lock().unwrap().state.clone();
+        let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut s = self.shared.lock().unwrap();
             s.dirty = true;
-            s.pending = Some(Approval { scope, question: question.to_string() });
+            s.pending = Some(Approval { id, scope, question: question.to_string() });
             s.state = State::Approval;
         }
-        if self.headless {
-            eprintln!("\n{question}\n{}\nRequest expires after {} min", scope.terminal_choices(), APPROVAL_TIMEOUT.as_secs() / 60);
-        } else if notify {
+        if notify {
             notify_user("Cube requests approval", question.lines().next().unwrap_or(question));
         }
         let t = Instant::now();
         let answer = loop {
             // Pausing or quitting while asked means no.
-            if self.pause.is_on() {
+            if self.pause.is_on() || t.elapsed() >= APPROVAL_TIMEOUT {
                 break 'n';
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Answer(c)) => break c,
+                Ok(Cmd::Answer(to, c)) if to == id => break c,
+                // For one that has closed.
+                Ok(Cmd::Answer(..)) => {}
                 Ok(c @ Cmd::Quit) => {
                     self.deferred.lock().unwrap().push(c);
                     break 'n';
                 }
                 Ok(c) => self.deferred.lock().unwrap().push(c),
                 Err(RecvTimeoutError::Disconnected) => break 'n',
-                Err(RecvTimeoutError::Timeout) if t.elapsed() >= APPROVAL_TIMEOUT => break 'n',
                 Err(RecvTimeoutError::Timeout) => overlay::pump(0.01),
             }
         };
@@ -425,16 +497,13 @@ impl Link {
 /// Something you tell Cube, as you send it: it goes in the activity log at
 /// once, stamped with now, while the engine may be busy with a call or a
 /// plan; the command it returns carries that time. None for blank text.
-pub fn say(shared: &Mutex<Shared>, text: &str, headless: bool) -> Option<Cmd> {
+pub fn say(shared: &Mutex<Shared>, text: &str) -> Option<Cmd> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
     let at = Instant::now();
     let e = Entry { clock: clock_at(at), kind: Kind::User, text: text.into() };
-    if headless {
-        e.echo();
-    }
     let mut s = shared.lock().unwrap();
     s.sent.push((e.clock.clone(), e.text.clone()));
     s.push_log(e);
@@ -519,7 +588,7 @@ fn system_prompt(on: &[&str], screen: bool) -> String {
     } else {
         "Stay in the front window. Never switch apps."
     };
-    let terminal = if screen && !screen::HIDES_WINDOWS { " Never act on Cube's terminal." } else { "" };
+    let terminal = if screen && !screen::HIDES_WINDOWS { " Never act on Cube's terminal or apps connected to Cube." } else { "" };
     let mut rules = vec![];
     if has("tell") {
         rules.push("Use `tell` to answer questions, report requested findings or explain a blocker.".to_string());
@@ -860,7 +929,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     if paused {
         let how = link.pause.how();
         link.set_state(State::Paused(how.clone()));
-        let resume = if link.headless { format!("Resume with {}", crate::os::PAUSE_SHORT) } else { "Press Esc to resume".into() };
+        let resume = format!("Resume with {}", crate::os::PAUSE_SHORT);
         link.log(Kind::Pause, if how == STARTUP { format!("Started paused. {resume}.") } else { format!("paused ({how}). {resume}.") });
     } else if said.is_empty() {
         link.log(Kind::Info, "Send a message to start watching");
@@ -912,7 +981,7 @@ impl Engine<'_> {
         while let Some(c) = self.link.next_cmd() {
             match c {
                 Cmd::Quit => self.quit = true,
-                Cmd::Answer(_) | Cmd::Reply(_) => {}
+                Cmd::Answer(..) | Cmd::Reply(_) => {}
                 Cmd::Config(cfg) => self.apply(*cfg),
                 Cmd::Say(text, at) => self.hear(text, at),
                 Cmd::Forget => self.forget(),
@@ -1024,7 +1093,7 @@ impl Engine<'_> {
         let mut entry = crate::triage::Outcome::Finished.json(reason);
         (entry["ts"], entry["mode"], entry["looks"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
         agent::audit(entry);
-        if self.cfg.notify && !self.cube_in_front() {
+        if self.notify(Notice::Reply) {
             notify_user("Cube ended the conversation", reason);
         }
         self.transcript.note("Ended. Cube looks again only when the user writes.");
@@ -1169,6 +1238,9 @@ impl Engine<'_> {
         if Some(pid) == self.home || pid == std::process::id() as i32 {
             return Err("Cube’s terminal has focus".into());
         }
+        if self.link.app_pids().contains(&pid) {
+            return Err("An app connected to Cube has focus".into());
+        }
         let app = ax::app_name(pid).unwrap_or_else(|| format!("pid {pid}"));
         if self.cfg.is_excluded(&app) {
             return Err(format!("Excluded app in front · {app}"));
@@ -1191,6 +1263,7 @@ impl Engine<'_> {
         self.ctx.pid = pid;
         self.ctx.win = win.clone();
         self.ctx.check_zoom();
+        self.ctx.hidden = self.own_pids();
         if self.ctx.opts.screen {
             self.screen_view()?;
         } else {
@@ -1219,7 +1292,7 @@ impl Engine<'_> {
             .into_iter()
             .filter_map(|w| ax::app_name(w.pid).filter(|n| self.cfg.is_excluded(n)).map(|n| (w.pid, w.bounds, n)))
             .collect();
-        let mut hidden = agent::own_pids(self.home);
+        let mut hidden = self.own_pids();
         hidden.extend(excluded.iter().map(|(p, _, _)| *p));
         hidden.sort_unstable();
         hidden.dedup();
@@ -1478,7 +1551,7 @@ impl Engine<'_> {
             "tell" => {
                 let msg = call.args["message"].as_str().unwrap_or("").to_string();
                 self.link.log(Kind::Tell, msg.clone());
-                let notify = self.cfg.notify && !self.cube_in_front();
+                let notify = self.notify(Notice::Reply);
                 if notify {
                     notify_user("Cube", &msg);
                 }
@@ -1497,7 +1570,7 @@ impl Engine<'_> {
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let link = self.link;
-                let notify = self.cfg.notify && !self.cube_in_front();
+                let notify = self.notify(Notice::Approval);
                 let code = self.ctx.opts.code.as_mut().expect("checked");
                 let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify));
                 agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": summary}));
@@ -1523,9 +1596,7 @@ impl Engine<'_> {
         let since = watch::now();
         self.link.set_state(State::Question(q.into()));
         self.link.log(Kind::Tell, q);
-        if self.link.headless {
-            eprintln!("Type your answer or press Enter to dismiss.");
-        } else if self.cfg.notify && !self.cube_in_front() {
+        if self.notify(Notice::Question) {
             notify_user("Cube has a question", q);
         }
         let mut paused = false;
@@ -1544,7 +1615,7 @@ impl Engine<'_> {
                     return;
                 }
                 Ok(c) => self.link.deferred.lock().unwrap().push(c),
-                Err(RecvTimeoutError::Timeout) if !self.link.shared.lock().unwrap().input_closed => overlay::pump(0.01),
+                Err(RecvTimeoutError::Timeout) if !self.link.shared.lock().unwrap().input_closed || self.link.apps_connected() => overlay::pump(0.01),
                 Err(_) => break None,
             }
         };
@@ -1566,9 +1637,24 @@ impl Engine<'_> {
         self.next_check = Instant::now();
     }
 
+    /// Cube's terminal has focus: what Cube shows there is in view. (A
+    /// connected app says what it shows instead.)
     fn cube_in_front(&self) -> bool {
         let f = ax::frontmost_pid().ok();
         f.is_some() && f == self.home
+    }
+
+    /// Notify about this: on in Settings, Cube isn't in front, and no
+    /// connected app shows it.
+    fn notify(&self, n: Notice) -> bool {
+        self.cfg.notify && !self.cube_in_front() && !self.link.shown_by_app(n)
+    }
+
+    /// Cube itself, its terminal and its apps: never captured or acted on.
+    fn own_pids(&self) -> Vec<i32> {
+        let mut v = agent::own_pids(self.home);
+        v.extend(self.link.app_pids());
+        v
     }
 
     /// Run a planned batch: approve if needed, wait for a quiet moment,
@@ -1580,7 +1666,7 @@ impl Engine<'_> {
         let approved = !plan.needs_ok || {
             let front = self.link.shared.lock().unwrap().front.clone();
             let q = plan.question(&format!(" in {front}"), args["note"].as_str().unwrap_or(""));
-            matches!(self.link.ask(ApprovalScope::ActionBatch, &q, self.cfg.notify && !self.cube_in_front()), 'y' | 's')
+            matches!(self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval)), 'y' | 's')
         };
         // Pausing closed the approval: not a decline.
         if !approved && self.sync_pause() {
@@ -1765,6 +1851,34 @@ fn head(earlier: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer names its approval: one for an approval that has closed
+    /// (answered in another app, or timed out) never answers the next.
+    #[test]
+    fn a_stale_answer_is_dropped() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let link = Link::new(Arc::new(Mutex::new(Shared::new())), rx);
+        tx.send(Cmd::Answer(1, 'y')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "first?", false), 'y');
+        assert!(link.shared.lock().unwrap().pending.is_none());
+        // A second app's late answer to the first, then the answer to the second.
+        tx.send(Cmd::Answer(1, 'y')).unwrap();
+        tx.send(Cmd::Answer(2, 'n')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "second?", false), 'n');
+        assert!(link.next_cmd().is_none(), "the stale answer isn't kept for later");
+    }
+
+    /// Notifications skip what a connected app shows; its pid is Cube's own.
+    #[test]
+    fn connected_apps() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let link = Link::new(Arc::new(Mutex::new(Shared::new())), rx);
+        assert!(!link.shown_by_app(Notice::Reply) && link.app_pids().is_empty());
+        link.frontends.lock().unwrap().push(Frontend { id: 1, pid: Some(42), shows: vec![Notice::Reply] });
+        link.frontends.lock().unwrap().push(Frontend { id: 2, pid: None, shows: vec![] });
+        assert!(link.shown_by_app(Notice::Reply) && !link.shown_by_app(Notice::Approval));
+        assert_eq!(link.app_pids(), [42]);
+    }
 
     /// Any thread can flip the switch; the model client and the TUI see it at once.
     #[test]
