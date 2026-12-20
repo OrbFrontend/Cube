@@ -16,6 +16,7 @@
 //! steps, change checks, "don't repeat a click that did nothing".
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -223,8 +224,60 @@ fn terminal_line(question: &str) -> std::io::Result<String> {
     Ok(line.trim().to_string())
 }
 
-fn ask_choice(question: &str) -> char {
-    terminal_line(question).ok().and_then(|s| s.chars().next()).map_or('n', |c| c.to_ascii_lowercase())
+/// Where a task reports its progress and asks you things. `cube agent`
+/// uses `Terminal`; a frontend that runs tasks brings its own.
+pub trait Console: Send + Sync {
+    /// A line of progress.
+    fn line(&self, text: &str);
+    /// One of `choices`' keys, in answer to `question`; 'n' when no one answers.
+    fn choose(&self, question: &str, choices: &[(char, &str)]) -> char;
+    /// A free answer to the model's question. None: no one can answer;
+    /// empty: you stopped the task.
+    fn answer(&self, question: &str) -> Option<String>;
+}
+
+/// A line of progress on a task's console, formatted.
+macro_rules! say {
+    ($console:expr, $($arg:tt)*) => { $console.line(&format!($($arg)*)) };
+}
+
+/// The terminal Cube runs in: progress on stderr, questions on the
+/// controlling terminal (no terminal means no answer).
+pub struct Terminal {
+    /// The terminal's app, brought forward to answer a question.
+    pub home: Option<i32>,
+}
+
+impl Console for Terminal {
+    fn line(&self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    fn choose(&self, question: &str, choices: &[(char, &str)]) -> char {
+        let keys: Vec<String> = choices.iter().map(|(k, label)| format!("[{k}] {label}")).collect();
+        let typed = terminal_line(&format!("{question}\n{}", keys.join("  "))).ok().and_then(|s| s.chars().next());
+        typed.map(|c| c.to_ascii_lowercase()).filter(|c| choices.iter().any(|(k, _)| k == c)).unwrap_or('n')
+    }
+
+    /// A cooked terminal won't return a line on Esc. Keep polling the global
+    /// cancel key while the reader waits for Enter.
+    fn answer(&self, question: &str) -> Option<String> {
+        use std::sync::mpsc;
+        if let Some(pid) = self.home {
+            ax::activate(pid);
+        }
+        let prompt = format!("{question} (empty answer stops Cube)\n>");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(terminal_line(&prompt)); });
+        while !platform::watch::cancelled() {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(line)) => return Some(line),
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => platform::overlay::pump(0.01),
+            }
+        }
+        Some(String::new())
+    }
 }
 
 /// The result of a question put to the user.
@@ -239,31 +292,6 @@ pub(crate) fn note_shell(transcript: &mut Transcript, summary: String, result: O
         Some(output) => transcript.note(output),
         None => transcript.note_user("Approval did not come through. Do not retry this command."),
     }
-}
-
-/// A cooked terminal won't return a line on Esc. Keep polling the global
-/// cancel key while the reader waits for Enter.
-fn ask_user(home: Option<i32>, question: &str) -> Option<String> {
-    use std::sync::mpsc;
-    if let Some(pid) = home {
-        ax::activate(pid);
-    }
-    let prompt = format!("{question} (empty answer stops Cube)\n>");
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || { let _ = tx.send(terminal_line(&prompt)); });
-    while !platform::watch::cancelled() {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(line)) => return Some(line),
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-            Err(mpsc::RecvTimeoutError::Timeout) => platform::overlay::pump(0.01),
-        }
-    }
-    Some(String::new())
-}
-
-/// Ask a yes/no question on the controlling terminal; no terminal means no.
-fn ask(question: &str) -> bool {
-    ask_choice(&format!("{question} [y/N]")) == 'y'
 }
 
 /// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`).
@@ -329,15 +357,15 @@ pub(crate) fn look_timing(started: Instant, sent: Instant, o: &Observation) -> V
 
 /// Handle Esc / takeover since `quiet_since`: false means stop the run.
 /// Always moves the quiet mark forward.
-fn takeover_ok(quiet_since: &mut u64, turn: usize) -> bool {
+fn takeover_ok(console: &dyn Console, quiet_since: &mut u64, turn: usize) -> bool {
     let cancelled = platform::watch::cancelled();
     let why = if cancelled { Some(format!("Cancelled by {}", crate::os::CANCEL_KEY)) } else { user_input(*quiet_since).map(|i| i.to_string()) };
     *quiet_since = platform::watch::now();
     let Some(why) = why else { return true };
     audit(json!({"ts": now_secs(), "turn": turn, "stopped": why}));
-    eprintln!("turn {turn}: {why}");
-    if cancelled || !ask("Continue this task?") {
-        eprintln!("stopped.");
+    say!(console, "turn {turn}: {why}");
+    if cancelled || console.choose("Continue this task?", &[('y', "Continue"), ('n', "Stop")]) != 'y' {
+        console.line("stopped.");
         return false;
     }
     *quiet_since = platform::watch::now();
@@ -347,19 +375,19 @@ fn takeover_ok(quiet_since: &mut u64, turn: usize) -> bool {
 /// While the screen is locked or asleep (lid closed, idle lock), wait for
 /// it to come back instead of failing or working blind. Unlocking is your
 /// own input, so the quiet mark moves past it. False: cancelled meanwhile.
-fn wait_for_screen(quiet_since: &mut u64) -> bool {
+fn wait_for_screen(console: &dyn Console, quiet_since: &mut u64) -> bool {
     let Some(why) = platform::session::screen_unavailable() else { return true };
-    eprintln!("{why} · waiting until you're back ({} cancels)", crate::os::CANCEL_KEY);
+    say!(console, "{why} · waiting until you're back ({} cancels)", crate::os::CANCEL_KEY);
     while platform::session::screen_unavailable().is_some() {
         if platform::watch::cancelled() {
-            eprintln!("stopped.");
+            console.line("stopped.");
             return false;
         }
         sleep(Duration::from_secs(1));
     }
     // Let the desktop redraw after the lock screen goes away.
     sleep(Duration::from_secs(2));
-    eprintln!("Screen back · resuming");
+    console.line("Screen back · resuming");
     *quiet_since = platform::watch::now();
     true
 }
@@ -404,12 +432,15 @@ pub(crate) struct Ctx {
     /// Always-on mode: the user owns the front window; never bring an app
     /// forward or switch apps.
     pub(crate) ambient: bool,
+    /// Where progress goes.
+    pub(crate) console: Arc<dyn Console>,
 }
 
 impl Ctx {
     /// No app or window chosen yet: call `retarget` (or set both) before use.
-    pub(crate) fn new(home: Option<i32>, opts: Options, ambient: bool) -> Self {
+    pub(crate) fn new(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
         Self {
+            console,
             ghost: platform::overlay::Overlay::new(),
             home,
             pid: 0,
@@ -1300,7 +1331,7 @@ impl Ctx {
                 }
                 // CannotComplete: the app was too slow to answer, but the
                 // press may still land. Never follow it with a second click.
-                Err(ax::Error::Ax { code: -25204, .. }) => {
+                Err(e) if e.is_timeout() => {
                     let (after, what, ok) = self.observe(before, Some((x, y)))?;
                     return Ok((after, format!("accessibility press {} {label:?} timed out · {what}", node.role), ok));
                 }
@@ -1466,17 +1497,22 @@ enum Flow {
     Ask(String),
 }
 
-pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Options, client: Client) -> Result<(), String> {
+/// Run a task to its end, reporting and asking on `console` (`Terminal`
+/// for one started in a terminal: `Terminal { home: home_pid() }`).
+pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Options, client: Client, console: Arc<dyn Console>) -> Result<(), String> {
     let home = home_pid();
     let _back = BackHome(home);
-    if platform::watch::start() {
-        eprintln!("{}", crate::os::TASK_INPUT_HELP);
-    } else {
-        eprintln!("Input monitoring unavailable. Check desktop setup.");
+    if let Err(e) = crate::config::make_private() {
+        say!(console, "Could not close the settings folder to other users: {e}");
     }
-    let mut ctx = Ctx::new(home, opts, false);
+    if platform::watch::start() {
+        console.line(crate::os::TASK_INPUT_HELP);
+    } else {
+        console.line("Input monitoring unavailable. Check desktop setup.");
+    }
+    let mut ctx = Ctx::new(home, opts, false, console);
     let mut quiet_since = platform::watch::now();
-    if !wait_for_screen(&mut quiet_since) {
+    if !wait_for_screen(&*ctx.console, &mut quiet_since) {
         return Ok(());
     }
     ctx.retarget()?;
@@ -1485,7 +1521,8 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         Some(d) => format!("display ID {} ({})", d.id, d.describe()),
         None => format!("window {}", ctx.win.id),
     };
-    eprintln!(
+    say!(
+        ctx.console,
         "model {} · starting in {} · {view} @{:.0},{:.0} {:.0}x{:.0} · borrow cursor {}",
         client.model, ax::app_name(ctx.pid).unwrap_or_default(), b.x, b.y, b.w, b.h,
         if ctx.opts.allow_cursor { "on" } else { "off" }
@@ -1523,7 +1560,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         }
     }
     let (outcome, why) = t.end.take().unwrap_or_else(|| (triage::Outcome::Failed(Some(Failure::StepBudget)), format!("{max_turns} steps used without done")));
-    eprintln!("Outcome · {} · {why}", outcome.describe());
+    say!(t.ctx.console, "Outcome · {} · {why}", outcome.describe());
     let mut entry = outcome.json(&why);
     entry["ts"] = json!(now_secs());
     entry["goal"] = json!(goal);
@@ -1538,7 +1575,8 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let u = &t.usage;
     let cost = if u.cost_unknown { format!("cost unknown ({} doesn’t report it)", t.client.endpoint) } else { format!("cost ${:.4}", u.cost) };
-    eprintln!(
+    say!(
+        t.ctx.console,
         "pointer actions · accessibility {} · app-directed {} · borrowed cursor {} · model time {:.1}s · {cost} · {}",
         t.ctx.tiers[0], t.ctx.tiers[1], t.ctx.tiers[2], u.model_ms as f64 / 1000.0, cache_share(u.cached, u.prompt)
     );
@@ -1549,11 +1587,11 @@ impl Task<'_> {
     /// One turn: look, ask the model, act. False: the task is over.
     fn turn(&mut self, turn: usize) -> Result<bool, String> {
         let started = Instant::now();
-        if !takeover_ok(&mut self.quiet_since, turn) {
+        if !takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn) {
             return Ok(false);
         }
         let locked = platform::session::screen_unavailable().is_some();
-        if locked && !wait_for_screen(&mut self.quiet_since) {
+        if locked && !wait_for_screen(&*self.ctx.console, &mut self.quiet_since) {
             return Ok(false);
         }
         // Work in whatever is in front now (the model may have switched apps,
@@ -1604,7 +1642,7 @@ impl Task<'_> {
             Err(e) if self.bad_replies < 2 => {
                 self.bad_replies += 1;
                 let short: String = e.chars().take(200).collect();
-                eprintln!("turn {turn}: model reply unusable ({short}); trying again");
+                say!(self.ctx.console, "turn {turn}: model reply unusable ({short}); trying again");
                 self.transcript.note_next(format!("Your last reply could not be used ({short}). Reply with exactly one available tool call."));
                 sleep(Duration::from_millis(500));
                 return Ok(true);
@@ -1618,13 +1656,13 @@ impl Task<'_> {
         self.transcript.push(&self.client, look, &call);
         self.shown.push(turn);
         if let Some(chars) = self.transcript.fit(context) {
-            eprintln!("{} · conversation kept under {chars} characters", context_note(&self.client));
+            say!(self.ctx.console, "{} · conversation kept under {chars} characters", context_note(&self.client));
         }
         self.transcript.trim();
         let model_ms = t0.elapsed().as_millis();
         let timing = format!("turn {turn}: {n_ocr} OCR marks in {ocr_ms} ms, {n_ax} AX controls in {ax_ms} ms, model {model_ms} ms, {}", call.cache_note());
         if call.name != "computer" {
-            eprintln!("{timing}");
+            say!(self.ctx.console, "{timing}");
         }
         let u = &mut self.usage;
         u.model_ms += model_ms;
@@ -1634,10 +1672,10 @@ impl Task<'_> {
 
         let note = call.args["note"].as_str().unwrap_or("").trim();
         if !note.is_empty() {
-            eprintln!("turn {turn} note: {note}");
+            say!(self.ctx.console, "turn {turn} note: {note}");
         }
         if !call.reasoning.is_empty() {
-            eprintln!("turn {turn} reasoning: {}", call.reasoning.trim());
+            say!(self.ctx.console, "turn {turn} reasoning: {}", call.reasoning.trim());
         }
         let question = match call.name.as_str() {
             "done" => return Ok(self.done(turn, &call.args)),
@@ -1651,12 +1689,13 @@ impl Task<'_> {
             "computer" => {
                 self.acted = turn;
                 let mut acted = false;
+                let console = self.ctx.console.clone();
                 let flow = self.batch(turn, &call.args, &marks, &mut || {
-                    eprintln!("{timing} · act after {} ms", started.elapsed().as_millis());
+                    say!(console, "{timing} · act after {} ms", started.elapsed().as_millis());
                     acted = true;
                 });
                 if !acted {
-                    eprintln!("{timing}");
+                    say!(self.ctx.console, "{timing}");
                 }
                 return match flow? {
                     Flow::Next => Ok(true),
@@ -1667,17 +1706,17 @@ impl Task<'_> {
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 self.acted = turn;
                 let code = self.ctx.opts.code.as_mut().expect("checked");
-                let choices = crate::ambient::ApprovalScope::ShellCommand.terminal_choices();
+                let console = self.ctx.console.clone();
                 // Answering is your own input, not a takeover; what you do once
                 // the command runs still is.
                 let quiet = std::cell::Cell::new(self.quiet_since);
                 let (summary, result) = code.call(&call.args, &|q: &str| {
-                    let choice = ask_choice(&format!("{q}\n{choices}"));
+                    let choice = console.choose(q, crate::ambient::ApprovalScope::ShellCommand.choices());
                     quiet.set(platform::watch::now());
                     choice
                 });
                 self.quiet_since = quiet.get();
-                eprintln!("turn {turn}: {summary}");
+                say!(self.ctx.console, "turn {turn}: {summary}");
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
                 note_shell(&mut self.transcript, summary, result);
                 self.frame = self.ctx.capture()?;
@@ -1699,28 +1738,28 @@ impl Task<'_> {
         audit(json!({"ts": now_secs(), "turn": turn, "done": args}));
         let summary = args["summary"].as_str().unwrap_or("");
         if args["success"].as_bool() != Some(true) {
-            eprintln!("Task ended · {summary}");
+            say!(self.ctx.console, "Task ended · {summary}");
             // The model's own account: whose fault it was needs a reader.
             self.end = Some((triage::Outcome::Failed(None), summary.into()));
             return false;
         }
         match check_evidence(args, &self.shown, self.acted) {
             Ok(evidence) => {
-                eprintln!("Task completed · {summary}");
+                say!(self.ctx.console, "Task completed · {summary}");
                 for (look, shows) in evidence {
-                    eprintln!("  look {look}: {shows}");
+                    say!(self.ctx.console, "  look {look}: {shows}");
                 }
                 self.end = Some((triage::Outcome::Finished, summary.into()));
                 false
             }
             Err(why) if self.refused_done < DONE_REFUSALS => {
                 self.refused_done += 1;
-                eprintln!("turn {turn}: done refused: {why}");
+                say!(self.ctx.console, "turn {turn}: done refused: {why}");
                 self.transcript.note(format!("Not done: {why}"));
                 true
             }
             Err(why) => {
-                eprintln!("Task ended · not verified ({why}) · {summary}");
+                say!(self.ctx.console, "Task ended · not verified ({why}) · {summary}");
                 self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("done refused {} times: {why}", DONE_REFUSALS + 1)));
                 false
             }
@@ -1732,7 +1771,7 @@ impl Task<'_> {
         let plan = Plan::new(args, marks, &self.frame, &self.ctx, self.ctx.opts.approval_policy);
         let note = args["note"].as_str().unwrap_or("").trim();
         let approved = !plan.needs_ok || {
-            let yes = ask(&plan.question("", note));
+            let yes = self.ctx.console.choose(&plan.question("", note), crate::ambient::ApprovalScope::ActionBatch.choices()) == 'y';
             self.quiet_since = platform::watch::now(); // the answer is not a takeover
             yes
         };
@@ -1741,7 +1780,7 @@ impl Task<'_> {
             "note": note, "steps": plan.steps, "effects": plan.effects, "approval_needed": plan.needs_ok, "approved": approved,
         }));
         if !approved {
-            eprintln!("turn {turn}: skipped desktop actions");
+            say!(self.ctx.console, "turn {turn}: skipped desktop actions");
             let why = if plan.effects.is_empty() { "approval required".into() } else { plan.effects.join(", ") };
             self.transcript.note_user(format!("The user declined this batch ({why}). Do not retry it; choose another way or call done."));
             return Ok(Flow::Next);
@@ -1785,9 +1824,9 @@ impl Task<'_> {
     /// Put the model's question (or `own`: Cube's) to the user; the answer
     /// is the result of the call that led to it. False: the task is over.
     fn ask(&mut self, question: &str, own: bool) -> Result<bool, String> {
-        let Some(answer) = ask_user(self.ctx.home, question) else {
+        let Some(answer) = self.ctx.console.answer(question) else {
             if self.stalled >= STUCK_AFTER {
-                eprintln!("Task ended · no visible progress for {} turns and no way to ask for help", self.stalled);
+                say!(self.ctx.console, "Task ended · no visible progress for {} turns and no way to ask for help", self.stalled);
                 self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("stuck for {} turns, no one to ask", self.stalled)));
                 return Ok(false);
             }
@@ -1795,7 +1834,7 @@ impl Task<'_> {
             return Ok(true);
         };
         if answer.is_empty() || platform::watch::cancelled() {
-            eprintln!("Task ended · question cancelled");
+            say!(self.ctx.console, "Task ended · question cancelled");
             return Ok(false);
         }
         if own {
@@ -1884,9 +1923,14 @@ impl Plan {
             steps[i]["effect"] = "none".into();
         }
         let effects = effects_of(&steps, marks, frame, ctx);
-        let needs_ok = steps.iter().any(|st| st["action"] != "zoom") && policy.requires_approval(&effects);
+        let needs_ok = needs_ok(&steps, &effects, policy);
         let summary = steps.iter().map(|st| step_summary(st, marks)).collect();
         Self { steps, dropped, effects, needs_ok, summary }
+    }
+
+    /// Whether `policy` wants this batch approved.
+    pub(crate) fn needs_ok_under(&self, policy: ApprovalPolicy) -> bool {
+        needs_ok(&self.steps, &self.effects, policy)
     }
 
     fn report_zoom(&self, log: &mut Vec<String>) {
@@ -1926,6 +1970,11 @@ fn effects_of(steps: &[Value], marks: &[Mark], frame: &Frame, ctx: &Ctx) -> Vec<
         }
     }
     effects
+}
+
+/// Whether `policy` wants these steps approved: a close-up alone never.
+fn needs_ok(steps: &[Value], effects: &[String], policy: ApprovalPolicy) -> bool {
+    steps.iter().any(|st| st["action"] != "zoom") && policy.requires_approval(effects)
 }
 
 fn approval_effects(effects: &[String]) -> String {
@@ -2192,7 +2241,7 @@ pub(crate) fn run_batch(
             let px = |(x, y): (f64, f64)| format!("({:.0},{:.0})", x * frame.width as f64 / 1000.0, y * frame.height as f64 / 1000.0);
             let why = format!("{} is {:?} at {}, but the point given with it, {}, is elsewhere; nothing done", m.id, short(&m.text), px(m.center()), px(p));
             log.push(format!("{n}. {} → REFUSED: {why}", aim.describe(st, frame)));
-            eprintln!("turn {turn}.{n}: refused: {why}");
+            say!(ctx.console, "turn {turn}.{n}: refused: {why}");
             audit(json!({"ts": now_secs(), "turn": turn, "step": n, "action": aim.describe(st, frame), "result": format!("refused: {why}")}));
             if rest > 0 {
                 log.push(format!("   (remaining {rest} step(s) of this batch skipped)"));
@@ -2218,19 +2267,19 @@ pub(crate) fn run_batch(
         let desc = aim.describe(st, frame);
         if stale {
             log.push(format!("{n}. {desc} → SKIPPED: the screen changed and this id is no longer where it was; look again"));
-            eprintln!("turn {turn}.{n}: {desc} → skipped (target moved or disappeared)");
+            say!(ctx.console, "turn {turn}.{n}: {desc} → skipped (target moved or disappeared)");
             break;
         }
         if i == 0 {
             before_first();
         }
         let (after, result, ok) = ctx.step(st, &aim, frame, dead)?;
-        eprintln!("turn {turn}.{n}: {desc} → {result}");
+        say!(ctx.console, "turn {turn}.{n}: {desc} → {result}");
         audit(json!({"ts": now_secs(), "turn": turn, "step": n, "action": desc, "result": result}));
         log.push(format!("{n}. {desc} → {result}"));
         *frame = after;
         // Check *before* moving the quiet mark, or input during the step is lost.
-        if task && !takeover_ok(quiet_since, turn) {
+        if task && !takeover_ok(&*ctx.console.clone(), quiet_since, turn) {
             return Ok(BatchEnd::Stop);
         }
         if let Some(why) = took_over(*quiet_since) {
@@ -2481,7 +2530,7 @@ mod tests {
             ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false },
-            tiers: [0; 3], ambient: false,
+            tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
         };
         (ctx, frame)
     }

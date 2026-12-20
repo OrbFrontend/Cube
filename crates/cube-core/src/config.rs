@@ -262,18 +262,15 @@ impl Config {
     }
 }
 
+/// Cube's settings folder (`cube_dirs::config`).
 pub fn dir() -> PathBuf {
-    if cfg!(windows) {
-        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-        let home = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(r"AppData\Roaming"));
-        return appdata.or(home).unwrap_or_else(std::env::temp_dir).join("Cube");
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
-    if cfg!(target_os = "linux") {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("cube")
-    } else {
-        home.join("Library/Application Support/Cube")
-    }
+    cube_dirs::config()
+}
+
+/// Close the settings folder to everyone but you, making it if needed:
+/// what Cube saw and did is kept there. Once, as Cube starts.
+pub fn make_private() -> Result<(), String> {
+    cube_dirs::make_private(&dir()).map_err(|e| format!("{}: {e}", dir().display()))
 }
 
 fn path() -> PathBuf {

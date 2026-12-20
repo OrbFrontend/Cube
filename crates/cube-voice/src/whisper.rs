@@ -31,7 +31,7 @@ pub fn models_dir() -> Result<std::path::PathBuf, String> {
     if let Some(d) = std::env::var_os("CUBE_WHISPER_MODELS").filter(|d| !d.is_empty()) {
         return Ok(d.into());
     }
-    Ok(cube_onnx::data_dir()?.join("whisper-small"))
+    Ok(cube_onnx::data_dir().join("whisper-small"))
 }
 
 /// Whether all of `WEIGHTS` is in `dir` (`fetch` verifies them).

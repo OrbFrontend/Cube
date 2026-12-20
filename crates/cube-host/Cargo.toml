@@ -1,0 +1,17 @@
+[package]
+name = "cube-host"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# What runs around Cube's engine in any frontend (the TUI, `cube ambient`, a
+# desktop app): the voice, and the socket other apps connect to.
+[dependencies]
+cube-core = { path = "../cube-core" }
+cube-voice = { path = "../cube-voice" }
+cube-dirs = { path = "../cube-dirs" }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

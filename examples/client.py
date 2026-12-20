@@ -17,9 +17,15 @@ def socket_path():
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
         return os.path.join(home, "Library", "Application Support", "Cube", "cube.sock")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return os.path.join(runtime, "cube", "cube.sock")
     config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
     return os.path.join(config, "cube", "cube.sock")
 
+
+# The protocol this client was written for (examples/README.md).
+PROTOCOL = 1
 
 status = {}
 
@@ -37,6 +43,8 @@ def listen(sock):
                 keys = "  ".join(f'[{c["key"]}] {c["label"]}' for c in approval["choices"])
                 print(f'\n{approval["question"]}\n{keys}')
             status.update(event)
+        elif event["type"] == "welcome" and event["protocol"] != PROTOCOL:
+            print(f'! Cube speaks protocol {event["protocol"]}; this client was written for {PROTOCOL}')
         elif event["type"] == "error":
             print(f'! {event["text"]}')
     print("Cube closed the connection.")

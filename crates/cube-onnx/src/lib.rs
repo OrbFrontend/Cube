@@ -10,6 +10,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub use ort;
 use ort::environment::Environment;
@@ -145,26 +146,38 @@ pub fn session(path: &Path) -> Result<Session, String> {
     })
 }
 
-/// Hide stderr (fd 2) while `f` runs. Other threads' stderr is hidden for that moment too.
+/// Hide stderr (fd 2) while `f` runs. Other threads' stderr is hidden for
+/// that moment too. One at a time: two models loading at once (OCR and
+/// Whisper) would otherwise save each other's /dev/null as the stderr to
+/// put back. Put back even if `f` panics.
 #[cfg(unix)]
 fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: plain fd calls; fd 2 is restored before returning.
-    unsafe {
+    /// fd 2 as it was, put back when dropped.
+    struct Restore(i32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: plain fd calls on a descriptor this owns.
+            unsafe {
+                libc::dup2(self.0, 2);
+                libc::close(self.0);
+            }
+        }
+    }
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain fd calls; fd 2 is put back by `Restore`.
+    let _restore = unsafe {
         let saved = libc::dup(2);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if saved >= 0 && null >= 0 {
-            libc::dup2(null, 2);
-        }
-        let r = f();
-        if saved >= 0 {
-            libc::dup2(saved, 2);
-            libc::close(saved);
-        }
         if null >= 0 {
+            if saved >= 0 {
+                libc::dup2(null, 2);
+            }
             libc::close(null);
         }
-        r
-    }
+        (saved >= 0).then_some(Restore(saved))
+    };
+    f()
 }
 
 #[cfg(not(unix))]
@@ -172,20 +185,9 @@ fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Where Cube keeps model weights. macOS: beside its settings,
-/// `~/Library/Application Support/Cube`; Linux: `$XDG_DATA_HOME/cube`
-/// (`~/.local/share/cube`); Windows: `%LOCALAPPDATA%\Cube`.
-pub fn data_dir() -> Result<PathBuf, String> {
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if cfg!(windows) {
-        return Ok(var("LOCALAPPDATA").ok_or("no LOCALAPPDATA")?.join("Cube"));
-    }
-    let home = var("HOME");
-    if cfg!(target_os = "macos") {
-        return Ok(home.ok_or("no HOME")?.join("Library/Application Support/Cube"));
-    }
-    let data = var("XDG_DATA_HOME").or_else(|| home.map(|h| h.join(".local/share"))).ok_or("no HOME or XDG_DATA_HOME")?;
-    Ok(data.join("cube"))
+/// Where Cube keeps model weights (`cube_dirs::data`).
+pub fn data_dir() -> PathBuf {
+    cube_dirs::data()
 }
 
 /// Model files at a pinned revision of a Hugging Face repo.
@@ -207,39 +209,66 @@ impl Pinned {
     /// Make sure every file is in `dir` and verified: missing or damaged ones are
     /// downloaded (streamed to disk, so a 150 MB weight isn't held in memory).
     pub fn fetch(&self, dir: &Path) -> Result<(), String> {
+        self.get(dir, true)
+    }
+
+    /// Whether every file is in `dir` and verified, without downloading:
+    /// Err names the first that is missing or damaged.
+    pub fn verify(&self, dir: &Path) -> Result<(), String> {
+        self.get(dir, false)
+    }
+
+    fn get(&self, dir: &Path, download: bool) -> Result<(), String> {
         for &(file, want) in self.files {
             let path = Self::path(dir, file);
             if sha256_of(&path).is_ok_and(|h| h == want) {
                 continue;
             }
+            if !download {
+                return Err(format!("{}'s {file} is missing or damaged in {}", self.what, dir.display()));
+            }
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let url = format!("https://huggingface.co/{}/resolve/{}/{file}", self.repo, self.revision);
             let failed = |e: &dyn std::fmt::Display| format!("downloading {}'s {file}: {e}", self.what);
-            let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(std::time::Duration::from_secs(30))).build().into();
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_per_read(Some(Duration::from_secs(60)))
+                .build()
+                .into();
             let mut body = agent.get(&url).call().map_err(|e| failed(&e))?;
-            let tmp = path.with_extension("part");
+            let tmp = part_path(&path);
             let mut out = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let mut hash = Sha256::new();
-            let mut reader = body.body_mut().with_config().limit(1 << 30).reader();
-            let mut buf = vec![0u8; 1 << 16];
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| failed(&e))?;
-                if n == 0 {
-                    break;
+            let save = || {
+                let mut hash = Sha256::new();
+                let mut reader = body.body_mut().with_config().limit(1 << 30).reader();
+                let mut buf = vec![0u8; 1 << 16];
+                loop {
+                    let n = reader.read(&mut buf).map_err(|e| failed(&e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                    out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
                 }
-                hash.update(&buf[..n]);
-                out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            }
-            drop(out);
-            let got = hex(&hash.finalize());
-            if got != want {
+                drop(out);
+                let got = hex(&hash.finalize());
+                if got != want {
+                    return Err(format!("{}'s {file} from {url} has SHA-256 {got}, expected {want}", self.what));
+                }
+                std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+            };
+            save().inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(format!("{}'s {file} from {url} has SHA-256 {got}, expected {want}", self.what));
-            }
-            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            })?;
         }
         Ok(())
     }
+}
+
+/// Each Cube process writes its own copy until the hash checks out.
+fn part_path(path: &Path) -> PathBuf {
+    path.with_added_extension(format!("{}.part", std::process::id()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -272,6 +301,12 @@ mod tests {
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(sha256_of(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_name_keeps_the_file_name_and_pid() {
+        let pid = std::process::id();
+        assert_eq!(part_path(Path::new("/m/det.onnx")), PathBuf::from(format!("/m/det.onnx.{pid}.part")));
     }
 
     #[test]

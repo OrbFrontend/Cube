@@ -8,11 +8,9 @@ publish.workspace = true
 [dependencies]
 platform = { package = "cube-platform", path = "../cube-platform" }
 cube-llm = { path = "../cube-llm" }
+cube-dirs = { path = "../cube-dirs" }
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-
-[target.'cfg(windows)'.dependencies]
-notify-rust = "4.19"

@@ -487,6 +487,7 @@ name = "cube-cli"
 version = "0.0.0"
 dependencies = [
  "cube-core",
+ "cube-host",
  "cube-llm",
  "cube-platform",
  "cube-voice",
@@ -500,19 +501,34 @@ dependencies = [
 name = "cube-core"
 version = "0.0.0"
 dependencies = [
+ "cube-dirs",
  "cube-llm",
  "cube-platform",
  "libc",
- "notify-rust",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "cube-dirs"
+version = "0.0.0"
 
 [[package]]
 name = "cube-frame"
 version = "0.0.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "cube-host"
+version = "0.0.0"
+dependencies = [
+ "cube-core",
+ "cube-dirs",
+ "cube-voice",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]
@@ -577,6 +593,7 @@ dependencies = [
 name = "cube-onnx"
 version = "0.0.0"
 dependencies = [
+ "cube-dirs",
  "libc",
  "ort",
  "sha2",
@@ -609,6 +626,7 @@ version = "0.0.0"
 dependencies = [
  "cube-frame",
  "jpeg-encoder",
+ "notify-rust",
  "serde",
  "uiautomation",
  "windows 0.101.0",

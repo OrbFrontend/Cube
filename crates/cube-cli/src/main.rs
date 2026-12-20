@@ -5,7 +5,6 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod paste;
-mod serve;
 mod tui;
 mod voice;
 
@@ -73,7 +72,8 @@ Voice
   In the TUI, Ctrl+T talks to Cube instead of typing; Speak replies says its replies aloud.
 
 Apps (a desktop pet, a voice loop, a script) connect to a running cube or
-cube ambient at cube.sock in Cube's settings folder (macOS and Linux).
+cube ambient at cube.sock: in Cube's settings folder on macOS, and on Linux in
+$XDG_RUNTIME_DIR/cube (else the settings folder). Protocol: examples/README.md.
 
 Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
 Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
@@ -250,23 +250,23 @@ fn run() -> Result<(), String> {
 fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let paused = a.flag("--paused");
     let cfg = config::Config::load();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(ambient::Shared::new()));
-    if let Some(cmd) = ambient::say(&shared, &a.rest.join(" ")) {
-        let _ = tx.send(cmd);
-    }
-    let link = ambient::Link::new(shared.clone(), rx);
-    let voice = voice::start(shared.clone(), tx.clone(), &cfg);
-    let _serving = serve::open(&link, tx.clone(), voice);
+    let (host, link) = cube_host::start(&cfg);
+    let cube = host.cube.clone();
+    cube.say(&a.rest.join(" "))?;
     // What Cube shows goes to stderr, from what it writes in `shared`.
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let printer = {
-        let (shared, done) = (shared.clone(), done.clone());
+        let (shared, done) = (cube.shared.clone(), done.clone());
         std::thread::spawn(move || {
             let mut echo = Echo::default();
+            let mut version = 0;
             loop {
                 let last = done.load(std::sync::atomic::Ordering::SeqCst);
-                eprint!("{}", echo.news(&shared.lock().unwrap()));
+                if shared.version() != version {
+                    let s = shared.lock();
+                    version = shared.version();
+                    eprint!("{}", echo.news(&s));
+                }
                 if last {
                     break;
                 }
@@ -274,34 +274,40 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
             }
         })
     };
-    // Each line on stdin is a message to Cube, or the answer while an approval is open.
-    let lines = tx.clone();
+    // Each line on stdin is a message to Cube, the answer to its question,
+    // or, while an approval is open, the answer to that.
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
-            let (question, pending) = {
-                let s = shared.lock().unwrap();
-                (matches!(s.state, ambient::State::Question(_)), s.pending.as_ref().map(|a| a.id))
+            let pending = cube.shared.lock().pending.as_ref().map(|a| a.id);
+            let sent = match pending {
+                Some(id) if !cube.question_open() => cube.answer(id, approval_key(&line)),
+                _ => cube.input(&line),
             };
-            let cmd = if question {
-                ambient::Cmd::Reply(line)
-            } else if let Some(id) = pending {
-                ambient::Cmd::Answer(id, line.trim().chars().next().map_or('n', |c| c.to_ascii_lowercase()))
-            } else if let Some(cmd) = ambient::say(&shared, &line) {
-                cmd
-            } else {
-                continue;
-            };
-            if lines.send(cmd).is_err() {
-                break;
+            if let Err(e) = sent {
+                eprintln!("{e}");
             }
         }
-        shared.lock().unwrap().input_closed = true;
+        cube.shared.lock().input_closed = true;
     });
-    let _keep = tx; // stdin may close; approvals then wait out their two minutes
+    // stdin may close: `host` keeps the engine's commands open, so approvals
+    // then wait out their two minutes.
     let ran = ambient::run(cfg, &link, paused);
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = printer.join();
+    drop(host);
     ran
+}
+
+/// The key a line typed at an approval stands for: the line is the key
+/// (an empty line declines). Anything longer is no key at all, so "stop"
+/// can't pass for `s`, allowing shell commands for the session.
+fn approval_key(line: &str) -> char {
+    let mut chars = line.trim().chars();
+    match (chars.next(), chars.next()) {
+        (None, _) => 'n',
+        (Some(c), None) => c,
+        _ => '\0',
+    }
 }
 
 /// What `cube ambient` has printed so far.
@@ -367,7 +373,8 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         return Err("Enter a goal after cube agent. Run cube --help for task options.".into());
     }
     let opts = agent::Options { allow_cursor, approval_policy, code, screen };
-    agent::run(&goal, max_turns, save_dir, opts, cfg.client())
+    let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
+    agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console)
 }
 
 /// `cube click [TARGET] X Y [--global] [--no-window] [--borrow-focus]`
@@ -697,6 +704,14 @@ mod tests {
         // What `cube type --pid $EMPTY TEXT` leaves once TEXT is taken.
         assert_eq!(target_pid(&mut args(&["--pid"])), Err("--pid needs a value".into()));
         assert_eq!(target_pid(&mut args(&["--app"])), Err("--app needs a value".into()));
+    }
+
+    #[test]
+    fn an_approval_answer_is_the_whole_line() {
+        assert_eq!(approval_key(" Y "), 'Y');
+        assert_eq!(approval_key(""), 'n');
+        assert_eq!(approval_key("stop"), '\0', "never s");
+        assert_eq!(approval_key("sure"), '\0');
     }
 
     /// `cube ambient` prints each log line once, even after older ones fall

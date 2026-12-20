@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 cube-core = { path = "../cube-core" }
 cube-voice = { path = "../cube-voice" }
+cube-host = { path = "../cube-host" }
 platform = { package = "cube-platform", path = "../cube-platform" }
 cube-llm = { path = "../cube-llm" }
 serde_json.workspace = true

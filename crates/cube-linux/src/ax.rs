@@ -26,6 +26,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use crate::desk::{UNKNOWN_PID, Win};
 use crate::{bus, desk, screen};
 
+const CANNOT_COMPLETE: i32 = -25204;
+
 #[derive(Debug)]
 pub enum Error {
     NotTrusted,
@@ -34,6 +36,13 @@ pub enum Error {
     Ax { op: &'static str, code: i32 },
     NoSuchPath(String),
     NoApp(i32),
+}
+
+impl Error {
+    /// The app didn't answer in time: the action may still land.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Ax { code: CANNOT_COMPLETE, .. })
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -52,7 +61,7 @@ impl std::error::Error for Error {}
 pub fn ax_error_name(code: i32) -> &'static str {
     match code {
         -25200 => "Failure",
-        -25204 => "CannotComplete (no answer in time)",
+        CANNOT_COMPLETE => "CannotComplete (no answer in time)",
         -25206 => "ActionUnsupported",
         -25212 => "NoValue",
         _ => "Unknown",
@@ -60,7 +69,7 @@ pub fn ax_error_name(code: i32) -> &'static str {
 }
 
 fn fail(op: &'static str) -> impl Fn(String) -> Error {
-    move |e: String| Error::Ax { op, code: if e.contains("Timeout") || e.contains("timed out") { -25204 } else { -25200 } }
+    move |e: String| Error::Ax { op, code: if e.contains("Timeout") || e.contains("timed out") { CANNOT_COMPLETE } else { -25200 } }
 }
 
 pub use cube_frame::Rect;

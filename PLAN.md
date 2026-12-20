@@ -23,6 +23,8 @@
   - `cube-mac`: ScreenCaptureKit, AX tree, ghost input
   - `cube-llm`: OpenAI-compatible client
   - `cube-app`: Tauri pet window, tray, hotkey
+  - `cube-host`: what runs around the engine in any frontend (the voice, the app socket); frontends talk to the engine through cube-core's `ambient::Handle`
+  - `cube-dirs`: where Cube keeps settings, models and the socket
 - One turn: an AX snapshot, pruned to visible and interactive elements with IDs, plus an optional cropped screenshot with marks. The model replies with a single tool call in JSON, checked against a schema. After the action we check the screen changed; if not, we retry once.
 
 ## Milestones

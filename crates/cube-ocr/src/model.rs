@@ -110,7 +110,7 @@ fn models_dir() -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("CUBE_MYNA_MODELS").filter(|d| !d.is_empty()) {
         return Ok(d.into());
     }
-    Ok(cube_onnx::data_dir()?.join("myna-1.0.0"))
+    Ok(cube_onnx::data_dir().join("myna-1.0.0"))
 }
 
 impl detect::Net for Myna {

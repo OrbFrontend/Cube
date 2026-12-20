@@ -1,6 +1,6 @@
 # 42: Voice
 
-Date: 2026-12-20. Code: `crates/cube-voice` (`whisper.rs`, `audio.rs`, `speak.rs`), `crates/cube-cli/src/voice.rs`, `crates/cube-onnx`. Protocol additions: `examples/README.md`.
+Date: 2026-12-20. Code: `crates/cube-voice` (`whisper.rs`, `audio.rs`, `speak.rs`), `crates/cube-host/src/voice.rs`, `crates/cube-onnx`. Protocol additions: `examples/README.md`.
 
 ## Why
 Talking to Cube should not need typing in its terminal, and its replies can be heard while you look at something else. Speech-to-text only makes text: it reaches the engine as `say`, or as the reply to an open question. The engine knows nothing of voice.

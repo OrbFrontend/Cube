@@ -53,6 +53,8 @@ use crate::{screen, win};
 /// The platform contract's element handle: a live UI Automation element.
 pub type Element = UIElement;
 
+const CANNOT_COMPLETE: i32 = -25204;
+
 #[derive(Debug)]
 pub enum Error {
     NotTrusted,
@@ -61,6 +63,13 @@ pub enum Error {
     Ax { op: &'static str, code: i32 },
     NoSuchPath(String),
     NoApp(i32),
+}
+
+impl Error {
+    /// The app didn't answer in time: the action may still land.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Ax { code: CANNOT_COMPLETE, .. })
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -79,7 +88,7 @@ fn ax_error_name(code: i32) -> &'static str {
     match code {
         -25200 => "Failure",
         -25202 => "InvalidUIElement (the element is gone)",
-        -25204 => "CannotComplete (no answer in time)",
+        CANNOT_COMPLETE => "CannotComplete (no answer in time)",
         -25206 => "ActionUnsupported",
         -25212 => "NoValue",
         _ => "Unknown",
@@ -93,10 +102,10 @@ const E_NOINTERFACE: u32 = 0x8000_4002;
 
 fn code_of(e: &uiautomation::Error) -> i32 {
     match e.result().map(|h| h.0 as u32) {
-        Some(UIA_E_TIMEOUT) => -25204,
+        Some(UIA_E_TIMEOUT) => CANNOT_COMPLETE,
         Some(UIA_E_ELEMENTNOTAVAILABLE) => -25202,
         Some(UIA_E_NOTSUPPORTED | E_NOINTERFACE) => -25206,
-        _ if e.code() == uiautomation::errors::ERR_TIMEOUT => -25204,
+        _ if e.code() == uiautomation::errors::ERR_TIMEOUT => CANNOT_COMPLETE,
         _ => -25200,
     }
 }
@@ -938,7 +947,7 @@ impl MenuItem {
             How::Command { hwnd, id } => {
                 let h = HWND(*hwnd as *mut _);
                 if !crate::input::keys_read(h) {
-                    return Err(Error::Ax { op: "menu command (the app is still busy with earlier keys)", code: -25204 });
+                    return Err(Error::Ax { op: "menu command (the app is still busy with earlier keys)", code: CANNOT_COMPLETE });
                 }
                 unsafe { PostMessageW(Some(h), WM_COMMAND, WPARAM(*id as usize), LPARAM(0)) }.map_err(|_| Error::Ax { op: "menu command", code: -25202 })
             }

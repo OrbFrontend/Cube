@@ -4,26 +4,28 @@ Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a scri
 
 ## Connecting
 
-While `cube` or `cube ambient` runs, it listens on a Unix socket in its settings folder:
+While `cube` or `cube ambient` runs, it listens on a Unix socket:
 
 | OS | Socket |
 |---|---|
 | macOS | `~/Library/Application Support/Cube/cube.sock` |
-| Linux | `$XDG_CONFIG_HOME/cube/cube.sock` (else `~/.config/cube/cube.sock`) |
+| Linux | `$XDG_RUNTIME_DIR/cube/cube.sock`; without `XDG_RUNTIME_DIR`, `$XDG_CONFIG_HOME/cube/cube.sock` (else `~/.config/cube/cube.sock`) |
 | Windows | not yet |
 
 Only your user can open it. Anything that connects can do what you can in the TUI, approving shell commands included.
 
-Messages are JSON objects, one per line, both ways. Your app needs no permissions of its own (Screen Recording, Accessibility): Cube has them.
+Messages are JSON objects, one per line, both ways. A line you send may be at most 64 KiB (a longer one ends the connection); Cube's own lines can be longer, a `status` with many messages in it. Your app needs no permissions of its own (Screen Recording, Accessibility): Cube has them.
+
+**Versions.** Every `status` carries `"protocol": 1`, as does the `welcome` that answers `hello`. The number goes up only for a change that would break an app written for the one before; new fields and new message types can appear without it, so ignore what you don't know.
 
 ## What Cube sends
 
-On connect: one `status`, then the last 100 `log` entries. After that, a `status` whenever anything in it changes, and each new `log` entry.
+On connect: one `status`, then the last 100 `log` entries, before anything else (a `welcome` included). After that, a `status` whenever anything in it changes, and each new `log` entry.
 
 **`status`**: the whole picture. Re-render from it; there's nothing to merge.
 
 ```json
-{"type": "status",
+{"type": "status", "protocol": 1,
  "state": "watching", "detail": null,
  "front": "Safari · Inbox", "note": "",
  "model": "anthropic/claude-haiku-5.5",
@@ -69,19 +71,23 @@ On connect: one `status`, then the last 100 `log` entries. After that, a `status
 
 `kind`: `reply` (Cube talking to the user, including its questions), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`.
 
+**`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
+
 **`error`**: a line you sent that Cube couldn't use, with why: `{"type": "error", "text": "unknown type \"dance\"", "line": "…"}`.
+
+If your app stops reading, Cube drops it after two seconds, or once 256 lines are waiting for it, so it never holds up Cube or other apps.
 
 ## What you send
 
 | Message | Does |
 |---|---|
-| `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are. All fields optional; a later hello replaces it |
+| `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are. All fields optional; a later hello replaces it. Answered by a `welcome` |
 | `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this |
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
-| `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys. The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
+| `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
 | `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
 | `{"type": "forget"}` | Clears everything the user said, as Ctrl+L in the TUI |
-| `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it |
+| `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it. The first time, Whisper has to be downloaded (250 MB): until it is, `listen` gets an `error` unless it says `"download": true` |
 | `{"type": "hush"}` | Stop saying what's being said aloud |
 
 What `hello` does:

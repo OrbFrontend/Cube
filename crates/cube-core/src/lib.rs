@@ -1,6 +1,8 @@
 //! Cube's engine: the task loop (`agent`), always-on mode (`ambient`), the
-//! shell tool, settings, and the per-OS wording. Frontends drive it through
-//! `ambient::Link`'s commands and read what it shows from `ambient::Shared`.
+//! shell tool, settings, and the per-OS wording. Frontends hold an
+//! `ambient::Handle`: what Cube shows (`ambient::Board`), and the commands
+//! that the engine, at the `ambient::Link` end, reads. A task reports and
+//! asks through an `agent::Console`.
 
 pub mod agent;
 pub mod ambient;

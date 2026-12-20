@@ -26,7 +26,7 @@
 //! within a moment (log, state); the TUI shows the switch as soon as you
 //! press the key. On resume the model is told it was paused.
 //!
-//! You talk to Cube at any time, paused or not: `say` logs a message the
+//! You talk to Cube at any time, paused or not: `Handle::say` logs a message the
 //! moment you send it, stamped with that time, and its `Cmd::Say` puts it
 //! in the inbox when the engine is next free, whoever sent it. There is no separate brief: what you say
 //! is the brief. The next look reads it first and makes a look due right
@@ -51,7 +51,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Weak;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -130,17 +130,16 @@ pub enum State {
 }
 
 /// What Cube shows: the engine writes it, and the TUI, `cube ambient`'s
-/// printer and the app socket read it.
+/// printer, the voice and the app socket read it, through `Board`.
 pub struct Shared {
-    /// Consumed by the UI thread. Repeated polls in the same state do not repaint.
-    pub dirty: bool,
     pub state: State,
     pub front: String,
     pub note: String,
-    pub log: VecDeque<Entry>,
+    /// The activity log: only added to, through `push_log`.
+    log: VecDeque<Entry>,
     /// How many entries fell off the front of `log`: `log[i]` is entry
     /// number `log_dropped + i` for as long as it stays.
-    pub log_dropped: u64,
+    log_dropped: u64,
     pub spent_hour: f64,
     pub spent_total: f64,
     /// The last call's endpoint didn't report its cost.
@@ -193,11 +192,15 @@ impl Hearing {
     }
 }
 
+impl Default for Shared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Shared {
-    #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
-            dirty: true,
             state: State::Starting,
             front: String::new(),
             note: String::new(),
@@ -222,12 +225,30 @@ impl Shared {
         }
     }
 
-    /// Add to the activity log, keeping the newest 500 entries.
+    /// Add to the activity log, keeping the newest `LOG_KEPT` entries.
     pub fn push_log(&mut self, e: Entry) {
-        self.dirty = true;
         self.log.push_back(e);
-        while self.log.len() > 500 {
+        while self.log.len() > LOG_KEPT {
             self.log.pop_front();
+            self.log_dropped += 1;
+        }
+    }
+
+    /// The activity log, oldest first: `log()[i]` is entry number `log_dropped() + i`.
+    pub fn log(&self) -> &VecDeque<Entry> {
+        &self.log
+    }
+
+    /// How many entries fell off the front of the log.
+    pub fn log_dropped(&self) -> u64 {
+        self.log_dropped
+    }
+
+    /// Drop the oldest entry, as if newer ones pushed it out: for tests of
+    /// what numbers the log.
+    #[doc(hidden)]
+    pub fn drop_oldest(&mut self) {
+        if self.log.pop_front().is_some() {
             self.log_dropped += 1;
         }
     }
@@ -255,6 +276,79 @@ impl Shared {
     }
 }
 
+/// How many activity entries `Shared` keeps.
+const LOG_KEPT: usize = 500;
+
+/// `Shared` behind its lock, counting the changes made to it: every write
+/// through `lock` counts, so each reader (the TUI, the app socket, the
+/// voice, `cube ambient`'s printer) tells what changed by comparing
+/// `version` with the last one it saw.
+pub struct Board {
+    shared: Mutex<Shared>,
+    version: AtomicU64,
+    /// `Shared::pause`: switched without the lock, counted all the same.
+    pause: Arc<Pause>,
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Self::new(Shared::new())
+    }
+}
+
+impl Board {
+    pub fn new(shared: Shared) -> Self {
+        let pause = shared.pause.clone();
+        Self { shared: Mutex::new(shared), version: AtomicU64::new(1), pause }
+    }
+
+    /// Read or change what Cube shows. A thread that panicked holding it
+    /// left it readable: what it shows is still the best there is.
+    pub fn lock(&self) -> Guard<'_> {
+        Guard { shared: self.shared.lock().unwrap_or_else(|e| e.into_inner()), version: &self.version, wrote: false }
+    }
+
+    /// Counts up with each change, pausing and resuming included.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::SeqCst) + self.pause.flips.load(Ordering::SeqCst)
+    }
+
+    /// Count a change without making one: everything shown again.
+    pub fn touch(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// `Shared`, locked. Taking it mutably counts as a change once it's let go.
+pub struct Guard<'a> {
+    shared: std::sync::MutexGuard<'a, Shared>,
+    version: &'a AtomicU64,
+    wrote: bool,
+}
+
+impl std::ops::Deref for Guard<'_> {
+    type Target = Shared;
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
+}
+
+impl std::ops::DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut Shared {
+        self.wrote = true;
+        &mut self.shared
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        // Still locked here: a reader that sees the new version sees the change.
+        if self.wrote {
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// How Cube was paused when it starts paused.
 const STARTUP: &str = "startup";
 
@@ -272,6 +366,9 @@ pub struct Pause {
     on: Arc<AtomicBool>,
     /// How it was last switched: "Esc in Cube", the gesture, …
     how: Mutex<String>,
+    /// How many times it was switched: part of `Board::version`, so what
+    /// shows the switch redraws at once, before the engine catches up.
+    flips: AtomicU64,
 }
 
 impl Pause {
@@ -289,6 +386,7 @@ impl Pause {
         let changed = self.on.swap(on, Ordering::SeqCst) != on;
         if changed {
             *h = how.into();
+            self.flips.fetch_add(1, Ordering::SeqCst);
         }
         changed
     }
@@ -297,7 +395,10 @@ impl Pause {
     pub fn toggle(&self, how: &str) -> bool {
         let mut h = self.how.lock().unwrap();
         *h = how.into();
-        !self.on.fetch_xor(true, Ordering::SeqCst)
+        // Switched first: whoever sees the new count sees the new state.
+        let on = !self.on.fetch_xor(true, Ordering::SeqCst);
+        self.flips.fetch_add(1, Ordering::SeqCst);
+        on
     }
 }
 
@@ -338,6 +439,12 @@ impl ApprovalScope {
         }
     }
 
+    /// `choice` as one of the keys, in any case; None if it isn't one.
+    pub fn key(self, choice: char) -> Option<char> {
+        let c = choice.to_ascii_lowercase();
+        self.choices().iter().any(|&(k, _)| k == c).then_some(c)
+    }
+
     pub fn terminal_choices(self) -> String {
         self.choices().iter().map(|(key, label)| format!("[{key}] {label}")).collect::<Vec<_>>().join("  ")
     }
@@ -345,7 +452,8 @@ impl ApprovalScope {
 
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Pausing isn't a command: it's `Pause`, switched where you ask.
+/// What a `Handle` sends the engine. Pausing isn't a command: it's
+/// `Pause`, switched where you ask.
 pub enum Cmd {
     Quit,
     Config(Box<Config>),
@@ -353,7 +461,7 @@ pub enum Cmd {
     Answer(u64, char),
     Reply(String),
     /// Something the user tells Cube: what to do, a correction, a question;
-    /// and when it was sent. Made by `say`, which logs it.
+    /// and when it was sent. Made by `Handle::say`, which logs it.
     Say(String, Instant),
     /// Forget everything the user said, and what happened since.
     Forget,
@@ -379,36 +487,141 @@ pub struct Frontend {
     pub shows: Vec<Notice>,
 }
 
-/// The engine's side of its frontends (the TUI, `cube ambient`, connected
-/// apps): state it writes, commands it reads.
-pub struct Link {
-    pub shared: Arc<Mutex<Shared>>,
-    pub rx: Receiver<Cmd>,
-    /// Commands that arrived while an approval was open.
-    deferred: Mutex<Vec<Cmd>>,
-    /// Set by `interrupt` when Cube quits: the engine's model calls end at once.
-    pub abort: Arc<AtomicBool>,
-    /// The same switch as `Shared::pause`.
+/// What every frontend holds (the TUI, `cube ambient`, the voice, each
+/// connected app): what Cube shows, and the ways to tell it something.
+/// Whoever asks, the same rules apply here: an answer only to the open
+/// approval and with one of its keys, a reply only to an open question.
+#[derive(Clone)]
+pub struct Handle {
+    pub shared: Arc<Board>,
+    tx: Sender<Cmd>,
+    /// The same switch as `Shared::pause`: flip it where the user asks.
     pub pause: Arc<Pause>,
     /// The apps connected now.
     pub frontends: Arc<Mutex<Vec<Frontend>>>,
+    abort: Arc<AtomicBool>,
+}
+
+/// A new `Handle`, and the commands it sends for `Link::new`.
+pub fn channel() -> (Handle, Receiver<Cmd>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Board::default());
+    let pause = shared.lock().pause.clone();
+    (Handle { shared, tx, pause, frontends: Default::default(), abort: Default::default() }, rx)
+}
+
+impl Handle {
+    fn send(&self, cmd: Cmd) -> Result<(), String> {
+        self.tx.send(cmd).map_err(|_| "Cube has stopped".to_string())
+    }
+
+    /// Something you tell Cube, as you send it: it goes in the activity log
+    /// at once, stamped with now, while the engine may be busy with a call
+    /// or a plan; the engine takes it in when it is next free. False for
+    /// blank text.
+    pub fn say(&self, text: &str) -> Result<bool, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let at = Instant::now();
+        let e = Entry { clock: clock_at(at), kind: Kind::User, text: text.into() };
+        {
+            let mut s = self.shared.lock();
+            s.sent.push((e.clock.clone(), e.text.clone()));
+            s.push_log(e);
+        }
+        self.send(Cmd::Say(text.into(), at))?;
+        Ok(true)
+    }
+
+    /// Whether Cube is asking you a question now.
+    pub fn question_open(&self) -> bool {
+        matches!(self.shared.lock().state, State::Question(_))
+    }
+
+    /// Answer Cube's open question; empty declines it. Only to an open
+    /// question: a reply queued meanwhile would answer the next one.
+    pub fn reply(&self, text: &str) -> Result<(), String> {
+        if !self.question_open() {
+            return Err("no question is open".into());
+        }
+        self.send(Cmd::Reply(text.trim().into()))
+    }
+
+    /// What you typed or said, where it belongs: the answer to an open
+    /// question, else a message.
+    pub fn input(&self, text: &str) -> Result<(), String> {
+        if self.question_open() { self.reply(text) } else { self.say(text).map(drop) }
+    }
+
+    /// Answer the approval `id` with `choice`, one of its keys (any case).
+    /// Only the open approval: an answer can't wait for the next one, or
+    /// stand for a choice it doesn't offer.
+    pub fn answer(&self, id: u64, choice: char) -> Result<(), String> {
+        let open = self.shared.lock().pending.clone().filter(|a| a.id == id);
+        let scope = open.ok_or_else(|| format!("approval {id} isn't open"))?.scope;
+        let key = scope.key(choice).ok_or_else(|| {
+            let keys: Vec<String> = scope.choices().iter().map(|(k, _)| format!("{k:?}")).collect();
+            format!("the choice must be one of {}", keys.join(", "))
+        })?;
+        self.send(Cmd::Answer(id, key))
+    }
+
+    /// Forget everything you said, and what happened since.
+    pub fn forget(&self) -> Result<(), String> {
+        self.send(Cmd::Forget)
+    }
+
+    /// Changed settings, for the engine to take.
+    pub fn configure(&self, cfg: Config) -> Result<(), String> {
+        self.send(Cmd::Config(Box::new(cfg)))
+    }
+
+    /// Quit: the engine ends what it may be waiting on (a model call, a
+    /// desktop dialog) and reads this at once.
+    pub fn quit(&self) {
+        let _ = self.send(Cmd::Quit);
+        self.abort.store(true, Ordering::SeqCst);
+        session::cancel_waits();
+    }
+}
+
+/// The engine's side of its frontends: state it writes, commands it reads.
+pub struct Link {
+    shared: Arc<Board>,
+    rx: Receiver<Cmd>,
+    /// Commands that arrived while an approval was open, or while there
+    /// was no engine.
+    deferred: Mutex<Vec<Cmd>>,
+    /// Set by `Handle::quit`: the engine's model calls end at once.
+    abort: Arc<AtomicBool>,
+    /// The same switch as `Shared::pause`.
+    pause: Arc<Pause>,
+    /// The apps connected now.
+    frontends: Arc<Mutex<Vec<Frontend>>>,
     /// The last approval's id.
     asked: AtomicU64,
 }
 
-/// Quitting, from the thread that took the key: end what the engine may be
-/// waiting on (a model call, a desktop dialog) so it reads `Cmd::Quit` now.
-pub fn interrupt(abort: &AtomicBool) {
-    abort.store(true, Ordering::SeqCst);
-    session::cancel_waits();
-}
-
 impl Link {
-    pub fn new(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>) -> Self {
-        let pause = shared.lock().unwrap().pause.clone();
-        let gesture = Arc::downgrade(&pause);
+    /// The engine's end of `channel`. Follows the pause gesture from now.
+    pub fn new(handle: &Handle, rx: Receiver<Cmd>) -> Self {
+        let gesture = Arc::downgrade(&handle.pause);
         std::thread::spawn(move || follow_gesture(gesture));
-        Self { shared, rx, deferred: Mutex::new(vec![]), abort: Default::default(), pause, frontends: Default::default(), asked: AtomicU64::new(0) }
+        Self::without_gesture(handle, rx)
+    }
+
+    fn without_gesture(handle: &Handle, rx: Receiver<Cmd>) -> Self {
+        Self {
+            shared: handle.shared.clone(),
+            rx,
+            deferred: Mutex::new(vec![]),
+            abort: handle.abort.clone(),
+            pause: handle.pause.clone(),
+            frontends: handle.frontends.clone(),
+            asked: AtomicU64::new(0),
+        }
     }
 
     /// The processes of the connected apps.
@@ -432,30 +645,29 @@ impl Link {
     }
 
     fn log(&self, kind: Kind, text: impl Into<String>) {
-        self.shared.lock().unwrap().push_log(Entry { clock: clock(), kind, text: text.into() });
+        self.shared.lock().push_log(Entry { clock: clock(), kind, text: text.into() });
     }
 
     fn set_state(&self, st: State) {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared.lock();
         if s.state != st {
             s.state = st;
-            s.dirty = true;
         }
     }
 
-    /// Show the choices for this request and return the answer.
-    /// Waits up to two minutes, then declines.
+    /// Show the choices for this request and return the answer: one of
+    /// `scope`'s keys, 'n' for anything else. Waits up to two minutes, then
+    /// declines.
     fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> char {
-        let before = self.shared.lock().unwrap().state.clone();
+        let before = self.shared.lock().state.clone();
         let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         {
-            let mut s = self.shared.lock().unwrap();
-            s.dirty = true;
+            let mut s = self.shared.lock();
             s.pending = Some(Approval { id, scope, question: question.to_string() });
             s.state = State::Approval;
         }
         if notify {
-            notify_user("Cube requests approval", question.lines().next().unwrap_or(question));
+            session::notify("Cube requests approval", question.lines().next().unwrap_or(question));
         }
         let t = Instant::now();
         let answer = loop {
@@ -464,7 +676,7 @@ impl Link {
                 break 'n';
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Answer(to, c)) if to == id => break c,
+                Ok(Cmd::Answer(to, c)) if to == id => break scope.key(c).unwrap_or('n'),
                 // For one that has closed.
                 Ok(Cmd::Answer(..)) => {}
                 Ok(c @ Cmd::Quit) => {
@@ -476,8 +688,7 @@ impl Link {
                 Err(RecvTimeoutError::Timeout) => overlay::pump(0.01),
             }
         };
-        let mut s = self.shared.lock().unwrap();
-        s.dirty = true;
+        let mut s = self.shared.lock();
         s.pending = None;
         s.state = before;
         answer
@@ -489,27 +700,46 @@ impl Link {
             return Some(d.remove(0));
         }
         drop(d);
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(c) => Some(c),
+            Err(TryRecvError::Empty) => None,
+            // Every `Handle` is gone: no one can see or steer Cube any more.
+            Err(TryRecvError::Disconnected) => Some(Cmd::Quit),
+        }
+    }
+}
+
+/// Run the engine for as long as Cube runs. When it can't start (no API
+/// key, say), show why and start again with the next settings; what the
+/// user says meanwhile waits for the engine, as `Handle::say` showed it
+/// would. Returns once the user quits or every `Handle` is gone.
+pub fn run_until_quit(mut cfg: Config, link: &Link, start_paused: bool) {
+    let mut shown = String::new();
+    while let Err(e) = run(cfg.clone(), link, start_paused) {
+        {
+            let mut s = link.shared.lock();
+            s.state = State::Unavailable(e.clone());
+            if e != shown {
+                s.push_log(Entry { clock: clock(), kind: Kind::Error, text: e.clone() });
+                shown = e;
+            }
+        }
+        let changed = loop {
+            match link.rx.recv() {
+                Ok(Cmd::Config(c)) => break Some(*c),
+                Ok(Cmd::Quit) | Err(_) => break None,
+                Ok(c @ (Cmd::Say(..) | Cmd::Forget)) => link.deferred.lock().unwrap().push(c),
+                // Nothing is open to answer.
+                Ok(Cmd::Answer(..) | Cmd::Reply(_)) => {}
+            }
+        };
+        let Some(c) = changed else { return };
+        cfg = c;
+        link.shared.lock().state = State::Starting;
     }
 }
 
 /// Local wall-clock time, HH:MM:SS.
-/// Something you tell Cube, as you send it: it goes in the activity log at
-/// once, stamped with now, while the engine may be busy with a call or a
-/// plan; the command it returns carries that time. None for blank text.
-pub fn say(shared: &Mutex<Shared>, text: &str) -> Option<Cmd> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let at = Instant::now();
-    let e = Entry { clock: clock_at(at), kind: Kind::User, text: text.into() };
-    let mut s = shared.lock().unwrap();
-    s.sent.push((e.clock.clone(), e.text.clone()));
-    s.push_log(e);
-    Some(Cmd::Say(text.into(), at))
-}
-
 pub fn clock() -> String {
     clock_at(Instant::now())
 }
@@ -553,29 +783,6 @@ fn clock_shifted(secs: i64) -> String {
     unsafe { GetLocalTime(&mut now) };
     let secs = (now.hour as i64 * 3600 + now.minute as i64 * 60 + now.second as i64 + secs).rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-}
-
-/// A desktop notification (text passed as arguments, never as script).
-pub fn notify_user(title: &str, text: &str) {
-    let text: String = text.chars().take(200).collect();
-    #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("/usr/bin/osascript");
-    #[cfg(target_os = "macos")]
-    cmd.args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, &text]);
-    #[cfg(target_os = "linux")]
-    let mut cmd = std::process::Command::new("notify-send");
-    #[cfg(target_os = "linux")]
-    cmd.args(["--app-name=Cube", "--", title, &text]);
-    #[cfg(unix)]
-    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-    #[cfg(windows)]
-    {
-        let title = title.to_string();
-        // A toast takes a moment to post; never hold up the watcher for it.
-        std::thread::spawn(move || {
-            let _ = notify_rust::Notification::new().summary(&title).body(&text).appname("Cube").show();
-        });
-    }
 }
 
 /// Always-on decisions use the current view and message history. The tool
@@ -798,6 +1005,10 @@ fn view_key(display: Option<&screen::Display>) -> u32 {
     display.map_or(WINDOW, |d| d.id)
 }
 
+/// How many failed looks in a row are tried again while a message waits;
+/// after that, the next change on screen or the next message tries.
+const FAILED_LOOK_RETRIES: u32 = 2;
+
 struct Engine<'a> {
     cfg: Config,
     link: &'a Link,
@@ -843,6 +1054,8 @@ struct Engine<'a> {
     warned_cost: bool,
     dead: DeadSpots,
     turn: usize,
+    /// Model calls failed in a row.
+    failed_looks: u32,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
     /// A wake that came due; the next successful look reads it.
@@ -873,8 +1086,8 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     if !watch::start() {
         link.log(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
     }
-    let ctx = Ctx::new(home, options(&cfg)?, true);
-    link.shared.lock().unwrap().model = client.model.clone();
+    let ctx = Ctx::new(home, options(&cfg)?, true, Arc::new(agent::Terminal { home }));
+    link.shared.lock().model = client.model.clone();
     let said = crate::config::load_said().unwrap_or_else(|| {
         // From an older config: its brief is the first thing you said.
         let said = cfg.legacy_brief.iter().filter(|b| !b.trim().is_empty()).map(|b| (clock(), b.trim().to_string())).collect();
@@ -917,6 +1130,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         warned_cost: false,
         dead: vec![],
         turn: 0,
+        failed_looks: 0,
         wake: None,
         woke: None,
         settle: None,
@@ -950,7 +1164,12 @@ fn options(cfg: &Config) -> Result<agent::Options, String> {
     } else {
         None
     };
-    Ok(agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code, screen: cfg.whole_screen })
+    Ok(agent::Options { code, ..options_without_shell(cfg) })
+}
+
+/// The settings' options, with shell commands off.
+fn options_without_shell(cfg: &Config) -> agent::Options {
+    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code: None, screen: cfg.whole_screen }
 }
 
 impl Engine<'_> {
@@ -980,7 +1199,11 @@ impl Engine<'_> {
     fn handle_cmds(&mut self) {
         while let Some(c) = self.link.next_cmd() {
             match c {
-                Cmd::Quit => self.quit = true,
+                // Nothing after it counts, and with every `Handle` gone it would come again.
+                Cmd::Quit => {
+                    self.quit = true;
+                    break;
+                }
                 Cmd::Answer(..) | Cmd::Reply(_) => {}
                 Cmd::Config(cfg) => self.apply(*cfg),
                 Cmd::Say(text, at) => self.hear(text, at),
@@ -990,22 +1213,29 @@ impl Engine<'_> {
     }
 
     fn apply(&mut self, cfg: Config) {
+        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.whole_screen != self.cfg.whole_screen;
+        // What the settings say always applies, the approval policy first;
+        // shell commands that can't get their folder stay off, and say so.
+        let mut failed = None;
+        let opts = changed.then(|| {
+            options(&cfg).unwrap_or_else(|e| {
+                failed = Some(e);
+                agent::Options { code: None, ..options_without_shell(&cfg) }
+            })
+        });
         if !cfg.same_endpoint(&self.cfg) {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
             self.warned_cost = false;
-            self.link.shared.lock().unwrap().model = self.client.model.clone();
+            self.link.shared.lock().model = self.client.model.clone();
             self.link.log(Kind::Info, format!("endpoint {} · model {}", self.client.endpoint, self.client.model));
         } else if cfg.model() != self.client.model {
             self.client.model = cfg.model();
-            self.link.shared.lock().unwrap().model = self.client.model.clone();
+            self.link.shared.lock().model = self.client.model.clone();
         }
         self.client.options = cfg.options();
-        if cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.whole_screen != self.cfg.whole_screen {
-            match options(&cfg) {
-                Ok(o) => self.ctx.opts = o,
-                Err(e) => self.link.log(Kind::Error, format!("Could not apply settings: {e}")),
-            }
+        if let Some(o) = opts {
+            self.ctx.opts = o;
         }
         if cfg.whole_screen != self.cfg.whole_screen {
             // Look again from scratch at the new view.
@@ -1019,18 +1249,22 @@ impl Engine<'_> {
             self.refused = None;
         }
         self.cfg = cfg;
-        self.link.log(Kind::Info, "settings applied");
+        match failed {
+            Some(e) => self.link.log(Kind::Error, format!("Settings applied, but shell commands stay off: {e}. Turn them off and on again to retry.")),
+            None => self.link.log(Kind::Info, "settings applied"),
+        }
     }
 
     /// Queue a message for the next look, and make that look due now.
     /// `say` logged it when it was sent, at `at`.
     fn hear(&mut self, text: String, at: Instant) {
         self.refused = None;
+        self.failed_looks = 0;
         self.inbox.push((at, text));
         self.reopen();
         {
             // Taken in: from now on `said` has it.
-            let mut s = self.link.shared.lock().unwrap();
+            let mut s = self.link.shared.lock();
             if !s.sent.is_empty() {
                 s.sent.remove(0);
             }
@@ -1094,7 +1328,7 @@ impl Engine<'_> {
         (entry["ts"], entry["mode"], entry["looks"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
         agent::audit(entry);
         if self.notify(Notice::Reply) {
-            notify_user("Cube ended the conversation", reason);
+            session::notify("Cube ended the conversation", reason);
         }
         self.transcript.note("Ended. Cube looks again only when the user writes.");
     }
@@ -1119,8 +1353,8 @@ impl Engine<'_> {
     /// Show what the user said; after a change, also keep it for next time.
     fn publish_said(&self) {
         let said = self.said();
-        let mut s = self.link.shared.lock().unwrap();
-        (s.said, s.unread, s.dirty) = (said, self.inbox.len(), true);
+        let mut s = self.link.shared.lock();
+        (s.said, s.unread) = (said, self.inbox.len());
     }
 
     /// The model asked to look again later: replaces any earlier wake.
@@ -1138,9 +1372,8 @@ impl Engine<'_> {
 
     /// Show the pending wake in the TUI.
     fn publish_wake(&self) {
-        let mut s = self.link.shared.lock().unwrap();
+        let mut s = self.link.shared.lock();
         s.wake = self.wake.as_ref().map(|w| (w.at.clone(), w.check.clone()));
-        s.dirty = true;
     }
 
     fn save_said(&self) {
@@ -1277,7 +1510,7 @@ impl Engine<'_> {
             self.dead.clear();
             let title = win.title.clone().unwrap_or_default();
             let front = if title.is_empty() { app.clone() } else { format!("{app} · {title}") };
-            self.link.shared.lock().unwrap().front = front.clone();
+            self.link.shared.lock().front = front.clone();
             self.link.log(Kind::Info, format!("Target · {front}"));
         }
         Ok(())
@@ -1473,7 +1706,18 @@ impl Engine<'_> {
             return Ok(());
         }
         self.last_look = Some(Instant::now());
+        // A failed call read nothing: with a message or a wake waiting, look
+        // again at the next check (no sooner than looks may come) rather than
+        // only once the view changes; a few times, as a failed call may still
+        // have cost something.
+        if result.is_err() {
+            self.failed_looks += 1;
+            if (!self.inbox.is_empty() || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
+                self.relook_view(view);
+            }
+        }
         let call = result?;
+        self.failed_looks = 0;
         self.woke = None;
         // Read: from now on it's in the conversation, with the look it came in.
         self.inbox.clear();
@@ -1495,7 +1739,7 @@ impl Engine<'_> {
             self.link.log(Kind::Error, format!("{} doesn’t report what calls cost: spending isn’t counted, and the hourly budget can’t hold Cube", self.client.endpoint));
         }
         {
-            let mut s = self.link.shared.lock().unwrap();
+            let mut s = self.link.shared.lock();
             s.cost_unknown = call.cost.is_none();
             s.looks += 1;
             s.spent_hour = spent;
@@ -1553,7 +1797,7 @@ impl Engine<'_> {
                 self.link.log(Kind::Tell, msg.clone());
                 let notify = self.notify(Notice::Reply);
                 if notify {
-                    notify_user("Cube", &msg);
+                    session::notify("Cube", &msg);
                 }
                 self.transcript.note(if notify { "Shown to the user, and as a notification." } else { "Shown to the user." });
             }
@@ -1597,7 +1841,7 @@ impl Engine<'_> {
         self.link.set_state(State::Question(q.into()));
         self.link.log(Kind::Tell, q);
         if self.notify(Notice::Question) {
-            notify_user("Cube has a question", q);
+            session::notify("Cube has a question", q);
         }
         let mut paused = false;
         let reply = loop {
@@ -1615,7 +1859,7 @@ impl Engine<'_> {
                     return;
                 }
                 Ok(c) => self.link.deferred.lock().unwrap().push(c),
-                Err(RecvTimeoutError::Timeout) if !self.link.shared.lock().unwrap().input_closed || self.link.apps_connected() => overlay::pump(0.01),
+                Err(RecvTimeoutError::Timeout) if !self.link.shared.lock().input_closed || self.link.apps_connected() => overlay::pump(0.01),
                 Err(_) => break None,
             }
         };
@@ -1664,9 +1908,9 @@ impl Engine<'_> {
         let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
         let steps = plan.summary.join(" → ");
         let approved = !plan.needs_ok || {
-            let front = self.link.shared.lock().unwrap().front.clone();
+            let front = self.link.shared.lock().front.clone();
             let q = plan.question(&format!(" in {front}"), args["note"].as_str().unwrap_or(""));
-            matches!(self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval)), 'y' | 's')
+            self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval)) == 'y'
         };
         // Pausing closed the approval: not a decline.
         if !approved && self.sync_pause() {
@@ -1694,6 +1938,13 @@ impl Engine<'_> {
                 self.transcript.note(format!("Not done: {why}. Look again."));
                 return Ok(());
             }
+        }
+        // The settings may have changed while Cube waited: a batch they now
+        // want approved, and nobody approved, doesn't run.
+        if !plan.needs_ok && plan.needs_ok_under(self.cfg.approval_policy) {
+            self.link.log(Kind::Yield, format!("Skipped {steps} (the approval setting changed)"));
+            self.transcript.note("Not done: the user changed when desktop actions need approval. Look again.");
+            return Ok(());
         }
         // Re-check holds and the window before spending another capture.
         let view = |c: &agent::Ctx| (c.pid, c.win.id, c.display.as_ref().map(|d| d.id));
@@ -1727,7 +1978,7 @@ impl Engine<'_> {
             return Ok(());
         }
         self.link.set_state(State::Acting);
-        self.link.shared.lock().unwrap().action_batches += 1;
+        self.link.shared.lock().action_batches += 1;
         let mut acted = false;
         let mut acting = || {
             self.link.log(Kind::Act, format!("{steps} · act after {} ms", started.elapsed().as_millis()));
@@ -1857,10 +2108,11 @@ mod tests {
     #[test]
     fn a_stale_answer_is_dropped() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let link = Link::new(Arc::new(Mutex::new(Shared::new())), rx);
+        let (h, _rx) = channel();
+        let link = Link::without_gesture(&h, rx);
         tx.send(Cmd::Answer(1, 'y')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ActionBatch, "first?", false), 'y');
-        assert!(link.shared.lock().unwrap().pending.is_none());
+        assert!(link.shared.lock().pending.is_none());
         // A second app's late answer to the first, then the answer to the second.
         tx.send(Cmd::Answer(1, 'y')).unwrap();
         tx.send(Cmd::Answer(2, 'n')).unwrap();
@@ -1868,11 +2120,102 @@ mod tests {
         assert!(link.next_cmd().is_none(), "the stale answer isn't kept for later");
     }
 
+    /// Whoever sends it, an answer is one of the approval's keys or no.
+    #[test]
+    fn an_answer_it_does_not_offer_declines() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (h, _rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        tx.send(Cmd::Answer(1, 's')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), 'n', "s is for shell commands only");
+        tx.send(Cmd::Answer(2, 'S')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), 's');
+        tx.send(Cmd::Answer(3, 'Y')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), 'y');
+    }
+
+    /// A frontend's commands follow the same rules whoever sends them.
+    #[test]
+    fn the_handle_checks_what_it_sends() {
+        let (h, rx) = channel();
+        assert_eq!(h.answer(5, 'y'), Err("approval 5 isn't open".into()), "never kept for the next");
+        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ActionBatch, question: "Send?".into() });
+        assert_eq!(h.answer(4, 'y'), Err("approval 4 isn't open".into()));
+        assert_eq!(h.answer(5, 's'), Err("the choice must be one of 'y', 'n'".into()));
+        h.answer(5, 'Y').unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(5, 'y'))));
+        assert_eq!(h.say("   "), Ok(false));
+        assert!(rx.try_recv().is_err(), "blank says nothing");
+        h.input("  hello  ").unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "hello"));
+        assert_eq!(h.shared.lock().sent.len(), 1, "shown as sent at once");
+        assert_eq!(h.reply("Notes"), Err("no question is open".into()));
+        h.shared.lock().state = State::Question("Which app?".into());
+        h.input("Notes").unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes"), "with a question open, input answers it");
+    }
+
+    /// Without an engine (no API key), what you say waits for it: it was
+    /// shown as sent, so it must reach the engine once settings fix it.
+    #[test]
+    fn what_you_say_waits_for_an_engine() {
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        h.say("open my mail").unwrap();
+        h.forget().unwrap();
+        h.quit();
+        let cfg = Config { settings_only: true, ..Config::default() };
+        run_until_quit(cfg, &link, true);
+        assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
+        assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, _)) if t == "open my mail"));
+        assert!(matches!(link.next_cmd(), Some(Cmd::Forget)));
+        assert!(link.next_cmd().is_none());
+    }
+
+    /// Readers tell what changed by the version: every write counts, reads don't.
+    #[test]
+    fn the_board_counts_changes() {
+        let b = Board::default();
+        let v = b.version();
+        let _ = b.lock().state.clone();
+        assert_eq!(b.version(), v, "a read isn't a change");
+        b.lock().front = "Notes".into();
+        assert_eq!(b.version(), v + 1);
+        b.lock().push_log(Entry { clock: clock(), kind: Kind::Info, text: "hi".into() });
+        assert_eq!(b.version(), v + 2);
+        b.touch();
+        assert_eq!(b.version(), v + 3);
+        b.lock().pause.clone().set(true, "an app");
+        assert_eq!(b.version(), v + 4, "a pause shows at once");
+    }
+
+    /// Once every `Handle` is gone, nothing can steer the engine: it quits.
+    #[test]
+    fn the_engine_quits_without_handles() {
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        assert!(link.next_cmd().is_none());
+        drop(h);
+        assert!(matches!(link.next_cmd(), Some(Cmd::Quit)));
+    }
+
+    /// The log keeps the newest entries; their numbers stay.
+    #[test]
+    fn the_log_numbers_its_entries() {
+        let mut s = Shared::new();
+        for i in 0..LOG_KEPT + 3 {
+            s.push_log(Entry { clock: clock(), kind: Kind::Info, text: i.to_string() });
+        }
+        assert_eq!((s.log().len(), s.log_dropped(), s.log_end()), (LOG_KEPT, 3, LOG_KEPT as u64 + 3));
+        let (n, e) = s.entries_from(0).next().unwrap();
+        assert_eq!((n, e.text.as_str()), (3, "3"), "the dropped ones are gone");
+    }
+
     /// Notifications skip what a connected app shows; its pid is Cube's own.
     #[test]
     fn connected_apps() {
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let link = Link::new(Arc::new(Mutex::new(Shared::new())), rx);
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
         assert!(!link.shown_by_app(Notice::Reply) && link.app_pids().is_empty());
         link.frontends.lock().unwrap().push(Frontend { id: 1, pid: Some(42), shows: vec![Notice::Reply] });
         link.frontends.lock().unwrap().push(Frontend { id: 2, pid: None, shows: vec![] });

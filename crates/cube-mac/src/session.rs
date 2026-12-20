@@ -3,6 +3,7 @@
 //! keyboard), and the permissions Cube needs.
 
 use std::ffi::c_void;
+use std::process::{Command, Stdio};
 
 use objc2_core_foundation::{CFBoolean, CFString, CFType};
 
@@ -88,3 +89,13 @@ pub fn terminal_pid() -> Option<i32> {
 
 /// Nothing on macOS waits on a dialog for long.
 pub fn cancel_waits() {}
+
+/// Post a desktop notification. The title and text go in argv, never in the script.
+pub fn notify(title: &str, text: &str) {
+    let text: String = text.chars().take(200).collect();
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, &text])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}

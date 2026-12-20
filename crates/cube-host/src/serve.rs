@@ -1,0 +1,569 @@
+//! Apps talk to Cube over a local socket: a desktop pet, a voice loop, a
+//! script. JSON lines both ways; the protocol is in examples/README.md.
+//!
+//! Cube sends what it shows (`Shared`): a `status` line when anything in it
+//! changes, and each new activity entry as a `log` line. A new client first
+//! gets the status and the last `BACKLOG` entries. Clients send the same
+//! commands the TUI does, through the same `Handle`, and `hello` to say what
+//! they show the user. The process at the other end counts as Cube's own
+//! from the moment it connects.
+// Windows has no socket yet: only the tests use the shared parts there.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+use std::path::PathBuf;
+
+use cube_core::ambient::{self, Entry, Frontend, Handle, Kind, Shared, State};
+use serde_json::{Value, json};
+
+use crate::voice::{self, Voice};
+
+/// The protocol's version, in every `status` and `welcome`: it counts up
+/// when a change would break an app written for the last one.
+pub const PROTOCOL: u32 = 1;
+
+/// The longest line a client may send; a longer one ends its connection.
+const MAX_LINE: u64 = 64 << 10;
+
+/// Where apps connect.
+pub fn path() -> PathBuf {
+    cube_dirs::socket()
+}
+
+/// Open the socket, and say in the activity log whether apps can connect.
+/// Keep the result while Cube runs: dropping it removes the socket.
+pub fn open(cube: Handle, voice: Voice) -> Option<Serving> {
+    let shared = cube.shared.clone();
+    let (serving, text) = match imp::start(Reach { cube, voice }) {
+        Ok(s) => (Some(s), format!("Apps can connect at {}", path().display())),
+        Err(e) => (None, e),
+    };
+    shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text });
+    serving
+}
+
+pub use imp::Serving;
+
+/// How many activity entries a new client gets.
+const BACKLOG: usize = 100;
+
+/// Everything in `Shared` but the log, as one line.
+fn status(s: &Shared) -> Value {
+    let (state, detail) = match s.shown_state() {
+        State::Starting => ("starting", None),
+        State::Unavailable(why) => ("unavailable", Some(why)),
+        State::WaitingForApp(app) => ("waiting_for_app", Some(app)),
+        State::Paused(how) => ("paused", Some(how)),
+        State::Pausing => ("pausing", None),
+        State::Resuming => ("resuming", None),
+        State::Held(why) => ("held", Some(why)),
+        State::Watching => ("watching", None),
+        State::Yielding => ("yielding", None),
+        State::Looking(view) => ("looking", Some(view.to_string())),
+        State::Approval => ("approval", None),
+        State::Question(q) => ("question", Some(q)),
+        State::Acting => ("acting", None),
+    };
+    let approval = s.pending.as_ref().map(|a| {
+        let scope = match a.scope {
+            ambient::ApprovalScope::ActionBatch => "actions",
+            ambient::ApprovalScope::ShellCommand => "shell",
+        };
+        let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
+        json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices})
+    });
+    let said: Vec<Value> = s.said.iter().chain(&s.sent).map(|(clock, text)| json!({"clock": clock, "text": text})).collect();
+    json!({
+        "type": "status",
+        "protocol": PROTOCOL,
+        "state": state,
+        "detail": detail,
+        "front": s.front,
+        "note": s.note,
+        "model": s.model,
+        "spent_hour": s.spent_hour,
+        "spent_total": s.spent_total,
+        "cost_unknown": s.cost_unknown,
+        "looks": s.looks,
+        "action_batches": s.action_batches,
+        "approval": approval,
+        "said": said,
+        "unread": s.unread + s.sent.len(),
+        "wake": s.wake.as_ref().map(|(at, check)| json!({"at": at, "check": check})),
+        "voice": {"hearing": s.hearing.label(), "speaking": s.speaking},
+    })
+}
+
+fn log_line(seq: u64, e: &Entry) -> Value {
+    json!({"type": "log", "seq": seq, "clock": e.clock, "kind": e.kind.label(), "text": e.text})
+}
+
+/// The notices a `hello` names.
+fn notice(name: &str) -> Result<ambient::Notice, String> {
+    match name {
+        "reply" => Ok(ambient::Notice::Reply),
+        "question" => Ok(ambient::Notice::Question),
+        "approval" => Ok(ambient::Notice::Approval),
+        other => Err(format!("unknown notice {other:?} in shows: expected reply, question or approval")),
+    }
+}
+
+/// What clients reach: the engine through its `Handle`, and the voice.
+#[derive(Clone)]
+struct Reach {
+    cube: Handle,
+    voice: Voice,
+}
+
+/// How pausing from an app that gave no name is described.
+const NO_NAME: &str = "an app";
+
+/// What a connection has said about itself.
+struct Peer {
+    id: u64,
+    /// The process at the other end, as the socket says.
+    pid: Option<i32>,
+    /// How pausing from it is described: "paused (NAME)".
+    name: String,
+}
+
+/// Carry out one line from a client; `Some` is a line to send it back.
+fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, String> {
+    let v: Value = serde_json::from_str(line).map_err(|e| format!("not a JSON object: {e}"))?;
+    let text = || v["text"].as_str().ok_or_else(|| "needs \"text\"".to_string());
+    let cube = &reach.cube;
+    match v["type"].as_str().unwrap_or("") {
+        "hello" => {
+            let shows = v["shows"].as_array().map_or(Ok(vec![]), |a| a.iter().map(|n| notice(n.as_str().unwrap_or(""))).collect())?;
+            let pid = v["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).or(peer.pid);
+            let name = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
+            peer.name = name.map_or(NO_NAME.into(), |n| n.chars().take(40).collect());
+            let mut apps = cube.frontends.lock().unwrap();
+            apps.retain(|f| f.id != peer.id);
+            apps.push(Frontend { id: peer.id, pid, shows });
+            return Ok(Some(json!({"type": "welcome", "protocol": PROTOCOL, "id": peer.id})));
+        }
+        "say" => _ = cube.say(text()?)?,
+        "reply" => cube.reply(text()?)?,
+        "answer" => {
+            let id = v["id"].as_u64().ok_or("needs the approval's \"id\"")?;
+            // One character, a key the approval offers; anything else is
+            // turned down by `Handle::answer`, which names the keys.
+            let mut chars = v["choice"].as_str().unwrap_or("").trim().chars();
+            let choice = match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                _ => '\0',
+            };
+            cube.answer(id, choice)?;
+        }
+        "pause" => _ = cube.pause.set(true, &peer.name),
+        "resume" => _ = cube.pause.set(false, &peer.name),
+        "forget" => cube.forget()?,
+        "listen" => {
+            // The first time, listening downloads Whisper (250 MB): only when
+            // the app says so. Missing files are turned down here; damaged
+            // ones, which only reading them shows, by the voice.
+            let download = v["download"].as_bool() == Some(true);
+            if !download && !voice::downloaded() {
+                return Err("Whisper isn't downloaded yet (250 MB, once): send \"download\": true to get it now".into());
+            }
+            reach.voice.listen(download);
+        }
+        "hush" => reach.voice.hush(),
+        "" => return Err("needs \"type\"".into()),
+        other => return Err(format!("unknown type {other:?}")),
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use cube_core::ambient::{self, Board, Entry, Frontend, Kind};
+
+    use super::{BACKLOG, MAX_LINE, NO_NAME, Peer, Reach, handle, log_line, path, status};
+
+    /// How often `Shared` is checked for news.
+    const POLL: Duration = Duration::from_millis(50);
+    /// A client that doesn't read for this long is dropped.
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+    /// How many messages may wait for a client that reads slowly; past
+    /// that it is dropped, without holding up the others.
+    const QUEUED: usize = 256;
+
+    /// The open socket. Dropping it closes the socket and ends every
+    /// connection and the threads that serve them.
+    pub struct Serving {
+        path: PathBuf,
+        /// The socket file's inode: one another Cube put there since stays.
+        ino: u64,
+        stop: Arc<AtomicBool>,
+        clients: Clients,
+    }
+
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Under the lock `accept` registers with: no client slips in after.
+            for c in self.clients.lock().unwrap().drain(..) {
+                let _ = c.stream.shutdown(std::net::Shutdown::Both);
+            }
+            if std::fs::metadata(&self.path).is_ok_and(|m| m.ino() == self.ino) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    struct Client {
+        id: u64,
+        /// To end the connection; its writer thread does the writing.
+        stream: UnixStream,
+        out: SyncSender<String>,
+        /// Log entries before this number have been sent.
+        seen: u64,
+        /// The last status it was sent.
+        status: String,
+    }
+
+    impl Client {
+        /// Queue `text` for the client; false if it can't take more, or is gone.
+        fn send(&self, text: String) -> bool {
+            match self.out.try_send(text) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    // Its reader ends too, and the app is no longer connected.
+                    let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                    false
+                }
+            }
+        }
+    }
+
+    type Clients = Arc<Mutex<Vec<Client>>>;
+
+    pub fn start(reach: Reach) -> Result<Serving, String> {
+        start_at(path(), reach)
+    }
+
+    fn start_at(path: PathBuf, reach: Reach) -> Result<Serving, String> {
+        if UnixStream::connect(&path).is_ok() {
+            return Err(format!("Another Cube has the app socket {}: apps connect to it", path.display()));
+        }
+        let failed = |e: std::io::Error| format!("Apps can't connect: {} · {e}", path.display());
+        // Only you: anything that connects can act as you. The folder is
+        // closed first, so no one else reaches the socket before it is too.
+        let dir = path.parent().expect("in Cube's folder");
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).map_err(failed)?;
+        let ino = std::fs::metadata(&path).map_err(failed)?.ino();
+        // Polled, so the thread taking connections sees Cube stop serving.
+        listener.set_nonblocking(true).map_err(failed)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(failed)?;
+        let (clients, stop): (Clients, Arc<AtomicBool>) = Default::default();
+        {
+            let (shared, clients, stop) = (reach.cube.shared.clone(), clients.clone(), stop.clone());
+            std::thread::spawn(move || send_news(&shared, &clients, &stop));
+        }
+        {
+            let (clients, stop) = (clients.clone(), stop.clone());
+            std::thread::spawn(move || accept(listener, &reach, &clients, &stop));
+        }
+        Ok(Serving { path, ino, stop, clients })
+    }
+
+    /// Take connections until Cube stops serving.
+    fn accept(listener: UnixListener, reach: &Reach, clients: &Clients, stop: &AtomicBool) {
+        let next = AtomicU64::new(1);
+        let mut failing = String::new();
+        while !stop.load(Ordering::SeqCst) {
+            // Out of file descriptors, say: the next connection may get
+            // through. Said in the log once, not for every try.
+            let stream = match listener.accept() {
+                Ok((s, _)) if s.set_nonblocking(false).is_ok() => s,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(POLL);
+                    continue;
+                }
+                Err(e) => {
+                    if e.to_string() != failing {
+                        failing = e.to_string();
+                        let text = format!("An app couldn't connect: {e}");
+                        reach.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Error, text });
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            failing.clear();
+            let id = next.fetch_add(1, Ordering::SeqCst);
+            let (Ok(writer), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else { continue };
+            let _ = writer.set_write_timeout(Some(WRITE_TIMEOUT));
+            let (out, queued) = sync_channel::<String>(QUEUED);
+            std::thread::spawn(move || write(writer, queued));
+            let pid = peer_pid(&stream);
+            {
+                // The status and the backlog first, before anything the
+                // client's own lines bring back; `send_news` goes on from here.
+                let mut cs = clients.lock().unwrap();
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Cube's own from now: before `hello`, or without one.
+                reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, shows: vec![] });
+                let s = reach.cube.shared.lock();
+                let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
+                let now = status(&s).to_string() + "\n";
+                let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone() };
+                if c.send(now + &backlog) {
+                    cs.push(c);
+                }
+            }
+            let (clients, reach) = (clients.clone(), reach.clone());
+            std::thread::spawn(move || read(stream, Peer { id, pid, name: NO_NAME.into() }, &reach, &clients));
+        }
+    }
+
+    /// One client's writes, in order, until it stops reading.
+    fn write(mut stream: UnixStream, queued: std::sync::mpsc::Receiver<String>) {
+        for text in queued {
+            if stream.write_all(text.as_bytes()).is_err() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        }
+    }
+
+    /// Every `POLL`: what changed in `Shared`, to every client, until Cube
+    /// stops serving.
+    fn send_news(shared: &Board, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
+        let mut version = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(POLL);
+            // Held throughout, so a client can't come in between what it was
+            // greeted with and the news after it.
+            let mut cs = clients.lock().unwrap();
+            if cs.is_empty() || shared.version() == version {
+                continue;
+            }
+            let s = shared.lock();
+            version = shared.version();
+            let now = status(&s).to_string() + "\n";
+            let from = cs.iter().map(|c| c.seen).min().unwrap_or(0);
+            let lines: Vec<(u64, String)> = s.entries_from(from).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
+            let end = s.log_end();
+            drop(s);
+            cs.retain_mut(|c| {
+                let news: String = lines.iter().filter(|(n, _)| *n >= c.seen).map(|(_, l)| l.as_str()).collect();
+                c.seen = end;
+                let out = if now != c.status { format!("{now}{news}") } else { news };
+                c.status.clone_from(&now);
+                out.is_empty() || c.send(out)
+            });
+        }
+    }
+
+    /// The process at the other end of the socket.
+    fn peer_pid(s: &UnixStream) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_os = "macos")]
+        {
+            let mut pid: libc::pid_t = 0;
+            let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+            (r == 0 && pid > 0).then_some(pid)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+            let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+            (r == 0 && cred.pid > 0).then_some(cred.pid)
+        }
+    }
+
+    /// The next line, without its newline; None at the end, or for a line
+    /// longer than `MAX_LINE`.
+    fn next_line(r: &mut impl BufRead) -> Option<Result<String, String>> {
+        let mut buf = Vec::new();
+        match r.take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) if buf.last() != Some(&b'\n') && buf.len() as u64 > MAX_LINE => Some(Err(format!("a line is longer than {} KiB", MAX_LINE >> 10))),
+            Ok(_) => Some(Ok(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string())),
+        }
+    }
+
+    /// One client's commands, until it goes.
+    fn read(stream: UnixStream, mut peer: Peer, reach: &Reach, clients: &Mutex<Vec<Client>>) {
+        let id = peer.id;
+        let answer = |v: serde_json::Value| {
+            if let Some(c) = clients.lock().unwrap().iter().find(|c| c.id == id) {
+                c.send(v.to_string() + "\n");
+            }
+        };
+        let mut r = BufReader::new(stream);
+        while let Some(line) = next_line(&mut r) {
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    answer(serde_json::json!({"type": "error", "text": e}));
+                    break;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match handle(&line, &mut peer, reach) {
+                Ok(Some(v)) => answer(v),
+                Ok(None) => {}
+                Err(e) => answer(serde_json::json!({"type": "error", "text": e, "line": line})),
+            }
+        }
+        reach.cube.frontends.lock().unwrap().retain(|f| f.id != id);
+        // Dropping it ends its writer once the queue is written.
+        clients.lock().unwrap().retain(|c| c.id != id);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_socket_names_the_process_at_the_other_end() {
+            let (a, _b) = UnixStream::pair().unwrap();
+            assert_eq!(peer_pid(&a), Some(std::process::id() as i32));
+        }
+
+        #[test]
+        fn a_line_too_long_ends_the_connection() {
+            let long = "x".repeat(MAX_LINE as usize + 10);
+            let input = format!("{{\"type\":\"pause\"}}\r\n{long}\nnever read\n");
+            let mut r = BufReader::new(input.as_bytes());
+            assert_eq!(next_line(&mut r), Some(Ok("{\"type\":\"pause\"}".into())));
+            assert!(matches!(next_line(&mut r), Some(Err(e)) if e.contains("64 KiB")));
+            let mut r = BufReader::new("last line, no newline".as_bytes());
+            assert_eq!(next_line(&mut r), Some(Ok("last line, no newline".into())));
+            assert_eq!(next_line(&mut r), None);
+        }
+
+        /// A new client gets the status and the backlog before anything
+        /// else; closing the socket ends its connection.
+        #[test]
+        fn greeted_first_and_closed_with_cube() {
+            let dir = std::env::temp_dir().join(format!("cube-serve-{}", std::process::id()));
+            let path = dir.join("cube.sock");
+            let (r, _rx) = super::super::tests::reach();
+            r.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text: "before".into() });
+            let serving = start_at(path.clone(), r).unwrap();
+            let mut c = UnixStream::connect(&path).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(b"{\"type\":\"hello\",\"name\":\"t\"}\n").unwrap();
+            let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+            let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(next()["type"], "status");
+            assert_eq!(next()["text"], "before");
+            assert_eq!(next()["type"], "welcome");
+            drop(serving);
+            assert!(lines.next().is_none_or(|l| l.is_err()), "the connection ends with the socket");
+            assert!(!path.exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A client that stops reading is dropped, and the others still get theirs.
+        #[test]
+        fn a_stuck_client_does_not_hold_up_the_rest() {
+            let (stuck, _peer) = UnixStream::pair().unwrap();
+            let (out, _queued) = sync_channel::<String>(1);
+            let c = Client { id: 1, stream: stuck, out, seen: 0, status: String::new() };
+            assert!(c.send("one\n".into()));
+            assert!(!c.send("two\n".into()), "its queue is full: dropped at once");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod imp {
+    use super::Reach;
+
+    /// Never made: no socket on Windows yet.
+    pub struct Serving;
+
+    pub fn start(_reach: Reach) -> Result<Serving, String> {
+        Err("Apps can't connect to Cube on Windows yet".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn reach() -> (Reach, std::sync::mpsc::Receiver<ambient::Cmd>) {
+        let (cube, rx) = ambient::channel();
+        let voice = Voice::idle(cube.clone());
+        (Reach { cube, voice }, rx)
+    }
+
+    #[test]
+    fn hello_registers_the_app_once() {
+        let (r, _rx) = reach();
+        let mut peer = Peer { id: 3, pid: Some(41), name: "an app".into() };
+        let welcome = handle(r#"{"type":"hello","pid":42,"name":"Pet","shows":["reply","approval"]}"#, &mut peer, &r).unwrap();
+        assert_eq!(welcome, Some(json!({"type": "welcome", "protocol": PROTOCOL, "id": 3})));
+        assert_eq!(peer.name, "Pet");
+        handle(r#"{"type":"hello","pid":43,"shows":["question"]}"#, &mut peer, &r).unwrap();
+        let apps = r.cube.frontends.lock().unwrap();
+        assert_eq!(apps.len(), 1, "a second hello replaces the first");
+        assert_eq!((apps[0].id, apps[0].pid, apps[0].shows.clone()), (3, Some(43), vec![ambient::Notice::Question]));
+        assert_eq!(peer.name, NO_NAME, "replaced too");
+        drop(apps);
+        handle(r#"{"type":"hello"}"#, &mut peer, &r).unwrap();
+        assert_eq!(r.cube.frontends.lock().unwrap()[0].pid, Some(41), "without a pid, the socket's");
+    }
+
+    #[test]
+    fn commands_reach_the_engine() {
+        use ambient::Cmd;
+        let (r, rx) = reach();
+        let mut peer = Peer { id: 1, pid: None, name: "Pet".into() };
+        let answer = |id, choice: &str| handle(&json!({"type": "answer", "id": id, "choice": choice}).to_string(), &mut Peer { id: 1, pid: None, name: "Pet".into() }, &r);
+        assert_eq!(answer(5, "y"), Err("approval 5 isn't open".into()), "none is open yet: never kept for the next");
+        r.cube.shared.lock().pending = Some(ambient::Approval { id: 5, scope: ambient::ApprovalScope::ActionBatch, question: "Send?".into() });
+        assert_eq!(answer(4, "y"), Err("approval 4 isn't open".into()));
+        assert_eq!(answer(5, "stop"), Err("the choice must be one of 'y', 'n'".into()));
+        assert_eq!(answer(5, "s"), Err("the choice must be one of 'y', 'n'".into()), "s is for shell commands only");
+        answer(5, " Y ").unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(5, 'y'))));
+        handle(r#"{"type":"say","text":"  hello  "}"#, &mut peer, &r).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "hello"));
+        handle(r#"{"type":"say","text":"   "}"#, &mut peer, &r).unwrap();
+        assert!(rx.try_recv().is_err(), "blank says nothing");
+        assert_eq!(handle(r#"{"type":"reply","text":"Notes"}"#, &mut peer, &r), Err("no question is open".into()));
+        r.cube.shared.lock().state = State::Question("Which app?".into());
+        handle(r#"{"type":"reply","text":"Notes"}"#, &mut peer, &r).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes"));
+        handle(r#"{"type":"pause"}"#, &mut peer, &r).unwrap();
+        assert!(r.cube.pause.is_on() && r.cube.pause.how() == "Pet");
+        assert_eq!(handle(r#"{"type":"answer","choice":"y"}"#, &mut peer, &r), Err("needs the approval's \"id\"".into()));
+    }
+
+    #[test]
+    fn status_carries_the_open_approval() {
+        let mut s = Shared::new();
+        s.state = State::Approval;
+        s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Run ls?".into() });
+        let v = status(&s);
+        assert_eq!((v["state"].as_str(), v["protocol"].as_u64()), (Some("approval"), Some(PROTOCOL as u64)));
+        assert_eq!(v["approval"]["id"], 9);
+        assert_eq!(v["approval"]["scope"], "shell");
+        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow shell for this session"}));
+    }
+}

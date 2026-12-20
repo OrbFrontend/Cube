@@ -9,10 +9,11 @@
 //! The always-on engine runs on the main thread (AppKit needs it); the TUI
 //! draws and reads keys on its own thread.
 
-use std::sync::mpsc::{self, Sender};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -29,58 +30,34 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use cube_core::ambient::{self, Approval, Cmd, Hearing, Kind, Link, Shared, State};
+use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, State};
+#[cfg(test)]
+use cube_core::ambient::Cmd;
 use cube_core::agent::ApprovalPolicy;
 use cube_core::config::{Config, KeySource};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
 use cube_llm::route::PRESETS;
 
-use crate::voice::Voice;
+use cube_host::Voice;
 
 pub fn run() -> Result<(), String> {
     let cfg = Config::load();
-    let shared = Arc::new(Mutex::new(Shared::new()));
-    let (tx, rx) = mpsc::channel();
     // Anything printed to stderr would scribble over the screen.
     let log_path = redirect_stderr();
-    let link = Link::new(shared.clone(), rx);
-    let voice = crate::voice::start(shared.clone(), tx.clone(), &cfg);
-    let _serving = crate::serve::open(&link, tx.clone(), voice.clone());
+    let (host, link) = cube_host::start(&cfg);
     let ui = {
-        let shared = shared.clone();
-        let cfg = cfg.clone();
-        let tx = tx.clone();
-        let abort = link.abort.clone();
-        std::thread::spawn(move || ui_main(shared, tx, voice, cfg, log_path, abort))
+        let (cube, voice, cfg) = (host.cube.clone(), host.voice.clone(), cfg.clone());
+        // However the TUI ends (an error included), the engine ends with it.
+        std::thread::spawn(move || {
+            let ended = ui_main(cube.clone(), voice, cfg, log_path);
+            cube.quit();
+            ended
+        })
     };
-    let mut cfg = cfg;
-    let mut said = String::new();
-    while let Err(e) = ambient::run(cfg.clone(), &link, true) {
-        // No engine (e.g. no API key): keep the TUI up to show why. Changed
-        // settings may fix it: start again with them.
-        {
-            let mut s = shared.lock().unwrap();
-            s.state = State::Unavailable(e.clone());
-            if e != said {
-                s.log.push_back(ambient::Entry { clock: ambient::clock(), kind: Kind::Error, text: e.clone() });
-                said = e;
-            }
-            s.dirty = true;
-        }
-        let changed = loop {
-            match link.rx.recv() {
-                Ok(Cmd::Config(c)) => break Some(*c),
-                Ok(Cmd::Quit) | Err(_) => break None,
-                Ok(_) => {}
-            }
-        };
-        let Some(c) = changed else { break };
-        cfg = c;
-        let mut s = shared.lock().unwrap();
-        s.state = State::Starting;
-        s.dirty = true;
-    }
-    drop(tx);
+    // No engine (e.g. no API key) keeps the TUI up to show why; changed
+    // settings may fix it, and the engine starts again with them.
+    ambient::run_until_quit(cfg, &link, true);
+    drop(host);
     ui.join().map_err(|_| "the TUI crashed".to_string())?
 }
 
@@ -494,8 +471,11 @@ fn wrap_hard(text: &str, width: usize) -> Vec<String> {
 }
 
 struct App {
-    shared: Arc<Mutex<Shared>>,
-    tx: Sender<Cmd>,
+    shared: Arc<Board>,
+    /// Everything sent to Cube goes through here.
+    cube: Handle,
+    /// The board version last drawn.
+    drawn: Cell<u64>,
     voice: Voice,
     cfg: Config,
     screen: Screen,
@@ -507,6 +487,8 @@ struct App {
     /// What you're typing to Cube; kept while you visit settings.
     input: Editor,
     reply: Editor,
+    /// The question `reply` was typed for.
+    reply_for: Option<String>,
     /// ^l once arms forgetting; a second ^l forgets.
     forget_armed: bool,
     /// Del was pressed once on an added endpoint: again forgets it.
@@ -827,7 +809,7 @@ fn expands(k: Kind) -> bool {
 /// the tag in seven columns, and a space.
 const ENTRY_INDENT: usize = 17;
 
-fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, voice: Voice, cfg: Config, log_path: String, abort: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Result<(), String> {
     let mut term = ratatui::init();
     // ratatui's panic hook restores the terminal but not the mouse.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -842,13 +824,14 @@ fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, voice: Voice, cfg: Confi
         let _ = execute!(std::io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
-    let mut app = App::new(shared, tx, voice, cfg, log_path);
+    let mut app = App::new(cube, voice, cfg, log_path);
     let mut last_age = None;
     let mut input = true;
     let mut wide = vec![];
     #[cfg(windows)]
     let mut reader = crate::paste::Reader::default();
     let r = loop {
+        app.forget_stale_reply();
         if (app.needs_draw(&mut last_age) || input)
             && let Err(e) = term.draw(|f| {
                 app.draw(f);
@@ -873,8 +856,7 @@ fn ui_main(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, voice: Voice, cfg: Confi
         match ev {
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if !app.key(k) {
-                    let _ = app.tx.send(Cmd::Quit);
-                    ambient::interrupt(&abort);
+                    app.cube.quit();
                     // The engine stops within a moment once its waits end. A
                     // wait nothing interrupts mustn't keep the terminal from
                     // you: a last resort, and the log says when it was needed.
@@ -1035,9 +1017,9 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph
 }
 
 impl App {
-    fn new(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, voice: Voice, cfg: Config, log_path: String) -> Self {
+    fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared, tx, voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1059,7 +1041,7 @@ impl App {
             if list.from == from {
                 list.state = state;
             }
-            shared.lock().unwrap().dirty = true;
+            shared.touch();
         });
         Models::Loading
     }
@@ -1182,9 +1164,10 @@ impl App {
     /// Keep polling for approvals and keys at the same pace. The only clock
     /// visible between events is the relative age on the home screen.
     fn needs_draw(&self, last_age: &mut Option<(u64, char)>) -> bool {
-        let mut s = self.shared.lock().unwrap();
+        let s = self.shared.lock();
         let age = if matches!(self.screen, Screen::Home) { s.last_look.map(ambient::age) } else { None };
-        let changed = std::mem::take(&mut s.dirty) || *last_age != age;
+        let version = self.shared.version();
+        let changed = self.drawn.replace(version) != version || *last_age != age;
         *last_age = age;
         changed
     }
@@ -1208,11 +1191,25 @@ impl App {
         }
         self.voice.set(&cfg);
         self.cfg = cfg.clone();
-        let _ = self.tx.send(Cmd::Config(Box::new(cfg)));
+        let _ = self.cube.configure(cfg);
+    }
+
+    /// A draft answer belongs to the question it was typed for: once that
+    /// question is answered elsewhere (an app, the voice) or replaced, it goes.
+    fn forget_stale_reply(&mut self) {
+        let asked = match &self.shared.lock().state {
+            State::Question(q) => Some(q.clone()),
+            _ => None,
+        };
+        if asked != self.reply_for {
+            self.reply = Editor::default();
+            self.reply_for = asked;
+        }
     }
 
     /// False means quit.
     fn key(&mut self, k: KeyEvent) -> bool {
+        self.forget_stale_reply();
         self.flash = None;
         let forget_armed = std::mem::take(&mut self.forget_armed);
         let delete_armed = std::mem::take(&mut self.delete_armed);
@@ -1221,15 +1218,17 @@ impl App {
         }
         // Talk instead of typing: a message, or the answer to a question.
         // An approval takes only its keys.
-        if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) && self.shared.lock().unwrap().pending.is_none() {
-            self.voice.listen();
+        if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) && self.shared.lock().pending.is_none() {
+            // Your own key: it may download Whisper the first time (the log says so).
+            self.voice.listen(true);
             return true;
         }
-        if matches!(self.shared.lock().unwrap().state, State::Question(_)) {
+        // The question `forget_stale_reply` just saw: one opening since waits for the next key.
+        if self.reply_for.is_some() {
             match k.code {
                 KeyCode::Enter | KeyCode::Esc => {
                     let reply = std::mem::take(&mut self.reply);
-                    let _ = self.tx.send(Cmd::Reply(if k.code == KeyCode::Esc { String::new() } else { reply.value() }));
+                    let _ = self.cube.reply(&if k.code == KeyCode::Esc { String::new() } else { reply.value() });
                 }
                 code => match scroll_step(code, self.asked.get_mut().rows) {
                     Some(by) => _ = self.asked.get_mut().scroll(by),
@@ -1239,14 +1238,15 @@ impl App {
             return true;
         }
         // An approval answers before anything else, on any screen.
-        let pending = self.shared.lock().unwrap().pending.clone();
+        let pending = self.shared.lock().pending.clone();
         if let Some(q) = pending {
             match k.code {
-                KeyCode::Char(c) if q.scope.choices().iter().any(|(key, _)| *key == c.to_ascii_lowercase()) => {
-                    let _ = self.tx.send(Cmd::Answer(q.id, c.to_ascii_lowercase()));
+                // The key alone (Shift aside): Ctrl+Y is an editor's yank, not a yes.
+                KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) && q.scope.key(c).is_some() => {
+                    let _ = self.cube.answer(q.id, c);
                 }
                 KeyCode::Esc => {
-                    let _ = self.tx.send(Cmd::Answer(q.id, 'n'));
+                    let _ = self.cube.answer(q.id, 'n');
                 }
                 // Only what has been drawn scrolls.
                 code => {
@@ -1309,11 +1309,12 @@ impl App {
 
     /// A paste goes to the text field taking keys, if any.
     fn paste(&mut self, text: &str) {
+        self.forget_stale_reply();
         self.flash = None;
         self.forget_armed = false;
         self.delete_armed = false;
-        let s = self.shared.lock().unwrap();
-        let (question, pending) = (matches!(s.state, State::Question(_)), s.pending.is_some());
+        let s = self.shared.lock();
+        let (question, pending) = (self.reply_for.is_some(), s.pending.is_some());
         drop(s);
         if question {
             return self.reply.paste(text);
@@ -1338,12 +1339,11 @@ impl App {
             // The switch itself, not a message: it takes effect while the
             // engine is busy, and the header shows it at once.
             KeyCode::Esc => {
-                let s = self.shared.lock().unwrap();
+                let s = self.shared.lock();
                 s.pause.toggle("Esc in Cube");
             }
             KeyCode::Enter => {
-                if let Some(cmd) = ambient::say(&self.shared, &self.input.value()) {
-                    let _ = self.tx.send(cmd);
+                if self.cube.say(&self.input.value()) == Ok(true) {
                     self.input = Editor::default();
                     self.log_view.get_mut().hold = None;
                 }
@@ -1360,7 +1360,7 @@ impl App {
             }
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 if forget_armed {
-                    let _ = self.tx.send(Cmd::Forget);
+                    let _ = self.cube.forget();
                 } else {
                     self.forget_armed = true;
                     self.flash = Some(("Press Ctrl+L again to clear conversation context".into(), Color::Yellow));
@@ -1424,7 +1424,7 @@ impl App {
     }
 
     fn mouse(&mut self, m: MouseEvent) {
-        let pending = self.shared.lock().unwrap().pending.clone();
+        let pending = self.shared.lock().pending.clone();
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(Position::new(m.column, m.row), m.kind == MouseEventKind::ScrollDown),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1441,7 +1441,7 @@ impl App {
     fn wheel(&mut self, at: Position, down: bool) {
         let (key, by) = if down { (KeyEvent::from(KeyCode::Down), 1) } else { (KeyEvent::from(KeyCode::Up), -1) };
         let modal = {
-            let s = self.shared.lock().unwrap();
+            let s = self.shared.lock();
             s.pending.is_some() || matches!(s.state, State::Question(_))
         };
         let presses = match &self.screen {
@@ -1490,7 +1490,7 @@ impl App {
             }
             Hit::Told => {
                 self.flash = None;
-                let newest = newest_told(&self.shared.lock().unwrap()).cloned();
+                let newest = newest_told(&self.shared.lock()).cloned();
                 self.told_open = if self.told_open == newest { None } else { newest };
             }
             Hit::Model(i) => {
@@ -1542,20 +1542,20 @@ impl App {
     /// Move the expanded entry to the next older (or newer) entry that
     /// opens. Past the newest, everything is one line again.
     fn expand_next(&mut self, older: bool) {
-        let s = self.shared.lock().unwrap();
-        let at = self.expanded.and_then(|id| id.checked_sub(s.log_dropped)).map(|i| i as usize).filter(|&i| i < s.log.len());
+        let s = self.shared.lock();
+        let at = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).map(|i| i as usize).filter(|&i| i < s.log().len());
         let hit = |&(_, e): &(usize, &ambient::Entry)| expands(e.kind);
-        let all = s.log.iter().enumerate();
+        let all = s.log().iter().enumerate();
         let v = self.log_view.get_mut();
         // Scrolled up, the first to open is the newest on screen.
-        let end = if v.hold.is_some() { v.first.0.saturating_sub(s.log_dropped) as usize + v.rows } else { s.log.len() };
+        let end = if v.hold.is_some() { v.first.0.saturating_sub(s.log_dropped()) as usize + v.rows } else { s.log().len() };
         let next = match (at, older) {
             (None, true) => all.take(end).rev().find(hit),
             (None, false) => None,
-            (Some(i), true) => all.take(i).rev().find(hit).or(Some((i, &s.log[i]))),
+            (Some(i), true) => all.take(i).rev().find(hit).or(Some((i, &s.log()[i]))),
             (Some(i), false) => all.skip(i + 1).find(hit),
         };
-        self.expanded = next.map(|(i, _)| s.log_dropped + i as u64);
+        self.expanded = next.map(|(i, _)| s.log_dropped() + i as u64);
         v.reveal = true;
         if self.expanded.is_none() {
             v.hold = None;
@@ -1563,7 +1563,7 @@ impl App {
     }
 
     fn draw(&self, f: &mut Frame) {
-        let s = self.shared.lock().unwrap();
+        let s = self.shared.lock();
         self.hits.borrow_mut().clear();
         let area = f.area();
         let [head, body, status, foot] =
@@ -1823,9 +1823,9 @@ impl App {
     /// the open one, which is wrapped in full. The title says what is below.
     /// Each line comes with what a click on it does, if anything.
     fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Line<'static>>, Vec<Option<Hit>>) {
-        let n = s.log.len();
-        let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped)).map(|i| i as usize).filter(|&i| i < n);
-        let tall = open.map_or(1, |o| entry_lines(&s.log[o], true, width).len());
+        let n = s.log().len();
+        let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).map(|i| i as usize).filter(|&i| i < n);
+        let tall = open.map_or(1, |o| entry_lines(&s.log()[o], true, width).len());
         // Where entry `i` starts, counting lines from the oldest.
         let line = |i: usize| if open.is_some_and(|o| o < i) { i + tall - 1 } else { i };
         let max = line(n).saturating_sub(rows);
@@ -1835,7 +1835,7 @@ impl App {
         let top = match v.hold {
             None => newest,
             Some((id, row)) => {
-                let i = (id.saturating_sub(s.log_dropped) as usize).min(n);
+                let i = (id.saturating_sub(s.log_dropped()) as usize).min(n);
                 let top = (line(i) as isize - row).clamp(0, max as isize) as usize;
                 if v.reveal { reveal(top) } else { top }
             }
@@ -1843,12 +1843,12 @@ impl App {
         let end = top + rows;
         let (mut lines, mut hits) = (vec![], vec![]);
         for i in (0..n).filter(|&i| line(i + 1) > top && line(i) < end) {
-            let (id, row) = (s.log_dropped + i as u64, line(i) as isize - top as isize);
+            let (id, row) = (s.log_dropped() + i as u64, line(i) as isize - top as isize);
             if lines.is_empty() {
                 v.first = (id, row);
             }
-            let hit = expands(s.log[i].kind).then_some(Hit::Entry(id, row));
-            let entry = entry_lines(&s.log[i], open == Some(i), width);
+            let hit = expands(s.log()[i].kind).then_some(Hit::Entry(id, row));
+            let entry = entry_lines(&s.log()[i], open == Some(i), width);
             lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
             hits.resize(lines.len(), hit);
         }
@@ -2343,9 +2343,15 @@ mod tests {
     }
 
     fn app(screen: Screen) -> App {
-        let shared = Arc::new(Mutex::new(Shared::new()));
+        app_with(screen).0
+    }
+
+    /// An app, and what it sends Cube.
+    fn app_with(screen: Screen) -> (App, mpsc::Receiver<Cmd>) {
+        let (cube, rx) = ambient::channel();
+        let shared = cube.shared.clone();
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.lock();
             s.state = State::Yielding;
             s.model = "anthropic/claude-haiku-5.5".into();
             s.front = "Google Chrome · Dialogue test".into();
@@ -2367,13 +2373,12 @@ mod tests {
                 (Kind::User, "next time pick the funniest reply instead"),
                 (Kind::Tell, "The guard accepted your offer."),
             ] {
-                s.log.push_back(ambient::Entry { clock: "14:02:11".into(), kind, text: text.into() });
+                s.push_log(ambient::Entry { clock: "14:02:11".into(), kind, text: text.into() });
             }
         }
-        shared.lock().unwrap().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
-        let (tx, _rx) = mpsc::channel();
-        let voice = Voice::idle(shared.clone());
-        App { screen, ..App::new(shared, tx, voice, Config::default(), String::new()) }
+        shared.lock().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
+        let voice = Voice::idle(cube.clone());
+        (App { screen, ..App::new(cube, voice, Config::default(), String::new()) }, rx)
     }
 
     fn render(a: &App) -> String {
@@ -2386,7 +2391,7 @@ mod tests {
     fn now_panel_shows_a_pending_wake() {
         let a = app(Screen::Home);
         assert!(!render(&a).contains("Wakes"));
-        a.shared.lock().unwrap().wake = Some(("00:11:30".into(), "pick the next short sleep track".into()));
+        a.shared.lock().wake = Some(("00:11:30".into(), "pick the next short sleep track".into()));
         let out = render(&a);
         assert!(out.contains("Wakes         00:11:30 · pick the next short sleep track"), "{out}");
         assert!(out.contains("Session"), "the Now panel grows by a row rather than losing one");
@@ -2395,19 +2400,21 @@ mod tests {
     #[test]
     fn idle_ui_only_redraws_for_visible_changes() {
         let mut a = app(Screen::Home);
-        a.shared.lock().unwrap().last_look = None;
+        a.shared.lock().last_look = None;
         let mut age = None;
         assert!(a.needs_draw(&mut age));
         assert!(!a.needs_draw(&mut age));
-        a.shared.lock().unwrap().last_look = Some(std::time::Instant::now() - Duration::from_secs(125));
+        a.shared.lock().last_look = Some(std::time::Instant::now() - Duration::from_secs(125));
         assert!(a.needs_draw(&mut age));
         assert_eq!(age, Some((2, 'm')));
         assert!(!a.needs_draw(&mut age));
         a.screen = Screen::Help;
         assert!(a.needs_draw(&mut age));
-        a.shared.lock().unwrap().last_look = Some(std::time::Instant::now());
+        // Any change to what Cube shows draws once.
+        a.shared.lock().last_look = Some(std::time::Instant::now());
+        assert!(a.needs_draw(&mut age));
         assert!(!a.needs_draw(&mut age));
-        a.shared.lock().unwrap().dirty = true;
+        a.shared.touch();
         assert!(a.needs_draw(&mut age));
     }
 
@@ -2433,7 +2440,7 @@ mod tests {
         let home = render(&app(Screen::Home));
         assert!(home.contains("WAITING FOR IDLE") && home.contains("kindest option") && home.contains("Stopped desktop actions"));
         let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Quiet).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
+        let (mut a, rx) = app_with(Screen::Settings { sel, edit: None });
         let quiet = render(&a);
         assert!(quiet.contains("‹ 1.5 s ›"));
         // A message has its own row: the keys stay, nothing else moves.
@@ -2446,9 +2453,7 @@ mod tests {
         a.screen = Screen::Help;
         assert!(render(&a).contains("Pause and resume"));
         a.screen = Screen::Home;
-        let (tx, rx) = mpsc::channel();
-        a.tx = tx;
-        a.shared.lock().unwrap().pending = Some(Approval {
+        a.shared.lock().pending = Some(Approval {
             id: 7,
             scope: ambient::ApprovalScope::ActionBatch,
             question: "Run these desktop actions in Slack?\nclick t3 \"Send\"".into(),
@@ -2458,11 +2463,13 @@ mod tests {
         assert!(!shown.contains("this session"), "{shown}");
         a.key(KeyEvent::from(KeyCode::Char('s')));
         assert!(rx.try_recv().is_err());
+        a.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(rx.try_recv().is_err(), "Ctrl+Y isn't a yes");
         a.key(KeyEvent::from(KeyCode::Char('y')));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 'y'))));
         // A command longer than the screen scrolls; the answer keys stay.
         let long: String = (1..=80).map(|i| format!("echo line {i}\n")).collect();
-        a.shared.lock().unwrap().pending = Some(Approval {
+        a.shared.lock().pending = Some(Approval {
             id: 7,
             scope: ambient::ApprovalScope::ShellCommand,
             question: format!("Run this shell command?\n{long}"),
@@ -2483,7 +2490,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         assert!(wrap_hard("abcdef\n\nxy", 4) == ["abcd", "ef", "", "xy"]);
         {
-            let mut s = a.shared.lock().unwrap();
+            let mut s = a.shared.lock();
             s.pending = None;
             s.said.push(("14:02:30".into(), "skip the tutorial".into()));
             s.unread = 1;
@@ -2492,7 +2499,7 @@ mod tests {
         let say = render(&a);
         assert!(say.contains("Message Cube") && say.contains("pick the second one") && say.contains("skip the tutorial · queued for the next look"));
         let empty = app(Screen::Home);
-        empty.shared.lock().unwrap().said.clear();
+        empty.shared.lock().said.clear();
         let empty = render(&empty);
         assert!(empty.contains("Your messages") && empty.contains("Send an instruction or a question"));
         if std::env::var("SHOW").is_ok() {
@@ -2516,7 +2523,7 @@ mod tests {
         (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false);
         screens.push(a);
         let a = app(Screen::Home);
-        a.shared.lock().unwrap().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60) });
+        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60) });
         screens.push(a);
         let mut a = app(Screen::Settings { sel: 0, edit: None });
         a.opts = Some(OptsPanel { sel: 0, edit: None });
@@ -2536,10 +2543,8 @@ mod tests {
 
     #[test]
     fn question_takes_free_text_on_any_screen() {
-        let (tx, rx) = mpsc::channel();
-        let mut a = app(Screen::Help);
-        a.tx = tx;
-        a.shared.lock().unwrap().state = State::Question("Which file?".into());
+        let (mut a, rx) = app_with(Screen::Help);
+        a.shared.lock().state = State::Question("Which file?".into());
         assert!(render(&a).contains("Which file?"));
         for c in "Notes 2".chars() {
             a.key(KeyEvent::from(KeyCode::Char(c)));
@@ -2553,11 +2558,26 @@ mod tests {
         assert!(!a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
     }
 
+    /// A draft typed for a question answered elsewhere isn't sent to the next one.
+    #[test]
+    fn a_draft_answer_goes_with_its_question() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().state = State::Question("Which file?".into());
+        for c in "Not".chars() {
+            a.key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        // Answered by an app; then Cube asks something else.
+        a.shared.lock().state = State::Watching;
+        a.forget_stale_reply();
+        a.shared.lock().state = State::Question("Which app?".into());
+        a.key(KeyEvent::from(KeyCode::Char('M')));
+        a.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "M"));
+    }
+
     #[test]
     fn typing_goes_to_cube_and_forget_needs_two_presses() {
-        let (tx, rx) = mpsc::channel();
-        let mut a = app(Screen::Home);
-        a.tx = tx;
+        let (mut a, rx) = app_with(Screen::Home);
         let k = |c, m| KeyEvent::new(c, m);
         for c in "q s".chars() {
             assert!(a.key(k(KeyCode::Char(c), KeyModifiers::NONE)), "letters are typed, not commands");
@@ -2565,12 +2585,12 @@ mod tests {
         a.key(k(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "q s"));
         // In the log at once, before the engine reads it.
-        let last = a.shared.lock().unwrap().log.back().cloned().unwrap();
+        let last = a.shared.lock().log().back().cloned().unwrap();
         assert!(last.kind == Kind::User && last.text == "q s", "{last:?}");
         assert!(render(&a).contains("q s · queued for the next look"), "and in your messages");
         assert_eq!(a.input.value(), "");
         a.key(k(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.shared.lock().unwrap().pause.is_on() && rx.try_recv().is_err(), "Esc flips the switch, no message");
+        assert!(a.shared.lock().pause.is_on() && rx.try_recv().is_err(), "Esc flips the switch, no message");
         a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
         a.key(k(KeyCode::Char('x'), KeyModifiers::NONE));
         a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
@@ -2589,12 +2609,11 @@ mod tests {
         let mut a = app(Screen::Home);
         let reply = "Here's what's been going on in the GATEWAY group while you were away:\n1. Someone shared a build link.\n2. The release moved to Friday, after the demo.";
         {
-            let mut s = a.shared.lock().unwrap();
-            s.log.push_back(ambient::Entry { clock: "14:19:22".into(), kind: Kind::Tell, text: reply.into() });
-            s.log.push_back(ambient::Entry { clock: "14:19:43".into(), kind: Kind::Hold, text: "Cube’s terminal has focus".into() });
+            let mut s = a.shared.lock();
+            s.push_log(ambient::Entry { clock: "14:19:22".into(), kind: Kind::Tell, text: reply.into() });
+            s.push_log(ambient::Entry { clock: "14:19:43".into(), kind: Kind::Hold, text: "Cube’s terminal has focus".into() });
             // Older entries fell off: numbers, not positions, pick the entry.
-            s.log.pop_front();
-            s.log_dropped = 1;
+            s.drop_oldest();
         }
         let closed = render(&a);
         assert!(closed.contains("…") && !closed.contains("after the demo"), "{closed}");
@@ -2635,7 +2654,7 @@ mod tests {
     fn your_long_message_opens() {
         let mut a = app(Screen::Home);
         let said = "open SN360-4458 and rewrite its description: set up an Ubuntu 24 machine with every NGFW component, upgrade it to 26 LTS, rebuild openssl and squid, then run the regression suite";
-        a.shared.lock().unwrap().log.push_back(ambient::Entry { clock: "14:05:00".into(), kind: Kind::User, text: said.into() });
+        a.shared.lock().push_log(ambient::Entry { clock: "14:05:00".into(), kind: Kind::User, text: said.into() });
         let closed = render(&a);
         assert!(closed.contains("you     open SN360-4458") && closed.contains("…") && !closed.contains("regression suite"), "{closed}");
         assert!(closed.contains("actions click t5"), "{closed}");
@@ -2670,9 +2689,7 @@ mod tests {
 
     #[test]
     fn clicks() {
-        let (tx, rx) = mpsc::channel();
-        let mut a = app(Screen::Home);
-        a.tx = tx;
+        let (mut a, rx) = app_with(Screen::Home);
         // A reply opens and closes; lines that don't expand do nothing.
         let at = spot(&a, "The guard accepted");
         click(&mut a, at);
@@ -2683,7 +2700,7 @@ mod tests {
         assert_eq!(a.expanded, None);
         // Footer keys press; quit and ↑↓ don't take clicks.
         tap(&mut a, "pause   Tab");
-        assert!(a.shared.lock().unwrap().pause.is_on());
+        assert!(a.shared.lock().pause.is_on());
         tap(&mut a, "Ctrl+C quit");
         tap(&mut a, "Ctrl+L clear");
         tap(&mut a, "Ctrl+L clear");
@@ -2705,7 +2722,7 @@ mod tests {
         assert_eq!(a.cfg.quiet_secs, 2.0);
         while rx.try_recv().is_ok() {}
         // An approval takes clicks only on its buttons, after a moment.
-        a.shared.lock().unwrap().pending =
+        a.shared.lock().pending =
             Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into() });
         let allow = spot(&a, " s  Allow shell");
         tap(&mut a, "Model");
@@ -2717,7 +2734,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         tap(&mut a, "Decline");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 'n'))));
-        a.shared.lock().unwrap().pending = None;
+        a.shared.lock().pending = None;
         // Help: a click anywhere goes back.
         a.screen = Screen::Help;
         tap(&mut a, "Pause and resume");
@@ -2908,9 +2925,7 @@ mod tests {
     #[test]
     fn tools_panel_turns_each_tool_on_and_off() {
         let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Tools).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut a = app(Screen::Settings { sel, edit: None });
-        a.tx = tx;
+        let (mut a, rx) = app_with(Screen::Settings { sel, edit: None });
         let list = sized(&a, 116, 30);
         assert!(list.contains("computer, ask, idle, tell, end") && !list.contains("Shell commands"), "{list}");
         press(&mut a, KeyCode::Enter);
@@ -2950,7 +2965,7 @@ mod tests {
         let size = (110, 20);
         let (w, h) = size;
         let mut a = app(Screen::Home);
-        let add = |a: &App, kind, text: &str| a.shared.lock().unwrap().push_log(ambient::Entry { clock: "14:30:00".into(), kind, text: text.into() });
+        let add = |a: &App, kind, text: &str| a.shared.lock().push_log(ambient::Entry { clock: "14:30:00".into(), kind, text: text.into() });
         let newest = sized(&a, w, h);
         assert!(newest.contains("The guard accepted") && !newest.contains("Resumed via Esc"), "{newest}");
         for _ in 0..10 {
@@ -3005,7 +3020,7 @@ mod tests {
     fn a_long_question_scrolls() {
         let mut a = app(Screen::Home);
         let q = |n: usize| State::Question((1..=n).map(|i| format!("Line {i}.")).collect::<Vec<_>>().join("\n"));
-        a.shared.lock().unwrap().state = q(40);
+        a.shared.lock().state = q(40);
         let start = sized(&a, 80, 16);
         assert!(start.contains("Cube asks · lines 1–") && start.contains("Line 1.") && !start.contains("Line 40."), "{start}");
         for _ in 0..10 {
@@ -3017,7 +3032,7 @@ mod tests {
         wheel_over(&mut a, "Line 40.", (80, 16), MouseEventKind::ScrollUp);
         assert!(!sized(&a, 80, 16).contains("Line 40."));
         // The next question starts at its top.
-        a.shared.lock().unwrap().state = q(41);
+        a.shared.lock().state = q(41);
         assert!(sized(&a, 80, 16).contains("Line 1."));
     }
 
@@ -3025,7 +3040,7 @@ mod tests {
     #[test]
     fn now_panel_keeps_every_row() {
         let a = app(Screen::Home);
-        a.shared.lock().unwrap().note = "A dialogue with three replies is open. ".repeat(6) + "That is all.";
+        a.shared.lock().note = "A dialogue with three replies is open. ".repeat(6) + "That is all.";
         let roomy = sized(&a, 80, 40);
         assert!(roomy.contains("That is all.") && roomy.contains("Session"), "{roomy}");
         let short = sized(&a, 60, 20);
@@ -3064,7 +3079,7 @@ mod tests {
                     sized(&a, width, height);
                     press(&mut a, code);
                 }
-                a.shared.lock().unwrap().state = State::Question("Which file? ".repeat(30));
+                a.shared.lock().state = State::Question("Which file? ".repeat(30));
                 sized(&a, width, height);
                 press(&mut a, KeyCode::PageDown);
                 sized(&a, width, height);
@@ -3142,7 +3157,7 @@ mod tests {
         assert_eq!(at(&a, 30), short);
 
         // The same for an answer.
-        a.shared.lock().unwrap().state = State::Question("Which file?".into());
+        a.shared.lock().state = State::Question("Which file?".into());
         a.reply = Editor::new(&"notes ".repeat(40));
         type_text(&mut a, "the end");
         for height in [30, 12] {
@@ -3209,20 +3224,20 @@ mod tests {
         let a = app(Screen::Home);
         let long = (1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
         let drawn = |a: &App| {
-            let Told { title, rows, .. } = told(&a.shared.lock().unwrap(), 106, TOLD_ROWS);
+            let Told { title, rows, .. } = told(&a.shared.lock(), 106, TOLD_ROWS);
             assert!(rows.len() <= 6 && rows.iter().all(|l| l.width() <= 106), "{rows:?}");
             (title, rows.iter().map(|l| l.to_string()).collect::<Vec<_>>())
         };
-        a.shared.lock().unwrap().said.push(("14:03:00".into(), long));
+        a.shared.lock().said.push(("14:03:00".into(), long));
         let (title, rows) = drawn(&a);
         assert!(title == "Your messages · 1 earlier" && rows.len() == 6, "{title} {rows:?}");
         assert!(rows[0].starts_with("14:03:00 word1 ") && rows[5].ends_with('…'), "{rows:?}");
-        a.shared.lock().unwrap().unread = 1;
+        a.shared.lock().unread = 1;
         let (_, rows) = drawn(&a);
         assert!(rows.len() == 6 && rows[5].ends_with("… · queued for the next look"), "{rows:?}");
         // Six rows exactly are shown in full.
-        a.shared.lock().unwrap().unread = 0;
-        a.shared.lock().unwrap().said.last_mut().unwrap().1 = ["x"; 6].map(|c| c.repeat(97)).join(" ");
+        a.shared.lock().unread = 0;
+        a.shared.lock().said.last_mut().unwrap().1 = ["x"; 6].map(|c| c.repeat(97)).join(" ");
         let (_, rows) = drawn(&a);
         assert!(rows.len() == 6 && !rows[5].contains('…'), "{rows:?}");
     }
@@ -3235,7 +3250,7 @@ mod tests {
         tap(&mut a, "In my game, when");
         assert_eq!(render(&a), short, "one that fits has nothing to open");
         let long = (1..=120).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
-        a.shared.lock().unwrap().said.push(("14:03:00".into(), long));
+        a.shared.lock().said.push(("14:03:00".into(), long));
         let closed = render(&a);
         assert!(closed.contains("…") && !closed.contains("word120"), "{closed}");
         tap(&mut a, "14:03:00");
@@ -3254,11 +3269,11 @@ mod tests {
         }
         a.input = Editor::default();
         // It stays open once read, and a newer message starts closed.
-        a.shared.lock().unwrap().unread = 1;
+        a.shared.lock().unread = 1;
         let out = render(&a);
         assert!(out.contains("word120 · queued for the next"), "{out}");
         let newer = "more ".repeat(150);
-        a.shared.lock().unwrap().sent.push(("14:04:00".into(), newer));
+        a.shared.lock().sent.push(("14:04:00".into(), newer));
         let out = render(&a);
         assert!(out.contains("… · queued for the next look") && !out.contains("word1 "), "{out}");
     }
@@ -3523,7 +3538,7 @@ mod tests {
     #[test]
     fn unknown_cost_is_said() {
         let a = app(Screen::Home);
-        a.shared.lock().unwrap().cost_unknown = true;
+        a.shared.lock().cost_unknown = true;
         let home = render(&a);
         assert!(home.contains("spend unknown") && home.contains("doesn’t report cost"), "{home}");
     }

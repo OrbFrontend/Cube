@@ -1,6 +1,8 @@
 //! Session state that decides whether Cube may look at the screen at all:
 //! screen locked, a password field focused, and what Cube can use.
 
+use std::process::{Command, Stdio};
+
 use crate::bus;
 use crate::desk::{Route, route};
 
@@ -37,6 +39,16 @@ pub fn can_record_screen() -> bool {
 /// Can Cube tell when you're busy? (XInput2 on X11, ext-idle-notify on Wayland.)
 pub fn can_listen_to_input() -> bool {
     crate::watch::start()
+}
+
+/// Post a desktop notification without waiting for it.
+pub fn notify(title: &str, text: &str) {
+    let text: String = text.chars().take(200).collect();
+    let _ = Command::new("notify-send")
+        .args(["--app-name=Cube", "--", title, &text])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 /// One line per thing Cube needs, for `cube setup`: (ok, what, how to fix).

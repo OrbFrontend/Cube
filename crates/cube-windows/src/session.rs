@@ -82,6 +82,15 @@ pub fn can_listen_to_input() -> bool {
 /// Nothing on Windows waits on a dialog for long.
 pub fn cancel_waits() {}
 
+/// Post a desktop notification without waiting for it.
+pub fn notify(title: &str, text: &str) {
+    let title = title.to_string();
+    let text: String = text.chars().take(200).collect();
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new().summary(&title).body(&text).appname("Cube").show();
+    });
+}
+
 /// None: nothing to grant for capture on Windows.
 pub fn capture_fix() -> Option<String> {
     None

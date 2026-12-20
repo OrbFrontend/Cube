@@ -15,11 +15,20 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize,
 };
 
+const CANNOT_COMPLETE: i32 = -25204;
+
 #[derive(Debug)]
 pub enum Error {
     NotTrusted,
     Ax { op: &'static str, code: i32 },
     NoSuchPath(String),
+}
+
+impl Error {
+    /// The app didn't answer in time: the action may still land.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Ax { code: CANNOT_COMPLETE, .. })
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -43,7 +52,7 @@ fn ax_error_name(code: i32) -> &'static str {
         -25201 => "IllegalArgument",
         -25202 => "InvalidUIElement",
         -25203 => "InvalidUIElementObserver",
-        -25204 => "CannotComplete",
+        CANNOT_COMPLETE => "CannotComplete",
         -25205 => "AttributeUnsupported",
         -25206 => "ActionUnsupported",
         -25207 => "NotificationUnsupported",

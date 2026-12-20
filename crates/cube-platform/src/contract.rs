@@ -17,6 +17,9 @@
 //! methods listed here. A platform that lacks a capability still provides
 //! the function and returns the empty answer (None, false, an Err that says
 //! why), as cube-linux does for tier 2 and the ghost overlay.
+//!
+//! Core and the CLI also call a few extras on one OS only. A platform
+//! adding one names it in its own block at the end of the contract.
 #![allow(dead_code, unused_variables, clippy::all)]
 
 use std::time::Duration;
@@ -78,6 +81,7 @@ fn contract() {
     let _: Option<ax::Rect> = ax::main_window_frame(0);
     // Run `f` and give focus back to whoever had it.
     let _: u8 = ax::keep_focus(|| 0u8);
+    let _: bool = snap.as_ref().unwrap_err().is_timeout();
     let _: String = format!("{}", snap.unwrap_err());
 
     // ---- screen: windows, displays, capture --------------------------------
@@ -153,8 +157,31 @@ fn contract() {
     let _: Option<String> = session::capture_fix();
     // The terminal Cube runs in, when the platform can tell (else the app in front at start).
     let _: Option<i32> = session::terminal_pid();
+    // Post a desktop notification without waiting for it.
+    let _: () = session::notify("title", "text");
     // Cube is quitting: end every wait on a desktop dialog, now and later.
     let _: () = session::cancel_waits();
 
     let _ = (wins, Duration::ZERO);
+
+    // ---- extras used on one OS only ----------------------------------------
+    #[cfg(windows)]
+    {
+        use std::path::{Path, PathBuf};
+        use crate::{clipboard, sandbox};
+
+        let _: fn(&str, &Path, bool, Duration) -> Result<sandbox::Output, String> = sandbox::run;
+        let _: fn(&Path) -> PathBuf = sandbox::plain_path;
+        let _: fn(&str) -> std::io::Result<String> = session::console_line;
+        let _: fn() -> Option<String> = clipboard::text;
+        let _: fn(char) -> bool = clipboard::on_keyboard;
+        let _: fn() -> Vec<(bool, String, String)> = session::setup;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _: fn() -> usize = crate::shortcuts::send_pause;
+        let _: fn() -> Vec<(bool, String, String)> = session::setup;
+        let _: fn(bool) -> Result<String, String> = session::grant_capture;
+        let _: fn() -> bool = screen::kwin_capture_allowed;
+    }
 }
