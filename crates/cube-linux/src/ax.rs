@@ -20,8 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 use crate::desk::{UNKNOWN_PID, Win};
 use crate::{bus, desk, screen};
@@ -111,11 +110,7 @@ fn a11y() -> Result<&'static Connection, Error> {
     A11Y.get_or_init(|| {
         let session = bus::session()?;
         let addr: String = bus::call(session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", &())?;
-        zbus::blocking::connection::Builder::address(addr.as_str())
-            .map_err(|e| e.to_string())?
-            .method_timeout(Duration::from_millis(1500))
-            .build()
-            .map_err(|e| format!("accessibility bus: {e}"))
+        zbus::block_on(zbus::connection::Builder::address(addr.as_str()).method_timeout(Duration::from_millis(1500)).build()).map_err(|e| format!("accessibility bus: {e}"))
     })
     .as_ref()
     .map_err(|e| {
@@ -139,7 +134,7 @@ pub fn enable() -> bool {
         return true;
     }
     let Ok(c) = bus::session() else { return false };
-    let v = zbus::zvariant::Value::from(true);
+    let v = zbus::Variant::from(true);
     let _: Result<(), String> = bus::call(c, "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set", &("org.a11y.Status", "IsEnabled", v));
     std::thread::sleep(Duration::from_millis(300));
     is_trusted()
@@ -164,8 +159,8 @@ impl Element {
 
     fn call<B, R>(&self, iface: &str, method: &str, body: &B) -> Result<R, String>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
-        R: serde::de::DeserializeOwned + zbus::zvariant::Type,
+        B: serde::Serialize + zbus::DynamicType,
+        R: serde::de::DeserializeOwned + zbus::Type,
     {
         let conn = a11y().map_err(|e| e.to_string())?;
         bus::call(conn, &self.bus, &self.path, iface, method, body)
@@ -173,8 +168,8 @@ impl Element {
 
     fn prop<R>(&self, iface: &str, name: &str) -> Result<R, String>
     where
-        R: TryFrom<OwnedValue>,
-        <R as TryFrom<OwnedValue>>::Error: std::fmt::Display,
+        R: TryFrom<OwnedVariant>,
+        <R as TryFrom<OwnedVariant>>::Error: std::fmt::Display,
     {
         let conn = a11y().map_err(|e| e.to_string())?;
         bus::get_prop(conn, &self.bus, &self.path, iface, name)
@@ -185,7 +180,7 @@ impl Element {
     }
 
     fn parent(&self) -> Option<Element> {
-        let v: OwnedValue = self.call("org.freedesktop.DBus.Properties", "Get", &(ACC, "Parent")).ok()?;
+        let v: OwnedVariant = self.call("org.freedesktop.DBus.Properties", "Get", &(ACC, "Parent")).ok()?;
         <(String, OwnedObjectPath)>::try_from(v).ok().and_then(Element::from_ref)
     }
 
@@ -245,7 +240,7 @@ impl Info {
 }
 
 fn read_info(el: &Element) -> Result<Info, String> {
-    let c = a11y().map_err(|e| e.to_string())?.inner();
+    let c = a11y().map_err(|e| e.to_string())?;
     zbus::block_on(read(c, el, false))
 }
 
@@ -253,8 +248,8 @@ const PROPS: &str = "org.freedesktop.DBus.Properties";
 
 async fn acall<B, R>(c: &zbus::Connection, el: &Element, iface: &str, method: &str, body: &B) -> Result<R, String>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
-    R: serde::de::DeserializeOwned + zbus::zvariant::Type,
+    B: serde::Serialize + zbus::DynamicType,
+    R: serde::de::DeserializeOwned + zbus::Type,
 {
     let msg = c.call_method(Some(el.bus.as_str()), el.path.as_str(), Some(iface), method, body).await.map_err(|e| format!("{iface}.{method}: {e}"))?;
     msg.body().deserialize::<R>().map_err(|e| format!("{iface}.{method} reply: {e}"))
@@ -262,10 +257,10 @@ where
 
 async fn aprop<R>(c: &zbus::Connection, el: &Element, iface: &str, name: &str) -> Result<R, String>
 where
-    R: TryFrom<OwnedValue>,
-    <R as TryFrom<OwnedValue>>::Error: std::fmt::Display,
+    R: TryFrom<OwnedVariant>,
+    <R as TryFrom<OwnedVariant>>::Error: std::fmt::Display,
 {
-    let v: OwnedValue = acall(c, el, PROPS, "Get", &(iface, name)).await?;
+    let v: OwnedVariant = acall(c, el, PROPS, "Get", &(iface, name)).await?;
     R::try_from(v).map_err(|e| format!("{iface}.{name}: {e}"))
 }
 
@@ -281,8 +276,8 @@ async fn read(c: &zbus::Connection, el: &Element, with_value: bool) -> Result<In
     // One GetAll where the toolkit supports it; Qt only answers Get.
     let names = async {
         if get_all {
-            let all: Result<HashMap<String, OwnedValue>, String> = acall(c, el, PROPS, "GetAll", &(ACC,)).await;
-            let s = |p: &HashMap<String, OwnedValue>, k: &str| p.get(k).and_then(|v| String::try_from(v.clone()).ok()).unwrap_or_default();
+            let all: Result<HashMap<String, OwnedVariant>, String> = acall(c, el, PROPS, "GetAll", &(ACC,)).await;
+            let s = |p: &HashMap<String, OwnedVariant>, k: &str| p.get(k).and_then(|v| String::try_from(v.clone()).ok()).unwrap_or_default();
             all.ok().map(|p| (s(&p, "Name"), s(&p, "Description"), s(&p, "AccessibleId")))
         } else {
             Some(names_one_by_one(c, el).await)
@@ -563,8 +558,12 @@ fn app_of(pid: i32) -> Result<Element, Error> {
 /// The global client-area origin of a top-level accessible (frame/dialog),
 /// matched to one of `pid`'s windows (only where the route knows positions).
 fn origin_of(pid: i32, info: &Info) -> Option<(f64, f64)> {
-    let d = screen::desk().ok()?;
-    let mine: Vec<&Win> = d.windows.iter().filter(|w| w.pid == pid && w.exact).collect();
+    origin_in(&screen::desk().ok()?.windows, pid, info)
+}
+
+/// `origin_of` against a window list read earlier.
+fn origin_in(windows: &[Win], pid: i32, info: &Info) -> Option<(f64, f64)> {
+    let mine: Vec<&Win> = windows.iter().filter(|w| w.pid == pid && w.exact).collect();
     if mine.is_empty() || info.states & ST_SHOWING == 0 {
         return None;
     }
@@ -582,11 +581,12 @@ fn origin_of(pid: i32, info: &Info) -> Option<(f64, f64)> {
 pub fn snapshot(pid: i32, opts: &WalkOptions) -> Result<Snapshot, Error> {
     let start = Instant::now();
     let app = app_of(pid)?;
-    let c = a11y()?.inner();
+    let c = a11y()?;
     screen::invalidate();
-    // Window origins, asked for before the walk, not in the middle of it.
-    let _ = screen::desk();
-    let walk = Walk { c, pid, opts, start, visited: Cell::new(0), truncated: Cell::new(false), jobs: Default::default(), busy: Cell::new(0), nodes: Default::default(), later: Default::default() };
+    // Window origins, asked for before the walk: the walk runs inside
+    // `zbus::block_on`, where a blocking call to the desktop would panic.
+    let windows = screen::desk().map(|d| d.windows).unwrap_or_default();
+    let walk = Walk { c, pid, opts, windows, start, visited: Cell::new(0), truncated: Cell::new(false), jobs: Default::default(), busy: Cell::new(0), nodes: Default::default(), later: Default::default() };
     walk.jobs.borrow_mut().push(Job::Read(Item { el: app, path: String::new(), depth: 0, origin: None, parent_role: String::new(), in_menus: false, gap: 0, parent: None, retried: false }));
     zbus::block_on(async {
         loop {
@@ -615,6 +615,8 @@ struct Walk<'a> {
     c: &'a zbus::Connection,
     pid: i32,
     opts: &'a WalkOptions,
+    /// The desktop's windows, read before the walk.
+    windows: Vec<Win>,
     start: Instant,
     visited: Cell<usize>,
     truncated: Cell<bool>,
@@ -791,7 +793,7 @@ impl Walk<'_> {
         let opts = self.opts;
         let depth = it.depth;
         // Top-level windows fix the origin for everything inside them.
-        let origin = if depth == 1 { origin_of(self.pid, &info) } else { it.origin };
+        let origin = if depth == 1 { origin_in(&self.windows, self.pid, &info) } else { it.origin };
         let node = to_node(&info, it.path, origin, &it.parent_role);
         let path = node.path.clone();
         let id = self.add(node, it.parent);
@@ -859,7 +861,7 @@ fn origin_for(pid: i32, el: &Element) -> Option<(f64, f64)> {
 }
 
 fn read_node(pid: i32, el: &Element, path: &str) -> Result<Node, Error> {
-    let c = a11y()?.inner();
+    let c = a11y()?;
     let info = zbus::block_on(read(c, el, true)).map_err(fail("read element"))?;
     Ok(to_node(&info, path.to_string(), origin_for(pid, el), &el.parent_role()))
 }
@@ -903,23 +905,15 @@ fn watch_focus() -> bool {
         if registry.call::<_, ()>("org.a11y.atspi.Registry", "RegisterEvent", &(ev, Vec::<String>::new(), "")).is_err() {
             let _ = registry.call::<_, ()>("org.a11y.atspi.Registry", "RegisterEvent", &(ev,));
         }
-        let Ok(rule) = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .interface("org.a11y.atspi.Event.Object")
-            .and_then(|b| b.member("StateChanged"))
-            .map(|b| b.build())
-        else {
-            return false;
-        };
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, conn, Some(64)) else { return false };
+        let Ok(iter) = bus::signals(conn, bus::signal_rule("org.a11y.atspi.Event.Object", "StateChanged"), 64) else { return false };
         std::thread::spawn(move || {
             for msg in iter {
                 let Ok(msg) = msg else { continue };
                 let h = msg.header();
                 let (Some(sender), Some(path)) = (h.sender(), h.path()) else { continue };
                 let body = msg.body();
-                let Ok((kind, gained)) = body.deserialize::<(String, i32, i32, OwnedValue)>().map(|(k, d1, _, _)| (k, d1)).or_else(|_| {
-                    body.deserialize::<(String, i32, i32, OwnedValue, HashMap<String, OwnedValue>)>().map(|(k, d1, _, _, _)| (k, d1))
+                let Ok((kind, gained)) = body.deserialize::<(String, i32, i32, OwnedVariant)>().map(|(k, d1, _, _)| (k, d1)).or_else(|_| {
+                    body.deserialize::<(String, i32, i32, OwnedVariant, HashMap<String, OwnedVariant>)>().map(|(k, d1, _, _, _)| (k, d1))
                 }) else {
                     continue;
                 };

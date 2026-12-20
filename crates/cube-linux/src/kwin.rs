@@ -38,7 +38,7 @@ fn sink_name() -> Result<String, String> {
         .get_or_init(|| {
             let conn = bus::session()?;
             let waiting = WAITING.get_or_init(|| Mutex::new(HashMap::new()));
-            conn.object_server().at(SINK_PATH, Sink { waiting }).map_err(|e| format!("export sink: {e}"))?;
+            zbus::block_on(conn.object_server().at(SINK_PATH, Sink { waiting })).map_err(|e| format!("export sink: {e}"))?;
             conn.unique_name().map(|n| n.to_string()).ok_or_else(|| "no unique bus name".to_string())
         })
         .clone()

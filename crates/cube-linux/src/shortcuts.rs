@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::{bus, portal, watch};
 
@@ -71,20 +71,14 @@ fn run() -> Result<(), String> {
     let session = portal::create_session("GlobalShortcuts")?;
 
     // Listen before binding, so no press is missed.
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.portal.GlobalShortcuts")
-        .and_then(|b| b.member("Activated"))
-        .map_err(|e| e.to_string())?
-        .build();
-    let iter = zbus::blocking::MessageIterator::for_match_rule(rule, conn, Some(16)).map_err(|e| e.to_string())?;
+    let iter = bus::signals(conn, bus::signal_rule("org.freedesktop.portal.GlobalShortcuts", "Activated"), 16)?;
 
     let s = session.clone();
     let bound = portal::request(
         "GlobalShortcuts",
         "BindShortcuts",
         move |h| {
-            let props = HashMap::from([("description", Value::from("Pause or resume Cube")), ("preferred_trigger", Value::from(SUGGESTED))]);
+            let props = HashMap::from([("description", Variant::from("Pause or resume Cube")), ("preferred_trigger", Variant::from(SUGGESTED))]);
             (s, vec![(ID, props)], "", portal::options(h))
         },
         Duration::from_secs(120),
@@ -97,7 +91,7 @@ fn run() -> Result<(), String> {
 
     for msg in iter {
         let Ok(msg) = msg else { continue };
-        let Ok((from, id, _ts, _opts)) = msg.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>() else { continue };
+        let Ok((from, id, _ts, _opts)) = msg.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>() else { continue };
         if from == session && id == ID {
             watch::pause_pressed();
         }

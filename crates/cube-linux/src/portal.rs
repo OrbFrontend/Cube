@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Value};
+use zbus::{DynamicType, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::bus;
 
 pub(crate) const DEST: &str = "org.freedesktop.portal.Desktop";
 pub(crate) const PATH: &str = "/org/freedesktop/portal/desktop";
 
-pub(crate) type Results = HashMap<String, OwnedValue>;
+pub(crate) type Results = HashMap<String, OwnedVariant>;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -49,22 +49,15 @@ where
     let tok = token();
     let sender = conn.unique_name().ok_or("no unique name")?.trim_start_matches(':').replace('.', "_");
     let req_path = format!("{PATH}/request/{sender}/{tok}");
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.portal.Request")
-        .and_then(|b| b.member("Response"))
-        .and_then(|b| b.path(req_path.clone()))
-        .map_err(|e| e.to_string())?
-        .build();
-    let iter = zbus::blocking::MessageIterator::for_match_rule(rule, conn, Some(4)).map_err(|e| format!("subscribe: {e}"))?;
+    let mut iter = bus::signals(conn, bus::signal_rule("org.freedesktop.portal.Request", "Response").path(req_path.as_str()), 4)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Some(Ok(msg)) = iter.into_iter().next() {
+        if let Some(Ok(msg)) = iter.next() {
             let _ = tx.send(msg.body().deserialize::<(u32, Results)>().map_err(|e| e.to_string()));
         }
     });
     let body = make(&tok);
-    let _: zbus::zvariant::OwnedObjectPath = bus::call(conn, DEST, PATH, &format!("org.freedesktop.portal.{iface}"), method, &body)?;
+    let _: OwnedObjectPath = bus::call(conn, DEST, PATH, &format!("org.freedesktop.portal.{iface}"), method, &body)?;
     let deadline = Instant::now() + timeout;
     let answer = loop {
         if CANCEL.load(Ordering::SeqCst) {
@@ -94,12 +87,12 @@ where
 }
 
 /// A request's options, with its `handle_token`.
-pub(crate) fn options(handle: &str) -> HashMap<&'static str, Value<'static>> {
-    HashMap::from([("handle_token", Value::from(handle.to_string()))])
+pub(crate) fn options(handle: &str) -> HashMap<&'static str, Variant<'static>> {
+    HashMap::from([("handle_token", Variant::from(handle.to_string()))])
 }
 
 /// One value of a portal's results, if it is there and a `T`.
-pub(crate) fn get<T: TryFrom<OwnedValue>>(r: &Results, key: &str) -> Option<T> {
+pub(crate) fn get<T: TryFrom<OwnedVariant>>(r: &Results, key: &str) -> Option<T> {
     r.get(key).and_then(|v| T::try_from(v.clone()).ok())
 }
 
@@ -111,7 +104,7 @@ pub(crate) fn create_session(iface: &str) -> Result<OwnedObjectPath, String> {
         "CreateSession",
         move |h| {
             let mut o = options(h);
-            o.insert("session_handle_token", Value::from(tok));
+            o.insert("session_handle_token", Variant::from(tok));
             (o,)
         },
         Duration::from_secs(10),

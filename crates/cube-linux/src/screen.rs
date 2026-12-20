@@ -244,7 +244,7 @@ pub fn kwin_capture_allowed() -> bool {
 
 /// KWin renders the window into a pipe we pass it: raw pixels plus a header in the reply.
 fn capture_kwin(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
-    use zbus::zvariant::{Fd, OwnedValue, Value};
+    use zbus::{Fd, OwnedVariant, Variant};
     let conn = bus::session()?;
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -257,8 +257,8 @@ fn capture_kwin(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).map(|_| buf)
     });
-    let opts: HashMap<&str, Value> = ["include-decoration", "include-shadow", "include-cursor", "native-resolution"].map(|k| (k, Value::from(false))).into();
-    let reply: Result<HashMap<String, OwnedValue>, String> = bus::call(
+    let opts: HashMap<&str, Variant> = ["include-decoration", "include-shadow", "include-cursor", "native-resolution"].map(|k| (k, Variant::from(false))).into();
+    let reply: Result<HashMap<String, OwnedVariant>, String> = bus::call(
         conn,
         "org.kde.KWin",
         "/org/kde/KWin/ScreenShot2",

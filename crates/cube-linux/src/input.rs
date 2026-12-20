@@ -18,7 +18,7 @@ pub use cube_frame::input::{Button, Route};
 use std::thread::sleep;
 use std::time::Duration;
 
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{OwnedObjectPath, Variant};
 
 use crate::desk::{self, Route as DeskRoute};
 use crate::{bus, cast, keymap, portal, screen, watch};
@@ -159,7 +159,7 @@ pub fn prepare() -> Result<(), String> {
 
 /// A RemoteDesktop call on Cube's portal session. A failure drops the
 /// session (it may have been revoked), so the next use opens a new one.
-fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(method: &str, make: impl FnOnce(OwnedObjectPath, &[cast::Monitor]) -> Result<B, String>) -> Result<(), String> {
+fn call<B: serde::Serialize + zbus::DynamicType>(method: &str, make: impl FnOnce(OwnedObjectPath, &[cast::Monitor]) -> Result<B, String>) -> Result<(), String> {
     let (session, monitors) = cast::input_session()?;
     let body = make(session, &monitors)?;
     let conn = bus::session()?;
@@ -170,7 +170,7 @@ fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(method: &str, make: i
     r
 }
 
-fn no_opts() -> HashMap<&'static str, Value<'static>> {
+fn no_opts() -> HashMap<&'static str, Variant<'static>> {
     HashMap::new()
 }
 

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::ax::Rect;
 use crate::{bus, portal, pw};
@@ -122,10 +122,10 @@ fn open() -> Result<Session, String> {
         }
     }
     let mut closer = Closer(Some(session.clone()));
-    let persist = |o: &mut HashMap<&str, Value>, restore: Option<String>| {
-        o.insert("persist_mode", Value::from(2u32)); // until revoked
+    let persist = |o: &mut HashMap<&str, Variant>, restore: Option<String>| {
+        o.insert("persist_mode", Variant::from(2u32)); // until revoked
         if let Some(t) = restore {
-            o.insert("restore_token", Value::from(t));
+            o.insert("restore_token", Variant::from(t));
         }
     };
     if input {
@@ -135,7 +135,7 @@ fn open() -> Result<Session, String> {
             "SelectDevices",
             move |h| {
                 let mut o = portal::options(h);
-                o.insert("types", Value::from(3u32)); // keyboard | pointer
+                o.insert("types", Variant::from(3u32)); // keyboard | pointer
                 persist(&mut o, r);
                 (s, o)
             },
@@ -152,9 +152,9 @@ fn open() -> Result<Session, String> {
         "SelectSources",
         move |h| {
             let mut o = portal::options(h);
-            o.insert("types", Value::from(1u32)); // monitors
-            o.insert("multiple", Value::from(true));
-            o.insert("cursor_mode", Value::from(cursor_mode));
+            o.insert("types", Variant::from(1u32)); // monitors
+            o.insert("multiple", Variant::from(true));
+            o.insert("cursor_mode", Variant::from(cursor_mode));
             if !input {
                 persist(&mut o, restore);
             }
@@ -176,7 +176,7 @@ fn open() -> Result<Session, String> {
         let _ = std::fs::create_dir_all(portal::state_dir());
         let _ = std::fs::write(token_file(input), t);
     }
-    let streams: Vec<(u32, HashMap<String, OwnedValue>)> = portal::get(&started, "streams").unwrap_or_default();
+    let streams: Vec<(u32, HashMap<String, OwnedVariant>)> = portal::get(&started, "streams").unwrap_or_default();
     let mut outputs = None;
     let mut unplaced = None;
     let mut monitors = vec![];
@@ -338,8 +338,8 @@ fn grab_at(cx: f64, cy: f64) -> Result<(std::sync::Arc<pw::Image>, Monitor), Str
         let m = *holding(&s.monitors, cx, cy).expect("at least one monitor");
         if s.remote.is_none() {
             let conn = bus::session()?;
-            let fd: zbus::zvariant::OwnedFd =
-                bus::call(conn, portal::DEST, portal::PATH, "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote", &(s.path.clone(), HashMap::<&str, Value>::new()))?;
+            let fd: zbus::OwnedFd =
+                bus::call(conn, portal::DEST, portal::PATH, "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote", &(s.path.clone(), HashMap::<&str, Variant>::new()))?;
             s.remote = Some(pw::Remote::connect(fd.into(), unpausable())?);
         }
         let (img, cursor) = s.remote.as_ref().expect("connected").grab(m.node)?;
