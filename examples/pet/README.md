@@ -18,4 +18,4 @@ cargo run --release --manifest-path src-tauri/Cargo.toml
 
 Start Cube before or after; the pet is grey until it finds it. Click the pet for its menu, drag it to move it.
 
-The pet is left out of screenshots and screen recordings, so that Cube doesn't see it. To show it in yours, set `contentProtected` to `false` in `src-tauri/tauri.conf.json`.
+On Windows and macOS the pet is left out of screenshots and screen recordings, so that Cube doesn't see it. To show it in yours, set `contentProtected` to `false` in `src-tauri/tauri.conf.json`. Linux has no way to leave a window out, so there Cube may see the pet in its screenshots.

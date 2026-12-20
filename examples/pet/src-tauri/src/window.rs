@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tauri::plugin::TauriPlugin;
 use tauri::{AppHandle, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
-use tauri_plugin_window_state::StateFlags;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// A part of the page that takes clicks, in the page's pixels.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -58,13 +58,16 @@ pub fn prepare(pet: &WebviewWindow) -> tauri::Result<()> {
         w.set_focus_on_map(false);
         w.set_accept_focus(false);
         w.set_type_hint(gtk::gdk::WindowTypeHint::Dock);
+        keep_size(&w);
     }
     // The first time, the bottom right corner; then where it was left.
     let left = pet.app_handle().path().app_config_dir()?.join(tauri_plugin_window_state::DEFAULT_FILENAME);
     if !left.exists()
         && let Some(m) = pet.primary_monitor()?
     {
-        let (area, size) = (m.work_area(), pet.outer_size()?);
+        // Inner, not outer: before the first show, tao on Linux reports an
+        // outer size of 0×0. Without decorations they are the same.
+        let (area, size) = (m.work_area(), pet.inner_size()?);
         pet.set_position(PhysicalPosition::new(
             area.position.x + area.size.width as i32 - size.width as i32,
             area.position.y + area.size.height as i32 - size.height as i32,
@@ -112,9 +115,12 @@ pub fn grab(window: WebviewWindow, clicks: State<Clicks>, x: f64, y: f64) {
     clicks.0.lock().unwrap().held = Some((x * scale, y * scale));
 }
 
+/// Let go: the pet stays there, also after a logout, which ends it without
+/// the clean exit that saves the place otherwise.
 #[tauri::command]
-pub fn release(clicks: State<Clicks>) {
+pub fn release(app: AppHandle, clicks: State<Clicks>) {
     clicks.0.lock().unwrap().held = None;
+    let _ = app.save_window_state(StateFlags::POSITION);
 }
 
 /// Where the pointer is matters for two things: dragging, and, where a window
@@ -171,6 +177,15 @@ fn apply(pet: &WebviewWindow) {
     });
 }
 
+/// GTK makes a window that can't be resized at least 200×200: a smaller one
+/// asks for its size too. Before the window first shows.
+#[cfg(target_os = "linux")]
+fn keep_size(window: &gtk::ApplicationWindow) {
+    use gtk::prelude::*;
+    let (width, height) = window.default_size();
+    window.set_size_request(width, height);
+}
+
 /// The typing box's size, in the page's pixels.
 const BOX: (f64, f64) = (300.0, 46.0);
 
@@ -193,6 +208,8 @@ pub fn type_box(app: &AppHandle) -> tauri::Result<()> {
         .skip_taskbar(true)
         .visible(false)
         .build()?;
+    #[cfg(target_os = "linux")]
+    keep_size(&ask.gtk_window()?);
     ask.set_position(PhysicalPosition::new(at.x, above.max(top)))?;
     ask.show()?;
     ask.set_focus()

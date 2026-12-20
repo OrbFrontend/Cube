@@ -1,0 +1,8 @@
+{
+  "productName": "pet-probe",
+  "version": "0.0.0",
+  "identifier": "dev.cube.petprobe",
+  "build": { "frontendDist": "dist" },
+  "app": { "withGlobalTauri": true, "windows": [], "security": { "csp": null } },
+  "bundle": { "icon": ["icons/icon.png"] }
+}

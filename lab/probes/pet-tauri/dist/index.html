@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+  .cube { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px; border-radius: 18px;
+          background: #5a8cdc; box-shadow: inset 0 -8px 0 rgba(0,0,0,.18); }
+  body[data-through="true"] .cube { background: #d0574a; }
+  .eye { position: absolute; top: 30px; width: 10px; height: 14px; border-radius: 5px; background: #fff; }
+</style>
+</head>
+<body>
+  <div class="cube"><div class="eye" style="left:22px"></div><div class="eye" style="left:48px"></div></div>
+  <script>
+    document.addEventListener("mousedown", (e) =>
+      window.__TAURI__.core.invoke("clicked", { x: e.clientX, y: e.clientY }));
+  </script>
+</body>
+</html>

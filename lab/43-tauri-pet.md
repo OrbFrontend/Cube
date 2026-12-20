@@ -54,6 +54,8 @@ Not taking focus needs GTK settings made before the window first shows: build wi
 - GTK's `focused` events followed the click-through switches, not the clicks: that is GTK's pointer focus, not KWin activating the window.
 
 ## Built: `pet/`
+Later replaced by `examples/pet` ([lab 45](45-pet-stub.md), [lab 46](46-pet-on-kde.md)); `pet/` was never committed.
+
 A stub to build on: a Rust shell for what's hard and has to hold for Cube, and a web page anyone can restyle. `pet/README.md` is the contract.
 
 - **Shell** (`pet/src`): `window.rs` holds the lab's Linux recipe (XWayland unless `GDK_BACKEND` is set; dock hint, focus-on-map and accept-focus off before the first show) and the input shape from the page's rectangles, applied on the main thread. While a status says `acting`, the shell empties the input shape itself, whatever the page asked for. `link.rs` connects before the window opens, reconnects with a backoff (0.5 to 5 s), sends `hello {name: "Pet", shows: [reply, question, approval]}`, marks the 100 log entries Cube replays before `welcome` as `backlog`, and hangs up on a protocol it doesn't know. Only connecting differs by OS. `place.rs` puts the pet in the window corner nearest the screen's edge, so the bubble has room; dragging follows the cursor, and the spot is saved to `pet.json`. The typing box (`ask.html`) is a normal window that takes focus, opened by a click.

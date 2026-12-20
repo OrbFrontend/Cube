@@ -1,0 +1,17 @@
+[package]
+name = "pet-tauri"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Lab 43 probe: what a Tauri pet window can do on Linux (Wayland vs XWayland).
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"

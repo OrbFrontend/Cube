@@ -49,7 +49,7 @@ By default every account may read a pipe, so Cube makes it with a rule of its ow
 | Tk, even with `NOACTIVATE` set before showing | Taken during `withdraw` and the first `update_idletasks`, while still hidden |
 
 ## Not tested yet
-- Linux and macOS: the pet and Cube are only linted for them from here (the pet with stand-ins for `pkg-config` and the C compiler). The Linux recipe is lab 43's, not run again in this code. On macOS a click may still bring the pet's app to the front: it is a plain window, not a non-activating panel.
+- Linux and macOS: the pet and Cube are only linted for them from here (the pet with stand-ins for `pkg-config` and the C compiler). The Linux recipe is lab 43's, not run again in this code. Later: Linux in [lab 46](46-pet-on-kde.md). On macOS a click may still bring the pet's app to the front: it is a plain window, not a non-activating panel.
 - The pet is in Alt+Tab's list by its window style; Tauri has no setting for that.
 - Scaling other than 100%, several displays, Windows 11, a full-screen game under the pet.
 - A user's agent making a pet from `AGENTS.md`.
