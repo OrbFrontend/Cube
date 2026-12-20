@@ -12,7 +12,11 @@
 //! - **Hold** (automatic, resumes by itself): screen locked or asleep,
 //!   secure input on (a password field), Cube's own terminal in front, an
 //!   excluded app in front, no window, the hourly budget spent, an approval
-//!   waiting, nothing said yet. Nothing is captured or sent while held.
+//!   waiting, nothing said yet. Nothing is captured or sent while held,
+//!   with one exception: what you write while Cube's own window is in front
+//!   (you're talking to it) is answered at once, without a screenshot and
+//!   without acting (a chat). Anything on screen waits for the next look,
+//!   once you're back in an app.
 //! - **Pause** (only you, until you resume): Esc in the TUI, a double tap
 //!   of right Option anywhere, or Esc *while Cube is acting* (any other Esc
 //!   belongs to your app). Nothing is captured or sent while paused.
@@ -129,6 +133,9 @@ pub enum State {
     /// A look: one model call with a screenshot of the view, as opposed to
     /// the small local captures that only check for changes.
     Looking(&'static str),
+    /// A chat: a model call without a screenshot, to answer what you wrote
+    /// while Cube's own window is in front.
+    Replying,
     Approval,
     Question(String),
     Acting,
@@ -1081,6 +1088,29 @@ struct Engine<'a> {
     ended: Option<String>,
 }
 
+/// What a look captured and found on it; a chat has none.
+struct Shot {
+    /// The view it is of (`view_key`).
+    view: u32,
+    frame: Frame,
+    seen: agent::Observation,
+}
+
+/// Hold reasons for Cube's own window in front: what you write then is
+/// answered at once (`Engine::chat`).
+const TERMINAL_IN_FRONT: &str = "Cube’s terminal has focus";
+const APP_IN_FRONT: &str = "An app connected to Cube has focus";
+
+/// The tools a chat can end in: none of them acts.
+const CHAT_TOOLS: [&str; 4] = ["ask", "idle", "tell", "end"];
+
+/// Whether a chat could come to anything with the tools in `on`: with only
+/// tools that act, its one possible call would be refused. What you wrote
+/// then waits for the next look.
+fn chats(on: &[&str]) -> bool {
+    on.iter().any(|t| CHAT_TOOLS.contains(t))
+}
+
 /// A look the model asked for (`wake`).
 struct Wake {
     due: Instant,
@@ -1365,6 +1395,11 @@ impl Engine<'_> {
         read.chain(self.inbox.iter().map(|(t, m)| (clock_at(*t), m.clone()))).collect()
     }
 
+    /// What the user said since the last look, with its clock time.
+    fn unread(&self) -> Vec<(String, String)> {
+        self.inbox.iter().map(|(t, m)| (clock_at(*t), m.clone())).collect()
+    }
+
     /// Show what the user said; after a change, also keep it for next time.
     fn publish_said(&self) {
         let said = self.said();
@@ -1479,19 +1514,20 @@ impl Engine<'_> {
         if session::secure_input() {
             return Err("Secure keyboard input is active".into());
         }
+        // Before Cube's own window: a chat there spends too.
+        if self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour {
+            return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
+        }
         let pid = ax::frontmost_pid().map_err(|e| e.to_string())?;
         if Some(pid) == self.home || pid == std::process::id() as i32 {
-            return Err("Cube’s terminal has focus".into());
+            return Err(TERMINAL_IN_FRONT.into());
         }
         if self.link.app_pids().contains(&pid) {
-            return Err("An app connected to Cube has focus".into());
+            return Err(APP_IN_FRONT.into());
         }
         let app = ax::app_name(pid).unwrap_or_else(|| format!("pid {pid}"));
         if self.cfg.is_excluded(&app) {
             return Err(format!("Excluded app in front · {app}"));
-        }
-        if self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour {
-            return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
         }
         let win = match screen::pick_window(pid, None, ax::main_window_frame(pid)) {
             Some(w) => w,
@@ -1586,7 +1622,19 @@ impl Engine<'_> {
             return Ok(());
         }
         if let Err(e) = self.follow_front() {
-            self.hold(Some(e));
+            self.hold(Some(e.clone()));
+            // You wrote to Cube in its own window: answer there and then.
+            let own = e == TERMINAL_IN_FRONT || e == APP_IN_FRONT;
+            let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
+            let due = may_look(!self.inbox.is_empty(), since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
+            if own && due && chats(&self.tools_on()) {
+                let chatted = self.chat(&e);
+                // Unless the chat ended the conversation, or you paused meanwhile.
+                if self.ended.is_none() && !self.paused {
+                    self.link.set_state(State::Held(e));
+                }
+                chatted?;
+            }
             return Ok(());
         }
         self.hold(None);
@@ -1683,8 +1731,6 @@ impl Engine<'_> {
     }
 
     fn look(&mut self, frame: Frame, started: Instant) -> Result<(), String> {
-        self.turn += 1;
-        let turn = self.turn;
         self.follow_up = false;
         self.link.set_state(State::Looking(self.ctx.shot_of()));
         let pid = self.ctx.pid;
@@ -1699,14 +1745,34 @@ impl Engine<'_> {
         let listing = std::mem::take(&mut seen.listing);
         let window = self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false);
         let woke = self.woke.as_ref().map(|w| format!("Your wake for {} is due: {}", w.at, w.check));
-        let said: Vec<(String, String)> = self.inbox.iter().map(|(t, m)| (clock_at(*t), m.clone())).collect();
+        let said = self.unread();
         let look = look_of(&said, woke.as_deref(), &window, &listing, self.ctx.shot_of(), &frame, jpeg);
+        self.call(look, said, Some(Shot { view, frame, seen }), started)
+    }
+
+    /// You wrote while Cube's own window is in front (`why`): answer now,
+    /// from the conversation, with no screenshot and no actions. What needs
+    /// the screen waits for the next look, once you're back in an app.
+    fn chat(&mut self, why: &str) -> Result<(), String> {
+        self.link.set_state(State::Replying);
+        let said = self.unread();
+        let look = chat_look(&said, why);
+        self.call(look, said, None, Instant::now())
+    }
+
+    /// Send `look`, which reads `said`, and carry out the model's call. A
+    /// chat (no `shot`) runs nothing on screen.
+    fn call(&mut self, look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
+        self.turn += 1;
+        let turn = self.turn;
+        let view = shot.as_ref().map_or(self.here_key(), |s| s.view);
         // Paused during the capture or the listing: send nothing.
         if self.sync_pause() {
             self.relook_view(view);
             return Ok(());
         }
         // Looks can be minutes apart: the transcript keeps the cache for an hour.
+        // A chat sends the same system prompt and tools, so the cache holds.
         let on = self.tools_on();
         let system = system_prompt(&on, self.ctx.display.is_some());
         self.ctx.note_zoom_exit(&mut self.transcript);
@@ -1714,8 +1780,11 @@ impl Engine<'_> {
         let t0 = Instant::now();
         let (result, context) = self.client.call_for_look(&messages, &tools(&on));
         drop(messages);
-        agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, agent::look_timing(started, t0, &seen));
-        let marks = seen.marks;
+        let timing = match &shot {
+            Some(s) => agent::look_timing(started, t0, &s.seen),
+            None => json!({"model_ms": t0.elapsed().as_millis()}),
+        };
+        agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing);
         // Paused while the model thought: the look is dropped. What you said
         // stays unread, and this view is looked at again after you resume.
         if result.is_err() && self.sync_pause() {
@@ -1736,7 +1805,10 @@ impl Engine<'_> {
         }
         let call = result?;
         self.failed_looks = 0;
-        self.woke = None;
+        // A chat didn't look: a wake that came due still waits for a look.
+        if shot.is_some() {
+            self.woke = None;
+        }
         // Read: from now on it's in the conversation, with the look it came in.
         self.inbox.clear();
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
@@ -1833,11 +1905,17 @@ impl Engine<'_> {
                 let q = call.args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, view);
             }
+            // A chat acts on nothing: not the screen, not the shell.
+            name if shot.is_none() && !CHAT_TOOLS.contains(&name) => {
+                self.link.log(Kind::Yield, format!("Held back the model’s {name} call until you’re back in an app"));
+                self.transcript.note("Not run: nothing is done while the user is in Cube's window. Cube looks again once the user is back in an app.");
+            }
             "computer" => {
                 if !note.is_empty() {
                     self.link.log(Kind::Look, line());
                 }
-                self.act(turn, &call.args, &marks, &frame, started)?;
+                let shot = shot.expect("a chat doesn't get here");
+                self.act(turn, &call.args, &shot.seen.marks, &shot.frame, started)?;
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let link = self.link;
@@ -2085,21 +2163,35 @@ fn declined(transcript: &mut Transcript, steps: &str) {
 /// A look: anything new from the user (first), the time, a wake that came
 /// due and what is in front; then the listing and the screenshot.
 fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing: &str, of: &str, frame: &Frame, jpeg: Vec<u8>) -> Look {
-    let new = if said.is_empty() {
-        String::new()
-    } else {
-        format!("FROM THE USER (new):\n{}", said.iter().map(|(at, m)| format!("[{at}] {m}")).collect::<Vec<_>>().join("\n"))
-    };
     Look {
         zoomed: frame.zoom.is_some(),
         number: None,
-        preface: new,
+        preface: from_user(said),
         text: format!("Now {}.{} In front: {window}", clock(), woke.map(|w| format!(" {w}.")).unwrap_or_default()),
         detail: listing.into(),
         caption: agent::shot_caption(of, frame),
         jpeg: Some(jpeg),
         id: agent::look_id(),
     }
+}
+
+/// A chat: what the user said, and why there is no screenshot (`why`:
+/// Cube's own window is in front).
+fn chat_look(said: &[(String, String)], why: &str) -> Look {
+    Look {
+        preface: from_user(said),
+        text: format!("Now {}. {why}: no screenshot, and nothing can be done until the user is back in an app, at your next look. Answer now if the message calls for it.", clock()),
+        id: agent::look_id(),
+        ..Default::default()
+    }
+}
+
+/// What the user said since the last look, for the top of the next.
+fn from_user(said: &[(String, String)]) -> String {
+    if said.is_empty() {
+        return String::new();
+    }
+    format!("FROM THE USER (new):\n{}", said.iter().map(|(at, m)| format!("[{at}] {m}")).collect::<Vec<_>>().join("\n"))
 }
 
 /// Move what the user said in looks dropped from the conversation to
@@ -2386,6 +2478,62 @@ mod tests {
         let call = client.one_tool_call(&messages, &tools(&Config::default().tools_on())).unwrap();
         eprintln!("{} {}", call.name, call.args);
         assert_eq!(call.name, "tell");
+    }
+
+    #[test]
+    fn a_chat_has_no_screenshot_and_says_why() {
+        let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT);
+        assert_eq!(look.preface, "FROM THE USER (new):\n[12:00:00] hi");
+        assert!(look.text.starts_with(&format!("Now {}. Cube’s terminal has focus: no screenshot", clock())), "{}", look.text);
+        assert!(look.jpeg.is_none() && look.detail.is_empty() && look.caption.is_empty());
+    }
+
+    #[test]
+    fn a_chat_needs_a_tool_that_does_not_act() {
+        assert!(chats(&Config::default().tools_on()));
+        assert!(chats(&["computer", "end"]));
+        assert!(!chats(&["computer", crate::tools::NAME]), "only refusals possible");
+        assert!(!chats(&[]));
+        // Every tool is either a chat's or refused in one.
+        for (t, _) in crate::config::TOOLS {
+            assert_eq!(CHAT_TOOLS.contains(&t), t != "computer" && t != crate::tools::NAME, "{t}");
+        }
+    }
+
+    /// A chat: the model answers from the conversation, with the same tools
+    /// as a look, and acts on nothing. Uses the endpoint, key and model in settings.
+    fn chat_call(on: &[&str], message: &str) -> cube_llm::ToolCall {
+        let client = Config::load().client();
+        let look = chat_look(&[(clock(), message.into())], TERMINAL_IN_FRONT);
+        let messages = Transcript::new("", cube_llm::Ttl::Short).messages(&client, &system_prompt(on, false), &look);
+        let call = client.one_tool_call(&messages, &tools(on)).unwrap();
+        eprintln!("{} {} {}", call.name, call.args, call.text);
+        call
+    }
+
+    #[test]
+    #[ignore = "calls the model"]
+    fn model_chats_in_cubes_window() {
+        assert_eq!(chat_call(&Config::default().tools_on(), "What's the capital of France?").name, "tell");
+    }
+
+    /// With `tell` off it still answers: in text beside its call, or as
+    /// the reason it ends (both shown).
+    #[test]
+    #[ignore = "calls the model"]
+    fn model_chats_with_tell_off() {
+        let call = chat_call(&["computer", "ask", "idle", "end"], "What's the capital of France?");
+        let shown = format!("{} {}", prose_to_show(&call).unwrap_or(""), call.args["reason"].as_str().unwrap_or(""));
+        assert!(shown.contains("Paris"), "{} {}", call.name, call.args);
+    }
+
+    /// Asked to act while in Cube's window: it may talk first, but acts
+    /// only at a look with a screenshot.
+    #[test]
+    #[ignore = "calls the model"]
+    fn model_waits_for_the_screen_in_cubes_window() {
+        let call = chat_call(&Config::default().tools_on(), "Click the Save button in Notes.");
+        assert!(!matches!(call.name.as_str(), "computer" | "end"), "{}", call.name);
     }
 
     /// Lab 30: only a change-look right after another change-look arms a

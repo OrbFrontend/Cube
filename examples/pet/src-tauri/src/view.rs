@@ -101,7 +101,7 @@ impl Fold {
         let pose = match state {
             "starting" | "unavailable" => "offline",
             "paused" | "pausing" | "held" | "yielding" | "waiting_for_app" | "ended" => "resting",
-            "looking" => "thinking",
+            "looking" | "replying" => "thinking",
             "acting" => "acting",
             "approval" | "question" => "asking",
             // "watching", "resuming", and any state newer than this pet.

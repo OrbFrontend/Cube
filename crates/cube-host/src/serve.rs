@@ -62,6 +62,7 @@ fn status(s: &Shared) -> Value {
         State::Watching => ("watching", None),
         State::Yielding => ("yielding", None),
         State::Looking(view) => ("looking", Some(view.to_string())),
+        State::Replying => ("replying", None),
         State::Approval => ("approval", None),
         State::Question(q) => ("question", Some(q)),
         State::Acting => ("acting", None),

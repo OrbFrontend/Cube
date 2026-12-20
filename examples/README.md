@@ -50,6 +50,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `watching` | | Waiting for something worth a look |
 | `yielding` | | The user is busy; Cube waits for a quiet moment |
 | `looking` | what | A model call with a screenshot |
+| `replying` | | A model call without a screenshot, answering what the user wrote while Cube's window was in front |
 | `acting` | | Clicking and typing. **Get out of the way** (see below) |
 | `approval` | | Waiting on `approval` |
 | `question` | the question | Waiting for the user's answer |

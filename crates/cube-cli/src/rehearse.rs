@@ -46,6 +46,7 @@ pub fn run() -> Result<(), String> {
 
     r.play(State::Watching, "watching", 2);
     r.play(State::Looking("the window"), "looking", 2);
+    r.play(State::Replying, "replying", 2);
     r.say("This is a reply from Cube.");
     r.play(State::Watching, "a reply", 4);
 
