@@ -3,6 +3,11 @@
 Cube lets an AI model look at your screen and use your apps the way you do: it reads what's on screen, then clicks, types and scrolls. Give it a task, or leave it running and talk to it while you work. It runs on macOS, Linux and Windows.
 
 <div align="center">
+  <p><strong>Open-source CLI demo</strong></p>
+  <video src="https://github.com/user-attachments/assets/42691b2f-a6e8-4c7e-bfd8-2d2edde37c25" width="800" controls></video>
+</div>
+
+<div align="center">
   <img src="cube.png" alt="Cube's terminal UI after a task" width="800">
 </div>
 
