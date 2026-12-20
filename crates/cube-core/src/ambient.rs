@@ -1100,6 +1100,9 @@ struct Engine<'a> {
     last_look: Option<Instant>,
     /// Cube's last steps changed the view, and it hasn't looked since.
     follow_up: bool,
+    /// Cube acted and hasn't looked since: the look waits for the view to
+    /// hold still (lab 52). True: the steps changed it.
+    after_batch: Option<bool>,
     /// Calls in a row for the same tool that's off, and its name: at
     /// `REFUSALS` Cube holds until you write or change settings.
     refused: Option<(String, u32)>,
@@ -1221,6 +1224,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         last_view: None,
         last_look: None,
         follow_up: false,
+        after_batch: None,
         refused: None,
         next_check: Instant::now(),
         every: CHECK_MIN,
@@ -1880,7 +1884,24 @@ impl Engine<'_> {
         self.link.set_state(if quiet { State::Watching } else { State::Yielding });
         if let Some((key, frame)) = found {
             self.settle = None;
-            self.look(frame, t)?;
+            let (frame, settled) = match self.after_batch.take() {
+                Some(changed) if key == self.here_key() => {
+                    let (frame, settled) = self.ctx.settled(&frame, changed)?;
+                    // Later checks compare with what this look shows, or
+                    // what changed while settling would bring another look.
+                    if let Some(w) = self.watches.get_mut(&key)
+                        && frame.zoom.is_none() {
+                        let thumb = frame.scaled(THUMB_SIDE);
+                        if w.looked.as_ref().is_some_and(|l| (l.width, l.height) == (thumb.width, thumb.height)) {
+                            w.seen = Some(thumb.clone());
+                            w.looked = Some(thumb);
+                        }
+                    }
+                    (frame, settled)
+                }
+                _ => (frame, true),
+            };
+            self.look(frame, t, settled)?;
             if burst {
                 self.settle = Some((key, Instant::now() + SETTLE));
             }
@@ -1888,7 +1909,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn look(&mut self, frame: Frame, started: Instant) -> Result<(), String> {
+    fn look(&mut self, frame: Frame, started: Instant, settled: bool) -> Result<(), String> {
         self.follow_up = false;
         self.run = None;
         self.link.set_state(State::Looking(self.ctx.shot_of()));
@@ -1905,7 +1926,10 @@ impl Engine<'_> {
         let window = self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false);
         let woke = self.woke.as_ref().map(|w| format!("Your wake for {} is due: {}", w.at, w.check));
         let said = self.unread();
-        let look = look_of(&said, woke.as_deref(), &window, &listing, self.ctx.shot_of(), &frame, jpeg);
+        let mut look = look_of(&said, woke.as_deref(), &window, &listing, self.ctx.shot_of(), &frame, jpeg);
+        if !settled {
+            look.caption.push_str(agent::STILL_CHANGING);
+        }
         self.call(look, said, Some(Shot { view, frame, seen }), started)
     }
 
@@ -2311,6 +2335,7 @@ impl Engine<'_> {
             // nothing to show for it, a slow app gets the usual time to react.
             BatchEnd::Finished(changed) => {
                 self.follow_up = changed;
+                self.after_batch = Some(changed);
                 if changed {
                     self.next_check = Instant::now();
                 }

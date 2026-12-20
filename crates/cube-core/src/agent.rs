@@ -774,6 +774,63 @@ fn observation_delays(pointer: bool, elapsed: Duration) -> (Duration, Duration) 
     (first.saturating_sub(elapsed), Duration::from_millis(650) - first)
 }
 
+// Settle before a look (lab 52). The frame from a batch's last step was
+// taken 180–650 ms in: a page still loading showed half-drawn in 11 of 35
+// runs. Before each look Cube captures again until the screen holds still.
+/// Share of the view that may differ between two captures that count as still.
+pub(crate) const STILL: f64 = 0.002;
+/// After a change, how long the screen must stay still: a load can pause
+/// for 130–630 ms between asking and drawing (lab 52).
+const SETTLE_HOLD: Duration = Duration::from_millis(300);
+/// Give up after this and say so: a video or an animation never settles.
+const SETTLE_CAP: Duration = Duration::from_millis(1500);
+/// Captures start at least this far apart, however fast they are.
+const SETTLE_GAP: Duration = Duration::from_millis(100);
+/// The caption's ending for a look taken while the screen still changed.
+pub(crate) const STILL_CHANGING: &str = " The screen was still changing after 1.5 s, so this may not show its final state.";
+
+/// Capture until the screen holds still, starting from `last`. With
+/// `changed` (the screen changed since the last action, or the view is new)
+/// it must stay still for `SETTLE_HOLD`; otherwise one matching capture
+/// will do. `clock` is the time since the call. The bool: it settled.
+pub(crate) fn settle(
+    last: &Frame,
+    changed: bool,
+    mut capture: impl FnMut() -> Result<Frame, String>,
+    mut clock: impl FnMut() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<(Frame, bool), String> {
+    let mut prev: Option<(Frame, Duration)> = None;
+    let mut hold = changed;
+    let mut still_since = None;
+    loop {
+        let started = clock();
+        let frame = capture()?;
+        let now = clock();
+        // No new picture comes (a full-screen app): nothing to wait for.
+        if frame.maybe_old {
+            return Ok((frame, true));
+        }
+        let (before, before_at) = prev.as_ref().map_or((last, Duration::ZERO), |(f, t)| (f, *t));
+        if screen::changed_more_than(before, &frame, STILL) {
+            still_since = None;
+            hold = true;
+        } else {
+            let since = *still_since.get_or_insert(before_at);
+            if !hold || now.saturating_sub(since) >= SETTLE_HOLD {
+                return Ok((frame, true));
+            }
+        }
+        if now >= SETTLE_CAP {
+            return Ok((frame, false));
+        }
+        prev = Some((frame, now));
+        if let Some(rest) = (started + SETTLE_GAP).checked_sub(clock()) {
+            pause(rest);
+        }
+    }
+}
+
 /// Something the model can click by id: OCR text (`t…`) or an
 /// accessibility control (`a…`). Box on the 0–1000 grid.
 #[derive(Clone)]
@@ -1267,7 +1324,14 @@ impl Ctx {
         Ok(changed)
     }
 
-    fn capture(&mut self) -> Result<Frame, String> {
+    /// `frame`, or a newer one once the screen holds still (see `settle`).
+    /// The bool: it settled.
+    pub(crate) fn settled(&mut self, frame: &Frame, changed: bool) -> Result<(Frame, bool), String> {
+        let t = Instant::now();
+        settle(frame, changed, || self.capture(), || t.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))
+    }
+
+    pub(crate) fn capture(&mut self) -> Result<Frame, String> {
         if let Some(d) = &self.display {
             // Displays come and go (unplugged, rearranged).
             match screen::displays().into_iter().find(|o| o.id == d.id) {
@@ -1599,6 +1663,8 @@ struct Task<'a> {
     bad_replies: usize,
     /// Batches in a row that changed nothing on screen.
     stalled: usize,
+    /// The last batch changed the screen: the next look waits for it to hold still.
+    changed: bool,
     /// Batches in a row of nothing but `wait`.
     idle_batches: usize,
     /// The looks the model was shown, by number (the turn).
@@ -1675,7 +1741,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     let frame = ctx.capture()?;
     let mut t = Task {
         goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, dead: vec![], quiet_since,
-        bad_replies: 0, stalled: 0, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
+        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
     };
     let mut result = Ok(());
     let mut last = 0;
@@ -1740,6 +1806,8 @@ impl Task<'_> {
         if fresh {
             self.frame = self.ctx.capture()?;
         }
+        let (frame, settled) = self.ctx.settled(&self.frame, fresh || std::mem::take(&mut self.changed))?;
+        self.frame = frame;
         if std::mem::take(&mut self.ctx.switched) || fresh {
             self.stalled = 0;
             self.dead.clear();
@@ -1762,7 +1830,7 @@ impl Task<'_> {
             preface: String::new(),
             text: format!("In front: {}", self.ctx.view_text(&app, true)),
             detail: std::mem::take(&mut seen.listing),
-            caption: shot_caption(self.ctx.shot_of(), frame),
+            caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING },
             jpeg: Some(jpeg),
             id: look_id(),
         };
@@ -1942,7 +2010,11 @@ impl Task<'_> {
         }
         let changed = match end {
             Ok(BatchEnd::Stop) => return Ok(Flow::Stop),
-            Ok(BatchEnd::Interrupted(_)) => return Ok(Flow::Next),
+            Ok(BatchEnd::Interrupted(_)) => {
+                // Some steps may have run: their effect can still be drawing.
+                self.changed = true;
+                return Ok(Flow::Next);
+            }
             Ok(BatchEnd::Finished(changed)) => changed,
             // A capture failed just as the screen locked. Wait next turn.
             Err(e) if platform::session::screen_unavailable().is_some() => {
@@ -1951,6 +2023,7 @@ impl Task<'_> {
             }
             Err(e) => return Err(e),
         };
+        self.changed = changed;
         if waiting {
             return Ok(Flow::Next);
         }
@@ -2460,6 +2533,67 @@ pub(crate) fn run_batch(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `settle` against a script: each capture shows the next value, 0–5
+    /// (the last one repeats) and takes `cost` ms; returns the value it settled
+    /// on, whether it settled, when, and how many captures it took.
+    fn settle_script(changed: bool, cost: u64, shows: &[u8]) -> (u8, bool, u64, usize) {
+        use std::cell::Cell;
+        let shot = |v: u8| Frame::new(8, 8, vec![v * 50; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
+        let now = Cell::new(Duration::ZERO);
+        let taken = Cell::new(0);
+        let capture = || {
+            let i = taken.get();
+            taken.set(i + 1);
+            now.set(now.get() + Duration::from_millis(cost));
+            Ok(shot(shows[i.min(shows.len() - 1)]))
+        };
+        let (frame, settled) = settle(&shot(0), changed, capture, || now.get(), |d| now.set(now.get() + d)).unwrap();
+        (frame.rgba()[0] / 50, settled, now.get().as_millis() as u64, taken.get())
+    }
+
+    #[test]
+    fn a_still_screen_costs_one_capture() {
+        assert_eq!(settle_script(false, 130, &[0]), (0, true, 130, 1));
+    }
+
+    #[test]
+    fn after_a_change_the_screen_must_hold_still() {
+        // Still since the call: 130, 260, then 390 ms ≥ 300.
+        assert_eq!(settle_script(true, 130, &[0]), (0, true, 390, 3));
+    }
+
+    #[test]
+    fn a_pause_in_a_load_is_not_the_end() {
+        // Drawn at 130, still for 130 ms, drawn again at 390, still from there.
+        assert_eq!(settle_script(false, 130, &[1, 1, 2]), (2, true, 780, 6));
+    }
+
+    #[test]
+    fn a_screen_that_keeps_changing_is_taken_as_it_is() {
+        let moving: Vec<u8> = (0..40).map(|i| 1 + i % 2).collect();
+        let (v, settled, at, taken) = settle_script(false, 130, &moving);
+        assert!(!settled);
+        assert_eq!((at, taken), (1560, 12));
+        assert_eq!(v, moving[taken - 1]);
+    }
+
+    #[test]
+    fn fast_captures_are_spaced_out() {
+        let moving: Vec<u8> = (0..200).map(|i| 1 + i % 2).collect();
+        let (_, settled, at, taken) = settle_script(false, 20, &moving);
+        assert!(!settled && at >= 1500);
+        assert_eq!(taken, 16);
+    }
+
+    #[test]
+    fn no_new_picture_means_nothing_to_wait_for() {
+        let mut old = Frame::new(8, 8, vec![9; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
+        old.maybe_old = true;
+        let last = Frame::new(8, 8, vec![0; 8 * 8 * 4], old.bounds);
+        let (frame, settled) = settle(&last, true, || Ok(old.clone()), || Duration::ZERO, |_| {}).unwrap();
+        assert!(settled && frame.maybe_old);
+    }
 
     fn change(global: f64, near: Option<f64>) -> screen::Change {
         screen::Change { global, near }
