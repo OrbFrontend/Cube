@@ -73,12 +73,16 @@ mod imp {
     }
 
     impl Listener {
-        /// The next client; None when none came for `ACCEPT_WAIT`.
+        /// The next client; None when none came for `ACCEPT_WAIT`, or it left.
         pub fn accept(&mut self) -> io::Result<Option<Stream>> {
             match self.0.accept() {
                 Ok((s, _)) => {
-                    s.set_nonblocking(false)?;
-                    s.set_write_timeout(Some(WRITE_TIMEOUT))?;
+                    // A client that hung up already, like another Cube's
+                    // `bind` checking for this one: macOS won't set up its
+                    // socket (EINVAL). No one to serve, and nothing wrong.
+                    if s.set_nonblocking(false).and_then(|()| s.set_write_timeout(Some(WRITE_TIMEOUT))).is_err() {
+                        return Ok(None);
+                    }
                     Ok(Some(Stream(s)))
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -339,7 +343,7 @@ mod imp {
     }
 
     impl Listener {
-        /// The next client; None when none came for `ACCEPT_WAIT`.
+        /// The next client; None when none came for `ACCEPT_WAIT`, or it left.
         pub fn accept(&mut self) -> io::Result<Option<Stream>> {
             if !self.next.wait(ACCEPT_WAIT.as_millis() as u32)? {
                 return Ok(None);

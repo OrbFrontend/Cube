@@ -16,4 +16,4 @@ zune-core = "0.5"
 cube-onnx = { path = "../cube-onnx" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
-jpeg-encoder = "0.6"
+jpeg-encoder = "0.7"
