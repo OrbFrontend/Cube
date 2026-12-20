@@ -550,7 +550,7 @@ mod tests {
         let cmd = format!("$p = New-Object IO.Pipes.NamedPipeClientStream('.', '{name}', 'InOut'); try {{ $p.Connect(2000); 'connected' }} catch {{ 'refused: ' + $_.Exception.InnerException.GetType().Name }}");
         let outside = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&outside.stdout).trim(), "connected", "you can");
-        let inside = platform::sandbox::run(&cmd, &dir, true, Duration::from_secs(30)).unwrap();
+        let inside = platform::sandbox::run(&cmd, &dir, true, Duration::from_secs(30), &|| false).unwrap();
         assert_eq!(inside.stdout.trim(), "refused: UnauthorizedAccessException", "{}", inside.stderr);
         let _ = std::fs::remove_dir_all(&dir);
     }

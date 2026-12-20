@@ -689,7 +689,8 @@ impl Link {
 
     /// A model client that ends its calls when Cube quits or pauses.
     fn client(&self, cfg: &Config) -> Client {
-        cfg.client().with_abort(self.abort.clone()).with_halt(self.pause.on.clone(), LOOK_PAUSED)
+        let paused = self.pause.on.clone();
+        cfg.client().with_abort(self.abort.clone()).with_halt(move || paused.load(Ordering::SeqCst), LOOK_PAUSED)
     }
 
     fn log(&self, kind: Kind, text: impl Into<String>) {
@@ -1932,6 +1933,7 @@ impl Engine<'_> {
         self.ctx.note_zoom_exit(&mut self.transcript);
         let messages = self.transcript.messages(&self.client, &system, &look);
         let t0 = Instant::now();
+        let flips = self.link.pause.flips.load(Ordering::SeqCst);
         let (result, context) = self.client.call_for_look(&messages, &tools(&on));
         drop(messages);
         let timing = match &shot {
@@ -1939,9 +1941,11 @@ impl Engine<'_> {
             None => json!({"model_ms": t0.elapsed().as_millis()}),
         };
         agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing);
-        // Paused while the model thought: the look is dropped. What you said
-        // stays unread, and this view is looked at again after you resume.
-        if result.is_err() && self.sync_pause() {
+        // Paused while the model thought, even if resumed since: the look is
+        // dropped. What you said stays unread, and this view is looked at
+        // again after you resume.
+        let paused = self.sync_pause();
+        if (result.is_err() && paused) || self.link.pause.flips.load(Ordering::SeqCst) != flips {
             self.link.log(Kind::Pause, "Dropped the look in progress");
             self.relook_view(view);
             return Ok(());
@@ -2083,7 +2087,9 @@ impl Engine<'_> {
                 let link = self.link;
                 let notify = self.notify(Notice::Approval);
                 let code = self.ctx.opts.code.as_mut().expect("checked");
-                let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify));
+                // Pausing or quitting stops a command that is running.
+                let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst);
+                let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify), &halt);
                 agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": summary}));
                 self.link.log(Kind::Act, summary.clone());
                 if result.is_none() && self.sync_pause() {

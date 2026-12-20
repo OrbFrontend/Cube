@@ -141,8 +141,9 @@ impl Tools {
     }
 
     /// The log summary and the command's output. None means approval
-    /// didn't come through.
-    pub fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char) -> (String, Option<String>) {
+    /// didn't come through. The command is stopped once `halt` holds (the
+    /// user cancelled, paused or quit), as it is at its timeout.
+    pub fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char, halt: &dyn Fn() -> bool) -> (String, Option<String>) {
         let cmd = args["command"].as_str().unwrap_or("").to_string();
         if !self.session_approved {
             let q = format!("Run this shell command?\nWorking directory · {}\n\n{cmd}", self.workdir.display());
@@ -153,7 +154,7 @@ impl Tools {
             }
         }
         let timeout = args["timeout_s"].as_f64().unwrap_or(30.0).clamp(1.0, 120.0);
-        let r = self.run_shell(&cmd, timeout);
+        let r = if halt() { format!("{HALTED}: it was not run") } else { self.run_shell(&cmd, timeout, halt) };
         (format!("Shell {:?} → {}", truncate(&cmd, 80), r.lines().next().unwrap_or("")), Some(r))
     }
 
@@ -167,17 +168,17 @@ impl Tools {
     }
 
     #[cfg(unix)]
-    fn run_shell(&self, cmd: &str, timeout: f64) -> String {
+    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> String {
         match self.command(cmd) {
-            Ok(mut c) => run(&mut c, timeout),
+            Ok(mut c) => run(&mut c, timeout, halt),
             Err(e) => e,
         }
     }
 
     #[cfg(windows)]
-    fn run_shell(&self, cmd: &str, timeout: f64) -> String {
-        match platform::sandbox::run(cmd, &self.workdir, self.allow_net, Duration::from_secs_f64(timeout)) {
-            Ok(o) => report(o.code.map(|c| c.to_string()), timeout, &o.stdout, &o.stderr),
+    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> String {
+        match platform::sandbox::run(cmd, &self.workdir, self.allow_net, Duration::from_secs_f64(timeout), halt) {
+            Ok(o) => report(o.code.map(|c| c.to_string()), timeout, o.halted, &o.stdout, &o.stderr),
             Err(e) => e,
         }
     }
@@ -250,9 +251,9 @@ fn drain(pipe: &mut impl Read, fd: &mut libc::pollfd, output: &mut Vec<u8>) {
     }
 }
 
-/// Run with a timeout and stop the command's processes before returning.
+/// Run until the timeout or `halt`, and stop the command's processes before returning.
 #[cfg(unix)]
-fn run(cmd: &mut Command, timeout: f64) -> String {
+fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> String {
     #[cfg(target_os = "linux")]
     let (leftovers, stdin) = match std::io::pipe() {
         Ok((reader, writer)) => (Some(reader), Stdio::from(writer)),
@@ -261,13 +262,13 @@ fn run(cmd: &mut Command, timeout: f64) -> String {
     #[cfg(target_os = "macos")]
     let (leftovers, stdin) = (None, Stdio::null());
     match cmd.process_group(0).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-        Ok(child) => collect(child, timeout, leftovers),
+        Ok(child) => collect(child, timeout, halt, leftovers),
         Err(e) => format!("Could not start the shell command: {e}"),
     }
 }
 
 #[cfg(unix)]
-fn collect(mut child: Child, timeout: f64, leftovers: Option<PipeReader>) -> String {
+fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<PipeReader>) -> String {
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut fds = [poll_fd(&stdout), poll_fd(&stderr)];
@@ -281,10 +282,15 @@ fn collect(mut child: Child, timeout: f64, leftovers: Option<PipeReader>) -> Str
         fds.iter().any(|fd| fd.fd >= 0)
     };
     let start = Instant::now();
+    let mut halted = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) if start.elapsed().as_secs_f64() < timeout => {
+                halted = halt();
+                if halted {
+                    break None;
+                }
                 pump();
             }
             _ => break None,
@@ -300,13 +306,15 @@ fn collect(mut child: Child, timeout: f64, leftovers: Option<PipeReader>) -> Str
     }
 
     let code = status.map(|st| st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()));
-    let mut result = report(code, timeout, &String::from_utf8_lossy(&o), &String::from_utf8_lossy(&e));
+    let mut result = report(code, timeout, halted, &String::from_utf8_lossy(&o), &String::from_utf8_lossy(&e));
     let after_status = result.find('\n').unwrap();
     if open {
         result.insert_str(after_status, "\nStopped reading output because a pipe stayed open.");
     }
     if stopped {
-        let note = if status.is_none() {
+        let note = if halted {
+            "\nIts processes were stopped."
+        } else if status.is_none() {
             "\nProcesses still running at the timeout were stopped."
         } else {
             "\nBackground processes the command started were stopped when it ended."
@@ -348,11 +356,15 @@ fn stop_namespace(bwrap: libc::pid_t) {
     }
 }
 
-/// What the model is shown: exit code (None: the timeout stopped it), then
-/// stdout and stderr, cut with room for stderr however long stdout is.
-fn report(code: Option<String>, timeout: f64, o: &str, e: &str) -> String {
+/// What the model hears when the user stopped a command.
+const HALTED: &str = "Command stopped: the user stopped Cube";
+
+/// What the model is shown: exit code (None: the timeout or a halt stopped
+/// it), then stdout and stderr, cut with room for stderr however long stdout is.
+fn report(code: Option<String>, timeout: f64, halted: bool, o: &str, e: &str) -> String {
     let code = match code {
         Some(c) => format!("exit {c}"),
+        None if halted => HALTED.into(),
         None => format!("Command stopped after the {timeout:.0} s timeout"),
     };
     format!("{code}\nstdout:\n{}\nstderr:\n{}", truncate(o, 2000), truncate(e, 1000))
@@ -363,10 +375,15 @@ mod process_tests {
     use super::*;
 
     fn shell_command(cmd: &str, timeout: f64, name: &str) -> (String, Duration) {
+        halted_command(cmd, timeout, name, None)
+    }
+
+    /// As `shell_command`, halted once `after` has passed.
+    fn halted_command(cmd: &str, timeout: f64, name: &str, after: Option<Duration>) -> (String, Duration) {
         let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
         let start = Instant::now();
-        let out = t.run_shell(cmd, timeout);
+        let out = t.run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a));
         let elapsed = start.elapsed();
         let _ = std::fs::remove_dir_all(dir);
         (out, elapsed)
@@ -389,7 +406,7 @@ mod process_tests {
         let mut child = Command::new("true").process_group(0).stderr(Stdio::piped()).spawn().unwrap();
         child.stdout = Some(OwnedFd::from(reader).into());
         let start = Instant::now();
-        let out = collect(child, 10.0, None);
+        let out = collect(child, 10.0, &|| false, None);
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
     }
@@ -406,6 +423,14 @@ mod process_tests {
         assert_sleep_gone("38.4");
         assert!((1.0..3.0).contains(&elapsed.as_secs_f64()), "{elapsed:?}");
         assert!(out.starts_with("Command stopped after the 1 s timeout\nProcesses still running"), "{out}");
+        assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
+    }
+
+    pub(super) fn halted() {
+        let (out, elapsed) = halted_command("echo before; sleep 39.5; echo after", 30.0, "halted", Some(Duration::from_millis(500)));
+        assert_sleep_gone("39.5");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert!(out.starts_with("Command stopped: the user stopped Cube\nIts processes were stopped."), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
 
@@ -436,6 +461,14 @@ mod linux_tests {
     }
 
     #[test]
+    fn stops_grandchildren_when_halted() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        process_tests::halted();
+    }
+
+    #[test]
     fn preserves_output_and_exit_code() {
         if find("bwrap").is_none() {
             return;
@@ -450,14 +483,14 @@ mod linux_tests {
         }
         let dir = std::env::temp_dir().join(format!("cube-sbx-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
-        let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0);
+        let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false);
         assert!(out.contains("hi"), "work dir is writable: {out}");
         assert!(dir.join("inside.txt").exists());
         let home = std::env::var("HOME").unwrap();
         let probe = format!("{home}/.cube-sandbox-escape-{}", std::process::id());
-        let out = t.run_shell(&format!("touch {probe}"), 10.0);
+        let out = t.run_shell(&format!("touch {probe}"), 10.0, &|| false);
         assert!(!Path::new(&probe).exists(), "home is read-only: {out}");
-        let out = t.run_shell("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' '", 10.0);
+        let out = t.run_shell("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' '", 10.0, &|| false);
         assert!(!out.contains("eth") && !out.contains("wl") && !out.contains("en"), "no network devices but lo: {out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -476,7 +509,7 @@ mod linux_shell_tests {
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
         let mut c = t.command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
-        let out = run(&mut c, 10.0);
+        let out = run(&mut c, 10.0, &|| false);
         assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -497,6 +530,11 @@ mod macos_tests {
     }
 
     #[test]
+    fn stops_grandchildren_when_halted() {
+        process_tests::halted();
+    }
+
+    #[test]
     fn preserves_output_and_exit_code() {
         process_tests::normal();
     }
@@ -510,7 +548,7 @@ mod macos_tests {
         let t = Tools::new(dir.join("work"), false, false).unwrap();
         let mut c = t.command("echo ran").unwrap();
         c.env("ZDOTDIR", &zdot);
-        let out = run(&mut c, 10.0);
+        let out = run(&mut c, 10.0, &|| false);
         assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -527,14 +565,18 @@ mod tests {
         // Windows PowerShell 5.1 has no `&&`.
         let write = if cfg!(windows) { "Set-Content f.txt hi; Get-Content f.txt" } else { "echo hi > f.txt && cat f.txt" };
         let args = json!({"command": write});
-        let (summary, result) = t.call(&args, &|_| 'n');
+        let (summary, result) = t.call(&args, &|_| 'n', &|| false);
         assert!(result.is_none() && summary.ends_with("skipped") && !dir.join("f.txt").exists());
-        let (_, result) = t.call(&args, &|_| 's');
+        let (_, result) = t.call(&args, &|_| 's', &|| false);
         let result = result.unwrap();
         assert!(result.starts_with("exit 0") && result.contains("hi"), "{result}");
         assert!(t.session_approved, "'s' trusts the rest of the session");
-        let (_, result) = t.call(&json!({"command": "echo again"}), &|_| panic!("not asked again"));
+        let (_, result) = t.call(&json!({"command": "echo again"}), &|_| panic!("not asked again"), &|| false);
         assert!(result.unwrap().contains("again"));
+        // Stopped by then: approved, but not started.
+        let (_, result) = t.call(&json!({"command": "echo late > late.txt"}), &|_| 'y', &|| true);
+        assert_eq!(result.unwrap(), format!("{HALTED}: it was not run"));
+        assert!(!dir.join("late.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

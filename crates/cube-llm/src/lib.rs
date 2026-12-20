@@ -102,8 +102,13 @@ struct Facts {
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
 
+/// A stop flag's test, as `with_halt` takes it.
+type Halt = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub struct Client {
-    http: ureq::Agent,
+    /// The agent new requests go out on, and its generation. A stopped call
+    /// shuts down the agent it used and leaves a fresh one here.
+    http: Mutex<(u64, ureq::Agent)>,
     /// As configured: a base URL or a full resource URL.
     pub endpoint: String,
     pub api_key: String,
@@ -118,8 +123,8 @@ pub struct Client {
     facts: Mutex<HashMap<String, Facts>>,
     /// Set when Cube quits: a call in flight or waiting to retry ends at once.
     abort: Arc<AtomicBool>,
-    /// Like `abort`, with its own answer: set while Cube is paused.
-    halt: Option<(Arc<AtomicBool>, &'static str)>,
+    /// Like `abort`, with its own answer: Cube paused, the task cancelled.
+    halt: Option<(Halt, String)>,
 }
 
 /// What a call answers when it was aborted.
@@ -188,12 +193,15 @@ impl Client {
             // A request in flight when the Mac sleeps can hang on a dead
             // connection after wake: time it out and retry instead. Status
             // codes are read here: a refusal's text says what to change.
-            http: ureq::Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(20)))
-                .timeout_global(Some(Duration::from_secs(180)))
-                .http_status_as_error(false)
-                .build()
-                .new_agent(),
+            http: Mutex::new((
+                0,
+                ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(20)))
+                    .timeout_global(Some(Duration::from_secs(180)))
+                    .http_status_as_error(false)
+                    .build()
+                    .new_agent(),
+            )),
             endpoint: endpoint.trim().to_string(),
             api_key: api_key.trim().to_string(),
             model: model.trim().to_string(),
@@ -212,19 +220,19 @@ impl Client {
         self
     }
 
-    /// A second flag that ends calls the same way, answering `why`
-    /// (pausing: the call is dropped, Cube goes on later).
-    pub fn with_halt(mut self, halt: Arc<AtomicBool>, why: &'static str) -> Self {
-        self.halt = Some((halt, why));
+    /// A second test that ends calls the same way while it holds, answering
+    /// `why` (pausing: the call is dropped, Cube goes on later).
+    pub fn with_halt(mut self, halt: impl Fn() -> bool + Send + Sync + 'static, why: impl Into<String>) -> Self {
+        self.halt = Some((Arc::new(halt), why.into()));
         self
     }
 
     /// Why calls end now, if they do.
-    fn stopped(&self) -> Option<&'static str> {
+    fn stopped(&self) -> Option<&str> {
         if self.abort.load(Ordering::SeqCst) {
             return Some(ABORTED);
         }
-        self.halt.as_ref().filter(|(f, _)| f.load(Ordering::SeqCst)).map(|(_, why)| *why)
+        self.halt.as_ref().filter(|(h, _)| h()).map(|(_, why)| why.as_str())
     }
 
     /// Sleep before a retry, unless stopped.
@@ -242,24 +250,46 @@ impl Client {
         }
     }
 
-    /// Run one blocking HTTP exchange on its own thread, so an abort needn't
-    /// wait for the provider: the exchange is left to finish on its own.
+    /// Run one blocking HTTP exchange on its own thread, so a stop needn't
+    /// wait for the provider. Stopped, nothing goes out; stopped meanwhile,
+    /// its connection is closed and an answer that came is not read.
     fn exchange(&self, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
+        if let Some(why) = self.stopped() {
+            return Err(why.into());
+        }
         let (tx, rx) = mpsc::channel();
-        let http = self.http.clone();
+        let (generation, http) = self.http.lock().unwrap().clone();
+        let used = http.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(send(&http));
+            let _ = tx.send(send(&used));
         });
         loop {
             if let Some(why) = self.stopped() {
+                self.cut(generation, http);
                 return Err(why.into());
             }
             match rx.recv_timeout(SLICE) {
-                Ok(r) => return Ok(r),
+                // Stopped as it came: the stop wins, and the connection is done with.
+                Ok(r) => return self.stopped().map_or(Ok(r), |why| Err(why.into())),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Model request failed: the request thread stopped".into()),
             }
         }
+    }
+
+    /// Close every connection of the agent a stopped call used, so the
+    /// provider sees the call go (a local server stops generating, and the
+    /// next call needn't queue behind it) and its thread ends (one still
+    /// connecting ends at the connect timeout). Calls stopped together share
+    /// the agent: it is replaced once.
+    fn cut(&self, generation: u64, used: ureq::Agent) {
+        {
+            let mut http = self.http.lock().unwrap();
+            if http.0 == generation {
+                *http = (generation + 1, used.config().new_agent());
+            }
+        }
+        used.shutdown();
     }
 
     fn load(&self, model: &str) -> Facts {
@@ -465,7 +495,7 @@ impl Client {
     /// Model ids the endpoint lists, sorted. Models an endpoint says can't
     /// take images (OpenRouter lists input modalities) are left out.
     pub fn list_models(&self) -> Result<Vec<String>, String> {
-        let (r, data) = self.model_entries()?;
+        let (r, data) = self.model_entries().map_err(NoList::into_string)?;
         let dialect = Dialect::of(&r.url);
         let mut ids: Vec<String> = data
             .iter()
@@ -486,18 +516,23 @@ impl Client {
         if let Some(known) = self.load(&self.model).context {
             return known;
         }
-        let found = self.model_entries().ok().and_then(|(r, data)| {
-            let dialect = Dialect::of(&r.url);
-            let entry = data.iter().find(|m| m["id"].as_str().is_some_and(|id| dialect.normalize_model_id(id.trim()) == self.model))?;
-            context_of(entry)
-        });
+        let found = match self.model_entries() {
+            Ok((r, data)) => {
+                let dialect = Dialect::of(&r.url);
+                let entry = data.iter().find(|m| m["id"].as_str().is_some_and(|id| dialect.normalize_model_id(id.trim()) == self.model));
+                entry.and_then(context_of)
+            }
+            Err(NoList::Refused(_)) => None,
+            // Stopped, or the endpoint out of reach: asked again next time.
+            Err(NoList::Unanswered(_)) => return None,
+        };
         self.update(&self.model, |f| f.context = Some(found));
         found
     }
 
     /// The endpoint's model list as it answers it, and the route that did.
     /// Walks the same routes as a request and remembers the one that answers.
-    fn model_entries(&self) -> Result<(Route, Vec<Value>), String> {
+    fn model_entries(&self) -> Result<(Route, Vec<Value>), NoList> {
         let learned = self.load("").route;
         let mut seen = std::collections::HashSet::new();
         let mut last = None;
@@ -521,8 +556,9 @@ impl Client {
                     let mut resp = req.call()?;
                     let status = resp.status().as_u16();
                     resp.body_mut().with_config().limit(64 << 20).read_to_string().map(|t| (status, t))
-                })?
-                .map_err(|e| format!("Could not reach {url}: {e}"))?;
+                })
+                .map_err(NoList::Unanswered)?
+                .map_err(|e| NoList::Unanswered(format!("Could not reach {url}: {e}")))?;
             if status >= 400 {
                 last = Some(format!("{url} answered HTTP {status}: {}", errors::sentence(&errors::redact(&text, &self.api_key))));
                 continue;
@@ -534,7 +570,23 @@ impl Client {
             self.update("", |f| f.route = Some(r.clone()));
             return Ok((r, data));
         }
-        Err(last.unwrap_or_else(|| format!("{} didn't answer with a model list", self.endpoint)))
+        Err(NoList::Refused(last.unwrap_or_else(|| format!("{} didn't answer with a model list", self.endpoint))))
+    }
+}
+
+/// Why there is no model list, and whether to ask again.
+enum NoList {
+    /// The endpoint answered without one.
+    Refused(String),
+    /// No answer came: the call was stopped, or the endpoint is out of reach.
+    Unanswered(String),
+}
+
+impl NoList {
+    fn into_string(self) -> String {
+        match self {
+            Self::Refused(s) | Self::Unanswered(s) => s,
+        }
     }
 }
 
@@ -725,7 +777,7 @@ mod tests {
 
     fn test_client(endpoint: String) -> Client {
         let mut c = Client::new(&endpoint, "local-test", "test");
-        c.http = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(3))).http_status_as_error(false).build().new_agent();
+        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(3))).http_status_as_error(false).build().new_agent()));
         c.session = "s1".into();
         c
     }
@@ -992,7 +1044,8 @@ mod tests {
     #[test]
     fn halt_ends_waits_with_its_reason() {
         let (halt, abort) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
-        let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone()).with_halt(halt.clone(), "paused");
+        let h = halt.clone();
+        let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone()).with_halt(move || h.load(Ordering::SeqCst), "paused");
         let t = Instant::now();
         assert_eq!(c.pause(Duration::from_secs(5)).unwrap_err(), "paused");
         assert!(t.elapsed() < Duration::from_millis(50));
@@ -1001,5 +1054,66 @@ mod tests {
         halt.store(false, Ordering::SeqCst);
         abort.store(false, Ordering::SeqCst);
         assert!(c.pause(Duration::from_millis(1)).is_ok());
+    }
+
+    /// A paused call hangs up on the provider rather than leaving the
+    /// request running unread, and the next call goes out on a fresh agent.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_stopped_call_closes_its_connection() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hung_up, saw) = mpsc::channel();
+        let halt = Arc::new(AtomicBool::new(false));
+        let pause = halt.clone();
+        let server = std::thread::spawn(move || {
+            // Take the request, pause once it is in, say nothing, and note
+            // when the client hangs up.
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = [0; 1 << 16];
+            let closed = loop {
+                match socket.read(&mut buf) {
+                    Ok(0) => break true,
+                    Ok(_) => pause.store(true, Ordering::SeqCst),
+                    Err(_) => break false,
+                }
+            };
+            hung_up.send(closed).unwrap();
+            // The next call: answered as soon as its request is in.
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            while socket.read(&mut buf).is_ok_and(|n| n > 0) {}
+            let body = tool("idle");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let h = halt.clone();
+        let c = test_client(format!("http://{addr}/v1")).with_halt(move || h.load(Ordering::SeqCst), "paused");
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap_err(), "paused");
+        assert_eq!(saw.recv_timeout(Duration::from_secs(1)), Ok(true), "the provider saw the call go");
+        halt.store(false, Ordering::SeqCst);
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "idle");
+        server.join().unwrap();
+    }
+
+    /// Stopped, a call sends nothing, and the model list it didn't get is
+    /// asked for again rather than remembered as saying nothing.
+    #[test]
+    fn a_stopped_call_sends_nothing_and_learns_nothing() {
+        let abort = Arc::new(AtomicBool::new(true));
+        let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone());
+        let sent = Arc::new(AtomicBool::new(false));
+        let s = sent.clone();
+        assert_eq!(c.exchange(move |_| {
+            s.store(true, Ordering::SeqCst);
+            Ok((200, String::new()))
+        })
+        .unwrap_err(), ABORTED);
+        assert!(!sent.load(Ordering::SeqCst));
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap_err(), ABORTED);
+        assert_eq!(c.context_tokens(), None);
+        assert!(c.load("test").context.is_none());
+        assert!(c.load("").route.is_none());
     }
 }

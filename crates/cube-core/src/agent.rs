@@ -1591,6 +1591,8 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     } else {
         console.line("Input monitoring unavailable. Check desktop setup.");
     }
+    // Cancelling ends a model call in flight too, not only the next step.
+    let client = client.with_halt(platform::watch::cancelled, format!("Model request stopped: cancelled by {}", crate::os::CANCEL_KEY));
     let mut ctx = Ctx::new(home, opts, false, console);
     let mut quiet_since = platform::watch::now();
     if !wait_for_screen(&*ctx.console, &mut quiet_since) {
@@ -1715,6 +1717,11 @@ impl Task<'_> {
         let (result, context) = self.client.call_for_look(&messages, &self.tools);
         drop(messages);
         save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen));
+        // Cancelled while the model thought: the answer, if one came, isn't
+        // acted on, and the run stops as it would at a turn's start.
+        if platform::watch::cancelled() {
+            return Ok(takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn));
+        }
         let Observation { marks, n_ocr, n_ax, ocr_ms, ax_ms, .. } = seen;
         let call = match result {
             Ok(c) => c,
@@ -1791,11 +1798,12 @@ impl Task<'_> {
                 // Answering is your own input, not a takeover; what you do once
                 // the command runs still is.
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let (summary, result) = code.call(&call.args, &|q: &str| {
+                let ask = |q: &str| {
                     let choice = console.choose(q, crate::ambient::ApprovalScope::ShellCommand.choices());
                     quiet.set(platform::watch::now());
                     choice
-                });
+                };
+                let (summary, result) = code.call(&call.args, &ask, &platform::watch::cancelled);
                 self.quiet_since = quiet.get();
                 say!(self.ctx.console, "turn {turn}: {summary}");
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));

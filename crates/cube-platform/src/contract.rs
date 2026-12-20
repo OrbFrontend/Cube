@@ -170,7 +170,7 @@ fn contract() {
         use std::path::{Path, PathBuf};
         use crate::{clipboard, sandbox};
 
-        let _: fn(&str, &Path, bool, Duration) -> Result<sandbox::Output, String> = sandbox::run;
+        let _: fn(&str, &Path, bool, Duration, &dyn Fn() -> bool) -> Result<sandbox::Output, String> = sandbox::run;
         let _: fn(&Path) -> PathBuf = sandbox::plain_path;
         let _: fn(&str) -> std::io::Result<String> = session::console_line;
         let _: fn() -> Option<String> = clipboard::text;

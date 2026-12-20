@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::Security::Authorization::{
@@ -51,8 +51,10 @@ const SE_GROUP_ENABLED: u32 = 0x4;
 
 #[derive(Debug)]
 pub struct Output {
-    /// None: stopped at the timeout.
+    /// None: stopped, at the timeout or by `halt`.
     pub code: Option<i32>,
+    /// `halt` stopped it.
+    pub halted: bool,
     pub stdout: String,
     pub stderr: String,
 }
@@ -244,10 +246,11 @@ fn unescape_clixml(s: &str) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Run a PowerShell command in the container, in `workdir`.
-pub fn run(cmd: &str, workdir: &Path, allow_net: bool, timeout: Duration) -> Result<Output, String> {
+/// Run a PowerShell command in the container, in `workdir`, until it ends,
+/// the timeout passes or `halt` holds.
+pub fn run(cmd: &str, workdir: &Path, allow_net: bool, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
     let sid = container_sid()?;
-    let r = run_in(sid, &command_line(cmd), workdir, allow_net, timeout);
+    let r = run_in(sid, &command_line(cmd), workdir, allow_net, timeout, halt);
     unsafe { FreeSid(sid) };
     r
 }
@@ -263,7 +266,7 @@ pub fn plain_path(p: &Path) -> PathBuf {
     }
 }
 
-fn run_in(sid: PSID, cmdline: &str, workdir: &Path, allow_net: bool, timeout: Duration) -> Result<Output, String> {
+fn run_in(sid: PSID, cmdline: &str, workdir: &Path, allow_net: bool, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
     let workdir = &plain_path(workdir);
     let temp = workdir.join(".tmp");
     std::fs::create_dir_all(&temp).map_err(|e| format!("temp dir: {e}"))?;
@@ -333,6 +336,7 @@ fn run_in(sid: PSID, cmdline: &str, workdir: &Path, allow_net: bool, timeout: Du
             })?
         };
         let (to, te) = (drain(out_r), drain(err_r));
+        let mut halted = false;
         let code = unsafe {
             // One job for the whole tree: a timeout ends every process it started.
             let job = CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("job: {e}"))?;
@@ -341,14 +345,21 @@ fn run_in(sid: PSID, cmdline: &str, workdir: &Path, allow_net: bool, timeout: Du
             let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim as *const _ as *const c_void, size_of_val(&lim) as u32);
             let _ = AssignProcessToJobObject(job, started.hProcess);
             ResumeThread(started.hThread);
-            let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
-            let code = if WaitForSingleObject(started.hProcess, ms) == WAIT_TIMEOUT {
-                let _ = TerminateJobObject(job, 1);
-                None
-            } else {
-                let mut c = 0u32;
-                let _ = GetExitCodeProcess(started.hProcess, &mut c);
-                Some(c as i32)
+            // Waited in slices, so a halt stops it as soon as a timeout would.
+            const SLICE: Duration = Duration::from_millis(50);
+            let deadline = Instant::now() + timeout;
+            let code = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if WaitForSingleObject(started.hProcess, left.min(SLICE).as_millis() as u32) != WAIT_TIMEOUT {
+                    let mut c = 0u32;
+                    let _ = GetExitCodeProcess(started.hProcess, &mut c);
+                    break Some(c as i32);
+                }
+                halted = halt();
+                if halted || left <= SLICE {
+                    let _ = TerminateJobObject(job, 1);
+                    break None;
+                }
             };
             // Closing the job ends anything the command left running.
             let _ = CloseHandle(job);
@@ -356,7 +367,7 @@ fn run_in(sid: PSID, cmdline: &str, workdir: &Path, allow_net: bool, timeout: Du
             let _ = CloseHandle(started.hProcess);
             code
         };
-        Ok(Output { code, stdout: to.join().unwrap_or_default(), stderr: plain_stderr(&te.join().unwrap_or_default()) })
+        Ok(Output { code, halted, stdout: to.join().unwrap_or_default(), stderr: plain_stderr(&te.join().unwrap_or_default()) })
     })();
     for c in &caps {
         let _ = unsafe { LocalFree(Some(HLOCAL(c.Sid.0))) };
@@ -368,7 +379,7 @@ fn run_in(sid: PSID, cmdline: &str, workdir: &Path, allow_net: bool, timeout: Du
 pub fn check() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("cube-sandbox-check-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let r = run("Set-Content probe.txt ok; Get-Content probe.txt", &dir, false, Duration::from_secs(30));
+    let r = run("Set-Content probe.txt ok; Get-Content probe.txt", &dir, false, Duration::from_secs(30), &|| false);
     let _ = std::fs::remove_dir_all(&dir);
     let o = r?;
     if o.code == Some(0) && o.stdout.trim() == "ok" {
@@ -395,13 +406,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cube-sandbox-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let o = run("Set-Content f.txt hi; Get-Content f.txt; cmd /c cd; Get-ChildItem $env:USERPROFILE -ErrorAction SilentlyContinue | Select-Object -First 1; Write-Error 'boom'", &dir, false, Duration::from_secs(60)).unwrap();
+        let o = run("Set-Content f.txt hi; Get-Content f.txt; cmd /c cd; Get-ChildItem $env:USERPROFILE -ErrorAction SilentlyContinue | Select-Object -First 1; Write-Error 'boom'", &dir, false, Duration::from_secs(60), &|| false).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let real = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
         assert_eq!(o.code, Some(1), "{o:?}");
         let lines: Vec<&str> = o.stdout.lines().collect();
         assert_eq!(lines, ["hi", real.as_str()], "writes land in the work dir, native programs start there, home is unreadable: {o:?}");
         assert!(o.stderr.contains("boom") && !o.stderr.contains("CLIXML"), "{}", o.stderr);
+    }
+
+    /// A halt ends the command and everything it started, as a timeout does.
+    #[test]
+    fn a_halt_stops_the_command() {
+        let dir = std::env::temp_dir().join(format!("cube-sandbox-halt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        let o = run("Start-Sleep 60; 'after'", &dir, false, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        assert!(o.code.is_none() && o.halted && !o.stdout.contains("after"), "{o:?}");
     }
 
     #[test]
