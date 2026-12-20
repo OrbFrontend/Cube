@@ -1606,18 +1606,18 @@ impl Engine<'_> {
     /// in, unless the run came too long ago (`by`). Ok: its name; Err: why not.
     fn switch_back(&mut self, by: Instant) -> Result<String, String> {
         let Some((pid, _)) = self.target.clone() else {
-            return Err("No app to run in yet · switch to it, and Cube looks there".into());
+            return Err("No app to act in yet · switch to it, and Cube looks there".into());
         };
         let Some(app) = ax::app_name(pid) else {
             self.target = None;
             self.link.shared.lock().target.clear();
-            return Err("The app to run in has quit · switch to the one you want, and Cube looks there".into());
+            return Err("The app to act in has quit · switch to the one you want, and Cube looks there".into());
         };
         if self.cfg.is_excluded(&app) {
             return Err(format!("Not switching to {app}: it is excluded · switch to the app you want"));
         }
         if Instant::now() > by {
-            return Err(format!("Not switching to {app}: the run was asked for over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
+            return Err(format!("Not switching to {app}: you asked over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
         }
         self.link.set_state(State::WaitingForApp(app.clone()));
         if !ax::bring_to_front(pid) {
@@ -1761,7 +1761,7 @@ impl Engine<'_> {
                 self.run = Some(Run::Look);
                 match self.switch_back(by) {
                     Ok(app) => {
-                        self.link.log(Kind::Info, format!("Switched to {app} to run it"));
+                        self.link.log(Kind::Info, format!("Switched to {app} to act on what you wrote"));
                         self.next_check = Instant::now();
                     }
                     Err(why) => {

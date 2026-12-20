@@ -1368,7 +1368,7 @@ impl App {
                     self.input = Editor::default();
                     self.log_view.get_mut().hold = None;
                 }
-                Ok(false) => self.flash = Some(("Nothing to run yet · write what Cube should do".into(), Color::Yellow)),
+                Ok(false) => self.flash = Some(("Nothing to act on yet · write what Cube should do".into(), Color::Yellow)),
                 Err(e) => self.flash = Some((e, Color::Red)),
             },
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1776,7 +1776,7 @@ impl App {
             .collect();
         let now = lines.len() as u16 + 2;
         // Where a run goes, beside where you type: the footer is full.
-        let title = if s.target.is_empty() { "Message Cube".to_string() } else { format!("Message Cube · Ctrl+R runs it in {}", s.target) };
+        let title = if s.target.is_empty() { "Message Cube".to_string() } else { format!("Message Cube · Ctrl+R to execute immediately in {}", s.target) };
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
         let (height, message) = input_box(&title, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
@@ -2122,7 +2122,7 @@ impl App {
             h("Checks and looks"),
             Line::from("Cube checks the active window or your displays for changes with small captures that stay on this machine. When a look is due, Cube sends a screenshot, recognized text, available controls, and recent context to the model. Each look is one model call and counts toward the hourly budget."),
             Line::from("A look is due when the screen changed and you are idle, after the look interval while you work, or as soon as you send a message. Cube keeps recent messages across restarts. Press Ctrl+L twice on the main screen to clear the conversation context."),
-            Line::from("Enter sends a message. While Cube’s window is in front, Cube answers it here, without a screenshot, and acts once you’re back in an app. Ctrl+R sends it to be done now: Cube brings back the last app you were in, named above the message box, and looks at once. Ctrl+R with nothing typed goes back and looks for what you said before. When Cube’s answer here is to act, it goes back too, unless you’re typing."),
+            Line::from("Enter sends a message. While Cube’s window is in front, Cube answers it here, without a screenshot, and acts once you’re back in an app. Ctrl+R sends it to be done instead: Cube switches to the last app you were in, named above the message box, and acts on your message there at once. Ctrl+R with nothing typed switches back and acts on what you said before. When Cube’s answer here is to act, it goes back too, unless you’re typing."),
             Line::from(""),
             h("Desktop actions"),
             Line::from("Cube waits for idle input and checks the capture again before acting. A change in the target or a large change in the image cancels the plan."),
@@ -2606,7 +2606,7 @@ mod tests {
         assert!(render(&a).contains("q s · queued for the next look"), "and in your messages");
         assert_eq!(a.input.value(), "");
         a.shared.lock().target = "Safari".into();
-        assert!(render(&a).contains("Message Cube · Ctrl+R runs it in Safari"), "the box says where a run goes");
+        assert!(render(&a).contains("Message Cube · Ctrl+R to execute immediately in Safari"), "the box says where a run goes");
         for c in "go".chars() {
             a.key(k(KeyCode::Char(c), KeyModifiers::NONE));
         }
