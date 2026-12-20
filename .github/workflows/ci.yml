@@ -1,12 +1,12 @@
 # Every OS Cube ships for builds, lints and tests on its own runner, so the
 # platform contract (crates/cube-platform/src/contract.rs) is checked where
-# it compiles; and the license gate (deny.toml) runs on every change.
+# it compiles; and the license gate (deny.toml) runs too. Pull requests only:
+# pushes straight to main skip CI. Run it by hand from the Actions tab.
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
