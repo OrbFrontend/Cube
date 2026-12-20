@@ -1,10 +1,6 @@
-# Cube - An AI That Uses Your Computer
+# Cube - Computer use AI Harness
 
 Cube lets an AI model look at your screen and use your apps the way you do: it reads what's on screen, then clicks, types and scrolls. Give it a task, or leave it running and talk to it while you work. It runs on macOS, Linux and Windows.
-
-## Problem Statement
-
-Most "computer use" agents work well only in apps built for them: web pages with clean markup, apps with a complete accessibility tree. Everything else (games, custom-drawn apps, remote desktops) leaves them blind. They also tend to take over your mouse and keyboard, so you can't use the computer while they work.
 
 ## Solution Overview
 
@@ -42,7 +38,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 1. **Speed**: every step is a screenshot plus a model call, so a step takes seconds, not milliseconds
 2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you
-3. **Cost**: cheap with a small model, but always-on mode looks at the screen many times an hour. Cube shows what it has spent
+3. **Cost**: cheap with a small model, but always-on mode looks at the screen many times an hour
 4. **Not every app listens**: some ignore background input, so Cube needs to borrow your cursor, which you have to allow
 
 ## Requirements
