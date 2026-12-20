@@ -17,7 +17,7 @@ Saved looks wrote far more than everything else combined. Reads: weights are has
 
 ## Built
 
-- Saved looks only with `CUBE_SAVE_LOOKS=1`. Without it the conversation isn't even rendered for them. `replay_look` (lab 44) needs looks saved that way.
+- Saved looks only with `CUBE_SAVE_LOOKS=1` (lab 49 made them on by default again; `CUBE_SAVE_LOOKS=0` turns them off). Without it the conversation isn't even rendered for them. `replay_look` (lab 44) needs looks saved that way.
 - `config::open_log`: `audit.jsonl` and `cube.log` move to `<stem>.1.<ext>` past 1 MB (replacing the one before), so each takes at most 2 MB. New logs are 0600. The audit log checks on every line; `cube.log` when the TUI starts.
 - spectacle writes to `$XDG_RUNTIME_DIR/cube` (`portal::runtime_dir`, which KWin scripts already used): memory, and only yours.
 

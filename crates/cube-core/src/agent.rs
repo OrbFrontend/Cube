@@ -306,12 +306,12 @@ pub(crate) fn audit(entry: Value) {
 /// How many looks `save_look` keeps.
 const LOOKS_KEPT: usize = 50;
 
-/// Whether `save_look` keeps anything: only with `CUBE_SAVE_LOOKS=1`, for
-/// debugging. A look is a screenshot and a whole conversation, written after
-/// every model call, so by default nothing is.
+/// Whether `save_look` keeps anything: yes, unless `CUBE_SAVE_LOOKS=0`.
+/// A look is a screenshot and a whole conversation, written after every
+/// model call; only the newest `LOOKS_KEPT` stay.
 pub(crate) fn saving_looks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CUBE_SAVE_LOOKS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("CUBE_SAVE_LOOKS").is_none_or(|v| v != "0"))
 }
 
 /// A new look's id: the time in ms, which also names its saved copy.
@@ -2468,6 +2468,19 @@ mod tests {
         assert_eq!(branches[1]["required"], json!(["action"]));
         let others = branches[1]["properties"]["action"]["enum"].as_array().unwrap();
         assert!(others.iter().all(|a| a != "scroll") && others.iter().any(|a| a == "click"));
+    }
+
+    /// Grammar-constrained servers (llama.cpp) take properties in the order
+    /// the schema lists them: sorted keys (x, x2, y, y2) left no `x2` after
+    /// `x, y`, and every drag came without an end.
+    #[test]
+    fn schemas_keep_the_written_order() {
+        let t = tools(false);
+        let step = t.pointer("/0/function/parameters/properties/steps/items/anyOf/1/properties").unwrap();
+        let keys: Vec<&str> = step.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys[..8], ["action", "effect", "target", "x", "y", "to_target", "x2", "y2"]);
+        let sent = t[0].to_string();
+        assert!(sent.find("\"note\"").unwrap() < sent.find("\"steps\"").unwrap());
     }
 
     #[test]

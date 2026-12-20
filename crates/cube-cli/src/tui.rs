@@ -2909,12 +2909,12 @@ mod tests {
             assert!(out.contains(&format!("▸ {label}")) && out.contains("Request options · lines "), "{label}:\n{out}");
             press(&mut a, KeyCode::Down);
         }
-        assert!(!sized(&a, 60, 16).contains("\"auto\"}"));
+        assert!(!sized(&a, 60, 16).contains(":0.2}"));
         for _ in 0..10 {
             press(&mut a, KeyCode::PageDown);
         }
         let end = sized(&a, 60, 16);
-        assert!(end.contains("\"auto\"}") && end.contains("▸ Temperature"), "{end}");
+        assert!(end.contains(":0.2}") && end.contains("▸ Temperature"), "{end}");
         // A long value wraps, and the row with the cursor stays on screen.
         press(&mut a, KeyCode::Up);
         press(&mut a, KeyCode::Enter);
@@ -3488,7 +3488,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         let open = tall(&a);
         assert!(open.contains("Request options · anthropic/claude-haiku-5.5 at https://openrouter.ai/api/v1") && open.contains("‹ Cube’s (0.2) ›"), "{open}");
-        assert!(open.contains(r#"Sends (chat/completions): {"parallel_tool_calls":false,"temperature":0.2,"tool_choice":"auto"}"#), "{open}");
+        assert!(open.contains(r#"Sends (chat/completions): {"tool_choice":"auto","parallel_tool_calls":false,"temperature":0.2}"#), "{open}");
         // ←→ steps: temperature not sent.
         press(&mut a, KeyCode::Right);
         assert_eq!(a.cfg.options().temperature, Param::Off);
