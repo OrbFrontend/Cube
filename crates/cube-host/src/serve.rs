@@ -56,6 +56,7 @@ fn status(s: &Shared) -> Value {
         State::Pausing => ("pausing", None),
         State::Resuming => ("resuming", None),
         State::Held(why) => ("held", Some(why)),
+        State::Ended(why) => ("ended", Some(why)),
         State::Watching => ("watching", None),
         State::Yielding => ("yielding", None),
         State::Looking(view) => ("looking", Some(view.to_string())),
@@ -565,5 +566,12 @@ mod tests {
         assert_eq!(v["approval"]["id"], 9);
         assert_eq!(v["approval"]["scope"], "shell");
         assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow shell for this session"}));
+    }
+    #[test]
+    fn an_ended_conversation_is_not_a_hold() {
+        let mut s = Shared::new();
+        s.state = State::Ended("Reported the thread.".into());
+        let v = status(&s);
+        assert_eq!((v["state"].as_str(), v["detail"].as_str()), (Some("ended"), Some("Reported the thread.")));
     }
 }

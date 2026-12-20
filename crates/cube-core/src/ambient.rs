@@ -43,9 +43,9 @@
 //! playing, still gets a look later. One wake at a time; a new one replaces it.
 //!
 //! Only the model ends the conversation, by calling `end` with a reason once
-//! every request is finished and nothing is left to watch for. Cube then
-//! holds, looking and spending nothing, until you write again (kept across
-//! restarts, in ended.json). Without it every change on screen would cost a
+//! every request is finished and nothing is left to watch for. The reason
+//! is shown as a reply, and Cube looks and spends nothing until you write
+//! again (kept across restarts, in ended.json). Without it every change on screen would cost a
 //! look for good.
 
 use std::collections::VecDeque;
@@ -117,6 +117,8 @@ pub enum State {
     Resuming,
     /// Held automatically; resumes when the reason goes away.
     Held(String),
+    /// The model ended the conversation, for this reason: no looks until you write.
+    Ended(String),
     /// Nothing new on screen, or waiting for the next look.
     Watching,
     /// You're using the computer: Cube waits for a quiet moment.
@@ -862,7 +864,7 @@ fn tools(on: &[&str]) -> Value {
             "parameters":{"type":"object","required":["note","message"],"properties":{"note":{"type":"string"},"message":{"type":"string"}}}}}),
         json!({"type":"function","function":{"name":"end","description":"End the conversation: Cube stops looking until the user writes again.",
             "parameters":{"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1,
-                "description":"why nothing the user asked needs more looks"}}}}}),
+                "description":"why nothing the user asked needs more looks; shown to the user"}}}}}),
         crate::tools::schema(false),
     ];
     // A timer the model sets on its own call (lab 24: as a separate tool
@@ -1327,6 +1329,7 @@ impl Engine<'_> {
         let mut entry = crate::triage::Outcome::Finished.json(reason);
         (entry["ts"], entry["mode"], entry["looks"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
         agent::audit(entry);
+        self.link.log(Kind::Tell, reason);
         if self.notify(Notice::Reply) {
             session::notify("Cube ended the conversation", reason);
         }
@@ -1452,9 +1455,6 @@ impl Engine<'_> {
         if self.inbox.is_empty() && self.earlier.is_empty() && self.heard.is_empty() {
             return Err("Waiting for your first message".into());
         }
-        if let Some(why) = &self.ended {
-            return Err(format!("Ended · {why} · write to go on"));
-        }
         if let Some((name, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
             return Err(format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"));
         }
@@ -1567,6 +1567,12 @@ impl Engine<'_> {
     /// Decide whether a look could be due; if so capture small, and look
     /// (with a full-size capture) when the window changed since the last look.
     fn tick(&mut self) -> Result<(), String> {
+        if let Some(why) = &self.ended {
+            self.link.set_state(State::Ended(why.clone()));
+            // Not a hold: one from before shows again once the conversation goes on.
+            self.held = None;
+            return Ok(());
+        }
         if let Err(e) = self.follow_front() {
             self.hold(Some(e));
             return Ok(());

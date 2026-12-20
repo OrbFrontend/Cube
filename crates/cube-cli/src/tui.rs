@@ -910,6 +910,7 @@ fn state_style(st: &State) -> (&'static str, Color) {
         State::Pausing => ("PAUSING", Color::Yellow),
         State::Resuming => ("RESUMING", Color::Green),
         State::Held(_) => ("ON HOLD", Color::Blue),
+        State::Ended(_) => ("ENDED", Color::Blue),
         State::Watching => ("WATCHING", Color::Green),
         State::Yielding => ("WAITING FOR IDLE", Color::Cyan),
         State::Looking(_) => ("LOOKING", Color::Magenta),
@@ -923,6 +924,7 @@ fn state_line(st: &State) -> String {
     match st {
         State::Starting => "Loading settings and starting the desktop session.".into(),
         State::Unavailable(why) | State::Held(why) => why.clone(),
+        State::Ended(why) => format!("{why} Write to go on."),
         State::WaitingForApp(app) => format!("Switch back to {app} to continue the plan."),
         State::Paused(how) => format!("Paused ({how}). Resume with Esc or {}.", cube_core::os::PAUSE_SHORT),
         State::Pausing => "Stopping: nothing more goes to the model or the screen.".into(),
