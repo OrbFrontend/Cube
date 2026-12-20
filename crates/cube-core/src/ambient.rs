@@ -2022,6 +2022,7 @@ impl Engine<'_> {
             self.link.log(Kind::Error, format!("model called {} · {why}", call.name));
             if n >= REFUSALS {
                 // The same failure again and again: stop until you step in.
+                self.ctx.release_cursor();
                 self.transcript.note(format!("{why} Cube now waits for the user."));
                 return Ok(());
             }
