@@ -82,6 +82,7 @@ fn status(s: &Shared) -> Value {
         "state": state,
         "detail": detail,
         "front": s.front,
+        "target": s.target,
         "note": s.note,
         "model": s.model,
         "spent_hour": s.spent_hour,
@@ -145,6 +146,11 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
             apps.retain(|f| f.id != peer.id);
             apps.push(Frontend { id: peer.id, pid, shows });
             return Ok(Some(json!({"type": "welcome", "protocol": PROTOCOL, "id": peer.id})));
+        }
+        "say" if v["run"].as_bool() == Some(true) => {
+            if !cube.run(text()?)? {
+                return Err("nothing to run yet: say what Cube should do".into());
+            }
         }
         "say" => _ = cube.say(text()?)?,
         "reply" => cube.reply(text()?)?,
@@ -420,6 +426,10 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "hello"));
         handle(r#"{"type":"say","text":"   "}"#, &mut peer, &r).unwrap();
         assert!(rx.try_recv().is_err(), "blank says nothing");
+        handle(r#"{"type":"say","text":" open mail ","run":true}"#, &mut peer, &r).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), _)) if t == "open mail"));
+        handle(r#"{"type":"say","text":"","run":true}"#, &mut peer, &r).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, _))), "blank runs what was said before");
         assert_eq!(handle(r#"{"type":"reply","text":"Notes"}"#, &mut peer, &r), Err("no question is open".into()));
         r.cube.shared.lock().state = State::Question("Which app?".into());
         handle(r#"{"type":"reply","text":"Notes"}"#, &mut peer, &r).unwrap();

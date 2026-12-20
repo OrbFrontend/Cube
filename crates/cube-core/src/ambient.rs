@@ -38,6 +38,11 @@
 //! applying, and when its look is dropped it moves to the conversation's head.
 //! It is also kept across restarts (said.json) until `Cmd::Forget`.
 //!
+//! To have something done now rather than answered, you *run* it
+//! (`Handle::run`, Ctrl+R in the TUI): Cube skips the chat, brings back the
+//! last app you were in that it may act on (`Shared::target`) and looks at
+//! once. A chat whose answer is to act does the same, unless you're typing.
+//!
 //! The conversation (`Transcript`, lab 32) keeps every look, the model's
 //! call with its reasoning, and what came of the call.
 //!
@@ -146,6 +151,9 @@ pub enum State {
 pub struct Shared {
     pub state: State,
     pub front: String,
+    /// Where a run goes (`Handle::run`): the last app you were in that Cube
+    /// may act on. Empty until there is one.
+    pub target: String,
     pub note: String,
     /// The activity log: only added to, through `push_log`.
     log: VecDeque<Entry>,
@@ -215,6 +223,7 @@ impl Shared {
         Self {
             state: State::Starting,
             front: String::new(),
+            target: String::new(),
             note: String::new(),
             log: VecDeque::new(),
             log_dropped: 0,
@@ -475,6 +484,9 @@ pub enum Cmd {
     /// Something the user tells Cube: what to do, a correction, a question;
     /// and when it was sent. Made by `Handle::say`, which logs it.
     Say(String, Instant),
+    /// Do it now (`Handle::run`): what the user wrote, if anything, and
+    /// when; then back to the app they were in, and a look.
+    Run(Option<String>, Instant),
     /// Forget everything the user said, and what happened since.
     Forget,
 }
@@ -536,15 +548,39 @@ impl Handle {
         if text.is_empty() {
             return Ok(false);
         }
-        let at = Instant::now();
-        let e = Entry { clock: clock_at(at), kind: Kind::User, text: text.into() };
-        {
-            let mut s = self.shared.lock();
-            s.sent.push((e.clock.clone(), e.text.clone()));
-            s.push_log(e);
-        }
+        let at = self.show_sent(text);
         self.send(Cmd::Say(text.into(), at))?;
         Ok(true)
+    }
+
+    /// Have it done now: as `say`, but with no answer from Cube's window
+    /// first. Cube brings back the app you were in (`Shared::target`) and
+    /// looks at once. Blank text runs what you said before. False if
+    /// nothing was ever said.
+    pub fn run(&self, text: &str) -> Result<bool, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            let s = self.shared.lock();
+            if s.said.is_empty() && s.sent.is_empty() {
+                return Ok(false);
+            }
+            drop(s);
+            self.send(Cmd::Run(None, Instant::now()))?;
+            return Ok(true);
+        }
+        let at = self.show_sent(text);
+        self.send(Cmd::Run(Some(text.into()), at))?;
+        Ok(true)
+    }
+
+    /// Log what you sent and show it as sent, stamped with now, which it returns.
+    fn show_sent(&self, text: &str) -> Instant {
+        let at = Instant::now();
+        let e = Entry { clock: clock_at(at), kind: Kind::User, text: text.into() };
+        let mut s = self.shared.lock();
+        s.sent.push((e.clock.clone(), e.text.clone()));
+        s.push_log(e);
+        at
     }
 
     /// Whether Cube is asking you a question now.
@@ -740,7 +776,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start_paused: bool) {
             match link.rx.recv() {
                 Ok(Cmd::Config(c)) => break Some(*c),
                 Ok(Cmd::Quit) | Err(_) => break None,
-                Ok(c @ (Cmd::Say(..) | Cmd::Forget)) => link.deferred.lock().unwrap().push(c),
+                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::Forget)) => link.deferred.lock().unwrap().push(c),
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(_)) => {}
             }
@@ -1086,7 +1122,25 @@ struct Engine<'a> {
     settle: Option<(u32, Instant)>,
     /// The model ended the conversation, for this reason: hold until you write.
     ended: Option<String>,
+    /// Where a run goes: the last app you were in that Cube may act on (pid, name).
+    target: Option<(i32, String)>,
+    /// A run waiting for its look.
+    run: Option<Run>,
 }
+
+/// A run (`Handle::run`, or a chat that called `computer`), until a look
+/// takes it: no chat meanwhile, and the look comes as soon as you're in an app.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Run {
+    /// Bring the target forward, if Cube's own window is in front before then.
+    Switch(Instant),
+    /// Switched, or couldn't: look once you're in an app.
+    Look,
+}
+
+/// How long after you ask for a run Cube may still bring the app forward:
+/// later (Cube was busy, or paused) it would take the screen by surprise.
+const SWITCH_WITHIN: Duration = Duration::from_secs(10);
 
 /// What a look captured and found on it; a chat has none.
 struct Shot {
@@ -1179,6 +1233,8 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         woke: None,
         settle: None,
         ended: if said.is_empty() { None } else { crate::config::load_ended() },
+        target: None,
+        run: None,
     };
     if let Some(cmd) = session::capture_fix() {
         link.log(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
@@ -1251,6 +1307,7 @@ impl Engine<'_> {
                 Cmd::Answer(..) | Cmd::Reply(_) => {}
                 Cmd::Config(cfg) => self.apply(*cfg),
                 Cmd::Say(text, at) => self.hear(text, at),
+                Cmd::Run(text, at) => self.go(text, at),
                 Cmd::Forget => self.forget(),
             }
         }
@@ -1302,6 +1359,8 @@ impl Engine<'_> {
     /// Queue a message for the next look, and make that look due now.
     /// `say` logged it when it was sent, at `at`.
     fn hear(&mut self, text: String, at: Instant) {
+        // A message to answer: a run before it doesn't hold the chat back.
+        self.run = None;
         self.refused = None;
         self.failed_looks = 0;
         self.inbox.push((at, text));
@@ -1316,6 +1375,21 @@ impl Engine<'_> {
         self.save_said();
         self.relook();
         self.next_check = Instant::now();
+    }
+
+    /// Run: take in what you wrote, if anything, then bring back the app
+    /// you were in and look (`Run`). Asked at `at`.
+    fn go(&mut self, text: Option<String>, at: Instant) {
+        match text {
+            Some(t) => self.hear(t, at),
+            None => {
+                self.refused = None;
+                self.reopen();
+                self.relook();
+                self.next_check = Instant::now();
+            }
+        }
+        self.run = Some(Run::Switch(at + SWITCH_WITHIN));
     }
 
     /// The view you're in: the window, or the display it is on.
@@ -1347,6 +1421,7 @@ impl Engine<'_> {
         self.transcript.head.clear();
         (self.wake, self.woke) = (None, None);
         self.settle = None;
+        self.run = None;
         self.reopen();
         self.publish_wake();
         self.save_said();
@@ -1496,10 +1571,66 @@ impl Engine<'_> {
         self.spend.iter().map(|(_, c)| c).sum()
     }
 
+    /// Why `pid` is Cube's own (its terminal, a connected app), if it is.
+    fn own(&self, pid: i32) -> Option<&'static str> {
+        if Some(pid) == self.home || pid == std::process::id() as i32 {
+            Some(TERMINAL_IN_FRONT)
+        } else if self.link.app_pids().contains(&pid) {
+            Some(APP_IN_FRONT)
+        } else {
+            None
+        }
+    }
+
+    /// You're in `app`, which Cube may act on: a run goes there from now.
+    fn set_target(&mut self, pid: i32, app: &str) {
+        if self.target.as_ref().is_some_and(|(p, a)| *p == pid && a == app) {
+            return;
+        }
+        self.target = Some((pid, app.to_string()));
+        self.link.shared.lock().target = app.to_string();
+    }
+
+    /// Before your first message too: where a run would go.
+    fn track_target(&mut self) {
+        let Ok(pid) = ax::frontmost_pid() else { return };
+        if self.target.as_ref().is_some_and(|(p, _)| *p == pid) || self.own(pid).is_some() {
+            return;
+        }
+        if let Some(app) = ax::app_name(pid).filter(|a| !self.cfg.is_excluded(a)) {
+            self.set_target(pid, &app);
+        }
+    }
+
+    /// A run, with Cube's own window in front: bring back the app you were
+    /// in, unless the run came too long ago (`by`). Ok: its name; Err: why not.
+    fn switch_back(&mut self, by: Instant) -> Result<String, String> {
+        let Some((pid, _)) = self.target.clone() else {
+            return Err("No app to run in yet · switch to it, and Cube looks there".into());
+        };
+        let Some(app) = ax::app_name(pid) else {
+            self.target = None;
+            self.link.shared.lock().target.clear();
+            return Err("The app to run in has quit · switch to the one you want, and Cube looks there".into());
+        };
+        if self.cfg.is_excluded(&app) {
+            return Err(format!("Not switching to {app}: it is excluded · switch to the app you want"));
+        }
+        if Instant::now() > by {
+            return Err(format!("Not switching to {app}: the run was asked for over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
+        }
+        self.link.set_state(State::WaitingForApp(app.clone()));
+        if !ax::bring_to_front(pid) {
+            return Err(format!("Couldn’t bring {app} forward · switch to it, and Cube looks there"));
+        }
+        Ok(app)
+    }
+
     /// Check and follow the same front app. Never select an unchecked
     /// second pid between the exclusion check and the window lookup.
     fn follow_front(&mut self) -> Result<(), String> {
         if self.inbox.is_empty() && self.earlier.is_empty() && self.heard.is_empty() {
+            self.track_target();
             return Err("Waiting for your first message".into());
         }
         if let Some((name, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
@@ -1519,15 +1650,16 @@ impl Engine<'_> {
             return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
         }
         let pid = ax::frontmost_pid().map_err(|e| e.to_string())?;
-        if Some(pid) == self.home || pid == std::process::id() as i32 {
-            return Err(TERMINAL_IN_FRONT.into());
+        if let Some(why) = self.own(pid) {
+            return Err(why.into());
         }
-        if self.link.app_pids().contains(&pid) {
-            return Err(APP_IN_FRONT.into());
-        }
-        let app = ax::app_name(pid).unwrap_or_else(|| format!("pid {pid}"));
+        let name = ax::app_name(pid);
+        let app = name.clone().unwrap_or_else(|| format!("pid {pid}"));
         if self.cfg.is_excluded(&app) {
             return Err(format!("Excluded app in front · {app}"));
+        }
+        if name.is_some() {
+            self.set_target(pid, &app);
         }
         let win = match screen::pick_window(pid, None, ax::main_window_frame(pid)) {
             Some(w) => w,
@@ -1623,11 +1755,27 @@ impl Engine<'_> {
         }
         if let Err(e) = self.follow_front() {
             self.hold(Some(e.clone()));
-            // You wrote to Cube in its own window: answer there and then.
             let own = e == TERMINAL_IN_FRONT || e == APP_IN_FRONT;
+            // A run: back to the app you were in, where the look comes at once.
+            if own && let Some(Run::Switch(by)) = self.run {
+                self.run = Some(Run::Look);
+                match self.switch_back(by) {
+                    Ok(app) => {
+                        self.link.log(Kind::Info, format!("Switched to {app} to run it"));
+                        self.next_check = Instant::now();
+                    }
+                    Err(why) => {
+                        self.link.set_state(State::Held(e));
+                        self.link.log(Kind::Error, why);
+                    }
+                }
+                return Ok(());
+            }
+            // You wrote to Cube in its own window: answer there and then,
+            // unless you ran it (what you wrote waits for that look).
             let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
             let due = may_look(!self.inbox.is_empty(), since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
-            if own && due && chats(&self.tools_on()) {
+            if own && due && self.run.is_none() && chats(&self.tools_on()) {
                 let chatted = self.chat(&e);
                 // Unless the chat ended the conversation, or you paused meanwhile.
                 if self.ended.is_none() && !self.paused {
@@ -1638,6 +1786,10 @@ impl Engine<'_> {
             return Ok(());
         }
         self.hold(None);
+        // A run looks at where you are, changed or not.
+        if self.run.is_some() {
+            self.relook();
+        }
         let idle = input::user_idle_secs();
         let quiet = idle >= self.cfg.quiet_secs;
         let since = self.last_look.map(|t| t.elapsed().as_secs_f64()).unwrap_or(f64::INFINITY);
@@ -1653,11 +1805,12 @@ impl Engine<'_> {
             self.settle = None;
             self.relook_view(key);
         }
-        // A message or a wake waiting makes a look due even while you're busy.
-        let asked = !self.inbox.is_empty() || self.woke.is_some();
+        // A message, a wake or a run waiting makes a look due even while
+        // you're busy; a run doesn't wait for the time between looks either.
+        let asked = !self.inbox.is_empty() || self.woke.is_some() || self.run.is_some();
         // Too soon after a look, or you're busy and no look is due: no
         // capture could lead to a look, so don't capture.
-        if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up) {
+        if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up || self.run.is_some()) {
             self.link.set_state(if quiet { State::Watching } else { State::Yielding });
             return Ok(());
         }
@@ -1732,6 +1885,7 @@ impl Engine<'_> {
 
     fn look(&mut self, frame: Frame, started: Instant) -> Result<(), String> {
         self.follow_up = false;
+        self.run = None;
         self.link.set_state(State::Looking(self.ctx.shot_of()));
         let pid = self.ctx.pid;
         // Dead spots are points of the view they were found in.
@@ -1905,11 +2059,19 @@ impl Engine<'_> {
                 let q = call.args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, view);
             }
-            // A chat acts on nothing: not the screen, not the shell.
-            name if shot.is_none() && !CHAT_TOOLS.contains(&name) => {
-                self.link.log(Kind::Yield, format!("Held back the model’s {name} call until you’re back in an app"));
-                self.transcript.note("Not run: nothing is done while the user is in Cube's window. Cube looks again once the user is back in an app.");
-            }
+            // A chat acts on nothing: not the screen, not the shell. Its
+            // answer is to act on screen: run it, unless you're typing.
+            name if shot.is_none() && !CHAT_TOOLS.contains(&name) => match self.target.clone() {
+                Some((_, app)) if name == "computer" && input::user_idle_secs() >= self.cfg.quiet_secs => {
+                    self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
+                    self.link.log(Kind::Info, format!("The model wants to act · switching to {app}"));
+                    self.transcript.note(format!("Not run: there was no screenshot. Cube brings {app} forward and looks again."));
+                }
+                _ => {
+                    self.link.log(Kind::Yield, format!("Held back the model’s {name} call until you’re back in an app"));
+                    self.transcript.note("Not run: nothing is done while the user is in Cube's window. Cube looks again once the user is back in an app.");
+                }
+            },
             "computer" => {
                 if !note.is_empty() {
                     self.link.log(Kind::Look, line());
@@ -2274,6 +2436,22 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes"), "with a question open, input answers it");
     }
 
+    /// A run carries what you wrote, or with nothing typed runs what you
+    /// said before: never nothing at all.
+    #[test]
+    fn a_run_needs_something_to_run() {
+        let (h, rx) = channel();
+        assert_eq!(h.run("  "), Ok(false), "nothing said yet");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(h.run(" open my mail "), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), _)) if t == "open my mail"));
+        let s = h.shared.lock();
+        assert_eq!((s.sent.len(), s.log().back().map(|e| e.kind)), (1, Some(Kind::User)), "shown as sent at once");
+        drop(s);
+        assert_eq!(h.run(""), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, _))));
+    }
+
     /// Without an engine (no API key), what you say waits for it: it was
     /// shown as sent, so it must reach the engine once settings fix it.
     #[test]
@@ -2281,12 +2459,14 @@ mod tests {
         let (h, rx) = channel();
         let link = Link::without_gesture(&h, rx);
         h.say("open my mail").unwrap();
+        h.run("now").unwrap();
         h.forget().unwrap();
         h.quit();
         let cfg = Config { settings_only: true, ..Config::default() };
         run_until_quit(cfg, &link, true);
         assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
         assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, _)) if t == "open my mail"));
+        assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), _)) if t == "now"));
         assert!(matches!(link.next_cmd(), Some(Cmd::Forget)));
         assert!(link.next_cmd().is_none());
     }

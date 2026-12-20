@@ -29,7 +29,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 ```json
 {"type": "status", "protocol": 1,
  "state": "watching", "detail": null,
- "front": "Safari · Inbox", "note": "",
+ "front": "Safari · Inbox", "target": "Safari", "note": "",
  "model": "anthropic/claude-haiku-5.5",
  "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false,
  "looks": 14, "action_batches": 2,
@@ -63,6 +63,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "choices": [{"key": "y", "label": "Allow once"}, {"key": "n", "label": "Decline"}]}
 ```
 
+`front` is the window Cube last followed. `target` is where a run goes (`say` with `run`): the last app the user was in that Cube may act on, or `""` if there is none yet.
+
 `voice.hearing` is `off`, `preparing` (loading Whisper, or downloading it the first time), `listening` or `transcribing`; `speaking` is true while a reply is being said aloud.
 
 `scope` is `actions` or `shell`. Shell approvals also offer `s`: allow shell for this session. No answer in two minutes means no.
@@ -87,6 +89,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 |---|---|
 | `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are. All fields optional; a later hello replaces it. Answered by a `welcome` |
 | `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this |
+| `{"type": "say", "text": "skip the tutorial", "run": true}` | The same, to be done now, as Ctrl+R in the TUI: while your window or Cube's has focus, Cube doesn't answer there first; it brings `target` forward and looks at once. Empty text runs what the user said before (an `error` if they never said anything) |
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
 | `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
 | `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
