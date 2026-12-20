@@ -213,8 +213,9 @@ impl Tools {
         };
         let sh = shell();
         let mut c = Command::new(bwrap);
-        // Run a small shell as PID 1. Its exit kills the namespace, and
-        // --die-with-parent kills it if we stop bwrap on timeout.
+        // Run a small shell as PID 1. Its exit kills the namespace. On
+        // timeout we kill it directly: --die-with-parent is only a backstop,
+        // since AppArmor's bwrap profile (Ubuntu) clears it at exec.
         // kill -0 -1 checks for anyone else before the namespace goes away.
         // Signal leftovers on fd 0. The command itself gets /dev/null.
         let init = r#"
@@ -320,6 +321,10 @@ fn stop(child: &mut Child, timed_out: bool, leftovers: Option<PipeReader>) -> bo
     // After a normal exit the shell is reaped, so a successful kill
     // means there were other processes in its group.
     let pgid = child.id() as libc::pid_t;
+    #[cfg(target_os = "linux")]
+    if timed_out {
+        stop_namespace(pgid);
+    }
     let killed = unsafe { libc::killpg(pgid, libc::SIGKILL) == 0 };
     if timed_out {
         let stopped = killed || child.kill().is_ok();
@@ -331,6 +336,16 @@ fn stop(child: &mut Child, timed_out: bool, leftovers: Option<PipeReader>) -> bo
         let mut fd = poll_fd(&pipe);
         unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLIN != 0 }
     })
+}
+
+/// Kill bwrap's child, the sandbox's PID 1, which takes every process in
+/// the namespace with it. It runs in its own session, out of our group.
+#[cfg(target_os = "linux")]
+fn stop_namespace(bwrap: libc::pid_t) {
+    let children = std::fs::read_to_string(format!("/proc/{bwrap}/task/{bwrap}/children")).unwrap_or_default();
+    for pid in children.split_whitespace().filter_map(|p| p.parse::<libc::pid_t>().ok()) {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
 }
 
 /// What the model is shown: exit code (None: the timeout stopped it), then
