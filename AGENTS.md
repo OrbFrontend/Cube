@@ -20,8 +20,6 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 ## Rules
 
 - A platform API change goes in `contract.rs` and in all three backends. A missing capability returns an empty answer (None, false, an Err that says why); don't remove it with `cfg`. Coordinates are global with a top-left origin; role names follow macOS AX.
-- Prompts and UI text that differ by OS come from `cube-core/src/os.rs`. Never hardcode "Mac", "cmd" or key names.
 - Vision first: everything must work with no accessibility tree (games). The accessibility tree is only a shortcut.
 - Socket protocol: keep `examples/README.md` in sync. Bump `PROTOCOL` only for breaking changes.
-- Releases: publishing a GitHub release runs `.github/workflows/release.yml`, which builds `cube` for six targets and bundles ONNX Runtime on Linux and Windows. When `ort` moves to a new ONNX Runtime, change `ORT_VERSION` and its checksums there too.
 - Never commit or print screen captures, saved looks, OCR listings, transcripts, audit logs, API keys or other PII.
