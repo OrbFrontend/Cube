@@ -1278,9 +1278,6 @@ impl Ctx {
     /// Do one step of a batch planned on `frame`.
     fn step(&mut self, st: &Value, aim: &Aim, frame: &Frame, dead: &mut DeadSpots) -> Result<Outcome, String> {
         self.settled_scroll = None;
-        if let Some(key) = unknown_key(st) {
-            return refused(frame, format!("ERROR unknown key {key:?}: nothing done. A step's keys are {}", step_keys().join(", ")));
-        }
         let text = st["text"].as_str().unwrap_or("");
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
@@ -1832,6 +1829,66 @@ fn unknown_key(st: &Value) -> Option<&str> {
     st.as_object()?.keys().map(String::as_str).find(|k| !step_keys().iter().any(|s| s == k))
 }
 
+/// Why a batch can't run, checked before its first step: the schema isn't
+/// enforced by every route (OpenAI-compatible servers mostly pass arguments
+/// through), and a step with no `effect` would count as none and skip
+/// approval. A bad later step refuses the whole batch, so nothing runs on
+/// half a plan (opensky 0dd125d).
+fn check_steps(steps: &[Value], given: usize, ctx: &Ctx) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("ERROR the batch has no steps: nothing done. Send 1 to 6 steps.".into());
+    }
+    if given > 6 {
+        return Err(format!("ERROR the batch has {given} steps: nothing done. Send at most 6."));
+    }
+    for (i, st) in steps.iter().enumerate() {
+        check_step(st, ctx).map_err(|why| format!("ERROR step {}: {why}; nothing in this batch was done. Send it again, fixed.", i + 1))?;
+    }
+    Ok(())
+}
+
+fn check_step(st: &Value, ctx: &Ctx) -> Result<(), String> {
+    if !st.is_object() {
+        return Err("not an object".into());
+    }
+    if let Some(key) = unknown_key(st) {
+        return Err(format!("unknown key {key:?}. A step's keys are {}", step_keys().join(", ")));
+    }
+    let action = st["action"].as_str().ok_or("no action")?;
+    let shapes: Vec<&[&str]> = SHAPES.iter().filter(|(names, _)| names.contains(&action)).map(|(_, keys)| *keys).collect();
+    // Always-on has no open_app; only task mode on the whole screen has display.
+    let offered = match action {
+        "open_app" => !ctx.ambient,
+        "display" => !ctx.ambient && ctx.opts.screen,
+        _ => true,
+    };
+    if shapes.is_empty() || !offered {
+        return Err(format!("unknown action {action:?}"));
+    }
+    let effects = ["none", "send", "submit", "pay", "delete", "install", "settings"];
+    match st.get("effect").and_then(Value::as_str) {
+        Some(e) if effects.contains(&e) => {}
+        Some(e) => return Err(format!("effect {e:?} is not one of {}", effects.join(", "))),
+        None => return Err(format!("no effect (one of {})", effects.join(", "))),
+    }
+    let has = |k: &str| match k {
+        "text" => st[k].is_string(),
+        "target" | "to_target" => st[k].as_str().is_some_and(|s| !s.trim().is_empty()),
+        "dy" => st[k].as_i64().is_some(),
+        _ => st[k].is_number(),
+    };
+    // A zoom matches its no-key shape whatever it holds: half a box isn't one.
+    let corners = ["x", "y", "x2", "y2"];
+    if action == "zoom" && corners.iter().any(|k| st.get(*k).is_some()) && !corners.iter().all(|k| st[*k].is_number()) {
+        return Err("zoom needs all of x, y, x2, y2, or none of them".into());
+    }
+    if !shapes.iter().any(|keys| keys.iter().all(|k| has(k))) {
+        let want: Vec<String> = shapes.iter().map(|keys| keys.join("+")).collect();
+        return Err(format!("{action} needs {} (numbers as numbers, dy a whole one)", want.join(" or ")));
+    }
+    Ok(())
+}
+
 /// Pointer steps that had no visible effect, as (action, point, end) on the
 /// grid, the end being the point but for drags: refused if repeated until
 /// something works.
@@ -2240,6 +2297,12 @@ impl Task<'_> {
     fn batch(&mut self, turn: usize, args: &Value, marks: &[Mark], before_first: &mut dyn FnMut()) -> Result<Flow, String> {
         let plan = Plan::new(args, marks, &self.frame, &self.ctx, self.ctx.opts.approval_policy);
         let note = args["note"].as_str().unwrap_or("").trim();
+        if let Some(why) = &plan.invalid {
+            say!(self.ctx.console, "turn {turn}: batch refused: {why}");
+            audit(json!({"ts": now_secs(), "turn": turn, "goal": self.goal, "model": self.client.model, "steps": args["steps"], "invalid": why}));
+            self.transcript.note(why.clone());
+            return Ok(Flow::Next);
+        }
         let approved = !plan.needs_ok || {
             self.ctx.release_cursor();
             let yes = self.ctx.console.choose(&plan.question("", note), crate::ambient::ApprovalScope::ActionBatch.choices()) == 'y';
@@ -2263,7 +2326,8 @@ impl Task<'_> {
             self.transcript.note(format!("NOTE: you have only waited for {} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.", self.idle_batches));
         }
         let mut log = vec![];
-        let end = run_batch(&mut self.ctx, turn, &plan, marks, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
+        let seen = self.frame.clone();
+        let end = run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
         for line in log {
             self.transcript.note(line);
         }
@@ -2380,6 +2444,8 @@ pub(crate) struct Plan {
     pub(crate) needs_ok: bool,
     /// One short line per step.
     pub(crate) summary: Vec<String>,
+    /// Why the batch can't run: nothing in it is done or approved.
+    pub(crate) invalid: Option<String>,
 }
 
 impl Plan {
@@ -2391,10 +2457,12 @@ impl Plan {
             steps.truncate(i + 1);
             steps[i]["effect"] = "none".into();
         }
+        // Steps after a zoom are dropped unseen, so only the rest must be whole.
+        let invalid = check_steps(&steps, steps.len() + dropped, ctx).err();
         let effects = effects_of(&steps, marks, frame, ctx);
-        let needs_ok = needs_ok(&steps, &effects, policy);
+        let needs_ok = invalid.is_none() && needs_ok(&steps, &effects, policy);
         let summary = steps.iter().map(|st| step_summary(st, marks)).collect();
-        Self { steps, dropped, effects, needs_ok, summary }
+        Self { steps, dropped, effects, needs_ok, summary, invalid }
     }
 
     /// Whether `policy` wants this batch approved.
@@ -2550,6 +2618,27 @@ impl Aim {
         Ok(moved)
     }
 
+    /// A point given as coordinates (not an id) where `now` differs a lot
+    /// from `planned`: a menu opened there, or the page moved, after the
+    /// model chose it, so it was a guess at what would be there (opensky
+    /// guard.js pauses at any such click). Small changes nearby, such as typed
+    /// text or a button turning enabled, still let it through. Scrolls are
+    /// exempt: they move whatever pane is there.
+    fn guessed_redrawn(&self, action: &str, planned: &Frame, now: &Frame) -> bool {
+        /// Share of the square around the point that must change. Unmeasured:
+        /// the square's side is a third of the frame's long side (at least
+        /// 128 px), so a button turning enabled is ~1–7% of it even in a
+        /// 600×400 window, typed text a few %, a menu or a new page most of it.
+        /// Off-frame parts count as unchanged, so an edge doesn't inflate it.
+        const REDRAWN: f64 = 0.15;
+        if !matches!(action, "click" | "double_click" | "right_click" | "hover" | "drag") {
+            return false;
+        }
+        let r = (planned.width.max(planned.height) as i64 / 6).max(64);
+        let redrawn = |p| screen::changed_around(planned, now, p, r).1 > REDRAWN;
+        self.mark.is_none() && redrawn(self.at()) || action == "drag" && self.to_mark.is_none() && redrawn(self.to())
+    }
+
     /// After the screen changed, find the marks again on `frame`. False:
     /// one moved or went away.
     fn relocate(&mut self, ctx: &Ctx, frame: &Frame) -> Result<bool, String> {
@@ -2680,6 +2769,7 @@ pub(crate) fn run_batch(
     turn: usize,
     plan: &Plan,
     marks: &[Mark],
+    seen: &Frame,
     frame: &mut Frame,
     dead: &mut DeadSpots,
     log: &mut Vec<String>,
@@ -2731,6 +2821,18 @@ pub(crate) fn run_batch(
                 log.push("1. SKIPPED: the screen changed since you picked these coordinates; look again".into());
                 break;
             }
+        }
+        // Later steps were aimed at what the model saw, before the earlier
+        // ones ran (or waited: a dialog may have come up meanwhile).
+        if i > 0 && aim.guessed_redrawn(action, seen, frame) {
+            log.push(format!(
+                "{n}. {} → SKIPPED: the earlier steps redrew the screen at this point, so these coordinates were a guess; look again",
+                aim.describe(st, frame)
+            ));
+            if rest > 0 {
+                log.push(format!("   (remaining {rest} step(s) of this batch skipped)"));
+            }
+            break;
         }
         // Ids refer to the screenshot the model saw. Re-find both ends of a drag.
         let stale = pointer && moved && !aim.relocate(ctx, frame)?;
@@ -3198,14 +3300,15 @@ pub(crate) mod tests {
     #[test]
     fn steps_with_unknown_keys_and_repeated_drags() {
         let (mut ctx, frame) = zoom_fixture();
+        let mangled = check_steps(&[json!({"action":"type_text","text":"hi","effect ":"send"})], 1, &ctx).unwrap_err();
+        assert!(mangled.starts_with("ERROR step 1: unknown key \"effect \"") && mangled.contains("effect, seconds, target"), "{mangled}");
+        let drag = json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360,"effect":"none"});
+        assert!(check_steps(&[drag], 1, &ctx).unwrap_err().contains("\"x2 \""));
         let mut dead = DeadSpots::new();
         let mut run = |st: Value, dead: &mut DeadSpots| {
             let aim = Aim::new(&st, &[], &frame);
             ctx.step(&st, &aim, &frame, dead).unwrap().1
         };
-        let mangled = run(json!({"action":"type_text","text":"hi","effect ":"send"}), &mut dead);
-        assert!(mangled.starts_with("ERROR unknown key \"effect \"") && mangled.contains("effect, seconds, target"), "{mangled}");
-        assert!(run(json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360}), &mut dead).contains("\"x2 \""));
         let apex = |x2| json!({"action":"drag","x":500,"y":220,"x2":x2,"y2":360,"effect":"none"});
         let (start, end) = (Aim::new(&apex(320), &[], &frame).at(), Aim::new(&apex(320), &[], &frame).to());
         dead.push(("drag".into(), start, end));
@@ -3213,6 +3316,78 @@ pub(crate) mod tests {
         assert_eq!(run(apex(680), &mut dead), "Drag requires Borrow cursor", "the other roof line");
         dead.push(("click".into(), start, start));
         assert!(run(json!({"action":"click","x":500,"y":220}), &mut dead).starts_with("BLOCKED"));
+    }
+
+    /// A later step's coordinates are refused where the earlier steps redrew
+    /// the screen (a menu opened), not where a little changed (a button tint).
+    #[test]
+    fn later_coordinates_on_a_redrawn_spot_are_guesses() {
+        let (w, h) = (1440, 900);
+        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
+        let planned = Frame::new(w, h, vec![0; w * h * 4], bounds);
+        let mut px = vec![0u8; w * h * 4];
+        let mut paint = |x0: usize, y0: usize, bw: usize, bh: usize| {
+            for y in y0..y0 + bh {
+                px[(y * w + x0) * 4..(y * w + x0 + bw) * 4].fill(255);
+            }
+        };
+        paint(100, 100, 300, 400); // a menu
+        paint(1000, 700, 60, 24); // a button turning enabled
+        let now = Frame::new(w, h, px, bounds);
+        let at = |x: f64, y: f64, action: &str| {
+            let st = json!({"action": action, "x": x, "y": y, "x2": 1300, "y2": 100});
+            Aim::new(&st, &[], &planned).guessed_redrawn(action, &planned, &now)
+        };
+        assert!(at(250.0, 300.0, "click") && at(250.0, 300.0, "hover"));
+        assert!(!at(1030.0, 712.0, "click"), "a small change near the point");
+        assert!(!at(800.0, 300.0, "click") && !at(250.0, 300.0, "scroll"));
+        assert!(!at(1300.0, 100.0, "click") && !at(800.0, 300.0, "drag"));
+        let menu = Mark { id: "t1".into(), text: "Save".into(), x: 150.0, y: 300.0, w: 50.0, h: 30.0 };
+        let st = json!({"action": "click", "target": "t1"});
+        assert!(!Aim::new(&st, &[menu], &planned).guessed_redrawn("click", &planned, &now), "an id is relocated instead");
+        // A small window: Send turning enabled in the corner, a menu opening.
+        let (w, h) = (600, 400);
+        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
+        let planned = Frame::new(w, h, vec![0; w * h * 4], bounds);
+        let painted = |x0: usize, y0: usize, bw: usize, bh: usize| {
+            let mut px = vec![0u8; w * h * 4];
+            for y in y0..y0 + bh {
+                px[(y * w + x0) * 4..(y * w + x0 + bw) * 4].fill(255);
+            }
+            Frame::new(w, h, px, bounds)
+        };
+        let click = |x: f64, y: f64, now: &Frame| Aim::new(&json!({"action":"click","x":x,"y":y}), &[], &planned).guessed_redrawn("click", &planned, now);
+        assert!(!click(550.0, 376.0, &painted(510, 360, 80, 32)), "Send in the corner");
+        assert!(click(150.0, 150.0, &painted(50, 50, 200, 250)), "an item of a menu that just opened");
+    }
+
+    /// The whole batch is checked before its first step: a step without an
+    /// effect would otherwise skip approval as "none" (opensky 0dd125d).
+    #[test]
+    fn malformed_batches_are_refused_whole() {
+        let (mut ctx, frame) = zoom_fixture();
+        let ok = json!({"action":"click","target":"t3","effect":"none"});
+        assert!(check_steps(&[ok.clone(), json!({"action":"key","text":"return","effect":"send"})], 2, &ctx).is_ok());
+        let err = |steps: &[Value]| check_steps(steps, steps.len(), &ctx).unwrap_err();
+        assert!(err(&[]).contains("no steps"));
+        assert!(err(&vec![ok.clone(); 7]).contains("7 steps"));
+        let later = err(&[ok.clone(), json!({"action":"key","text":"return"})]);
+        assert!(later.starts_with("ERROR step 2: no effect") && later.contains("nothing in this batch was done"), "{later}");
+        assert!(err(&[json!({"action":"click","target":"t3","effect":"maybe"})]).contains("\"maybe\""));
+        assert!(err(&[json!({"action":"fly","effect":"none"})]).contains("unknown action"));
+        assert!(err(&[json!({"action":"click","target":null,"effect":"none"})]).contains("click needs target or x+y"));
+        assert!(err(&[json!({"action":"click","x":"10","y":5,"effect":"none"})]).contains("needs"));
+        assert!(err(&[json!({"action":"scroll","x":1,"y":2,"effect":"none"})]).contains("scroll needs target+dy or x+y+dy"));
+        assert!(err(&[json!("click")]).contains("not an object"));
+        assert!(err(&[json!({"action":"zoom","x":10,"effect":"none"})]).contains("all of x, y, x2, y2"));
+        assert!(err(&[json!({"action":"zoom","x":"1","y":"2","x2":"3","y2":"4","effect":"none"})]).contains("all of x, y, x2, y2"));
+        assert!(err(&[json!({"action":"display","text":"2","effect":"none"})]).contains("unknown action"), "window mode");
+        let open = json!({"action":"open_app","text":"Notes","effect":"none"});
+        assert!(check_steps(&[json!({"action":"zoom","effect":"none"})], 1, &ctx).is_ok() && check_steps(std::slice::from_ref(&open), 1, &ctx).is_ok());
+        ctx.ambient = true;
+        assert!(check_steps(&[open], 1, &ctx).unwrap_err().contains("unknown action"), "always-on has no open_app");
+        let plan = Plan::new(&json!({"steps":[ok, {"action":"key","text":"return"}]}), &[], &frame, &ctx, ApprovalPolicy::Every);
+        assert!(plan.invalid.is_some() && !plan.needs_ok);
     }
 
     #[test]

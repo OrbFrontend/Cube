@@ -959,6 +959,8 @@ const USER_KEPT: usize = 10;
 
 /// Calls in a row for the same tool that's off before Cube holds.
 const REFUSALS: u32 = 3;
+/// What `refused` counts for a `computer` call whose steps were malformed.
+const MALFORMED: &str = "computer steps";
 
 /// Count a call for a tool that's off: how many in a row for this tool.
 fn count_refusal(refused: &mut Option<(String, u32)>, name: &str) -> u32 {
@@ -1770,6 +1772,9 @@ impl Engine<'_> {
             self.track_target();
             return Err("Waiting for your first message".into());
         }
+        if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == MALFORMED) {
+            return Err(format!("The model's desktop actions were malformed {n} times in a row · write to go on"));
+        }
         if let Some((name, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
             return Err(format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"));
         }
@@ -2184,7 +2189,10 @@ impl Engine<'_> {
             self.next_check = Instant::now();
             return Ok(());
         }
-        self.refused = None;
+        // A malformed batch counts until one runs (`act`).
+        if call.name != "computer" || self.refused.as_ref().is_none_or(|(n, _)| n != MALFORMED) {
+            self.refused = None;
+        }
         if matches!(call.name.as_str(), "idle" | "computer") {
             self.set_wake(&call.args["wake"]);
         }
@@ -2239,7 +2247,7 @@ impl Engine<'_> {
                     self.link.log(Kind::Look, line());
                 }
                 let shot = shot.expect("a chat doesn't get here");
-                self.act(turn, &call.args, &shot.seen.marks, &shot.frame, started)?;
+                self.act(turn, &call.args, &shot.seen.marks, &shot.frame, shot.view, started)?;
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let link = self.link;
@@ -2350,9 +2358,25 @@ impl Engine<'_> {
     /// Run a planned batch: approve if needed, wait for a quiet moment,
     /// make sure the plan still fits the screen, then act; your input
     /// drops the rest.
-    fn act(&mut self, turn: usize, args: &Value, marks: &[Mark], planned: &Frame, started: Instant) -> Result<(), String> {
+    fn act(&mut self, turn: usize, args: &Value, marks: &[Mark], planned: &Frame, view: u32, started: Instant) -> Result<(), String> {
         let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
         let steps = plan.summary.join(" → ");
+        if let Some(why) = &plan.invalid {
+            agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
+            self.link.log(Kind::Error, format!("model's steps were malformed · {why}"));
+            if count_refusal(&mut self.refused, MALFORMED) >= REFUSALS {
+                self.ctx.release_cursor();
+                self.transcript.note(format!("{why} Cube now waits for the user."));
+                return Ok(());
+            }
+            // The screen may not change: it hears at once, in a new look.
+            self.transcript.note(why.clone());
+            self.follow_up = true;
+            self.relook_view(view);
+            self.next_check = Instant::now();
+            return Ok(());
+        }
+        self.refused = None;
         let approved = !plan.needs_ok || {
             self.ctx.release_cursor();
             let front = self.link.shared.lock().front.clone();
@@ -2435,7 +2459,7 @@ impl Engine<'_> {
         let mut log = vec![];
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
         let link = self.link;
-        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on }, &mut acting);
+        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, planned, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on }, &mut acting);
         if !acted {
             self.link.log(Kind::Act, steps);
         }

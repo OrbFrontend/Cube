@@ -305,15 +305,25 @@ pub fn diff_near(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> f64 {
     if a.width != b.width || a.height != b.height {
         return 1.0;
     }
+    let r = (a.width.max(a.height) as i64 / 12).max(24);
+    changed_around(a, b, (nx, ny), r).0
+}
+
+/// How much of the square of half-side `r` pixels around grid point (nx, ny)
+/// changed between two frames of one size: (share of the part inside the
+/// frame, share of the whole square, off-frame counting as unchanged).
+pub fn changed_around(a: &Frame, b: &Frame, (nx, ny): (f64, f64), r: i64) -> (f64, f64) {
+    if a.width != b.width || a.height != b.height {
+        return (1.0, 1.0);
+    }
     let cx = (nx / 1000.0 * a.width as f64) as i64;
     let cy = (ny / 1000.0 * a.height as f64) as i64;
-    let r = (a.width.max(a.height) as i64 / 12).max(24);
     let x0 = cx.saturating_sub(r).max(0);
     let x1 = cx.saturating_add(r).min(a.width as i64);
     let y0 = cy.saturating_sub(r).max(0);
     let y1 = cy.saturating_add(r).min(a.height as i64);
     if x1 <= x0 || y1 <= y0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let mut count = 0;
     for y in y0..y1 {
@@ -321,7 +331,7 @@ pub fn diff_near(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> f64 {
         let range = (row + x0 as usize) * 4..(row + x1 as usize) * 4;
         count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
     }
-    count as f64 / ((x1 - x0) * (y1 - y0)) as f64
+    (count as f64 / ((x1 - x0) * (y1 - y0)) as f64, count as f64 / (4 * r * r) as f64)
 }
 
 /// Vertical scroll in screenshot pixels around a 0–1000 grid point.
