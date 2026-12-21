@@ -324,6 +324,96 @@ pub fn diff_near(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> f64 {
     count as f64 / ((x1 - x0) * (y1 - y0)) as f64
 }
 
+/// Vertical scroll in screenshot pixels around a 0–1000 grid point.
+/// Positive shows what was below: row y in the old picture is now at y-dy.
+/// Some(0) means stationary detail, None means we couldn't measure it.
+pub fn scroll_shift(before: &Frame, after: &Frame, (nx, ny): (f64, f64), asked_dy: i64) -> Option<i32> {
+    let (w, h) = (before.width, before.height);
+    if (w, h) != (after.width, after.height) || before.bounds != after.bounds || before.maybe_old || after.maybe_old || asked_dy == 0 {
+        return None;
+    }
+    let cx = (nx.clamp(0., 1000.) * (w - 1) as f64 / 1000.) as usize;
+    let cy = (ny.clamp(0., 1000.) * (h - 1) as f64 / 1000.) as usize;
+    let radius = (w / 10).clamp(12, 144);
+    let (left, right) = (cx.saturating_sub(radius), (cx + radius).min(w - 1));
+    let len = h.min(1024);
+    let top = cy.saturating_sub(len / 2).min(h - len);
+    if len < 24 || right - left < 8 {
+        return None;
+    }
+
+    // Sample edges, so a page of text doesn't match every shift on the
+    // strength of its white background. Compare both sides of each edge.
+    let column = |f: &Frame, x| -> Vec<i32> {
+        (top..top + len).map(|y| {
+            let i = (y * w + x) * 4;
+            let p = &f.rgba()[i..];
+            (p[0] as i32 + 2 * p[1] as i32 + p[2] as i32) / 4
+        }).collect()
+    };
+    let mut columns = vec![];
+    for i in 0..9 {
+        let x = left + (right - left) * i / 8;
+        let a = column(before, x);
+        let b = column(after, x);
+        let edges: Vec<_> = (1..len).filter(|&y| a[y].abs_diff(a[y - 1]) >= 12).collect();
+        if edges.len() >= 4 {
+            let step = edges.len().div_ceil(96);
+            let samples: Vec<_> = edges.into_iter().step_by(step).collect();
+            columns.push((a, b, samples));
+        }
+    }
+    if columns.len() < 3 {
+        return None;
+    }
+
+    // Score the overlap only. Cap each error so a few animated pixels
+    // can't outweigh many good matches. Search the reverse direction too
+    // as a veto: a stronger reverse match cannot confirm this scroll.
+    let limit = (len * 4 / 5) as i32;
+    let (mut best, mut second, mut shift) = (f64::INFINITY, f64::INFINITY, 0);
+    let mut supported = false;
+    for dy in -limit..=limit {
+        let (mut error, mut count, mut matches, mut matching_columns) = (0, 0, 0, 0);
+        let mut near_columns = 0;
+        for (a, b, edges) in &columns {
+            let (mut hits, mut near) = (0, 0);
+            for &y in edges {
+                let z = (y as i32 - dy) as usize;
+                if z == 0 || z >= len {
+                    continue;
+                }
+                let d = a[y].abs_diff(b[z]) + a[y - 1].abs_diff(b[z - 1]);
+                error += d.min(96);
+                count += 1;
+                if d <= 36 && b[z].abs_diff(b[z - 1]) >= 8 {
+                    hits += 1;
+                    near += usize::from((top + y).abs_diff(cy) <= len / 4);
+                }
+            }
+            matches += hits;
+            matching_columns += usize::from(hits >= 4);
+            near_columns += usize::from(near >= 2);
+        }
+        if matching_columns < 3 || matches < 20 {
+            continue;
+        }
+        let score = error as f64 / count as f64;
+        if score < best {
+            (second, best, shift) = (best, score, dy);
+            // A repeated header and footer can agree perfectly far from the point.
+            supported = dy == 0 || near_columns >= 3 && len - dy.unsigned_abs() as usize >= len.div_ceil(3);
+        } else {
+            second = second.min(score);
+        }
+    }
+    // Repeating rows give several equally good offsets.
+    if !supported || best > 36.0 || second <= best * 1.25 + 2.0 || shift != 0 && i64::from(shift.signum()) != asked_dy.signum() {
+        return None;
+    }
+    Some(shift)
+}
+
 /// Change in a band along the segment between two 0–1000 grid points: what
 /// a drag drew. A stroke a few pixels wide is under 2% of the box around
 /// either end and a fraction of a percent of the frame (lab 50), but a large
@@ -438,6 +528,46 @@ mod tests {
         assert_eq!(display_for(&ds, Some(Rect { x: 5000.0, y: 0.0, w: 10.0, h: 10.0 }), (99999.0, 0.0)).unwrap().id, 1);
         assert_eq!(straddle.overlap(&Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }), 0.0);
         assert_eq!(ds[1].describe(), ", main, 1920x1080");
+    }
+
+    #[test]
+    fn scroll_measures_detail_in_both_directions() {
+        let page = |offset| frame(160, 240, |x, y| {
+            let y = y + offset;
+            if x < 45 || y % 17 > 9 { 255 } else { (y * y + x * y * 13) as u8 }
+        });
+        let (a, b) = (page(0usize), page(83));
+        let at = (500., 500.);
+        assert_eq!(scroll_shift(&a, &b, at, 200), Some(83));
+        assert_eq!(scroll_shift(&b, &a, at, -20), Some(-83));
+        assert_eq!(scroll_shift(&a, &b, at, -83), None);
+        assert_eq!(scroll_shift(&a, &a, at, 83), Some(0));
+        let hover = frame(160, 240, |x, y| if (115..125).contains(&y) { 40 } else { a.rgba()[(y * 160 + x) * 4] });
+        assert!(diff_near(&a, &hover, at) > 0.02);
+        assert_eq!(scroll_shift(&a, &hover, at, 83), Some(0));
+    }
+
+    #[test]
+    fn scroll_rejects_matching_header_and_footer() {
+        let band = |start: usize| frame(160, 240, |x, y| {
+            if (start..start + 10).contains(&y) { ((y - start) * 71 + x * 13) as u8 } else { 255 }
+        });
+        let header = band(40);
+        // Enough overlap, but the matching rows are far from the point.
+        assert_eq!(scroll_shift(&band(184), &header, (500., 500.), 144), None);
+        // Even near the footer, a quarter of the frame is too little overlap.
+        assert_eq!(scroll_shift(&band(220), &header, (500., 950.), 180), None);
+    }
+
+    #[test]
+    fn scroll_needs_distinctive_content() {
+        let at = (1000., 0.);
+        let flat = frame(80, 100, |_, _| 80);
+        assert_eq!(scroll_shift(&flat, &flat, at, 30), None);
+        let stripes = |offset: usize| frame(80, 100, |_, y| if (y + offset) % 10 < 5 { 0 } else { 255 });
+        assert_eq!(scroll_shift(&stripes(0), &stripes(3), at, 30), None);
+        assert_eq!(scroll_shift(&stripes(0), &stripes(0), at, 30), None);
+        assert_eq!(scroll_shift(&stripes(0), &flat, at, 30), None);
     }
 
     #[test]

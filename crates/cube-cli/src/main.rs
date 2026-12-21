@@ -426,11 +426,12 @@ fn click(mut a: Args) -> Result<(), String> {
         eprintln!("frontmost before click: {:?} (target {pid})", ax::frontmost_pid());
     }
     let (bx, by) = platform::input::cursor_location();
-    ax::keep_focus(|| {
-        platform::input::click(route, gx, gy, platform::input::Button::Left, 1);
+    let result = ax::keep_focus(|| {
+        let result = platform::input::click(route, gx, gy, platform::input::Button::Left, 1);
         if global {
             restore_if_moved(bx, by);
         }
+        result
     });
     let (ax_, ay_) = platform::input::cursor_location();
     eprintln!("cursor before {bx:.0},{by:.0} after {ax_:.0},{ay_:.0}");
@@ -441,6 +442,7 @@ fn click(mut a: Args) -> Result<(), String> {
         }
         eprintln!("Temporary focus lasted {} ms", t.elapsed().as_millis());
     }
+    result?;
     eprintln!("clicked {route:?} at global {gx:.0},{gy:.0} (window {})", win.id);
     Ok(())
 }
@@ -481,7 +483,7 @@ fn hover(mut a: Args) -> Result<(), String> {
     let pid = target_pid(&mut a)?;
     let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
     let (gx, gy) = platform::screen::to_global(win.bounds, x, y);
-    let was = platform::input::hover(gx, gy);
+    let was = platform::input::hover(gx, gy)?;
     std::thread::sleep(Duration::from_secs(1));
     platform::input::warp(was.0, was.1);
     eprintln!("hovered global {gx:.0},{gy:.0} (window {}), cursor back at {:.0},{:.0}", win.id, was.0, was.1);
@@ -497,8 +499,9 @@ fn scroll(mut a: Args) -> Result<(), String> {
     let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
     let (gx, gy) = platform::screen::to_global(win.bounds, x, y);
     let (bx, by) = platform::input::cursor_location();
-    platform::input::scroll(platform::input::Route::Global, gx, gy, dy);
+    let result = platform::input::scroll(platform::input::Route::Global, gx, gy, dy);
     restore_if_moved(bx, by);
+    result?;
     eprintln!("scrolled dy={dy} at global {gx:.0},{gy:.0} (window {})", win.id);
     Ok(())
 }

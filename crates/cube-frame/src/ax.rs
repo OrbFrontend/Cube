@@ -27,6 +27,8 @@ pub struct Node {
     pub frame: Option<Rect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ControlState>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -58,6 +60,30 @@ pub struct Snapshot {
     pub root: Node,
 }
 
+/// One known state worth showing alongside the control's name. Mixed
+/// toggles and missing properties have no state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlState {
+    On,
+    Off,
+    Selected,
+    Expanded,
+    Collapsed,
+}
+
+impl ControlState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Selected => "selected",
+            Self::Expanded => "expanded",
+            Self::Collapsed => "collapsed",
+        }
+    }
+}
+
 /// A labelled control of one window, for offering to the model next to the
 /// OCR text (icon buttons, empty text fields: things OCR can't see).
 #[derive(Debug, Clone)]
@@ -65,6 +91,7 @@ pub struct Control {
     /// Short role, e.g. "button", "textfield", "checkbox".
     pub role: String,
     pub label: String,
+    pub state: Option<ControlState>,
     /// Nearest named container, for display only.
     pub parent: Option<String>,
     /// Global points.
@@ -243,17 +270,18 @@ impl Snapshot {
             }
             let chrome = chrome || is_chrome(n);
             let inside = |f: &Rect| f.w >= 3.0 && f.h >= 3.0 && bounds.contains(f.x + f.w / 2.0, f.y + f.h / 2.0);
-            if n.is_interactive() && n.enabled != Some(false) && n.role != "AXRow"
+            if (n.state.is_some() || n.is_interactive() && n.role != "AXRow") && n.enabled != Some(false)
                 && let Some(frame) = n.frame.filter(inside)
             {
                 let input = n.is_text_input();
-                // A field's value is its content, not its name.
-                let label = if input { n.title.as_deref().or(n.description.as_deref()) } else { n.label() };
+                // A field's contents and a toggle's numeric value aren't names.
+                let toggle = matches!(n.state, Some(ControlState::On | ControlState::Off));
+                let label = if input || toggle { n.title.as_deref().or(n.description.as_deref()) } else { n.label() };
                 let label: String = label.unwrap_or("").trim().chars().take(60).collect();
-                if input || !label.is_empty() {
+                if !label.is_empty() || n.role != "AXRow" && (input || toggle) {
                     let role = n.subrole.as_deref().filter(|s| *s == "AXSearchField" || *s == "AXSwitch").unwrap_or(&n.role);
                     let parent = parent.map(|(s, _)| s.chars().take(60).collect());
-                    out.push(Control { role: role.trim_start_matches("AX").to_lowercase(), label, parent, frame, chrome });
+                    out.push(Control { role: role.trim_start_matches("AX").to_lowercase(), label, state: n.state, parent, frame, chrome });
                 }
             }
             let title = match n.role.as_str() {
@@ -282,7 +310,7 @@ mod tests {
     fn n(role: &str, frame: Option<Rect>, children: Vec<Node>) -> Node {
         Node {
             role: role.into(), frame, children, path: String::new(), subrole: None, title: None, description: None,
-            value: None, identifier: None, enabled: None, actions: vec![],
+            value: None, identifier: None, enabled: None, state: None, actions: vec![],
         }
     }
 
@@ -336,12 +364,37 @@ mod tests {
     }
 
     #[test]
+    fn only_toggles_and_inputs_can_be_unlabelled_controls() {
+        let bounds = r(0., 0., 100., 100.);
+        let mut row = n("AXRow", Some(bounds), vec![]);
+        row.title = Some("Inbox".into());
+        let mut selected = row.clone();
+        selected.state = Some(ControlState::Selected);
+        let unnamed = |role, state| Node { state: Some(state), ..n(role, Some(bounds), vec![]) };
+        let root = n("AXWindow", Some(bounds), vec![
+            row, selected,
+            unnamed("AXRow", ControlState::Selected),
+            unnamed("AXRow", ControlState::On),
+            unnamed("AXGroup", ControlState::Expanded),
+            unnamed("AXCell", ControlState::Collapsed),
+            unnamed("AXTab", ControlState::Selected),
+            unnamed("AXSwitch", ControlState::Off),
+            unnamed("AXTextField", ControlState::Expanded),
+        ]);
+        let snap = Snapshot { root, pid: 1, nodes_visited: 10, truncated: false, elapsed_ms: 0 };
+        let controls = snap.controls_in(bounds, 10, |_| false);
+        assert_eq!(controls.iter().map(|c| c.role.as_str()).collect::<Vec<_>>(), ["row", "switch", "textfield"]);
+        assert_eq!(controls[0].label, "Inbox");
+        assert_eq!(controls[0].state, Some(ControlState::Selected));
+    }
+
+    #[test]
     fn nearest_container_within_six_levels() {
         let bounds = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
         let node = |role: &str, title: &str, children| Node {
             role: role.into(), title: Some(title.into()), children, frame: Some(bounds),
             path: String::new(), subrole: None, description: None, value: None,
-            identifier: None, enabled: None, actions: vec![],
+            identifier: None, enabled: None, state: None, actions: vec![],
         };
         let field = node("AXTextField", "", vec![]);
         let mut deep = field.clone();

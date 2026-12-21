@@ -141,6 +141,11 @@ pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::Relaxed)
 }
 
+/// Mark a cursor warp as ours, returning the previous borrow state.
+pub(crate) fn begin_warp() -> bool {
+    BORROWING.swap(true, Ordering::Relaxed)
+}
+
 /// Bracket Cube's own borrowed-cursor actions so they don't count as the user's.
 pub fn set_borrowing(on: bool) {
     BORROWING.store(on, Ordering::Relaxed);

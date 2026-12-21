@@ -153,6 +153,11 @@ fn visible(clients: Vec<Client>, monitors: &[Monitor]) -> Vec<Client> {
     out
 }
 
+pub(crate) fn active_window() -> Option<(i32, String)> {
+    let a: Active = json("j/activewindow").ok()?;
+    Some((a.pid.filter(|p| *p > 0)?, a.address?))
+}
+
 pub(crate) fn desk() -> Result<Desk, String> {
     let clients: Vec<Client> = json("j/clients")?;
     let monitors: Vec<Monitor> = json("j/monitors")?;

@@ -73,7 +73,7 @@ fn fail(op: &'static str) -> impl Fn(String) -> Error {
 }
 
 pub use cube_frame::Rect;
-pub use cube_frame::ax::{ClickTargets, Control, Controls, INTERACTIVE_ACTIONS, INTERACTIVE_ROLES, Node, PRESS_ROLES, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
+pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, INTERACTIVE_ACTIONS, INTERACTIVE_ROLES, Node, PRESS_ROLES, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{Want, climb};
 
 // ---- the accessibility bus --------------------------------------------------
@@ -209,13 +209,38 @@ impl Element {
 
 // AtspiStateType bits.
 const ST_ACTIVE: u64 = 1 << 1;
+const ST_CHECKED: u64 = 1 << 4;
+const ST_COLLAPSED: u64 = 1 << 5;
 const ST_EDITABLE: u64 = 1 << 7;
 const ST_ENABLED: u64 = 1 << 8;
+const ST_EXPANDABLE: u64 = 1 << 9;
+const ST_EXPANDED: u64 = 1 << 10;
 const ST_FOCUSED: u64 = 1 << 12;
 const ST_MULTI_LINE: u64 = 1 << 17;
+const ST_SELECTED: u64 = 1 << 23;
 const ST_SENSITIVE: u64 = 1 << 24;
 const ST_SHOWING: u64 = 1 << 25;
 const ST_VISIBLE: u64 = 1 << 30;
+const ST_INDETERMINATE: u64 = 1 << 32;
+const ST_CHECKABLE: u64 = 1 << 41;
+
+fn control_state(states: u64) -> Option<ControlState> {
+    if states & ST_INDETERMINATE != 0 {
+        None
+    } else if states & ST_CHECKED != 0 {
+        Some(ControlState::On)
+    } else if states & ST_CHECKABLE != 0 {
+        Some(ControlState::Off)
+    } else if states & ST_SELECTED != 0 {
+        Some(ControlState::Selected)
+    } else if states & ST_EXPANDED != 0 {
+        Some(ControlState::Expanded)
+    } else if states & (ST_EXPANDABLE | ST_COLLAPSED) != 0 {
+        Some(ControlState::Collapsed)
+    } else {
+        None
+    }
+}
 
 /// Apps (bus names) whose toolkit doesn't implement Properties.GetAll.
 static NO_GET_ALL: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
@@ -458,6 +483,7 @@ fn to_node(info: &Info, path: String, origin: Option<(f64, f64)>, parent_role: &
         identifier: nonempty(&info.id),
         frame,
         enabled: Some(enabled),
+        state: control_state(info.states),
         actions,
         children: vec![],
     }
@@ -696,7 +722,7 @@ async fn nudge() {
 
 /// An element that couldn't be read.
 fn unread(path: String) -> Node {
-    Node { path, role: "?".into(), subrole: None, title: None, description: None, value: None, identifier: None, frame: None, enabled: None, actions: vec![], children: vec![] }
+    Node { path, role: "?".into(), subrole: None, title: None, description: None, value: None, identifier: None, frame: None, enabled: None, state: None, actions: vec![], children: vec![] }
 }
 
 impl Walk<'_> {
@@ -1447,6 +1473,17 @@ pub fn open_app(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_toggles_and_unavailable_states_are_unknown() {
+        assert_eq!(control_state(ST_CHECKABLE | ST_CHECKED), Some(ControlState::On));
+        assert_eq!(control_state(ST_CHECKABLE), Some(ControlState::Off));
+        assert_eq!(control_state(ST_CHECKABLE | ST_INDETERMINATE), None);
+        assert_eq!(control_state(ST_EXPANDABLE), Some(ControlState::Collapsed));
+        assert_eq!(control_state(ST_EXPANDABLE | ST_EXPANDED), Some(ControlState::Expanded));
+        assert_eq!(control_state(ST_SELECTED), Some(ControlState::Selected));
+        assert_eq!(control_state(0), None);
+    }
 
     #[test]
     fn roles_map_to_ax() {

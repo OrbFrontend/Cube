@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub use cube_frame::Rect;
-pub use cube_frame::ax::{ClickTargets, Control, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
+pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{PRESS_ROLES, Want, climb};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIRangeValuePattern, UISelectionItemPattern, UITogglePattern,
@@ -61,6 +61,7 @@ pub enum Error {
     /// `code` uses macOS AXError numbers, so callers treat every platform
     /// alike (-25204 CannotComplete: the app didn't answer in time).
     Ax { op: &'static str, code: i32 },
+    Input(String),
     NoSuchPath(String),
     NoApp(i32),
 }
@@ -77,6 +78,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::NotTrusted => write!(f, "UI Automation is unavailable (COM could not start it in this process)"),
             Error::Ax { op, code } => write!(f, "{op} failed: {}", ax_error_name(*code)),
+            Error::Input(e) => f.write_str(e),
             Error::NoSuchPath(p) => write!(f, "no element at path {p} (UI changed? snapshot again)"),
             Error::NoApp(pid) => write!(f, "pid {pid} has no window to read (or it is a protected system prompt)"),
         }
@@ -134,7 +136,7 @@ thread_local! {
 }
 
 /// Properties every node read needs; all served from the cache.
-const PROPS: [UIProperty; 22] = [
+const PROPS: [UIProperty; 25] = [
     UIProperty::Name,
     UIProperty::ControlType,
     UIProperty::BoundingRectangle,
@@ -155,6 +157,9 @@ const PROPS: [UIProperty; 22] = [
     UIProperty::IsTogglePatternAvailable,
     UIProperty::IsSelectionItemPatternAvailable,
     UIProperty::IsExpandCollapsePatternAvailable,
+    UIProperty::ToggleToggleState,
+    UIProperty::SelectionItemIsSelected,
+    UIProperty::ExpandCollapseExpandCollapseState,
     UIProperty::IsRangeValuePatternAvailable,
     UIProperty::IsLegacyIAccessiblePatternAvailable,
 ];
@@ -213,6 +218,7 @@ struct Info {
     password: bool,
     pid: i32,
     value: Option<String>,
+    state: Option<ControlState>,
     value_ro: bool,
     value_pat: bool,
     invoke: bool,
@@ -240,6 +246,28 @@ fn read(el: &UIElement) -> Info {
         (w > 0 && h > 0).then(|| Rect { x: r.get_left() as f64, y: r.get_top() as f64, w: w as f64, h: h as f64 })
     });
     let value_pat = flag(el, UIProperty::IsValuePatternAvailable);
+    let toggle = flag(el, UIProperty::IsTogglePatternAvailable);
+    let select = flag(el, UIProperty::IsSelectionItemPatternAvailable);
+    let expand = flag(el, UIProperty::IsExpandCollapsePatternAvailable);
+    // UIA can supply default values for unsupported properties. Only
+    // interpret each value when the provider offers that pattern.
+    let state = if toggle {
+        match cached::<i32>(el, UIProperty::ToggleToggleState) {
+            Some(0) => Some(ControlState::Off),
+            Some(1) => Some(ControlState::On),
+            _ => None, // Indeterminate or missing
+        }
+    } else if select && flag(el, UIProperty::SelectionItemIsSelected) {
+        Some(ControlState::Selected)
+    } else if expand {
+        match cached::<i32>(el, UIProperty::ExpandCollapseExpandCollapseState) {
+            Some(0) => Some(ControlState::Collapsed),
+            Some(1 | 2) => Some(ControlState::Expanded),
+            _ => None, // LeafNode or missing
+        }
+    } else {
+        None
+    };
     Info {
         ct: el.get_cached_control_type().ok(),
         name: el.get_cached_name().unwrap_or_default(),
@@ -256,9 +284,10 @@ fn read(el: &UIElement) -> Info {
         value_ro: flag(el, UIProperty::ValueIsReadOnly),
         value_pat,
         invoke: flag(el, UIProperty::IsInvokePatternAvailable),
-        toggle: flag(el, UIProperty::IsTogglePatternAvailable),
-        select: flag(el, UIProperty::IsSelectionItemPatternAvailable),
-        expand: flag(el, UIProperty::IsExpandCollapsePatternAvailable),
+        state,
+        toggle,
+        select,
+        expand,
         range: flag(el, UIProperty::IsRangeValuePatternAvailable),
         legacy_action: cached::<String>(el, UIProperty::LegacyIAccessibleDefaultAction).unwrap_or_default(),
     }
@@ -356,6 +385,7 @@ fn to_node(i: &Info, path: String, parent: Option<ControlType>) -> Node {
         identifier: nonempty(&i.aid),
         frame: i.rect.filter(|_| !i.offscreen),
         enabled: Some(i.enabled),
+        state: i.state,
         actions,
         children: vec![],
     }
@@ -462,6 +492,7 @@ fn walk_app(u: &Uia, pid: i32, opts: &WalkOptions, start: Instant) -> Result<Sna
         identifier: None,
         frame: None,
         enabled: Some(true),
+        state: None,
         actions: vec![],
         children: vec![],
     };
@@ -947,7 +978,7 @@ impl MenuItem {
         match &self.how {
             How::Command { hwnd, id } => {
                 let h = HWND(*hwnd as *mut _);
-                if !crate::input::keys_read(h) {
+                if !crate::input::keys_read(h).map_err(Error::Input)? {
                     return Err(Error::Ax { op: "menu command (the app is still busy with earlier keys)", code: CANNOT_COMPLETE });
                 }
                 unsafe { PostMessageW(Some(h), WM_COMMAND, WPARAM(*id as usize), LPARAM(0)) }.map_err(|_| Error::Ax { op: "menu command", code: -25202 })
@@ -1064,7 +1095,7 @@ pub fn wake_web_accessibility(_pid: i32) -> (bool, bool) {
 }
 
 pub fn activate(pid: i32) -> bool {
-    win::front_of(pid).is_some_and(win::activate)
+    win::front_of(pid).is_some_and(|h| win::activate(h).unwrap_or(false))
 }
 
 pub fn set_frontmost(pid: i32, front: bool) -> Result<(), Error> {
@@ -1073,14 +1104,15 @@ pub fn set_frontmost(pid: i32, front: bool) -> Result<(), Error> {
 
 /// Run `f`, then give focus back to the window that had it before.
 pub fn keep_focus<T>(f: impl FnOnce() -> T) -> T {
-    let prev = win::foreground();
+    let prev = win::app_foreground();
     let out = f();
+    let current = win::app_foreground();
     if let Some(p) = prev
-        && win::foreground() != Some(p)
+        && current != Some(p)
         && win::is_window(p)
     {
-        std::thread::sleep(Duration::from_millis(40));
-        win::activate(p);
+        let _ = win::activate(p);
+        win::wait_foreground(current, |h| h == p);
     }
     out
 }
@@ -1091,7 +1123,7 @@ pub fn raise_window(w: &cube_frame::WindowInfo) -> Result<(), Error> {
     let own = Some(win::hwnd(w.id)).filter(|&h| win::is_window(h) && win::window_pid(h) == w.pid);
     let h = own.or_else(|| win::windows_of(w.pid).find(|&h| win::frame_of(h).is_some_and(|f| f.approx_eq(&w.bounds, 2.0))));
     match h {
-        Some(h) if win::activate(h) => Ok(()),
+        Some(h) if win::activate(h).map_err(Error::Input)? => Ok(()),
         Some(_) => Err(Error::Ax { op: "activate window", code: -25200 }),
         None => Err(Error::NoSuchPath("window with matching frame".into())),
     }

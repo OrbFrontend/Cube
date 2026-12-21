@@ -107,6 +107,14 @@ impl X {
     }
 }
 
+/// Two properties, independent of how many windows are open.
+pub(crate) fn active_window() -> Option<(i32, String)> {
+    let x = x().ok()?;
+    let w = *x.u32s(x.root, x.atoms.active_window, AtomEnum::WINDOW).first()?;
+    let pid = *x.u32s(w, x.atoms.wm_pid, AtomEnum::CARDINAL).first()? as i32;
+    (w != 0 && pid > 0).then(|| (pid, format!("x11:{w}")))
+}
+
 /// Normal windows and dialogs of the current desktop, front to back.
 pub(crate) fn desk() -> Result<Desk, String> {
     let x = x()?;
@@ -176,9 +184,19 @@ pub(crate) fn desk() -> Result<Desk, String> {
     Ok(Desk { windows, cursor: cursor(), active_pid })
 }
 
-pub(crate) fn cursor() -> Option<(f64, f64)> {
+fn pointer() -> Option<xproto::QueryPointerReply> {
     let x = x().ok()?;
-    let p = x.c.query_pointer(x.root).ok()?.reply().ok()?;
+    x.c.query_pointer(x.root).ok()?.reply().ok()
+}
+
+pub(crate) fn buttons_up() -> bool {
+    use xproto::KeyButMask as M;
+    let buttons = M::BUTTON1 | M::BUTTON2 | M::BUTTON3 | M::BUTTON4 | M::BUTTON5;
+    pointer().is_some_and(|p| p.mask & buttons == M::default())
+}
+
+pub(crate) fn cursor() -> Option<(f64, f64)> {
+    let p = pointer()?;
     Some((p.root_x as f64, p.root_y as f64))
 }
 
@@ -388,20 +406,11 @@ pub(crate) fn wait_modifiers_up() -> Result<(), String> {
     }
 }
 
-const SHIFT_L: i32 = 42;
-
-/// Press or release a keysym (a character), adding Shift when the layout needs it.
-pub(crate) fn key_sym(sym: i32, down: bool) -> Result<(), String> {
+/// Resolve Shift before sending anything so the focus guard also runs
+/// between Shift and the character. X keycodes start eight above evdev.
+pub(crate) fn stroke(sym: i32) -> Result<(i32, bool), String> {
     let (kc, shift) = keycode_for(sym as u32)?;
-    let kind = if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT };
-    if shift && down {
-        key_code(SHIFT_L, true)?;
-    }
-    fake(kind, kc, 0, 0)?;
-    if shift && !down {
-        key_code(SHIFT_L, false)?;
-    }
-    Ok(())
+    Ok((i32::from(kc) - 8, shift))
 }
 
 // ---- watching: XInput2 raw events and the pause grab ---------------------------

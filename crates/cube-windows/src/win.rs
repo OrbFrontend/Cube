@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use cube_frame::Rect;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, POINT, RECT};
@@ -12,9 +13,6 @@ use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersio
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -160,6 +158,30 @@ pub(crate) fn foreground() -> Option<HWND> {
     (!h.is_invalid()).then_some(h)
 }
 
+pub(crate) fn app_foreground() -> Option<HWND> {
+    foreground().filter(|&h| !matches!(class_of(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"))
+}
+
+/// During activation the old window, the taskbar or no window may briefly
+/// be in front. Stop if a different app takes over.
+pub(crate) fn wait_foreground(previous: Option<HWND>, target: impl Fn(HWND) -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if let Some(h) = app_foreground() {
+            if target(h) {
+                return true;
+            }
+            if Some(h) != previous {
+                return false;
+            }
+        }
+        if start.elapsed() >= Duration::from_millis(400) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The top-level window at a screen point (whatever is on top, any process).
 pub(crate) fn root_at(x: f64, y: f64) -> Option<HWND> {
     let h = unsafe { WindowFromPoint(POINT { x: x as i32, y: y as i32 }) };
@@ -261,18 +283,18 @@ pub(crate) fn processes() -> Vec<(i32, i32, String)> {
 /// (or one that just got input) do that; a tapped Alt counts as input, which
 /// is the usual way around the lock, and attaching to the foreground thread's
 /// input state covers the rest.
-pub(crate) fn activate(h: HWND) -> bool {
+pub(crate) fn activate(h: HWND) -> Result<bool, String> {
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
         if foreground() == Some(h) {
-            return true;
+            return Ok(true);
         }
         if SetForegroundWindow(h).as_bool() && foreground() == Some(h) {
-            return true;
+            return Ok(true);
         }
-        alt_tap();
+        crate::input::alt_tap()?;
         let fg = foreground();
         let me = GetCurrentThreadId();
         let theirs = fg.map(|f| thread_pid(f).0).filter(|&t| t != 0 && t != me);
@@ -284,18 +306,8 @@ pub(crate) fn activate(h: HWND) -> bool {
         if let Some(t) = theirs {
             let _ = AttachThreadInput(me, t, false);
         }
-        ok || foreground() == Some(h)
+        Ok(ok || foreground() == Some(h))
     }
-}
-
-/// Press and release Alt, marked as Cube's.
-fn alt_tap() {
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: CUBE_MARK } },
-    };
-    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
 /// A process's app windows, front to back.

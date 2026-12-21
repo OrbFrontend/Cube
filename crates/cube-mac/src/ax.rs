@@ -70,7 +70,7 @@ fn ax_error_name(code: i32) -> &'static str {
 pub use cube_frame::Rect;
 /// The platform contract's element handle.
 pub type Element = CFRetained<AXUIElement>;
-pub use cube_frame::ax::{ClickTargets, Control, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
+pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{Want, climb};
 use cube_frame::WindowInfo;
 
@@ -256,9 +256,9 @@ pub fn wake_web_accessibility(pid: i32) -> (bool, bool) {
     (set("AXManualAccessibility"), set("AXEnhancedUserInterface"))
 }
 
-const ATTRS: [&str; 10] = [
+const ATTRS: [&str; 13] = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXPosition", "AXSize",
-    "AXEnabled", "AXChildren",
+    "AXEnabled", "AXChildren", "AXSelected", "AXExpanded", "AXDisclosing",
 ];
 
 fn attr_names(names: &[&str]) -> CFRetained<CFArray<CFString>> {
@@ -289,16 +289,33 @@ fn read_node(el: &AXUIElement, path: String) -> (Node, Vec<CFRetained<AXUIElemen
 
     let kids = get(9).map(elements).unwrap_or_default();
 
+    let role = s(0).unwrap_or_else(|| "?".into());
+    let subrole = s(1);
+    let boolean = |i| get(i)?.downcast_ref::<CFBoolean>().map(|b| b.as_bool());
+    let tab = role == "AXTab" || subrole.as_deref() == Some("AXTabButton");
+    let state = if (tab || role == "AXRow") && boolean(10) == Some(true) {
+        Some(ControlState::Selected)
+    } else if matches!(role.as_str(), "AXCheckBox" | "AXSwitch" | "AXRadioButton") || subrole.as_deref() == Some("AXSwitch") {
+        match get(4).and_then(|v| v.downcast_ref::<CFNumber>()).and_then(|n| n.as_f64()) {
+            Some(1.0) if tab => Some(ControlState::Selected),
+            Some(1.0) => Some(ControlState::On),
+            Some(0.0) if !tab => Some(ControlState::Off),
+            _ => None,
+        }
+    } else {
+        boolean(11).or_else(|| boolean(12)).map(|b| if b { ControlState::Expanded } else { ControlState::Collapsed })
+    };
     let node = Node {
         path,
-        role: s(0).unwrap_or_else(|| "?".into()),
-        subrole: s(1),
+        role,
+        subrole,
+        state,
         title: s(2),
         description: s(3),
         value: s(4),
         identifier: s(5),
         frame: get(6).zip(get(7)).and_then(|(p, s)| frame(p, s)),
-        enabled: get(8).and_then(|v| v.downcast_ref::<CFBoolean>()).map(|b| b.as_bool()),
+        enabled: boolean(8),
         actions: action_names(el),
         children: vec![],
     };

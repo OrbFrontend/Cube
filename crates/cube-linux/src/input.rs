@@ -7,7 +7,7 @@
 //!   restore token, so later runs start silently (lab note 12).
 //!
 //! `CUBE_INPUT=x11|wlr|portal` forces one. None can send events to one app
-//! (macOS's tier 2, `CGEventPostToPid`): `Route::Pid` does nothing here, and
+//! (macOS's tier 2, `CGEventPostToPid`): `Route::Pid` is unsupported here, and
 //! keys always go to the focused window.
 //!
 //! Text is inserted through AT-SPI when the focused field supports it: no
@@ -230,8 +230,6 @@ fn landing_fit(sent: (f64, f64), went: (f64, f64), pixel: Option<(f64, f64)>) ->
     }
 }
 
-/// Wheel clicks for `dy` pixels on the portal outside KDE (about 110 px a
-/// click, lab 27): at least one, in the direction of `dy`.
 /// Wheel clicks for `dy` pixels: about 110 px each (lab 27, 29), at least one,
 /// at most 100 (about ten screens).
 fn wheel_clicks(dy: i32) -> i32 {
@@ -255,24 +253,25 @@ fn step(from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
     motion(to.0, to.1)
 }
 
-/// Refuse to press anything on a consent or password prompt (`screen::is_protected`):
-/// the pointer's window for buttons, the active window for keys. Checked on
-/// every press, against fresh window state.
-fn guard(pointer: bool) -> Result<(), String> {
+fn guard_prompt(pid: i32) -> Result<(), String> {
+    if screen::is_protected(pid) {
+        return Err("refused: a system consent or password prompt is there".into());
+    }
+    Ok(())
+}
+
+/// Check the window at the pointer on every press. In screen mode only
+/// the active window is known.
+fn guard_pointer() -> Result<(), String> {
     screen::invalidate();
     let d = screen::desk()?;
-    // In screen mode every window covers the monitor: the active one is at the pointer.
-    let at_pointer = if pointer && desk::route() != DeskRoute::Generic { d.cursor.and_then(|(x, y)| screen::topmost_at(x, y)).map(|w| w.pid) } else { None };
-    let pid = at_pointer.or(d.active_pid);
-    match pid {
-        Some(p) if screen::is_protected(p) => Err("refused: a system consent or password prompt is there".into()),
-        _ => Ok(()),
-    }
+    let at_pointer = if desk::route() != DeskRoute::Generic { d.cursor.and_then(|(x, y)| screen::topmost_at(x, y)).map(|w| w.pid) } else { None };
+    at_pointer.or(d.active_pid).map_or(Ok(()), guard_prompt)
 }
 
 fn button(code: i32, down: bool) -> Result<(), String> {
     if down {
-        guard(true)?;
+        guard_pointer()?;
     }
     match via() {
         Via::X11 => crate::x11::button(if code == BTN_LEFT { 1 } else { 3 }, down),
@@ -282,12 +281,9 @@ fn button(code: i32, down: bool) -> Result<(), String> {
 }
 
 fn key(k: Key, down: bool) -> Result<(), String> {
-    if down {
-        guard(false)?;
-    }
     match (via(), k) {
         (Via::X11, Key::Code(c)) => crate::x11::key_code(c, down),
-        (Via::X11, Key::Sym(sym)) => crate::x11::key_sym(sym, down),
+        (Via::X11, Key::Sym(_)) => unreachable!("resolved before pressing"),
         (Via::Wlr, Key::Code(c)) => crate::vinput::key_code(c, down),
         (Via::Wlr, Key::Sym(sym)) => crate::vinput::key_sym(sym, down),
         (Via::Portal, Key::Code(c)) => call("NotifyKeyboardKeycode", |s, _| Ok((s, no_opts(), c, down as u32))),
@@ -295,20 +291,103 @@ fn key(k: Key, down: bool) -> Result<(), String> {
     }
 }
 
-fn tap(k: Key) -> Result<(), String> {
-    key(k, true)?;
-    sleep(Duration::from_millis(8));
-    key(k, false)?;
-    sleep(Duration::from_millis(8));
-    Ok(())
+/// Keys are global. Pin both the process and the window (two documents
+/// can belong to the same process), never the title, which typing can change.
+struct Focus {
+    window: (i32, String),
+    kwin: Option<crate::kwin::Script>,
+    typed: usize,
+    total: usize,
 }
 
-/// Keys go to the focused window, so they're only sent while `pid`'s window has focus.
-fn ensure_front(pid: i32) -> Result<(), String> {
-    screen::invalidate();
-    match screen::desk()?.active_pid {
-        Some(p) if p == pid => Ok(()),
-        _ => Err("the target window isn't focused (on Wayland, keys go to the focused window)".into()),
+impl Focus {
+    fn start(pid: i32, total: usize) -> Result<Self, String> {
+        let (window, kwin) = if desk::route() == DeskRoute::Kwin {
+            let (active, script) = crate::kwin::watch_focus()?;
+            (active, Some(script))
+        } else {
+            (desk::active_window(), None)
+        };
+        let window = window.filter(|w| w.0 == pid)
+            .ok_or("the target window isn't focused (on Wayland, keys go to the focused window)")?;
+        guard_prompt(pid)?;
+        Ok(Self { window, kwin, typed: 0, total })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let now = self.kwin.as_ref().map_or_else(desk::active_window, |s| s.changed_to(&self.window));
+        self.check_window(now)
+    }
+
+    fn check_window(&self, now: Option<(i32, String)>) -> Result<(), String> {
+        if now.as_ref() == Some(&self.window) {
+            return guard_prompt(self.window.0);
+        }
+        screen::invalidate();
+        let who = match now {
+            Some((desk::UNKNOWN_PID, _)) | None => "an unknown window".into(),
+            Some((pid, _)) => std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|s| s.trim().to_string()).unwrap_or_else(|_| format!("pid {pid}")),
+        };
+        Err(format!("typed {} of {} characters; focus moved to {who}", self.typed, self.total))
+    }
+
+    fn press(&self, k: Key) -> Result<(), String> {
+        self.check()?;
+        key(k, true)
+    }
+
+    fn send(mut self, plan: impl IntoIterator<Item = (Key, Vec<i32>)>) -> Result<(), String> {
+        as_own(|| {
+            let mut held = vec![];
+            let mut failed_release = None;
+            let mut r = (|| {
+                for (mut k, mut mods) in plan {
+                    if let (Via::X11, Key::Sym(sym)) = (via(), k) {
+                        let (code, shift) = crate::x11::stroke(sym)?;
+                        k = Key::Code(code);
+                        if shift && !mods.contains(&KEY_LEFTSHIFT) {
+                            mods.push(KEY_LEFTSHIFT);
+                        }
+                    }
+                    for i in (0..held.len()).rev() {
+                        let m = held[i];
+                        if !mods.contains(&m) {
+                            key(Key::Code(m), false).inspect_err(|_| failed_release = Some(m))?;
+                            held.remove(i);
+                        }
+                    }
+                    for m in mods {
+                        if !held.contains(&m) {
+                            self.press(Key::Code(m))?;
+                            held.push(m);
+                        }
+                    }
+                    self.press(k)?;
+                    // Never wait for a focus read with a repeating key down.
+                    // The last key may itself change focus (Return, Ctrl+O).
+                    if let Err(e) = key(k, false) {
+                        let _ = key(k, false);
+                        return Err(e);
+                    }
+                    self.typed += 1;
+                    sleep(Duration::from_millis(8));
+                }
+                Ok(())
+            })();
+            // Retry each failed release once, including failures during cleanup.
+            for i in (0..held.len()).rev() {
+                let m = held[i];
+                if let Err(e) = key(Key::Code(m), false) {
+                    r = r.and(Err(e));
+                    if failed_release == Some(m) || key(Key::Code(m), false).is_err() {
+                        continue;
+                    }
+                }
+                held.remove(i);
+            }
+            r
+        })
     }
 }
 
@@ -343,7 +422,7 @@ fn combo_stroke(layout: &keymap::Layout, c: char) -> Result<keymap::Stroke, Stri
 
 pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
     let (flags, mut k) = parse_combo(combo)?;
-    ensure_front(pid)?;
+    let focus = Focus::start(pid, 1)?;
     let mut mods: Vec<i32> = [(CTRL, KEY_LEFTCTRL), (SHIFT, KEY_LEFTSHIFT), (OPT, KEY_LEFTALT), (SUPER, KEY_LEFTMETA)]
         .iter()
         .filter(|(f, _)| flags & f != 0)
@@ -361,34 +440,22 @@ pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
     if via() == Via::X11 {
         crate::x11::wait_modifiers_up()?;
     }
-    watch::set_borrowing(true);
-    // Release every modifier that went down, even when a press fails midway:
-    // a Shift left held turns all later typing into SHIFTED TEXT>
-    let mut held = vec![];
-    let r = (|| {
-        for m in &mods {
-            key(Key::Code(*m), true)?;
-            held.push(*m);
-        }
-        tap(k)
-    })();
-    for m in held.iter().rev() {
-        let _ = key(Key::Code(*m), false);
-    }
-    watch::set_borrowing(false);
-    r
+    focus.send([(k, mods)])
 }
 
 /// Type text into `pid`'s focused field: inserted through accessibility when
 /// the field allows it, else as key events. Newlines become Return. An error
 /// says why nothing (or not all) was typed.
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
+    let mut focus = Focus::start(pid, text.chars().count())?;
     if crate::ax::insert_into_focused(pid, text) {
         return Ok(());
     }
-    ensure_front(pid)?;
     if via() == Via::Portal {
-        return type_keycodes(text);
+        // Use keycodes here: KWin's keysym path can leave Shift held (lab 26).
+        let plan = strokes(&keymap::current()?, text)?;
+        focus.total = plan.len();
+        return focus.send(plan.into_iter().map(|s| (Key::Code(s.code), s.mods)));
     }
     let syms: Vec<i32> = text.chars().filter(|c| !c.is_control()).map(keysym).collect();
     if wlr() {
@@ -397,17 +464,14 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         crate::x11::preload(&syms)?;
         crate::x11::wait_modifiers_up()?;
     }
-    as_own(|| {
-        for c in text.chars() {
-            match c {
-                '\n' => tap(Key::Code(KEY_ENTER))?,
-                '\t' => tap(Key::Code(KEY_TAB))?,
-                c if c.is_control() => {}
-                c => tap(Key::Sym(keysym(c)))?,
-            }
-        }
-        Ok(())
-    })
+    let keys = text.chars().filter_map(|c| match c {
+        '\n' => Some(Key::Code(KEY_ENTER)),
+        '\t' => Some(Key::Code(KEY_TAB)),
+        c if c.is_control() => None,
+        c => Some(Key::Sym(keysym(c))),
+    });
+    focus.total = keys.clone().count();
+    focus.send(keys.map(|k| (k, vec![])))
 }
 
 /// Keys and modifiers for typing `text` on `layout`, or the characters it has
@@ -440,37 +504,6 @@ fn strokes(layout: &keymap::Layout, text: &str) -> Result<Vec<keymap::Stroke>, S
     }
 }
 
-/// The portal: keycodes, with Cube holding the modifiers itself (lab note 26).
-/// Keysyms leave Shift to the compositor, and KWin's sticks.
-fn type_keycodes(text: &str) -> Result<(), String> {
-    let plan = strokes(&keymap::current()?, text)?;
-    as_own(|| {
-        let mut held: Vec<i32> = vec![];
-        let r = (|| {
-            for s in &plan {
-                for m in held.clone() {
-                    if !s.mods.contains(&m) {
-                        key(Key::Code(m), false)?;
-                        held.retain(|h| *h != m);
-                    }
-                }
-                for m in &s.mods {
-                    if !held.contains(m) {
-                        key(Key::Code(*m), true)?;
-                        held.push(*m);
-                    }
-                }
-                tap(Key::Code(s.code))?;
-            }
-            Ok(())
-        })();
-        for m in held.iter().rev() {
-            let _ = key(Key::Code(*m), false);
-        }
-        r
-    })
-}
-
 // ---- mouse ------------------------------------------------------------------
 
 /// macOS targets pid-routed clicks at a window; nothing to do here.
@@ -490,20 +523,13 @@ fn as_own(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     r
 }
 
-/// `as_own`, reporting a failure as `what`.
-fn borrowed(what: &str, f: impl FnOnce() -> Result<(), String>) {
-    if let Err(e) = as_own(f) {
-        eprintln!("{what}: {e}");
-    }
-}
-
 /// Click once or twice. `Route::Global` leaves the cursor at the point.
-pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) {
+pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) -> Result<(), String> {
     if route != Route::Global {
-        return;
+        return Err("This pointer action requires Borrow cursor on Linux".into());
     }
     let code = if button_ == Button::Left { BTN_LEFT } else { BTN_RIGHT };
-    borrowed("click", || {
+    as_own(|| {
         motion(x, y)?;
         sleep(Duration::from_millis(30));
         for n in 1..=count.max(1) {
@@ -515,12 +541,12 @@ pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) {
             button(code, false)?;
         }
         Ok(())
-    });
+    })
 }
 
 /// Drag in small steps, leaving the cursor at (x2, y2).
-pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
-    borrowed("drag", || {
+pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
+    as_own(|| {
         motion(x1, y1)?;
         sleep(Duration::from_millis(40));
         button(BTN_LEFT, true)?;
@@ -530,20 +556,23 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
         for i in 1..=steps {
             let t = i as f64 / steps as f64;
             let next = (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
-            step(at, next)?;
+            if let Err(e) = step(at, next) {
+                let _ = button(BTN_LEFT, false);
+                return Err(e);
+            }
             at = next;
             sleep(Duration::from_millis(16));
         }
         sleep(Duration::from_millis(60));
         button(BTN_LEFT, false)
-    });
+    })
 }
 
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.
-pub fn hover(x: f64, y: f64) -> (f64, f64) {
+pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     let was = cursor_location();
-    borrowed("hover", || motion(x, y));
-    was
+    as_own(|| motion(x, y))?;
+    Ok(was)
 }
 
 /// Put the pointer at a global point (on Wayland this is a motion event too).
@@ -551,19 +580,24 @@ pub fn warp(x: f64, y: f64) {
     if x.is_nan() || y.is_nan() {
         return; // where the pointer was isn't known (see `cursor_location`)
     }
-    borrowed("warp", || motion(x, y));
+    if let Err(e) = as_own(|| motion(x, y)) {
+        eprintln!("warp: {e}");
+    }
 }
 
 /// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).
 /// `Route::Global` leaves the cursor there.
-pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
+pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
     if route != Route::Global {
-        return;
+        return Err("This pointer action requires Borrow cursor on Linux".into());
     }
-    borrowed("scroll", || {
+    if dy == 0 {
+        return Ok(());
+    }
+    as_own(|| {
         motion(x, y)?;
         sleep(Duration::from_millis(30));
-        guard(true)?;
+        guard_pointer()?;
         if via() == Via::X11 {
             return crate::x11::wheel(wheel_clicks(dy));
         }
@@ -592,7 +626,7 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
             sleep(Duration::from_millis(16));
         }
         Ok(())
-    });
+    })
 }
 
 // ---- user activity ----------------------------------------------------------
@@ -609,7 +643,7 @@ pub fn user_idle_secs() -> f64 {
 pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
     let start = std::time::Instant::now();
     loop {
-        if user_idle_secs() >= quiet {
+        if user_idle_secs() >= quiet && (desk::route() != DeskRoute::X11 || crate::x11::buttons_up()) {
             return true;
         }
         if start.elapsed().as_secs_f64() > max {
@@ -640,6 +674,14 @@ mod tests {
         assert_eq!(landing_fit((5.0, 5.0), (4.0, 4.0), Some((0.8, 0.8))), None);
         // Neither fits (the person moved the mouse): nothing learned.
         assert_eq!(landing_fit((768.0, 480.0), (100.0, 900.0), Some((0.5, 0.5))), None);
+    }
+
+    #[test]
+    fn typing_stops_on_a_window_change_even_within_one_app() {
+        let focus = Focus { kwin: None, window: (12345678, "one".into()), typed: 2, total: 5 };
+        for other in [Some((12345678, "two".into())), Some((12345679, "one".into())), None] {
+            assert!(focus.check_window(other).unwrap_err().starts_with("typed 2 of 5 characters; focus moved to "));
+        }
     }
 
     #[test]

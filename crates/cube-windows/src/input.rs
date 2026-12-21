@@ -9,23 +9,28 @@
 //! app after bringing it to the front, as on Wayland.
 //!
 //! Windows refuses input into elevated apps' windows from a normal process
-//! (UIPI) and has no input on the secure desktop; those simply don't react.
+//! (UIPI) and has no input on the secure desktop.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 pub use cube_frame::input::{Button, Route};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetWindowDpiAwarenessContext,
+    PhysicalToLogicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    GetAsyncKeyState, GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
+    VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GetCursorPos, GetSystemMetrics,
@@ -139,9 +144,43 @@ fn kb(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn send(inputs: &[INPUT]) {
-    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    mark_our_input();
+fn send(inputs: &[INPUT]) -> usize {
+    let n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
+    if n > 0 {
+        mark_our_input();
+    }
+    n
+}
+
+/// Combos release in reverse order, text in down/up pairs. Only undo
+/// presses in the prefix Windows accepted.
+fn releases(accepted: &[INPUT]) -> Vec<INPUT> {
+    let mut held = vec![];
+    for event in accepted {
+        let k = unsafe { event.Anonymous.ki };
+        if k.dwFlags.contains(KEYEVENTF_KEYUP) {
+            held.pop();
+        } else {
+            held.push(kb(k.wVk.0, k.wScan, k.dwFlags | KEYEVENTF_KEYUP));
+        }
+    }
+    held.reverse();
+    held
+}
+
+fn send_keys(inputs: &[INPUT]) -> Result<(), String> {
+    let n = send(inputs);
+    if n == inputs.len() {
+        return Ok(());
+    }
+    for event in releases(&inputs[..n]) {
+        send(&[event]);
+    }
+    Err(format!("input was blocked: Windows accepted {n} of {} keyboard events", inputs.len()))
+}
+
+pub(crate) fn alt_tap() -> Result<(), String> {
+    send_keys(&[kb(VK_MENU.0, 0, KEYBD_EVENT_FLAGS(0)), kb(VK_MENU.0, 0, KEYEVENTF_KEYUP)])
 }
 
 const MODS: [(u8, VIRTUAL_KEY); 4] = [(CTRL, VK_CONTROL), (SHIFT, VK_SHIFT), (ALT, VK_MENU), (WIN, VK_LWIN)];
@@ -176,27 +215,28 @@ const READ_LIMIT: Duration = Duration::from_secs(10);
 ///
 /// A marker key goes in behind the others. Its toggle bit, read while sharing
 /// the app's input state, flips when the app takes the marker out.
-pub(crate) fn keys_read(app: HWND) -> bool {
+pub(crate) fn keys_read(app: HWND) -> Result<bool, String> {
+    check_target(win::window_pid(app))?;
     let (thread, _) = win::thread_pid(app);
     // Keys go to the window in front: elsewhere a marker would reach another app.
     if !win::foreground().is_some_and(|f| win::thread_pid(f).0 == thread) {
-        return true;
+        return Ok(true);
     }
     let me = unsafe { GetCurrentThreadId() };
     // Refused for an app running as administrator, which takes no keys from Cube either.
     if !unsafe { AttachThreadInput(me, thread, true) }.as_bool() {
-        return true;
+        return Ok(true);
     }
     let toggled = || unsafe { GetKeyState(MARKER as i32) } & 1;
     let (before, start) = (toggled(), Instant::now());
-    send(&[kb(MARKER, 0, KEYBD_EVENT_FLAGS(0)), kb(MARKER, 0, KEYEVENTF_KEYUP)]);
+    let sent = send_keys(&[kb(MARKER, 0, KEYBD_EVENT_FLAGS(0)), kb(MARKER, 0, KEYEVENTF_KEYUP)]);
     let mut read = false;
-    while !read && start.elapsed() < READ_LIMIT {
+    while sent.is_ok() && !read && start.elapsed() < READ_LIMIT {
         sleep(Duration::from_millis(2));
         read = toggled() != before;
     }
     let _ = unsafe { AttachThreadInput(me, thread, false) };
-    read
+    sent.map(|_| read)
 }
 
 fn combo_inputs(mods: u8, key: Key) -> Vec<INPUT> {
@@ -208,32 +248,54 @@ fn combo_inputs(mods: u8, key: Key) -> Vec<INPUT> {
     v
 }
 
-/// The app owns the window in front. SendInput goes to whatever window that
-/// is, so keys are sent only while it holds: you may switch apps mid-way.
-fn in_front(pid: i32) -> bool {
-    win::foreground().is_some_and(|f| win::window_pid(f) == pid)
+fn elevated(pid: i32) -> windows::core::Result<bool> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32)?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        opened?;
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        let result = GetTokenInformation(token, TokenElevation, Some((&raw mut info).cast()), size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        let _ = CloseHandle(token);
+        result?;
+        Ok(info.TokenIsElevated != 0)
+    }
+}
+
+/// UIPI can drop input without setting a Windows error.
+fn check_target(pid: i32) -> Result<(), String> {
+    static CUBE_ELEVATED: OnceLock<Option<bool>> = OnceLock::new();
+    // Protected processes and anti-cheat games can deny token access without being elevated.
+    if *CUBE_ELEVATED.get_or_init(|| elevated(std::process::id() as i32).ok()) == Some(false) && matches!(elevated(pid), Ok(true)) {
+        return Err("input was blocked: the app runs as administrator so Cube's input cannot reach it".into());
+    }
+    Ok(())
 }
 
 /// The app's window in front, or an error that says why not.
 fn ensure_front(pid: i32) -> Result<(), String> {
-    if in_front(pid) {
+    check_target(pid)?;
+    let previous = win::app_foreground();
+    if previous.is_some_and(|h| win::window_pid(h) == pid) {
         return Ok(());
     }
     let h = win::front_of(pid).ok_or_else(|| format!("pid {pid} has no window to type into"))?;
-    if !win::activate(h) {
-        return Err("Windows didn't let Cube bring the app to the front".into());
+    let activated = win::activate(h)?;
+    if win::wait_foreground(previous, |f| win::window_pid(f) == pid) {
+        Ok(())
+    } else if activated {
+        Err("Another window came to the front before Cube could type".into())
+    } else {
+        Err("Windows didn't let Cube bring the app to the front".into())
     }
-    sleep(Duration::from_millis(80));
-    if !in_front(pid) {
-        return Err("Another window came to the front before Cube could type".into());
-    }
-    Ok(())
 }
 
 pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
     let (mods, key) = parse_combo(combo)?;
     ensure_front(pid)?;
-    send(&combo_inputs(mods, key));
+    send_keys(&combo_inputs(mods, key))?;
     sleep(Duration::from_millis(30));
     Ok(())
 }
@@ -283,10 +345,10 @@ fn text_batches(text: &str) -> Vec<Vec<INPUT>> {
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     ensure_front(pid)?;
     for (i, batch) in text_batches(text).iter().enumerate() {
-        if i > 0 && !in_front(pid) {
+        if i > 0 && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
             return Err("another window came to the front; stopped typing partway".into());
         }
-        send(batch);
+        send_keys(batch)?;
         sleep(Duration::from_millis(10));
     }
     Ok(())
@@ -322,32 +384,93 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
     }
 }
 
-fn move_to(x: f64, y: f64) {
-    let (nx, ny) = normalized(x, y);
-    send(&[mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0)]);
+fn check_point(x: f64, y: f64) -> Result<(), String> {
+    if let Some(h) = win::root_at(x, y) {
+        check_target(win::window_pid(h))?;
+    }
+    Ok(())
 }
 
-fn press(button: Button, down: bool) {
+fn send_mouse(event: INPUT) -> Result<(), String> {
+    if send(&[event]) != 1 {
+        return Err("input was blocked: Windows didn't accept the mouse event".into());
+    }
+    Ok(())
+}
+
+fn move_to(x: f64, y: f64) -> Result<(), String> {
+    let (nx, ny) = normalized(x, y);
+    send_mouse(mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0))?;
+    let reached = || -> Result<bool, String> {
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p) }.map_err(|e| format!("can't check where the pointer landed: {e}"))?;
+        Ok((p.x as f64 - x).abs() <= 1.0 && (p.y as f64 - y).abs() <= 1.0)
+    };
+    if !reached()? {
+        set_position(x, y)?;
+        if !reached()? {
+            return Err("the pointer couldn't reach that point (an app is confining it)".into());
+        }
+    }
+    Ok(())
+}
+
+fn press(button: Button, down: bool) -> Result<(), String> {
     let flags = match (button, down) {
         (Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
         (Button::Left, false) => MOUSEEVENTF_LEFTUP,
         (Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
         (Button::Right, false) => MOUSEEVENTF_RIGHTUP,
     };
-    send(&[mouse_input(flags, 0, 0, 0)]);
+    let event = mouse_input(flags, 0, 0, 0);
+    let result = send_mouse(event);
+    if !down && result.is_err() {
+        send(&[event]); // best effort: don't leave the button held
+    }
+    result
 }
 
-/// The deepest visible, enabled window of `pid` under the screen point,
-/// and the point in its client coordinates.
-fn target_at(pid: i32, x: f64, y: f64) -> Option<(HWND, POINT)> {
-    let root = win::root_at(x, y).filter(|&h| win::window_pid(h) == pid || win::thread_pid(h).1 == pid)?;
+struct RestoreDpi(DPI_AWARENESS_CONTEXT);
+
+impl Drop for RestoreDpi {
+    fn drop(&mut self) {
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+/// PostMessage doesn't scale coordinates. Do the hit test in each window's
+/// own space, starting from the physical point even for mixed-DPI children.
+/// Buttons need client coordinates, wheels need screen coordinates.
+fn target_at(pid: i32, x: f64, y: f64) -> Result<(HWND, POINT, POINT), String> {
+    check_target(pid)?;
+    let root = win::root_at(x, y).filter(|&h| win::window_pid(h) == pid || win::thread_pid(h).1 == pid)
+        .ok_or("the target app has no window at that point")?;
     let mut h = root;
     loop {
-        let mut p = POINT { x: x as i32, y: y as i32 };
-        let _ = unsafe { ScreenToClient(h, &mut p) };
+        let mut screen = POINT { x: x as i32, y: y as i32 };
+        let context = unsafe { GetWindowDpiAwarenessContext(h) };
+        let _restore;
+        if unsafe { GetAwarenessFromDpiAwarenessContext(context) } != DPI_AWARENESS_PER_MONITOR_AWARE {
+            if !unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(h), &mut screen) }.as_bool() {
+                return Err("Windows couldn't scale the point for the target window".into());
+            }
+            let previous = unsafe { SetThreadDpiAwarenessContext(context) };
+            if previous.0.is_null() {
+                return Err("Windows couldn't use the target window's DPI awareness".into());
+            }
+            _restore = RestoreDpi(previous);
+        }
+        let mut p = screen;
+        if !unsafe { ScreenToClient(h, &mut p) }.as_bool() {
+            return Err("Windows couldn't locate the point in the target window".into());
+        }
         let child = unsafe { ChildWindowFromPointEx(h, p, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT) };
         if child.is_invalid() || child == h {
-            return Some((h, p));
+            let owner = win::thread_pid(h).1;
+            if owner != pid {
+                check_target(owner)?;
+            }
+            return Ok((h, p, screen));
         }
         h = child;
     }
@@ -357,79 +480,101 @@ fn lparam(p: POINT) -> LPARAM {
     LPARAM((((p.y as u16 as u32) << 16) | p.x as u16 as u32) as isize)
 }
 
-fn post(h: HWND, msg: u32, w: usize, p: POINT) {
-    let _ = unsafe { PostMessageW(Some(h), msg, WPARAM(w), lparam(p)) };
+fn post(h: HWND, msg: u32, w: usize, p: POINT) -> Result<(), String> {
+    unsafe { PostMessageW(Some(h), msg, WPARAM(w), lparam(p)) }.map_err(|e| format!("input was blocked: Windows couldn't post the mouse event: {e}"))
 }
 
 /// Tier 2: button messages straight to the app's window under the point.
-fn post_click(pid: i32, x: f64, y: f64, button: Button, count: i64) -> bool {
-    let Some((h, p)) = target_at(pid, x, y) else { return false };
+fn post_click(pid: i32, x: f64, y: f64, button: Button, count: i64) -> Result<(), String> {
+    let (h, p, _) = target_at(pid, x, y)?;
     let (down, up, held) = match button {
         Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
         Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
     };
-    post(h, WM_MOUSEMOVE, 0, p);
+    post(h, WM_MOUSEMOVE, 0, p)?;
     sleep(Duration::from_millis(20));
     for n in 1..=count.max(1) {
         // A real double click arrives as down, up, double-click, up.
         let msg = if n == 2 && button == Button::Left { WM_LBUTTONDBLCLK } else { down };
-        post(h, msg, held, p);
+        post(h, msg, held, p)?;
         sleep(Duration::from_millis(40));
-        post(h, up, 0, p);
+        if let Err(e) = post(h, up, 0, p) {
+            let _ = post(h, up, 0, p);
+            return Err(e);
+        }
         sleep(Duration::from_millis(60));
     }
-    true
+    Ok(())
 }
 
 /// Click once or twice. `Route::Global` leaves the cursor at the point.
-pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) {
+pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) -> Result<(), String> {
     if let Route::Pid(pid) = route {
-        post_click(pid, x, y, button, count);
-        return;
+        return post_click(pid, x, y, button, count);
     }
-    move_to(x, y);
+    check_point(x, y)?;
+    move_to(x, y)?;
     sleep(Duration::from_millis(30));
     for n in 1..=count.max(1) {
         if n > 1 {
             sleep(Duration::from_millis(60));
         }
-        press(button, true);
+        press(button, true)?;
         sleep(Duration::from_millis(40));
-        press(button, false);
+        press(button, false)?;
     }
+    Ok(())
 }
 
 /// Drag in small steps, leaving the cursor at (x2, y2).
 /// Real input only: drag-and-drop reads the button state.
-pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) {
-    move_to(x1, y1);
+pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
+    check_point(x1, y1)?;
+    check_point(x2, y2)?;
+    move_to(x1, y1)?;
     sleep(Duration::from_millis(40));
-    press(Button::Left, true);
+    press(Button::Left, true)?;
     sleep(Duration::from_millis(80));
     let steps = 16;
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
-        move_to(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+        if let Err(e) = move_to(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t) {
+            let _ = press(Button::Left, false);
+            return Err(e);
+        }
         sleep(Duration::from_millis(16));
     }
     sleep(Duration::from_millis(60));
-    press(Button::Left, false);
+    press(Button::Left, false)
 }
 
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.
-pub fn hover(x: f64, y: f64) -> (f64, f64) {
+pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
+    check_point(x, y)?;
     let was = cursor_location();
-    move_to(x, y);
-    was
+    if was.0.is_nan() {
+        return Err("Windows couldn't read the pointer position".into());
+    }
+    move_to(x, y)?;
+    Ok(was)
 }
 
-/// Put the pointer at a global point (no input event, so no hook sees it).
+/// Put the pointer at a global point.
 pub fn warp(x: f64, y: f64) {
     if x.is_nan() || y.is_nan() {
         return;
     }
-    let _ = unsafe { SetCursorPos(x as i32, y as i32) };
+    let _ = set_position(x, y);
+}
+
+fn set_position(x: f64, y: f64) -> Result<(), String> {
+    // SetCursorPos takes no dwExtraInfo. Keep an outer borrow intact.
+    let borrowing = crate::watch::begin_warp();
+    let result = unsafe { SetCursorPos(x.round() as i32, y.round() as i32) };
+    crate::watch::set_borrowing(borrowing);
+    result.map_err(|e| format!("Windows couldn't position the pointer: {e}"))?;
     mark_our_input();
+    Ok(())
 }
 
 /// One wheel notch (120) for this many pixels the model asks for: a notch
@@ -438,27 +583,32 @@ const PIXELS_PER_NOTCH: f64 = 100.0;
 
 /// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).
 /// `Route::Global` leaves the cursor there.
-pub fn scroll(route: Route, x: f64, y: f64, dy: i32) {
-    let total = (-(dy as f64) / PIXELS_PER_NOTCH * 120.0).round() as i32;
-    // A few chunks, so apps see a gesture rather than a jump.
-    let chunks = 6;
-    let step = total / chunks;
-    if let Route::Pid(pid) = route {
-        // The wheel message carries screen coordinates; the app routes it.
-        let Some((h, _)) = target_at(pid, x, y) else { return };
-        let p = POINT { x: x as i32, y: y as i32 };
-        for _ in 0..chunks {
-            post(h, WM_MOUSEWHEEL, (step as i16 as u16 as usize) << 16, p);
-            sleep(Duration::from_millis(16));
-        }
-        return;
+pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
+    if dy == 0 {
+        return Ok(());
     }
-    move_to(x, y);
-    sleep(Duration::from_millis(30));
-    for _ in 0..chunks {
-        send(&[mouse_input(MOUSEEVENTF_WHEEL, 0, 0, step)]);
+    // Both routes end up in WM_MOUSEWHEEL with a signed 16-bit delta per step.
+    const MAX_TOTAL: i64 = 6 * (i16::MAX as i64 / 120 * 120);
+    let total = (-(dy as f64) / PIXELS_PER_NOTCH * 120.0).round() as i64;
+    let steps = cube_frame::input::scroll_steps(total.clamp(-MAX_TOTAL, MAX_TOTAL), 120);
+    let target = match route {
+        Route::Pid(pid) => Some(target_at(pid, x, y)?),
+        Route::Global => {
+            check_point(x, y)?;
+            move_to(x, y)?;
+            sleep(Duration::from_millis(30));
+            None
+        }
+    };
+    for step in steps {
+        if let Some((h, _, screen)) = target {
+            post(h, WM_MOUSEWHEEL, (step as u16 as usize) << 16, screen)?;
+        } else {
+            send_mouse(mouse_input(MOUSEEVENTF_WHEEL, 0, 0, step))?;
+        }
         sleep(Duration::from_millis(16));
     }
+    Ok(())
 }
 
 // ---- user activity ------------------------------------------------------------
@@ -493,7 +643,7 @@ pub fn user_idle_secs() -> f64 {
 pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
     let start = Instant::now();
     loop {
-        if user_idle_secs() >= quiet {
+        if user_idle_secs() >= quiet && [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().all(|k| unsafe { GetAsyncKeyState(k.0 as i32) >= 0 }) {
             return true;
         }
         if start.elapsed().as_secs_f64() > max {
@@ -526,6 +676,25 @@ mod tests {
         let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 });
         let keys: Vec<(u16, bool)> = v.iter().map(|i| unsafe { (i.Anonymous.ki.wVk.0, i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP)) }).collect();
         assert_eq!(keys, [(VK_CONTROL.0, false), (VK_SHIFT.0, false), (b'S' as u16, false), (b'S' as u16, true), (VK_SHIFT.0, true), (VK_CONTROL.0, true)]);
+    }
+
+    #[test]
+    fn partial_batches_only_release_held_keys() {
+        let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 });
+        for (n, count) in [0, 1, 2, 3, 2, 1, 0].into_iter().enumerate() {
+            let up = releases(&v[..n]);
+            assert_eq!(up.len(), count);
+            for (event, down) in up.iter().zip(v[..count].iter().rev()) {
+                unsafe {
+                    assert!(event.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+                    assert_eq!(event.Anonymous.ki.wVk, down.Anonymous.ki.wVk);
+                }
+            }
+        }
+        let text = text_batches("ab").concat();
+        let up = releases(&text[..3]);
+        assert_eq!(up.len(), 1);
+        assert_eq!(unsafe { up[0].Anonymous.ki.wScan }, b'b' as u16);
     }
 
     #[test]

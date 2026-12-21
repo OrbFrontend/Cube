@@ -482,6 +482,9 @@ impl Lease {
 }
 
 pub(crate) struct Ctx {
+    /// A scroll needs the next look's settling pass before it can report
+    /// its distance. Don't wait again if that picture is still current.
+    settled_scroll: Option<(Frame, bool, Instant)>,
     lease: Option<Lease>,
     pub(crate) ghost: Option<platform::overlay::Overlay>,
     /// The terminal Cube was started from: never worked in, focus returns there.
@@ -521,6 +524,7 @@ impl Ctx {
     pub(crate) fn new(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
         Self {
             console,
+            settled_scroll: None,
             lease: None,
             ghost: platform::overlay::Overlay::new(),
             home,
@@ -943,8 +947,20 @@ fn maybe_chrome(areas: Option<&[ax::Rect]>, x: f64, y: f64) -> bool {
     areas.is_none_or(|areas| areas.iter().any(|r| r.x - 1.0 <= x && x <= r.x + r.w + 1.0 && r.y - 1.0 <= y && y <= r.y + r.h + 1.0))
 }
 
+/// A visible name doesn't tell us whether a switch is on or a row selected.
+fn already_shown(marks: &[Mark], label: &str, state: Option<ax::ControlState>, (x, y, w, h): (f64, f64, f64, f64)) -> bool {
+    state.is_none() && !label.is_empty() && marks.iter().any(|m| {
+        let (mx, my) = m.center();
+        if !(mx >= x && mx <= x + w && my >= y && my <= y + h) {
+            return false;
+        }
+        let t = norm(&m.text);
+        !t.is_empty() && (t.contains(label) || label.contains(&t))
+    })
+}
+
 /// OCR text marks plus accessibility controls OCR can't name (icons, empty
-/// fields), minus controls whose own text is already listed. Positions in
+/// fields), keeping state even when the label is already listed. Positions in
 /// the listing are pixels of `frame`.
 /// `screen`: the frame comes from a display; controls that other apps' windows
 /// cover are left out.
@@ -1037,32 +1053,25 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
         }
         let c = ax::Control { label: scrub(c.label), ..c };
         let label = norm(&c.label);
-        let shown = !label.is_empty() && marks.iter().any(|m| {
-            let (mx, my) = m.center();
-            if !(mx >= x && mx <= x + w && my >= y && my <= y + h) {
-                return false;
-            }
-            let t = norm(&m.text);
-            !t.is_empty() && (t.contains(&label) || label.contains(&t))
-        });
-        if shown {
+        if already_shown(&marks, &label, c.state, (x, y, w, h)) {
             continue;
         }
         n_ax += 1;
         let mark = Mark { id: format!("a{n_ax}"), text: c.label, x, y, w, h };
         if usage == MarkUse::Prompt {
             *names.entry(label.clone()).or_insert(0) += 1;
-            listed.push((label, c.role, c.parent, c.chrome));
+            listed.push((label, c.role, c.parent, c.chrome, c.state));
         }
         marks.push(mark);
     }
     // Count only the controls that survived OCR deduplication and the cap.
     let mut controls = String::new();
-    for (mark, (key, role, parent, chrome)) in marks[n_ocr..].iter().zip(listed) {
+    for (mark, (key, role, parent, chrome, state)) in marks[n_ocr..].iter().zip(listed) {
         let (cx, cy) = mark.center();
         let (px, py) = to_px(cx, cy);
         let label = control_label(&mark.text, &key, parent.as_deref(), names[&key] > 1);
-        controls += &format!("{} [{role}] {label:?} at ({px:.0},{py:.0}){}\n", mark.id, if chrome { " (app UI)" } else { "" });
+        let state = state.map_or(String::new(), |s| format!(" ({})", s.name()));
+        controls += &format!("{} [{role}] {label:?}{state} at ({px:.0},{py:.0}){}\n", mark.id, if chrome { " (app UI)" } else { "" });
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
     if usage != MarkUse::Prompt {
@@ -1176,6 +1185,48 @@ fn judge(before_after: screen::Change, ambient: Option<f64>) -> (bool, String) {
     }
 }
 
+fn judge_scroll(before: &Frame, after: &Frame, at: (f64, f64), asked: i64, settled: bool, first: &Frame) -> (bool, String) {
+    const STOPPED: &str = "did not scroll here: at the end, or the pane under the point does not scroll";
+    const UNKNOWN: &str = "screen changed near the point; scroll distance unknown";
+    if after.maybe_old {
+        return (false, CANT_TELL.into());
+    }
+    if settled && let Some(dy) = screen::scroll_shift(before, after, at, asked) {
+        if dy != 0 {
+            return (true, format!("content moved {dy} px (asked {asked})"));
+        }
+        return if screen::diff_near(before, after, at) <= 0.02 { (false, STOPPED.into()) } else { (true, UNKNOWN.into()) };
+    }
+    let change = screen::diff(before, after, Some(at));
+    if change.near.is_some_and(|n| n > 0.02) {
+        return (true, UNKNOWN.into());
+    }
+    let (ok, what) = judge(change, Some(screen::diff(first, after, None).global));
+    if ok {
+        (true, "screen changed elsewhere; scroll distance unknown".into())
+    } else {
+        (false, what)
+    }
+}
+
+fn app_matches(name: &str, app: &str) -> bool {
+    fn stem(s: &str) -> &str {
+        [".exe", ".app", ".desktop"].into_iter().find_map(|ext| s.strip_suffix(ext)).unwrap_or(s)
+    }
+    fn contains(name: &str, word: &str) -> bool {
+        name.match_indices(word).any(|(i, _)| {
+            !name[..i].ends_with(char::is_alphanumeric) && !name[i + word.len()..].starts_with(char::is_alphanumeric)
+        })
+    }
+    let (name, app) = (name.trim().to_lowercase(), app.trim().to_lowercase());
+    let (name, app) = (stem(&name), stem(&app));
+    if name.is_empty() || app.is_empty() {
+        return false;
+    }
+    name == app || !name.ends_with('.') && name.rsplit('.').next() == app.rsplit('.').next()
+        || contains(name, app) || contains(app, name)
+}
+
 /// Launch an app by name, or switch to it.
 fn open_app(name: &str) -> bool {
     // macOS `open -a` switches by itself; elsewhere a running app is switched to first.
@@ -1226,6 +1277,7 @@ fn moves_caret(combo: &str) -> bool {
 impl Ctx {
     /// Do one step of a batch planned on `frame`.
     fn step(&mut self, st: &Value, aim: &Aim, frame: &Frame, dead: &mut DeadSpots) -> Result<Outcome, String> {
+        self.settled_scroll = None;
         if let Some(key) = unknown_key(st) {
             return refused(frame, format!("ERROR unknown key {key:?}: nothing done. A step's keys are {}", step_keys().join(", ")));
         }
@@ -1281,18 +1333,20 @@ impl Ctx {
         }
         let dy = match (action, dy) {
             ("scroll", None | Some(0)) => return refused(frame, "ERROR scroll needs dy (screenshot pixels; positive shows what is below)"),
-            (_, dy) => screen_dy(frame, dy.unwrap_or(0)),
+            (_, dy) => dy.unwrap_or(0),
         };
         // A drag is the same only with the same end too: two roof lines
         // from one apex are two strokes (lab 50).
         let end = if action == "drag" { to } else { (x, y) };
         let close = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() <= 5.0 && (p.1 - q.1).abs() <= 5.0;
-        if dead.iter().any(|(a, start, stop)| a == action && close(*start, (x, y)) && close(*stop, end)) {
+        // Reaching the bottom doesn't rule out scrolling back up.
+        let repeat = if action == "scroll" && dy < 0 { "scroll_up" } else { action };
+        if dead.iter().any(|(a, start, stop)| a == repeat && close(*start, (x, y)) && close(*stop, end)) {
             return refused(frame, "BLOCKED: the same action at this spot already had no visible effect; try something different");
         }
         let r = if action == "drag" { self.drag(frame, (x, y), to)? } else { self.pointer(frame, action, x, y, dy)? };
-        if !r.2 && r.1 != CURSOR_WAIT_EXPIRED && !r.0.maybe_old {
-            dead.push((action.to_string(), (x, y), end));
+        if !r.2 && !r.1.starts_with("ERROR ") && r.1 != CURSOR_WAIT_EXPIRED && !r.0.maybe_old {
+            dead.push((repeat.to_string(), (x, y), end));
         }
         Ok(r)
     }
@@ -1302,25 +1356,51 @@ impl Ctx {
         if self.ambient {
             return refused(frame, "ERROR open_app is not available: you work in the window the user is in");
         }
-        let before = ax::frontmost_pid().ok();
-        // Already in front (named as `open_app` matches it): no switch is
-        // coming, so don't wait for one.
-        let here = before.and_then(ax::app_name).is_some_and(|n| n.eq_ignore_ascii_case(name.trim()));
-        if name.trim().is_empty() || !open_app(name.trim()) {
+        let name = name.trim();
+        let before = ax::frontmost_pid().unwrap_or(self.pid);
+        if name.is_empty() || !open_app(name) {
             return refused(frame, format!("ERROR no app named {name:?}"));
         }
-        // Wait for it to come forward (a launch takes longer).
-        let t = Instant::now();
-        while !here && ax::frontmost_pid().ok() == before && t.elapsed() < Duration::from_secs(5) {
+        let start = Instant::now();
+        loop {
+            let front = ax::frontmost_pid().ok();
+            let app = front.and_then(ax::app_name);
+            let unknown = cfg!(target_os = "linux") && app.as_deref() == Some("the app in front");
+            let matched = !unknown && front.is_some_and(|pid| {
+                app.as_deref().is_some_and(|a| app_matches(name, a)) || ax::pid_for_app(name) == Some(pid)
+            });
+            let expired = start.elapsed() >= Duration::from_secs(5);
+            if let Some(pid) = front
+                && (matched || pid != before && (unknown || expired))
+                && let Some(win) = screen::pick_window(pid, None, ax::main_window_frame(pid))
+            {
+                if Some(pid) == self.home || pid == std::process::id() as i32 {
+                    return refused(frame, "ERROR Cube can't work in its own window or the terminal it runs from");
+                }
+                self.target(pid, Some(win))?;
+                self.leave_zoom("you opened an app");
+                self.switched = true;
+                // The next turn settles the new view before showing it.
+                let after = self.capture()?;
+                if self.pid == pid && ax::frontmost_pid().ok() == Some(pid) {
+                    if unknown {
+                        return Ok((after, format!("the front app changed; couldn't confirm it was {name}"), true));
+                    }
+                    let app = app.unwrap_or_else(|| format!("pid {pid}"));
+                    if !matched {
+                        return Ok((after, format!("asked for {name}; {app} came to the front instead"), false));
+                    }
+                    let title = self.win.title.clone().unwrap_or_default();
+                    return Ok((after, format!("now in {app} · window {title:?}"), true));
+                }
+            }
+            if expired {
+                let who = app.unwrap_or_else(|| front.map_or("no app".into(), |p| format!("pid {p}")));
+                let why = if matched { " without a stable window" } else { "" };
+                return refused(frame, format!("ERROR asked for {name}; {who} is in front after 5 s{why}"));
+            }
             sleep(Duration::from_millis(100));
         }
-        sleep(Duration::from_millis(500));
-        self.retarget()?;
-        self.leave_zoom("you opened an app");
-        let after = self.capture()?;
-        self.switched = true;
-        let title = self.win.title.clone().unwrap_or_default();
-        Ok((after, format!("now in {} · window {title:?}", ax::app_name(self.pid).unwrap_or_default()), true))
     }
 
     /// `display`: look at display `n` (screen mode, task only).
@@ -1377,10 +1457,13 @@ impl Ctx {
         if !self.ambient {
             ax::bring_to_front(pid);
         }
+        self.target(pid, screen::pick_window(pid, None, ax::main_window_frame(pid)))
+    }
+
+    fn target(&mut self, pid: i32, win: Option<WindowInfo>) -> Result<bool, String> {
         if pid != self.pid {
             wake_web(pid);
         }
-        let win = screen::pick_window(pid, None, ax::main_window_frame(pid));
         if self.opts.screen {
             // A new front app takes the view back to its own display.
             if pid != self.pid {
@@ -1409,6 +1492,12 @@ impl Ctx {
     /// `frame`, or a newer one once the screen holds still (see `settle`).
     /// The bool: it settled.
     pub(crate) fn settled(&mut self, frame: &Frame, changed: bool) -> Result<(Frame, bool), String> {
+        if let Some((last, settled, when)) = self.settled_scroll.take()
+            && when.elapsed() <= Duration::from_secs(1)
+            && (last.shares_pixels(frame) || self.ambient && last.bounds == frame.bounds && !screen::changed_more_than(&last, frame, STILL))
+        {
+            return Ok((frame.clone(), settled));
+        }
         let t = Instant::now();
         settle(frame, changed, || self.capture(), || t.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))
     }
@@ -1529,12 +1618,12 @@ impl Ctx {
     }
 
     /// Hover itself returns the pre-move position, so it needs no separate query.
-    fn begin_borrow(&mut self, start: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
-        let lease = self.lease.take();
+    fn begin_borrow(&mut self, start: impl FnOnce() -> Result<(f64, f64), String>) -> Result<(f64, f64), String> {
+        let lease = &self.lease;
         let user_input = lease.as_ref().is_some_and(|l| platform::watch::user_input_since(l.since));
         platform::watch::set_borrowing(true);
-        let current = start();
-        lease.filter(|l| l.still_owned(user_input, current)).map_or(current, |l| l.home)
+        let current = start().inspect_err(|_| platform::watch::set_borrowing(false))?;
+        Ok(lease.as_ref().filter(|l| l.still_owned(user_input, current)).map_or(current, |l| l.home))
     }
 
     fn finish_borrow(&mut self, home: (f64, f64), at: (f64, f64)) -> Instant {
@@ -1546,19 +1635,20 @@ impl Ctx {
     }
 
     /// Return when the input was delivered, before the post-click animation.
-    fn borrowed(&mut self, at: (f64, f64), act: impl FnOnce()) -> Instant {
-        let home = self.begin_borrow(input::cursor_location);
-        act();
+    fn borrowed(&mut self, at: (f64, f64), act: impl FnOnce() -> Result<(), String>) -> Result<Instant, String> {
+        let home = self.begin_borrow(|| Ok(input::cursor_location()))?;
+        let result = act();
         let sent = self.finish_borrow(home, at);
+        result?;
         if let Some(g) = self.ghost.as_ref() {
             g.pulse();
         }
-        sent
+        Ok(sent)
     }
 
     /// Deliver a pointer action at grid point (x, y) with escalating tiers,
     /// to the app there (screen mode: maybe not the one in front).
-    fn pointer(&mut self, before: &Frame, kind: &str, x: f64, y: f64, dy: i32) -> Result<Outcome, String> {
+    fn pointer(&mut self, before: &Frame, kind: &str, x: f64, y: f64, dy: i64) -> Result<Outcome, String> {
         let (gx, gy) = screen::to_global(before.bounds, x, y);
         let pid = match self.app_at(gx, gy) {
             Ok(p) => p,
@@ -1574,7 +1664,7 @@ impl Ctx {
         Ok(r)
     }
 
-    fn pointer_to(&mut self, pid: i32, before: &Frame, kind: &str, (x, y): (f64, f64), (gx, gy): (f64, f64), dy: i32) -> Result<Outcome, String> {
+    fn pointer_to(&mut self, pid: i32, before: &Frame, kind: &str, (x, y): (f64, f64), (gx, gy): (f64, f64), dy: i64) -> Result<Outcome, String> {
         // One hit test answers both: a control to press, a field to focus.
         let ax::ClickTargets { landed, press, field: mut found } = if kind == "click" { ax::click_targets(pid, gx, gy) } else { ax::ClickTargets::default() };
         if let Some((el, node)) = &press {
@@ -1632,16 +1722,31 @@ impl Ctx {
             "click" => input::click(route, gx, gy, Button::Left, 1),
             "double_click" => input::click(route, gx, gy, Button::Left, 2),
             "right_click" => input::click(route, gx, gy, Button::Right, 1),
-            "scroll" => input::scroll(route, gx, gy, dy),
+            "scroll" => input::scroll(route, gx, gy, screen_dy(before, dy)),
             _ => unreachable!(),
         };
-        let sent = if route == Route::Global {
-            self.borrowed((gx, gy), act)
-        } else {
-            act();
-            Instant::now()
+        let result = if route == Route::Global { self.borrowed((gx, gy), act) } else { act().map(|_| Instant::now()) };
+        let sent = match result {
+            Ok(sent) => sent,
+            Err(e) => return refused(before, format!("ERROR {e}")),
         };
-        let (after, mut what, mut ok) = self.observe_since(before, Some((x, y)), sent)?;
+        let (after, mut what, mut ok) = if kind == "scroll" {
+            // A bounce can move a whole pane temporarily. Measure only
+            // after the usual settling pass, using its first and last frames.
+            let (delay, retry) = observation_delays(true, sent.elapsed());
+            platform::overlay::pump(delay.as_secs_f64());
+            let first = self.capture()?;
+            let changed = screen::changed_more_than(before, &first, STILL);
+            if !changed {
+                platform::overlay::pump(retry.as_secs_f64());
+            }
+            let (after, settled) = self.settled(&first, changed)?;
+            self.settled_scroll = Some((after.clone(), settled, Instant::now()));
+            let (ok, what) = judge_scroll(before, &after, (x, y), dy, settled, &first);
+            (after, what, ok)
+        } else {
+            self.observe_since(before, Some((x, y)), sent)?
+        };
         if let Some((el, node)) = &field
             && !ok
             && ax::is_focused(el) {
@@ -1665,7 +1770,10 @@ impl Ctx {
         if let Err(why) = self.prepare_borrow(&[(gx, gy)]) {
             return refused(before, why);
         }
-        let home = self.begin_borrow(|| input::hover(gx, gy));
+        let home = match self.begin_borrow(|| input::hover(gx, gy)) {
+            Ok(home) => home,
+            Err(e) => return refused(before, format!("ERROR {e}")),
+        };
         let sent = self.finish_borrow(home, (gx, gy));
         let (after, mut what, ok) = self.observe_since(before, Some((x, y)), sent)?;
         if !ok {
@@ -1685,7 +1793,10 @@ impl Ctx {
         if let Err(why) = self.prepare_borrow(&[ga, gb]) {
             return refused(before, why);
         }
-        let sent = self.borrowed(gb, || input::drag(ga.0, ga.1, gb.0, gb.1));
+        let sent = match self.borrowed(gb, || input::drag(ga.0, ga.1, gb.0, gb.1)) {
+            Ok(sent) => sent,
+            Err(e) => return refused(before, format!("ERROR {e}")),
+        };
         let near_a = screen::diff_near(before, &self.capture()?, a) > 0.02;
         let (after, what, ok) = self.observe_since(before, Some(b), sent)?;
         self.tiers[2] += 1;
@@ -2376,7 +2487,8 @@ fn scroll_dy(st: &Value) -> String {
 /// A scroll distance in screenshot pixels, in screen pixels (what the
 /// platforms scroll by): the screenshot may be scaled down or enlarged.
 fn screen_dy(frame: &Frame, dy: i64) -> i32 {
-    (dy as f64 * frame.bounds.h / frame.height as f64).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+    let pixels = (dy as f64 * frame.bounds.h / frame.height as f64).round() as i32;
+    if pixels == 0 { dy.signum() as i32 } else { pixels }
 }
 
 fn is_pointer(action: &str) -> bool {
@@ -2751,6 +2863,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn app_names_match_launchers_and_whole_words() {
+        for (name, app) in [
+            ("Chrome.EXE", "Google Chrome"),
+            ("org.gnome.Calculator.desktop", "Calculator"),
+            ("Visual Studio Code.app", "Code"),
+            ("org.gnome.Calculator", "com.example.Calculator"),
+        ] {
+            assert!(app_matches(name, app) && app_matches(app, name));
+        }
+        assert!(!app_matches("Code", "Xcode"));
+        assert!(!app_matches("Chrome", "Chromebook"));
+        assert!(!app_matches(".exe", "Google Chrome"));
+    }
+
+    #[test]
+    fn scroll_result_uses_the_settled_picture_and_screenshot_units() {
+        let page = |offset: usize| {
+            let bounds = ax::Rect { x: 0., y: 0., w: 200., h: 200. };
+            let pixels = (0..100).flat_map(|y| std::iter::repeat_n(((y + offset) * (y + offset)) as u8, 400)).collect();
+            Frame::new(100, 100, pixels, bounds)
+        };
+        let (a, b) = (page(0), page(21));
+        let at = (500., 500.);
+        assert_eq!(judge_scroll(&a, &b, at, 50, true, &b), (true, "content moved 21 px (asked 50)".into()));
+        let (ok, bounce) = judge_scroll(&a, &a, at, 50, true, &b);
+        assert!(!ok && bounce.starts_with("did not scroll here"));
+        let replaced = Frame::new(100, 100, vec![255; 40000], a.bounds);
+        assert_eq!(judge_scroll(&replaced, &replaced, at, 50, true, &replaced), (false, NO_VISIBLE_CHANGE.into()));
+        let unknown = (true, "screen changed near the point; scroll distance unknown".into());
+        assert_eq!(judge_scroll(&a, &replaced, at, 50, true, &replaced), unknown);
+        assert_eq!(judge_scroll(&a, &b, at, 50, false, &b), unknown);
+        // A small scrolling pane can be outvoted by its stationary surroundings.
+        let mut pixels = a.rgba().to_vec();
+        for y in 44..56 {
+            let row = (y * 100 + 40) * 4..(y * 100 + 60) * 4;
+            pixels[row.clone()].copy_from_slice(&b.rgba()[row]);
+        }
+        let pane = Frame::new(100, 100, pixels, a.bounds);
+        assert_eq!(screen::scroll_shift(&a, &pane, at, 50), Some(0));
+        assert_eq!(judge_scroll(&a, &pane, at, 50, true, &pane), unknown);
+    }
+
+    #[test]
     fn judging_effects() {
         assert!(judge(change(0.05, Some(0.3)), None).0, "a change near the point counts");
         assert!(!judge(change(0.0005, Some(0.0)), None).0, "nothing changed");
@@ -2929,6 +3084,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn keep_state_when_the_label_is_already_visible() {
+        let marks = [Mark { id: "t1".into(), text: "Wi-Fi".into(), x: 100., y: 20., w: 60., h: 20. }];
+        let rect = (90., 10., 100., 40.);
+        assert!(already_shown(&marks, "wifi", None, rect));
+        assert!(!already_shown(&marks, "wifi", Some(ax::ControlState::Off), rect));
+    }
+
+    #[test]
     fn marks_by_id() {
         let m = |id: &str| Mark { id: id.into(), text: id.into(), x: 10.0, y: 10.0, w: 20.0, h: 10.0 };
         let marks = vec![m("t1"), m("t12"), m("a3")];
@@ -3021,7 +3184,7 @@ pub(crate) mod tests {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
-            lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
+            settled_scroll: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
@@ -3066,7 +3229,7 @@ pub(crate) mod tests {
         let (x, y) = click.at();
         let (gx, gy) = screen::to_global(f.bounds, x, y);
         assert!((gx - 440.0).abs() < 1e-6 && (gy - 860.0).abs() < 1e-6);
-        assert_eq!(screen_dy(&f, 240), 100);
+        assert_eq!([240, 1, -1].map(|d| screen_dy(&f, d)), [100, 1, -1]);
 
         ctx.set_zoom(&json!({"action":"zoom","x":720,"y":528,"x2":1440,"y2":1056}), &f).unwrap();
         let nested = ctx.zoom.unwrap().crop(&whole, MAX_SIDE).unwrap();

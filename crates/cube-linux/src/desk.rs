@@ -147,6 +147,19 @@ static DESK: Mutex<Option<(Instant, Desk)>> = Mutex::new(None);
 /// Fresh enough: one agent step asks several questions about the same moment.
 const DESK_TTL: Duration = Duration::from_millis(150);
 
+/// Fresh keyboard destination, without enumerating windows. On generic
+/// Wayland top_frames rechecks ACTIVE on the previous window in one call.
+/// Without accessibility that route knows only the screen, as in generic::desk.
+pub(crate) fn active_window() -> Option<(i32, String)> {
+    match route() {
+        Route::X11 => x11::active_window(),
+        Route::Hypr => hypr::active_window(),
+        Route::Kwin => kwin::active_window(),
+        Route::Generic => Some(crate::ax::top_frames().iter().find(|f| f.active)
+            .map_or_else(|| (UNKNOWN_PID, "screen".into()), |f| (f.pid, f.key()))),
+    }
+}
+
 /// The current window list (cached briefly).
 pub(crate) fn desk() -> Result<Desk, String> {
     if let Some((t, d)) = DESK.lock().unwrap().as_ref()

@@ -299,6 +299,10 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        (x as usize) < self.width && (y as usize) < self.height
+    }
+
     /// RGBA pixels of the part (x, y, w, h), in this image's pixels, clamped to it.
     pub fn rgba(&self, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, Vec<u8>) {
         let x = x.min(self.width.saturating_sub(1));
@@ -370,7 +374,15 @@ unsafe extern "C" fn on_param(data: P, id: u32, pod: *const u8) {
     let st = unsafe { &*(data as *const StreamState) };
     let size = unsafe { (pod as *const u32).read_unaligned() } as usize + 8;
     let bytes = unsafe { std::slice::from_raw_parts(pod, size) };
-    st.shared.lock().unwrap().format = parse_format(bytes);
+    {
+        let mut s = st.shared.lock().unwrap();
+        let format = parse_format(bytes);
+        if s.format != format {
+            s.cursor = None; // old coordinates belong to the old frame
+            crate::cast::forget_cursor();
+            s.format = format;
+        }
+    }
     let (b, m) = (buffers_param(), cursor_meta_param());
     let params = [b.as_ptr(), m.as_ptr()];
     if let Ok(l) = lib() {
@@ -611,6 +623,15 @@ mod tests {
         assert_eq!(parse_format(&pod), Some((BGRA, 2560, 1440)));
         // And with a choice wrapper (first value counts).
         assert_eq!(parse_format(&enum_format()), Some((BGRX, 1920, 1080)));
+    }
+
+    #[test]
+    fn cursor_must_be_in_the_frame() {
+        let img = Image { width: 3, height: 2, stride: 12, format: BGRX, data: vec![] };
+        assert!(img.contains(0, 0) && img.contains(2, 1));
+        for (x, y) in [(-1, 0), (0, -1), (3, 1), (2, 2)] {
+            assert!(!img.contains(x, y));
+        }
     }
 
     #[test]

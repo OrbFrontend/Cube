@@ -57,6 +57,7 @@ fn contract() {
     // One walk: the controls, and where the toolbars, tabs and menu bars are.
     let controls: ax::Controls = ax::controls_in(0, ax::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, 10);
     let _: &Option<String> = &controls.list[0].parent;
+    let _: Option<ax::ControlState> = controls.list[0].state;
     let _: Option<Vec<ax::Rect>> = controls.chrome;
     // Is the point app chrome (toolbar, tabs, menu bar) rather than content?
     let mut chrome: ax::ChromeMap = ax::ChromeMap::new(0);
@@ -105,6 +106,7 @@ fn contract() {
     // A small capture first; the full one only when `look` says so.
     let _: Result<(screen::Frame, Option<screen::Frame>), String> = screen::capture_watch(&w, 160, 1440, |_| true);
     let _: Result<(screen::Frame, Option<screen::Frame>), String> = screen::capture_display_watch(&ds[0], &[], 160, 1440, |_| true);
+    let _: fn(&screen::Frame, &screen::Frame, (f64, f64), i64) -> Option<i32> = screen::scroll_shift;
     let _: Result<Vec<u8>, String> = screen::jpeg(&f.unwrap());
 
     // ---- input: tiers 2 and 3 ----------------------------------------------
@@ -113,12 +115,12 @@ fn contract() {
     let _: (f64, f64) = input::cursor_location();
     // Global clicks and scrolls, drags and hovers leave the real pointer
     // at the target. The caller owns the borrow and restores it with warp.
-    let _: () = input::click(input::Route::Pid(0), 0.0, 0.0, input::Button::Left, 1);
-    let _: () = input::drag(0.0, 0.0, 1.0, 1.0);
+    let _: Result<(), String> = input::click(input::Route::Pid(0), 0.0, 0.0, input::Button::Left, 1);
+    let _: Result<(), String> = input::drag(0.0, 0.0, 1.0, 1.0);
     // Move the pointer there; returns where it was.
-    let _: (f64, f64) = input::hover(0.0, 0.0);
+    let _: Result<(f64, f64), String> = input::hover(0.0, 0.0);
     let _: () = input::warp(0.0, 0.0);
-    let _: () = input::scroll(input::Route::Global, 0.0, 0.0, -3);
+    let _: Result<(), String> = input::scroll(input::Route::Global, 0.0, 0.0, -3);
     // Err says why nothing (or not all) was typed.
     let _: Result<(), String> = input::type_text(0, "text");
     // "cmd+shift+s", "ctrl+l", "enter"…

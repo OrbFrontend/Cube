@@ -1,12 +1,13 @@
 //! KWin scripting over D-Bus (the KDE desktop route): the way a Wayland client can list windows,
 //! see which one is active, read the pointer position, or activate a window
-//! (lab note 12). Each call loads a one-shot script that computes a value and
+//! (lab note 12). Each call loads a script that computes a value and
 //! hands it back with `callDBus` to a small object this process exports, then
-//! unloads it. A round trip takes a few tens of milliseconds.
+//! unloads it. A round trip takes a few tens of milliseconds, so for
+//! typing we keep one script until the last key is up.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ struct Sink {
 impl Sink {
     /// Called from a KWin script with the token it was given and its result.
     fn put(&self, token: String, data: String) {
-        if let Some(tx) = self.waiting.lock().unwrap().remove(&token) {
+        if let Some(tx) = self.waiting.lock().unwrap().get(&token) {
             let _ = tx.send(data);
         }
     }
@@ -44,16 +45,40 @@ fn sink_name() -> Result<String, String> {
         .clone()
 }
 
+pub(crate) struct Script {
+    token: String,
+    plugin: String,
+    rx: Receiver<String>,
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        WAITING.get().expect("sink exported").lock().unwrap().remove(&self.token);
+        if let Ok(conn) = bus::session() {
+            let _: Result<bool, String> = bus::call(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", &(self.plugin.as_str(),));
+        }
+    }
+}
+
 /// Run `expr` (a JavaScript expression, evaluated inside KWin) and return its
 /// value as JSON text. `expr` must evaluate to something JSON-serializable.
 fn eval(expr: &str) -> Result<String, String> {
+    run(expr, false).map(|(out, _)| out)
+}
+
+fn run(expr: &str, watch_focus: bool) -> Result<(String, Script), String> {
     let me = sink_name()?;
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let token = format!("{}-{n}", std::process::id());
     let plugin = format!("cube-{token}");
+    let subscribe = if watch_focus { "workspace.windowActivated.connect(report);" } else { "" };
     let js = format!(
-        "var __r; try {{ __r = JSON.stringify((function() {{ return {expr}; }})()); }} catch (e) {{ __r = JSON.stringify({{__error: String(e)}}); }}\n\
-         callDBus({me:?}, {SINK_PATH:?}, \"org.cube.Sink\", \"Put\", {token:?}, __r);\n"
+        "function report() {{
+           var r; try {{ r = JSON.stringify({expr}); }} catch (e) {{ r = JSON.stringify({{__error: String(e)}}); }}
+           callDBus({me:?}, {SINK_PATH:?}, \"org.cube.Sink\", \"Put\", {token:?}, r);
+         }}
+         {subscribe}
+         report();"
     );
     let dir = crate::portal::runtime_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -62,6 +87,7 @@ fn eval(expr: &str) -> Result<String, String> {
 
     let (tx, rx) = channel();
     WAITING.get().expect("sink exported").lock().unwrap().insert(token.clone(), tx);
+    let script = Script { token, plugin: plugin.clone(), rx };
     let conn = bus::session()?;
     let result = (|| {
         let id: i32 = bus::call(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript", &(file.to_string_lossy().as_ref(), plugin.as_str()))?;
@@ -70,10 +96,8 @@ fn eval(expr: &str) -> Result<String, String> {
         }
         let path = format!("/Scripting/Script{id}");
         let _: () = bus::call(conn, "org.kde.KWin", &path, "org.kde.kwin.Script", "run", &())?;
-        rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "KWin script did not answer".to_string())
+        script.rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "KWin script did not answer".to_string())
     })();
-    WAITING.get().expect("sink exported").lock().unwrap().remove(&token);
-    let _: Result<bool, String> = bus::call(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", &(plugin.as_str(),));
     let _ = std::fs::remove_file(&file);
     let out = result?;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out)
@@ -81,7 +105,7 @@ fn eval(expr: &str) -> Result<String, String> {
     {
         return Err(format!("KWin script: {e}"));
     }
-    Ok(out)
+    Ok((out, script))
 }
 
 /// Is KWin reachable on the session bus?
@@ -126,6 +150,32 @@ const DESK_JS: &str = r#"(function() {
   var c = workspace.cursorPos;
   return {windows: out, cursor: [c.x, c.y], active_pid: a ? a.pid : null};
 })()"#;
+
+/// Ask only for the active client's identity, including non-normal
+/// windows such as consent prompts that the stacking walk filters out.
+const ACTIVE: &str = "(function() { var a = workspace.activeWindow; return a ? [a.pid, a.internalId.toString()] : null; })()";
+
+pub(crate) fn active_window() -> Option<(i32, String)> {
+    serde_json::from_str(&eval(ACTIVE).ok()?).ok()
+}
+
+pub(crate) fn watch_focus() -> Result<(Option<(i32, String)>, Script), String> {
+    let (initial, script) = run(ACTIVE, true)?;
+    Ok((serde_json::from_str(&initial).ok(), script))
+}
+
+impl Script {
+    /// Keep the first change, even if focus has already gone back.
+    pub(crate) fn changed_to(&self, initial: &(i32, String)) -> Option<(i32, String)> {
+        for msg in self.rx.try_iter() {
+            let next = serde_json::from_str(&msg).ok()?;
+            if &next != initial {
+                return Some(next);
+            }
+        }
+        Some(initial.clone())
+    }
+}
 
 /// Windows of the current virtual desktop, front to back, with the pointer.
 pub(crate) fn desk() -> Result<crate::desk::Desk, String> {

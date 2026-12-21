@@ -172,7 +172,10 @@ fn open() -> Result<Session, String> {
     )?;
     // A backend that doesn't say is taken to have allowed what was asked.
     let devices = if input { portal::get::<u32>(&started, "devices").unwrap_or(3) } else { 0 };
-    if let Some(t) = portal::get::<String>(&started, "restore_token") {
+    if input && devices & 3 != 3 {
+        // Keep the screen for this session, but ask again next run.
+        let _ = std::fs::remove_file(token_file(true));
+    } else if let Some(t) = portal::get::<String>(&started, "restore_token") {
         let _ = std::fs::create_dir_all(portal::state_dir());
         let _ = std::fs::write(token_file(input), t);
     }
@@ -293,6 +296,10 @@ pub(crate) fn note_cursor(x: f64, y: f64) {
     *LAST_CURSOR.lock().unwrap() = Some((x, y));
 }
 
+pub(crate) fn forget_cursor() {
+    *LAST_CURSOR.lock().unwrap() = None;
+}
+
 /// The pointer as last known: from a frame's cursor metadata or Cube's own
 /// motion (no new capture).
 pub(crate) fn last_cursor() -> Option<(f64, f64)> {
@@ -305,7 +312,7 @@ pub(crate) fn cursor_near(x: f64, y: f64) -> Option<(f64, f64)> {
     if direct() {
         return None; // screencopy doesn't say where the pointer is
     }
-    *LAST_CURSOR.lock().unwrap() = None;
+    forget_cursor();
     grab_at(x, y).ok()?;
     last_cursor()
 }
@@ -346,7 +353,8 @@ fn grab_at(cx: f64, cy: f64) -> Result<(std::sync::Arc<pw::Image>, Monitor), Str
         let (sx, sy) = (m.w / img.width.max(1) as f64, m.h / img.height.max(1) as f64);
         s.pixel.insert(m.node, (sx, sy));
         if let Some((px, py)) = cursor {
-            *LAST_CURSOR.lock().unwrap() = Some((m.x + px as f64 * sx, m.y + py as f64 * sy));
+            // Off-stream metadata means unknown, even if we had a position before.
+            *LAST_CURSOR.lock().unwrap() = img.contains(px, py).then_some((m.x + px as f64 * sx, m.y + py as f64 * sy));
         }
         Ok((img, m))
     });
