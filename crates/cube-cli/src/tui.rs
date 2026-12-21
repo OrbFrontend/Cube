@@ -1121,6 +1121,32 @@ fn share<const N: usize>(mut room: u16, steps: &[(usize, u16)]) -> [u16; N] {
 const TOLD_ROWS: usize = 6;
 
 /// The last thing you said, read or not.
+/// A footer key: what to press, what it does, and the key a click presses.
+type FootKey = (&'static str, &'static str, Option<(KeyCode, KeyModifiers)>);
+
+/// Lay out footer keys in `width` columns: the gap between keys, and for
+/// each row the column and index of each key. Keys stay on one row with wide
+/// gaps when they fit, and wrap with narrower gaps when they don't; a key
+/// never splits from what it does.
+fn pack_keys(keys: &[FootKey], width: u16) -> (u16, Vec<Vec<(u16, usize)>>) {
+    let widths: Vec<u16> = keys.iter().map(|(k, what, _)| (k.width() + 1 + what.width()) as u16).collect();
+    let one_row = 1 + widths.iter().sum::<u16>() + 3 * widths.len().saturating_sub(1) as u16;
+    let gap = if one_row <= width { 3 } else { 2 };
+    let mut rows: Vec<Vec<(u16, usize)>> = vec![Vec::new()];
+    let mut x = 1;
+    for (i, &w) in widths.iter().enumerate() {
+        if x + w > width && !rows.last().is_some_and(Vec::is_empty) {
+            rows.push(Vec::new());
+            x = 1;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push((x, i));
+        }
+        x += w + gap;
+    }
+    (gap, rows)
+}
+
 fn newest_told(s: &Shared) -> Option<&String> {
     s.sent.last().or(s.said.last()).map(|(_, text)| text)
 }
@@ -1822,66 +1848,18 @@ impl App {
         }
     }
 
-    fn draw(&self, f: &mut Frame) {
-        let s = self.shared.lock();
-        self.hits.borrow_mut().clear();
-        let area = f.area();
-        let [head, body, status, foot] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
-
-        // Header: name, state badge, model and spend.
-        let (badge, color) = state_style(&s.shown_state());
-        let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
-        let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
-        let right = if s.cost_unknown { format!("{model} · spend unknown ") } else { format!("{model} · ${:.3}{budget} past hour ", s.spent_hour) };
-        let mut left = vec![
-            Span::styled(format!(" {} Cube ", cube_core::os::LOGO), Style::new().bold()),
-            Span::styled(format!(" ● {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
-        ];
-        let voice = match s.hearing {
-            Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),
-            Hearing::Off => None,
-            Hearing::Preparing => Some(("GETTING READY TO LISTEN", Color::Blue)),
-            Hearing::Listening => Some(("LISTENING", Color::LightRed)),
-            Hearing::Transcribing => Some(("TRANSCRIBING", Color::Magenta)),
-        };
-        if let Some((what, color)) = voice {
-            left.push(Span::raw(" "));
-            left.push(Span::styled(format!(" {what} "), Style::new().fg(Color::Black).bg(color).bold()));
-        }
-        let used: usize = left.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
-        let mut spans = left;
-        spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
-        spans.push(Span::styled(right, Style::new().dark_gray()));
-        f.render_widget(Line::from(spans), head);
-
-        if let State::Question(q) = &s.state {
-            let (height, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
-            let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
-            let lines = q.lines().flat_map(|l| wrap(l, question.width.saturating_sub(4) as usize)).map(Line::from).collect();
-            let mut asked = self.asked.borrow_mut();
-            asked.show(q);
-            text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
-            f.render_widget(reply, answer);
-            f.render_widget(Line::from(" Enter  reply    Ctrl+T  talk    Esc or empty answer  dismiss"), foot);
-            return;
-        }
-        match &self.screen {
-            Screen::Home => self.draw_home(f, body, &s),
-            Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
-            Screen::Help => self.draw_help(f, body),
-        }
-
-        // Footer: keys for this screen. A click on one presses it, except
-        // where a click has no single meaning (↑↓) or would be costly (quit).
+    /// Keys for this screen's footer. A click on one presses it, except
+    /// where a click has no single meaning (↑↓) or would be costly (quit).
+    fn footer_keys(&self, s: &Shared) -> Vec<FootKey> {
         const NONE: KeyModifiers = KeyModifiers::NONE;
-        type Keys<'a> = &'a [(&'a str, &'a str, Option<(KeyCode, KeyModifiers)>)];
-        let keys: Keys = match &self.screen {
+        let talk = if s.hearing == Hearing::Listening { "done talking" } else { "talk" };
+        let keys: &[FootKey] = match &self.screen {
+            _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
                 ("Ctrl+R", "act now", Some((KeyCode::Char('r'), KeyModifiers::CONTROL))),
-                ("Ctrl+T", if s.hearing == Hearing::Listening { "done talking" } else { "talk" }, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
+                ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
                 ("Ctrl+C", "quit", None),
@@ -1949,18 +1927,85 @@ impl App {
             Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Help => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
         };
-        let mut spans: Vec<Span> = vec![Span::raw(" ")];
-        let mut x = foot.x + 1;
-        for &(k, what, key) in keys {
-            let w = (k.width() + 1 + what.width()) as u16;
-            if let Some((code, mods)) = key {
-                self.hit(Rect { x, y: foot.y, width: w, height: 1 }.intersection(foot), Hit::Key(code, mods));
+        keys.to_vec()
+    }
+
+    fn draw_footer(&self, f: &mut Frame, foot: Rect, keys: &[FootKey], gap: u16, rows: &[Vec<(u16, usize)>]) {
+        // More rows than were laid out (the keys changed while drawing) are cut.
+        for (i, row) in rows.iter().enumerate().take(foot.height as usize) {
+            let y = foot.y + i as u16;
+            let mut spans: Vec<Span> = vec![Span::raw(" ")];
+            for &(x, n) in row {
+                let (k, what, key) = keys[n];
+                if let Some((code, mods)) = key {
+                    let w = (k.width() + 1 + what.width()) as u16;
+                    self.hit(Rect { x: foot.x + x, y, width: w, height: 1 }.intersection(foot), Hit::Key(code, mods));
+                }
+                spans.push(Span::styled(k, Style::new().bold()));
+                spans.push(Span::styled(format!(" {what}{}", " ".repeat(gap as usize)), Style::new().dark_gray()));
             }
-            x = x.saturating_add(w + 3);
-            spans.push(Span::styled(k.to_string(), Style::new().bold()));
-            spans.push(Span::styled(format!(" {what}   "), Style::new().dark_gray()));
+            f.render_widget(Line::from(spans), Rect { y, height: 1, ..foot });
         }
-        f.render_widget(Line::from(spans), foot);
+    }
+
+    fn draw(&self, f: &mut Frame) {
+        let s = self.shared.lock();
+        self.hits.borrow_mut().clear();
+        let area = f.area();
+        // The footer's keys wrap onto more rows in a narrow window (a phone),
+        // so every one of them can still be read and tapped.
+        let keys = self.footer_keys(&s);
+        let (gap, rows) = pack_keys(&keys, area.width);
+        let [head, body, status, foot] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(rows.len() as u16)]).areas(area);
+
+        // Header: name, state badge, model and spend.
+        let (badge, color) = state_style(&s.shown_state());
+        let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
+        let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
+        let right = if s.cost_unknown { format!("{model} · spend unknown ") } else { format!("{model} · ${:.3}{budget} past hour ", s.spent_hour) };
+        let mut left = vec![
+            Span::styled(format!(" {} Cube ", cube_core::os::LOGO), Style::new().bold()),
+            Span::styled(format!(" ● {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
+        ];
+        let voice = match s.hearing {
+            Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),
+            Hearing::Off => None,
+            Hearing::Preparing => Some(("GETTING READY TO LISTEN", Color::Blue)),
+            Hearing::Listening => Some(("LISTENING", Color::LightRed)),
+            Hearing::Transcribing => Some(("TRANSCRIBING", Color::Magenta)),
+        };
+        if let Some((what, color)) = voice {
+            left.push(Span::raw(" "));
+            left.push(Span::styled(format!(" {what} "), Style::new().fg(Color::Black).bg(color).bold()));
+        }
+        let used: usize = left.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
+        let mut spans = left;
+        spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
+        spans.push(Span::styled(right, Style::new().dark_gray()));
+        f.render_widget(Line::from(spans), head);
+
+        if let State::Question(q) = &s.state {
+            let (height, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
+            let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
+            let lines = q.lines().flat_map(|l| wrap(l, question.width.saturating_sub(4) as usize)).map(Line::from).collect();
+            let mut asked = self.asked.borrow_mut();
+            asked.show(q);
+            text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
+            f.render_widget(reply, answer);
+            self.draw_footer(f, foot, &keys, gap, &rows);
+            return;
+        }
+        match &self.screen {
+            Screen::Home => self.draw_home(f, body, &s),
+            Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
+            Screen::Help => self.draw_help(f, body),
+        }
+
+        // Asked again: drawing the body can change them (help learns whether it scrolls).
+        let keys = self.footer_keys(&s);
+        let (gap, rows) = pack_keys(&keys, area.width);
+        self.draw_footer(f, foot, &keys, gap, &rows);
         if let Some((m, color)) = &self.flash {
             f.render_widget(Line::from(Span::styled(format!(" {m}"), Style::new().fg(*color))), status);
         }
@@ -3037,7 +3082,12 @@ mod tests {
 
     /// Draw at 110×30 and return where `text` starts.
     fn spot(a: &App, text: &str) -> (u16, u16) {
-        let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        spot_in(a, text, (110, 30))
+    }
+
+    /// Draw at this size and return where `text` starts.
+    fn spot_in(a: &App, text: &str, (width, height): (u16, u16)) -> (u16, u16) {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
         t.draw(|f| a.draw(f)).unwrap();
         let buf = t.backend().buffer();
         for y in 0..buf.area.height {
@@ -3057,6 +3107,26 @@ mod tests {
     fn tap(a: &mut App, text: &str) {
         let at = spot(a, text);
         click(a, at);
+    }
+
+    /// In a phone-width window the footer keys wrap onto more rows, whole,
+    /// and the ones on a later row still take a tap.
+    #[test]
+    fn footer_wraps_when_narrow() {
+        let (mut a, _rx) = app_with(Screen::Home);
+        let size = (40, 24);
+        let rows: Vec<u16> = ["Enter send", "Ctrl+R act now", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+C quit"]
+            .iter()
+            .map(|key| spot_in(&a, key, size).1)
+            .collect();
+        assert!(rows.windows(2).all(|r| r[0] <= r[1]) && rows[0] < rows[5] && rows[5] == size.1 - 1, "{rows:?}");
+        let at = spot_in(&a, "Tab settings", size);
+        click(&mut a, at);
+        assert!(matches!(a.screen, Screen::Settings { .. }));
+        // Wide enough, they stay on one row.
+        assert_eq!(spot(&a, "Esc back").1, spot(&a, "Tab help").1);
+        assert_eq!(pack_keys(&[("Enter", "send", None), ("Tab", "settings", None)], 80), (3, vec![vec![(1, 0), (14, 1)]]));
+        assert_eq!(pack_keys(&[("Enter", "send", None), ("Tab", "settings", None)], 20), (2, vec![vec![(1, 0)], vec![(1, 1)]]));
     }
 
     #[test]
@@ -3539,14 +3609,14 @@ mod tests {
         let short = sized(&a, 60, 20);
         assert!(short.contains("Session") && short.contains("…") && short.contains("The guard accepted"), "{short}");
         // Too short even for one row each: the wheel over it scrolls, and
-        // your message says it is cut.
-        let size = (60, 16);
+        // your message says it is cut. (The footer takes two rows here.)
+        let size = (60, 17);
         let mut a = a;
-        let start = sized(&a, 60, 16);
+        let start = sized(&a, size.0, size.1);
         assert!(start.contains("Now · lines 1–2 of 4") && start.contains("appears, pi…") && start.contains("The guard accepted"), "{start}");
         wheel_over(&mut a, "State", size, MouseEventKind::ScrollDown);
         wheel_over(&mut a, "Last look", size, MouseEventKind::ScrollDown);
-        let end = sized(&a, 60, 16);
+        let end = sized(&a, size.0, size.1);
         assert!(end.contains("Session") && end.contains("The guard accepted"), "{end}");
     }
 
