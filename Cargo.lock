@@ -347,6 +347,7 @@ name = "cube-cli"
 version = "0.0.0"
 dependencies = [
  "cube-core",
+ "cube-dirs",
  "cube-host",
  "cube-llm",
  "cube-platform",
@@ -354,7 +355,9 @@ dependencies = [
  "libc",
  "ratatui",
  "serde_json",
+ "sha2",
  "unicode-width",
+ "ureq",
 ]
 
 [[package]]

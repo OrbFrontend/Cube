@@ -11,9 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
-#[cfg(test)]
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -35,6 +33,8 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, S
 use cube_core::ambient::Cmd;
 use cube_core::agent::ApprovalPolicy;
 use cube_core::config::{Config, KeySource};
+
+use crate::update::{self, Release};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
 use cube_llm::route::PRESETS;
@@ -47,11 +47,12 @@ pub fn run() -> Result<(), String> {
     // Anything printed to stderr would scribble over the screen.
     let log_path = redirect_stderr();
     let (host, link) = cube_host::start(&cfg);
+    let offered = crate::update::check();
     let ui = {
         let (cube, voice, cfg) = (host.cube.clone(), host.voice.clone(), cfg.clone());
         // However the TUI ends (an error included), the engine ends with it.
         std::thread::spawn(move || {
-            let ended = ui_main(cube.clone(), voice, cfg, log_path);
+            let ended = ui_main(cube.clone(), voice, cfg, log_path, offered);
             cube.quit();
             ended
         })
@@ -315,10 +316,11 @@ enum Field {
     Security,
     Notify,
     Speak,
+    Updates,
 }
 
 /// Each setting, with its label and help.
-const FIELDS: [(Field, &str, &str); 15] = [
+const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Endpoint, "Endpoint", "Where model requests go. ←→ choose a provider; Enter types any OpenAI-compatible or Anthropic URL, which is kept with the providers. A base URL is probed for its chat route; one ending in /chat/completions or /messages is used as is. Del twice forgets the selected URL, if it’s one you added."),
     (Field::ApiKey, "  API key", "The key for the endpoint above: each endpoint keeps its own, and choosing one switches to its key. Saved in config.json, readable only by you. Left empty, Cube uses the provider’s environment variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or CUBE_API_KEY. Servers on this machine usually need none."),
     (Field::Model, "Model", "Enter lists the models the endpoint offers (OpenRouter: only those that take images); type to filter. If it can’t list them, Enter uses what you type."),
@@ -334,6 +336,7 @@ const FIELDS: [(Field, &str, &str); 15] = [
     (Field::Security, "Security", "Before the model sees a screenshot, Cube checks the text it reads on screen (OCR and accessibility) against each rule. Redact blacks out the text and goes on. Hold shows the model nothing until the text is gone. Stop ends a task run or pauses always-on mode. In window titles and shell output, every active rule redacts. OCR can miss small or stylized text. Enter opens the rules."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Says aloud what Cube tells you and asks, in the system voice. For another voice, set speech_url in config.json to an OpenAI-compatible server (…/v1) with speech_key, speech_model and speech_voice. Ctrl+T talks to Cube instead of typing: it listens until you pause, or until you press it again. Whisper (250 MB, downloaded the first time) turns what you say into text on this computer; set voice_language in config.json (\"en\", \"vi\", …) if it mistakes your language."),
+    (Field::Updates, "Check for updates", "On: when Cube starts, it asks GitHub once whether there is a new release, and if there is, shows what’s new and offers to install it. Nothing is installed unless you press Enter there. Off: Cube doesn’t ask; cube update --check and cube update still do. Builds from source never update."),
 ];
 
 impl Field {
@@ -405,6 +408,7 @@ impl Field {
             }
             Field::Notify => onoff(c.notify),
             Field::Speak => onoff(c.speak),
+            Field::Updates => onoff(c.check_updates),
         }
     }
     /// Left/right (dir -1/+1) or enter (dir 0, toggles).
@@ -430,6 +434,7 @@ impl Field {
             }
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
+            Field::Updates => c.check_updates = !c.check_updates,
             Field::Quiet => c.quiet_secs = (c.quiet_secs + 0.5 * d).clamp(0.5, 10.0),
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
@@ -452,6 +457,26 @@ enum Screen {
     Home,
     Settings { sel: usize, edit: Option<Editor> },
     Help,
+    /// A newer release, and whether to install it.
+    Update,
+}
+
+/// A newer release, offered once on the update screen.
+struct Offer {
+    release: Arc<Release>,
+    state: Install,
+    /// When the update screen opened for it.
+    shown: Option<Instant>,
+}
+
+/// Enter on the update screen installs only once it has been up this long:
+/// a key meant for what was there before doesn't.
+const OFFER_GRACE: Duration = Duration::from_secs(1);
+
+enum Install {
+    Asked,
+    Running(mpsc::Receiver<Result<std::path::PathBuf, String>>),
+    Done(Result<std::path::PathBuf, String>),
 }
 
 struct Perms {
@@ -553,6 +578,9 @@ struct App {
     /// The tools panel, open at this row of `config::TOOLS`.
     tool_sel: Option<usize>,
     security: Option<SecurityPanel>,
+    /// A newer release (`update::check`), and the screen that offers it.
+    offer: Option<Offer>,
+    update_view: RefCell<Pane>,
 }
 
 /// An approval as drawn, and when it first showed.
@@ -928,7 +956,8 @@ fn expands(k: Kind) -> bool {
 /// the tag in seven columns, and a space.
 const ENTRY_INDENT: usize = 17;
 
-fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Result<(), String> {
+/// `offered`: a newer release, if the check at start finds one (`update::check`).
+fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>) -> Result<(), String> {
     let mut term = ratatui::init();
     // ratatui's panic hook restores the terminal but not the mouse.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -951,6 +980,10 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Result<
     let mut reader = crate::paste::Reader::default();
     let r = loop {
         app.forget_stale_reply();
+        if let Ok(r) = offered.try_recv() {
+            app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked, shown: None });
+        }
+        input |= app.tend_offer();
         if (app.needs_draw(&mut last_age) || input)
             && let Err(e) = term.draw(|f| {
                 app.draw(f);
@@ -997,6 +1030,9 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Result<
     #[cfg(unix)]
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    if let Some(Offer { release, state: Install::Done(Ok(_)), .. }) = &app.offer {
+        println!("Installed cube {}: start cube again to use it.", release.tag);
+    }
     r
 }
 
@@ -1170,7 +1206,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None, security: None }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1542,8 +1578,59 @@ impl App {
                     None => self.screen = Screen::Settings { sel: self.help_back, edit: None },
                 }
             }
+            Screen::Update => self.update_key(k),
         }
         true
+    }
+
+    /// Open the update screen for a release offered, once, from the main
+    /// screen while you aren't writing and nothing waits for your answer;
+    /// and see an install end.
+    /// True when there is something new to draw.
+    fn tend_offer(&mut self) -> bool {
+        let Some(o) = &mut self.offer else { return false };
+        if let Install::Running(rx) = &o.state
+            && let Ok(done) = rx.try_recv()
+        {
+            o.state = Install::Done(done);
+            return true;
+        }
+        let idle = || {
+            let s = self.shared.lock();
+            s.pending.is_none() && !matches!(s.state, State::Question(_))
+        };
+        let writing = !self.input.text.is_empty() || self.reply_for.is_some();
+        if o.shown.is_none() && self.cfg.check_updates && matches!(self.screen, Screen::Home) && !writing && idle() {
+            o.shown = Some(Instant::now());
+            self.screen = Screen::Update;
+            return true;
+        }
+        false
+    }
+
+    fn update_key(&mut self, k: KeyEvent) {
+        let Some(o) = &mut self.offer else { return self.screen = Screen::Home };
+        let pane = self.update_view.get_mut();
+        if let Some(by) = scroll_step(k.code, pane.rows).filter(|_| pane.max() > 0) {
+            pane.scroll(by);
+            return;
+        }
+        let settled = o.shown.is_none_or(|at| at.elapsed() >= OFFER_GRACE);
+        match (&o.state, k.code) {
+            (Install::Running(_), _) => {}
+            (Install::Asked | Install::Done(Err(_)), KeyCode::Enter) if settled => {
+                let (tx, rx) = mpsc::channel();
+                let r = o.release.clone();
+                std::thread::spawn(move || tx.send(r.install()));
+                o.state = Install::Running(rx);
+            }
+            (Install::Asked, KeyCode::Esc) => {
+                self.flash = Some((format!("Not now · cube update installs {} when you want it", o.release.tag), Color::Yellow));
+                self.screen = Screen::Home;
+            }
+            (Install::Asked, _) | (Install::Done(Err(_)), KeyCode::Enter) => {}
+            (Install::Done(_), _) => self.screen = Screen::Home,
+        }
     }
 
     /// PgDn goes through the text about the selected setting, then through
@@ -1723,6 +1810,7 @@ impl App {
                 return if now.max() > 0 && now.area.contains(at) { _ = now.scroll(by) } else { self.scroll_log(by) };
             }
             Screen::Help => self.help.get_mut().max() > 0,
+            Screen::Update => self.update_view.get_mut().max() > 0,
             Screen::Settings { .. } if self.picker.is_some() => true,
             Screen::Settings { sel, .. } => {
                 if let Some(pane) = [self.about.get_mut(), self.setup.get_mut()].into_iter().find(|p| p.area.contains(at)) {
@@ -1926,6 +2014,12 @@ impl App {
             ],
             Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Help => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
+            Screen::Update => match self.offer.as_ref().map(|o| &o.state) {
+                Some(Install::Asked) => &[("Enter", "install", Some((KeyCode::Enter, NONE))), ("Esc", "not now", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
+                Some(Install::Running(_)) => &[("Ctrl+C", "quit", None)],
+                Some(Install::Done(Err(_))) => &[("Enter", "try again", Some((KeyCode::Enter, NONE))), ("Esc", "back", Some((KeyCode::Esc, NONE)))],
+                _ => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
+            },
         };
         keys.to_vec()
     }
@@ -2000,6 +2094,7 @@ impl App {
             Screen::Home => self.draw_home(f, body, &s),
             Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
             Screen::Help => self.draw_help(f, body),
+            Screen::Update => self.draw_update(f, body),
         }
 
         // Asked again: drawing the body can change them (help learns whether it scrolls).
@@ -2537,6 +2632,32 @@ impl App {
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
         let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
         text_box(f, area, "Using Cube", "", lines, &mut self.help.borrow_mut());
+    }
+
+    fn draw_update(&self, f: &mut Frame, area: Rect) {
+        let Some(o) = &self.offer else { return };
+        let r = &o.release;
+        let mut t = vec![Line::from(Span::styled(format!("Cube {} is out. This is {}.", r.tag, update::version()), Style::new().bold())), Line::from("")];
+        t.push(match &o.state {
+            Install::Asked => Line::from("Enter downloads it from GitHub, checks it against the release’s checksums and puts it in place of this cube, with the ONNX Runtime beside it. Cube keeps running as it is; the new version starts the next time you open it."),
+            Install::Running(_) => Line::styled("Downloading and installing…", Style::new().fg(Color::Yellow)),
+            Install::Done(Ok(_)) => Line::styled(format!("Installed {}. Quit and start cube again to use it.", r.tag), Style::new().fg(Color::Green)),
+            Install::Done(Err(e)) => Line::styled(format!("Couldn’t install it: {e}"), Style::new().fg(Color::LightRed)),
+        });
+        if !r.notes.trim().is_empty() {
+            t.extend([Line::from(""), Line::from(Span::styled("What’s new", Style::new().bold()))]);
+            t.extend(r.notes.trim().lines().map(|l| Line::from(l.to_string())));
+        }
+        let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
+        let mut pane = self.update_view.borrow_mut();
+        // Each step of an install starts at the top, where it says how it went.
+        pane.show(match &o.state {
+            Install::Asked => "asked",
+            Install::Running(_) => "running",
+            Install::Done(Ok(_)) => "installed",
+            Install::Done(Err(_)) => "failed",
+        });
+        text_box(f, area, "Update", "", lines, &mut pane);
     }
 }
 
@@ -3247,7 +3368,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 15") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 16") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -3257,10 +3378,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 9–15 of 15") && end.contains("▸ Speak replies") && !end.contains("Endpoint"), "{end}");
+        assert!(end.contains("lines 10–16 of 16") && end.contains("▸ Check for updates") && !end.contains("Endpoint"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 9–15 of 15"));
+        assert!(sized(&a, w, h).contains("lines 10–16 of 16"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
@@ -3268,7 +3389,7 @@ mod tests {
             press(&mut a, KeyCode::PageDown);
         }
         let out = sized(&a, w, h);
-        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Desktop notifications"), "{out}");
+        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Speak replies"), "{out}");
         for _ in 0..4 {
             press(&mut a, KeyCode::PageUp);
         }
@@ -3927,6 +4048,33 @@ mod tests {
 
     fn press(a: &mut App, code: KeyCode) {
         a.key(KeyEvent::from(code));
+    }
+
+    /// A newer release opens its screen once, from the main screen only, and
+    /// Esc leaves it uninstalled.
+    #[test]
+    fn offers_an_update_once() {
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked, shown: None });
+        assert!(!a.tend_offer() && matches!(a.screen, Screen::Settings { .. }), "not over the settings");
+        press(&mut a, KeyCode::Esc);
+        type_text(&mut a, "hi");
+        assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "not while you write");
+        a.input = Editor::default();
+        assert!(a.tend_offer() && matches!(a.screen, Screen::Update));
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.offer.as_ref().unwrap().state, Install::Asked), "an Enter at once doesn't install");
+        let out = sized(&a, 100, 30);
+        assert!(out.contains("Cube v9.0.0 is out") && out.contains("- Faster looks") && out.contains("Enter install") && out.contains("Esc not now"), "{out}");
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home) && matches!(a.offer.as_ref().unwrap().state, Install::Asked));
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("cube update")));
+        assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "only once");
+        // An install that failed says why and can be tried again.
+        a.offer.as_mut().unwrap().state = Install::Done(Err("permission denied".into()));
+        a.screen = Screen::Update;
+        let out = sized(&a, 100, 30);
+        assert!(out.contains("Couldn’t install it: permission denied") && out.contains("Enter try again"), "{out}");
     }
 
     fn type_text(a: &mut App, text: &str) {

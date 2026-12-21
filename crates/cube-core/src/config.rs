@@ -74,6 +74,8 @@ pub struct Config {
     /// The language you talk to Cube in, as a Whisper code ("en", "vi").
     /// Empty: whichever it hears.
     pub voice_language: String,
+    /// Ask GitHub for a newer release at start; the TUI then offers it (builds from source never update).
+    pub check_updates: bool,
     /// Use only what's saved here, never the environment (task mode).
     #[serde(skip)]
     pub settings_only: bool,
@@ -109,6 +111,7 @@ impl Default for Config {
             speech_model: "tts-1".into(),
             speech_voice: "alloy".into(),
             voice_language: String::new(),
+            check_updates: true,
             settings_only: false,
         }
     }

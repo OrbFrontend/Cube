@@ -7,6 +7,7 @@ use std::time::Duration;
 mod paste;
 mod rehearse;
 mod tui;
+mod update;
 mod voice;
 
 use cube_core::{agent, ambient, config, tools};
@@ -24,6 +25,8 @@ Getting started
 Usage
   cube                       Open the terminal UI
   cube --version             Print Cube's version
+  cube update [--check]      Install the latest release, or only say whether there is one.
+                             The TUI offers a new one when it starts (Settings › Updates).
   cube ambient [--paused] [MESSAGE...]
                              Run the watcher with activity on stderr.
                              Send messages on stdin, one per line.
@@ -225,7 +228,7 @@ fn run() -> Result<(), String> {
     let sub = a.rest.remove(0);
     if matches!(sub.as_str(), "--version" | "-V" | "version") {
         // Release builds get the release's tag (.github/workflows/release.yml).
-        println!("cube {}", option_env!("CUBE_VERSION").unwrap_or("dev"));
+        println!("cube {}", update::version());
         return Ok(());
     }
     if matches!(sub.as_str(), "--help" | "-h" | "help") || a.rest.len() == 1 && matches!(a.rest[0].as_str(), "--help" | "-h") {
@@ -246,6 +249,10 @@ fn run() -> Result<(), String> {
         "hear" => voice::hear_cmd(a.rest.first().map(String::as_str)),
         "speak" => voice::speak_cmd(&a.rest.join(" ")),
         "rehearse" => a.done().and_then(|_| rehearse::run()),
+        "update" => {
+            let check = a.flag("--check");
+            a.no_options().and_then(|_| a.done()).and_then(|_| update::command(check))
+        }
         #[cfg(not(target_os = "macos"))]
         "setup" => a.done().and_then(|_| setup()),
         #[cfg(target_os = "linux")]
@@ -294,6 +301,8 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     a.no_options()?;
     let cfg = config::Config::load();
     let (host, link) = cube_host::start(&cfg);
+    let release = update::check();
+    std::thread::spawn(move || release.iter().for_each(|r| eprintln!("cube {} is out (this is {}): run cube update to install it.", r.tag, update::version())));
     let cube = host.cube.clone();
     cube.say(&a.rest.join(" "))?;
     // What Cube shows goes to stderr, from what it writes in `shared`.

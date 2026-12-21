@@ -1,5 +1,6 @@
 # Publishing a GitHub release builds Cube for every desktop it runs on and
-# attaches the archives and SHA256SUMS to it.
+# attaches the archives and SHA256SUMS to it. Released Cubes update from these:
+# keep the archive names and layout in step with crates/cube-cli/src/update.rs.
 # Run it by hand from the Actions tab to build without publishing: the files
 # are then only the run's artifacts.
 #
@@ -47,6 +48,8 @@ jobs:
         run: |
           tag="${{ github.event.release.tag_name }}"
           echo "CUBE_VERSION=${tag:-dev-${GITHUB_SHA::7}}" >> "$GITHUB_ENV"
+          # Where cube update looks for newer releases (crates/cube-cli/src/update.rs).
+          echo "CUBE_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked -p cube-cli
       - name: Check it runs
@@ -78,6 +81,19 @@ jobs:
             cp target/release/cube "$dir/"
             tar -czf "dist/$dir.tar.gz" "$dir"
           fi
+      # What crates/cube-cli/src/update.rs installs from: one folder named after
+      # the archive, with cube and, on Linux and Windows, ONNX Runtime in it.
+      - name: Check cube update can install it
+        run: |
+          dir="cube-$CUBE_VERSION-${{ matrix.name }}"
+          case "$RUNNER_OS" in
+            Windows) list=$(/c/Windows/System32/tar.exe -tf "dist/$dir.zip" | tr -d '\r'); want="cube.exe onnxruntime.dll" ;;
+            Linux) list=$(tar -tzf "dist/$dir.tar.gz"); want="cube libonnxruntime.so.1" ;;
+            *) list=$(tar -tzf "dist/$dir.tar.gz"); want="cube" ;;
+          esac
+          for f in $want; do
+            echo "$list" | grep -qx "$dir/$f" || { echo "::error::$dir has no $dir/$f, which cube update expects"; exit 1; }
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: cube-${{ matrix.name }}

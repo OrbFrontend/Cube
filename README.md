@@ -62,6 +62,8 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 Download the archive for your system from [Releases](../../releases): macOS (Apple Silicon or Intel), Linux and Windows (x86_64 or ARM64). Unpack it and keep `cube` together with the library beside it (ONNX Runtime, for OCR and voice). Then run `cube` to open the terminal UI.
 
+When it starts, Cube asks GitHub whether there's a newer release. If there is, the terminal UI shows what's new and offers to install it (`cube ambient` prints a line instead). Installing checks the download against the release's checksums and puts it in place for the next start. `cube update` installs the latest release by hand, and `cube update --check` only tells you whether there is one. Turn the check off in Settings › Check for updates. Builds from source don't update.
+
 The builds aren't signed. macOS stops a `cube` downloaded in a browser: run `xattr -d com.apple.quarantine cube` once, or allow it in System Settings → Privacy & Security. Windows may show SmartScreen: More info → Run anyway.
 
 To build it yourself instead, with [Rust](https://rustup.rs) (on Linux, also ONNX Runtime 1.17+: `sudo apt install libonnxruntime-dev`):
