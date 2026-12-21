@@ -8,5 +8,6 @@ pub mod agent;
 pub mod ambient;
 pub mod config;
 pub mod os;
+pub mod security;
 pub mod tools;
 pub mod triage;

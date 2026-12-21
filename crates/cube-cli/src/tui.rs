@@ -35,6 +35,7 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, S
 use cube_core::ambient::Cmd;
 use cube_core::agent::ApprovalPolicy;
 use cube_core::config::{Config, KeySource};
+use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
 use cube_llm::route::PRESETS;
 use cube_llm::transcript::CONTEXT;
@@ -311,7 +312,7 @@ enum Field {
     MinLook,
     BusyLook,
     Budget,
-    Excluded,
+    Security,
     Notify,
     Speak,
 }
@@ -330,18 +331,18 @@ const FIELDS: [(Field, &str, &str); 15] = [
     (Field::MinLook, "Minimum time between looks", "Sets the shortest interval between looks, including looks prompted by a message. After its own step changes the screen, Cube looks right away. Each look is one model call."),
     (Field::BusyLook, "Look interval while active", "After this interval, a change on screen can trigger a look while you work. A new message also triggers a look."),
     (Field::Budget, "Hourly model budget", "Cube holds when model costs over the past 60 minutes reach this amount, across endpoints. Endpoints that don’t report cost aren’t counted, and Cube warns when that happens."),
-    (Field::Excluded, "Excluded apps", cube_core::os::EXCLUDED_HELP),
+    (Field::Security, "Security", "Before the model sees a screenshot, Cube checks the text it reads on screen (OCR and accessibility) against each rule. Redact blacks out the text and goes on. Hold shows the model nothing until the text is gone. Stop ends a task run or pauses always-on mode. In window titles and shell output, every active rule redacts. OCR can miss small or stylized text. Enter opens the rules."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Says aloud what Cube tells you and asks, in the system voice. For another voice, set speech_url in config.json to an OpenAI-compatible server (…/v1) with speech_key, speech_model and speech_voice. Ctrl+T talks to Cube instead of typing: it listens until you pause, or until you press it again. Whisper (250 MB, downloaded the first time) turns what you say into text on this computer; set voice_language in config.json (\"en\", \"vi\", …) if it mistakes your language."),
 ];
 
 impl Field {
     fn is_text(self) -> bool {
-        matches!(self, Field::Endpoint | Field::ApiKey | Field::Model | Field::Excluded)
+        matches!(self, Field::Endpoint | Field::ApiKey | Field::Model)
     }
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
-        (!self.is_text() && !matches!(self, Field::Options | Field::Tools)) || self == Field::Endpoint
+        (!self.is_text() && !matches!(self, Field::Options | Field::Tools | Field::Security)) || self == Field::Endpoint
     }
     /// What an edit starts from: a key is typed afresh.
     fn edit_value(self, c: &Config) -> String {
@@ -385,7 +386,20 @@ impl Field {
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
             Field::BusyLook => if c.busy_look_secs <= 0.0 { "Off".into() } else { format!("{:.0} s", c.busy_look_secs) },
             Field::Budget => if c.budget_per_hour <= 0.0 { "No limit".into() } else { format!("${:.2}", c.budget_per_hour) },
-            Field::Excluded => c.excluded_apps.join(", "),
+            Field::Security => {
+                let rules = c.rules();
+                let mut counts = vec![];
+                for action in Action::ALL {
+                    let n = rules.iter().filter(|r| r.action == action).count();
+                    if n == rules.len() {
+                        return format!("{n} rules · all {}", action.label());
+                    }
+                    if n > 0 {
+                        counts.push(format!("{} {n}", action.label()));
+                    }
+                }
+                counts.join(" · ")
+            }
             Field::Notify => onoff(c.notify),
             Field::Speak => onoff(c.speak),
         }
@@ -417,7 +431,7 @@ impl Field {
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
-            Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Excluded => {}
+            Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Security => {}
         }
     }
     fn set_text(self, c: &mut Config, v: &str) {
@@ -425,7 +439,6 @@ impl Field {
             Field::Endpoint => c.set_endpoint(v),
             Field::ApiKey => c.set_api_key(v),
             Field::Model => c.model = v.trim().to_string(),
-            Field::Excluded => c.excluded_apps = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             _ => {}
         }
     }
@@ -462,12 +475,21 @@ impl Perms {
 /// Cut text to `width` columns, line by line.
 fn wrap_hard(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
-    text.lines()
-        .flat_map(|l| {
-            let chars: Vec<char> = l.chars().collect();
-            if chars.is_empty() { vec![String::new()] } else { chars.chunks(width).map(|c| c.iter().collect()).collect() }
-        })
-        .collect()
+    let mut rows = vec![];
+    for line in text.lines() {
+        let (mut start, mut used) = (0, 0);
+        for (i, c) in line.char_indices() {
+            let cols = c.width().unwrap_or(0);
+            if used + cols > width && used > 0 {
+                rows.push(line[start..i].to_string());
+                start = i;
+                used = 0;
+            }
+            used += cols;
+        }
+        rows.push(line[start..].to_string());
+    }
+    rows
 }
 
 struct App {
@@ -491,7 +513,7 @@ struct App {
     reply_for: Option<String>,
     /// ^l once arms forgetting; a second ^l forgets.
     forget_armed: bool,
-    /// Del was pressed once on an added endpoint: again forgets it.
+    /// Del was pressed once on an added endpoint or rule: again deletes it.
     delete_armed: bool,
     /// The approval on screen: a new question starts at the top.
     approval: RefCell<Option<Shown>>,
@@ -508,7 +530,7 @@ struct App {
     list: RefCell<Pane>,
     about: RefCell<Pane>,
     setup: RefCell<Pane>,
-    /// The request options, or the tools.
+    /// The request options, tools or security rules.
     opt_list: RefCell<Pane>,
     now_view: RefCell<Pane>,
     log_view: Cell<LogView>,
@@ -522,6 +544,7 @@ struct App {
     opts: Option<OptsPanel>,
     /// The tools panel, open at this row of `config::TOOLS`.
     tool_sel: Option<usize>,
+    security: Option<SecurityPanel>,
 }
 
 /// An approval as drawn, and when it first showed.
@@ -622,6 +645,64 @@ impl Picker {
 struct OptsPanel {
     sel: usize,
     edit: Option<Editor>,
+}
+
+#[derive(Default)]
+struct SecurityPanel {
+    sel: usize,
+    edit: Option<RuleEdit>,
+}
+
+/// A draft until all three fields have been confirmed.
+struct RuleEdit {
+    rule: Rule,
+    field: RuleField,
+    ed: Editor,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RuleField {
+    Name,
+    Pattern,
+    Until,
+}
+
+impl RuleEdit {
+    fn new(rule: Rule) -> Self {
+        Self { ed: Editor::new(&rule.name), rule, field: RuleField::Name }
+    }
+
+    /// Advance to the next field, returning the finished rule at the last.
+    fn confirm(&mut self) -> Result<Option<Rule>, String> {
+        let value = self.ed.value();
+        if (self.field == RuleField::Pattern || self.field == RuleField::Until && !value.is_empty())
+            && let Some(error) = pattern_error(&value)
+        {
+            let mut chars = error.chars();
+            let first = chars.next().unwrap_or_default().to_uppercase();
+            return Err(format!("{first}{}", chars.as_str()));
+        }
+        match self.field {
+            RuleField::Name => {
+                self.rule.name = value.trim().into();
+                self.field = RuleField::Pattern;
+                self.ed = Editor::new(&self.rule.pattern);
+            }
+            RuleField::Pattern => {
+                self.rule.pattern = value;
+                self.field = RuleField::Until;
+                self.ed = Editor::new(&self.rule.until);
+            }
+            RuleField::Until => {
+                self.rule.until = value;
+                if self.rule.name.is_empty() {
+                    self.rule.name.clone_from(&self.rule.pattern);
+                }
+                return Ok(Some(std::mem::take(&mut self.rule)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -818,6 +899,8 @@ enum Hit {
     Opt(usize),
     /// A tool: select it; once selected, turn it on or off.
     Tool(usize),
+    /// A security rule: select it, then change its action or edit it.
+    Rule(usize),
 }
 
 /// How long quitting waits for the engine to stop on its own.
@@ -1052,7 +1135,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None, security: None }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1188,6 +1271,67 @@ impl App {
         }
     }
 
+    fn security_key(&mut self, k: KeyEvent, delete_armed: bool) {
+        let Some(p) = &mut self.security else { return };
+        let sel = p.sel;
+        let add = BUILTIN.len() + self.cfg.security_rules.len();
+        if let Some(edit) = &mut p.edit {
+            match k.code {
+                KeyCode::Esc => p.edit = None,
+                KeyCode::Enter => match edit.confirm() {
+                    Ok(Some(rule)) => {
+                        let mut cfg = self.cfg.clone();
+                        if sel == add {
+                            cfg.security_rules.push(rule);
+                        } else {
+                            cfg.security_rules[sel - BUILTIN.len()] = rule;
+                        }
+                        p.edit = None;
+                        self.commit(cfg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.flash = Some((e, Color::LightRed)),
+                },
+                _ => edit.ed.key(k),
+            }
+            return;
+        }
+        let dir = match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return self.security = None,
+            KeyCode::Up | KeyCode::Char('k') => return p.sel = (sel + add) % (add + 1),
+            KeyCode::Down | KeyCode::Char('j') => return p.sel = (sel + 1) % (add + 1),
+            KeyCode::Enter | KeyCode::Char(' ') if sel >= BUILTIN.len() => {
+                let rule = self.cfg.security_rules.get(sel - BUILTIN.len()).cloned().unwrap_or_default();
+                return p.edit = Some(RuleEdit::new(rule));
+            }
+            _ if sel == add => return,
+            KeyCode::Delete | KeyCode::Backspace => {
+                let mut cfg = self.cfg.clone();
+                if let Some(b) = BUILTIN.get(sel) {
+                    cfg.set_builtin_action(b.id, Action::Redact);
+                } else if delete_armed {
+                    cfg.security_rules.remove(sel - BUILTIN.len());
+                } else {
+                    self.delete_armed = true;
+                    let name = &cfg.security_rules[sel - BUILTIN.len()].name;
+                    return self.flash = Some((format!("Press Del again to delete {name}"), Color::Yellow));
+                }
+                return self.commit(cfg);
+            }
+            KeyCode::Left | KeyCode::Char('h') => -1,
+            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => 1,
+            _ => return,
+        };
+        let mut cfg = self.cfg.clone();
+        let action = step(&Action::ALL, &cfg.rules()[sel].action, dir);
+        if let Some(b) = BUILTIN.get(sel) {
+            cfg.set_builtin_action(b.id, action);
+        } else {
+            cfg.security_rules[sel - BUILTIN.len()].action = action;
+        }
+        self.commit(cfg);
+    }
+
     fn save_options(&mut self, o: Options) {
         let mut cfg = self.cfg.clone();
         cfg.set_options(o);
@@ -1308,6 +1452,10 @@ impl App {
             self.tools_key(k);
             return true;
         }
+        if self.security.is_some() && matches!(self.screen, Screen::Settings { .. }) {
+            self.security_key(k, delete_armed);
+            return true;
+        }
         match self.screen {
             Screen::Home => self.home_key(k, forget_armed),
             Screen::Settings { .. } => self.settings_key(k, delete_armed),
@@ -1361,6 +1509,7 @@ impl App {
                 p.sel = Some(0);
             }
             Screen::Settings { .. } if let Some(OptsPanel { edit: Some(ed), .. }) = &mut self.opts => ed.paste(text),
+            Screen::Settings { .. } if let Some(SecurityPanel { edit: Some(edit), .. }) = &mut self.security => edit.ed.paste(text),
             Screen::Settings { edit: Some(ed), .. } => ed.paste(text),
             Screen::Home => self.input.paste(text),
             _ => {}
@@ -1441,6 +1590,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Model => return self.open_picker(),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Options => return self.opts = Some(OptsPanel { sel: 0, edit: None }),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Security => return self.security = Some(SecurityPanel::default()),
             KeyCode::Enter | KeyCode::Char(' ') if field.is_text() => return *edit = Some(Editor::new(&field.edit_value(&self.cfg))),
             KeyCode::Enter | KeyCode::Char(' ') => 0,
             KeyCode::Left | KeyCode::Char('h') => -1,
@@ -1499,10 +1649,11 @@ impl App {
                     pane.scroll(by);
                     return;
                 }
-                let (sel, all, list) = match (&self.opts, self.tool_sel) {
-                    (Some(p), _) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
-                    (None, Some(t)) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
-                    (None, None) => (*sel, FIELDS.len(), self.list.get_mut()),
+                let (sel, all, list) = match (&self.opts, self.tool_sel, &self.security) {
+                    (Some(p), _, _) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
+                    (_, Some(t), _) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
+                    (_, _, Some(p)) => (p.sel, BUILTIN.len() + self.cfg.security_rules.len() + 1, self.opt_list.get_mut()),
+                    _ => (*sel, FIELDS.len(), self.list.get_mut()),
                 };
                 // It stops at the ends, where the keys go around.
                 list.max() > 0 && if down { sel + 1 < all } else { sel > 0 }
@@ -1557,6 +1708,19 @@ impl App {
                     return;
                 }
                 self.tools_key(KeyEvent::from(KeyCode::Enter));
+            }
+            Hit::Rule(i) => {
+                let Some(p) = &mut self.security else { return };
+                if p.edit.is_some() {
+                    return;
+                }
+                if p.sel != i {
+                    self.flash = None;
+                    self.delete_armed = false;
+                    p.sel = i;
+                    return;
+                }
+                self.key(KeyEvent::from(KeyCode::Enter));
             }
             Hit::Field(i, dir) => {
                 let Screen::Settings { sel, edit: None } = &mut self.screen else { return };
@@ -1683,6 +1847,30 @@ impl App {
                 ("←→ Enter", "on/off", None),
                 ("Esc", "back", Some((KeyCode::Esc, NONE))),
             ],
+            Screen::Settings { .. } if let Some(p) = &self.security => match &p.edit {
+                Some(edit) => &[
+                    ("Enter", if edit.field == RuleField::Until { "save" } else { "next" }, Some((KeyCode::Enter, NONE))),
+                    ("Esc", "cancel", Some((KeyCode::Esc, NONE))),
+                ],
+                None if p.sel < BUILTIN.len() => &[
+                    ("↑↓", "choose", None),
+                    ("←→ Enter", "change", None),
+                    ("Del", "reset", Some((KeyCode::Delete, NONE))),
+                    ("Esc", "back", Some((KeyCode::Esc, NONE))),
+                ],
+                None if p.sel == BUILTIN.len() + self.cfg.security_rules.len() => &[
+                    ("↑↓", "choose", None),
+                    ("Enter", "add", Some((KeyCode::Enter, NONE))),
+                    ("Esc", "back", Some((KeyCode::Esc, NONE))),
+                ],
+                None => &[
+                    ("↑↓", "choose", None),
+                    ("←→", "change", None),
+                    ("Enter", "edit", Some((KeyCode::Enter, NONE))),
+                    ("Del twice", "delete", Some((KeyCode::Delete, NONE))),
+                    ("Esc", "back", Some((KeyCode::Esc, NONE))),
+                ],
+            },
             Screen::Settings { .. } if self.opts.is_some() => &[
                 ("↑↓", "choose", None),
                 ("←→ Enter", "change", None),
@@ -1914,10 +2102,22 @@ impl App {
     fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize, edit: Option<&Editor>) {
         let width = area.width.saturating_sub(4) as usize;
         let full = FIELDS.len() as u16 + 2;
-        let opts = self.opts.as_ref().map(|p| self.opts_text(p, width)).or_else(|| self.tool_sel.map(|t| self.tools_text(t, width)));
+        let mut about = self.about.borrow_mut();
+        type Panel = (OptsText, String, fn(usize) -> Hit);
+        let opts: Option<Panel> = if let Some(p) = &self.opts {
+            about.show(OPTS[p.sel].2);
+            Some((self.opts_text(p, width), format!("Request options{{}} · {} at {}", self.cfg.model(), self.cfg.endpoint()), Hit::Opt))
+        } else if let Some(i) = self.tool_sel {
+            about.show(tool_help(cube_core::config::TOOLS[i].0));
+            Some((self.tools_text(i, width), "Tools{} · always on".into(), Hit::Tool))
+        } else if let Some(p) = &self.security {
+            Some((self.security_text(p, width, &mut about), "Security rules{}".into(), Hit::Rule))
+        } else {
+            None
+        };
         // A short window takes rows from the list first, then from the texts.
         let [list, help, perms] = match &opts {
-            Some(t) => {
+            Some((t, _, _)) => {
                 let [list, panel] = share(area.height, &[(0, 3), (1, t.height()), (0, full), (1, u16::MAX)]);
                 [list, panel, 0]
             }
@@ -1945,7 +2145,7 @@ impl App {
                 let room = (inner.width as usize).saturating_sub(label.width());
                 let arrows = on && fl.steps();
                 let shown = ellipsize(&fl.value(&self.cfg), room.saturating_sub(if arrows { 4 } else { 0 }));
-                if edit.is_none() && self.picker.is_none() && self.opts.is_none() && self.tool_sel.is_none() {
+                if edit.is_none() && self.picker.is_none() && opts.is_none() {
                     if arrows {
                         // The ‹ › arrows around the value step it down and up.
                         let x = row.x + label.width() as u16;
@@ -1972,17 +2172,10 @@ impl App {
             self.draw_models(f, Rect { height: help.height + perms.height, ..help }, p);
             return;
         }
-        let mut about = self.about.borrow_mut();
-        if let Some(t) = opts {
+        if let Some((t, title, hit)) = opts {
             // The list gave up rows for this: it comes back as it was.
             pane.top = before;
             self.setup.take();
-            let (of, title, hit): (&str, String, fn(usize) -> Hit) = match (&self.opts, self.tool_sel) {
-                (Some(p), _) => (OPTS[p.sel].2, format!("Request options{{}} · {} at {}", self.cfg.model(), self.cfg.endpoint()), Hit::Opt),
-                (None, Some(i)) => (tool_help(cube_core::config::TOOLS[i].0), "Tools{} · always on".into(), Hit::Tool),
-                (None, None) => unreachable!("a panel is open"),
-            };
-            about.show(of);
             self.draw_opts(f, help, t, &mut about, &title, hit);
             return;
         }
@@ -2082,8 +2275,67 @@ impl App {
         OptsText { rows, at: sel..sel + 1, about, most }
     }
 
-    /// The request options or the tools under the settings, with what the
-    /// selected one does. `title` has `{}` where the lines shown go.
+    /// Cube's rules, yours, then the row for adding one.
+    fn security_text(&self, p: &SecurityPanel, width: usize, pane: &mut Pane) -> OptsText {
+        const PATTERNS: &str = "Patterns are Rust regular expressions. Cube checks each line of screen text as read and with spaces removed. Prefix a pattern with (?i) to ignore case.";
+        const UNTIL: &str = "The rule covers everything from the matching line down to the line that matches Until, or the bottom if none does.";
+        let rules = self.cfg.rules();
+        // Leave room for the selection mark, the gap and “‹ Redact ›”.
+        let names = rules.iter().map(|r| r.name.width()).max().unwrap_or(0).min(width.saturating_sub(15));
+        let cyan = Style::new().cyan();
+        let mut rows = vec![];
+        for i in 0..=rules.len() {
+            let on = i == p.sel;
+            let mark = if on { " ▸ " } else { "   " };
+            let mut spans = vec![Span::raw(mark)];
+            if on && let Some(edit) = &p.edit {
+                let label = match edit.field {
+                    RuleField::Name => "Name  ",
+                    RuleField::Pattern => "Pattern  ",
+                    RuleField::Until => "Until (optional)  ",
+                };
+                spans.push(Span::raw(label));
+                let room = width.saturating_sub(mark.width() + label.width());
+                spans.extend(edit.ed.scrolled(room).spans.into_iter().map(|s| s.patch_style(cyan)));
+            } else if let Some(rule) = rules.get(i) {
+                let name = ellipsize(&rule.name, names);
+                let gap = " ".repeat(names.saturating_sub(name.width()) + 2);
+                let action = rule.action.label();
+                spans.push(Span::raw(format!("{name}{gap}")));
+                spans.push(Span::styled(if on { format!("‹ {action} ›") } else { action.into() }, cyan));
+            } else {
+                spans.push(Span::raw("+ Add a rule"));
+            }
+            rows.push((i, Line::from(spans)));
+        }
+        let mut lines = vec![];
+        let note = match p.edit.as_ref().map(|edit| edit.field) {
+            Some(RuleField::Name) => "Leave the name empty to use the pattern as the name.",
+            Some(RuleField::Until) => {
+                lines.extend(wrap("Leave empty to cover only the match.", width));
+                UNTIL
+            }
+            None if let Some(r) = rules.get(p.sel) => {
+                // Spaces in a regular expression are significant.
+                lines.extend(wrap_hard(&format!("Pattern: {}", r.pattern), width));
+                if !r.until.is_empty() {
+                    lines.extend(wrap_hard(&format!("Until: {}", r.until), width));
+                    lines.extend(wrap(UNTIL, width));
+                }
+                r.action.describe()
+            }
+            _ => PATTERNS,
+        };
+        lines.extend(wrap(note, width));
+        pane.show(&lines.join("\n"));
+        let dim = Style::new().dark_gray();
+        let about: Vec<_> = lines.into_iter().map(|l| Line::styled(l, dim)).collect();
+        let most = 2 + wrap(UNTIL, width).len() + tallest(Action::ALL.iter().map(|a| a.describe()), width);
+        OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
+    }
+
+    /// A settings panel, with what the selected row does. `title` has
+    /// `{}` where the lines shown go.
     fn draw_opts(&self, f: &mut Frame, area: Rect, t: OptsText, about: &mut Pane, title: &str, hit: fn(usize) -> Hit) {
         let inner = panel("").inner(area);
         // Too short for both, the options and the text about them each get
@@ -2162,7 +2414,7 @@ impl App {
             Line::from(format!("Press Esc on the main screen or {}.", cube_core::os::PAUSE_LONG)),
             Line::from("It takes effect at once: a look in progress is dropped (your message waits for the next), an open request closes, and desktop actions stop before the next step."),
             Line::from(cube_core::os::ESC_PAUSES),
-            Line::from("Cube also holds while a blocker is present, such as a locked screen, an excluded app in front, or the hourly model budget being reached."),
+            Line::from("Cube also holds while the screen is locked, text matches a Hold rule, or the hourly model budget is reached."),
             Line::from(""),
             h("Typing"),
             Line::from("Text fields take the usual shell and editor keys. Ctrl or Alt with Backspace, Delete or an arrow works by word. Ctrl+W, Ctrl+U and Ctrl+K cut, Ctrl+Y puts back, and Ctrl+Z undoes. Line breaks in a paste become spaces."),
@@ -2534,6 +2786,7 @@ mod tests {
         a.key(KeyEvent::from(KeyCode::Char('s')));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         assert!(wrap_hard("abcdef\n\nxy", 4) == ["abcd", "ef", "", "xy"]);
+        assert_eq!(wrap_hard("日  本語", 4), ["日  ", "本語"]);
         {
             let mut s = a.shared.lock();
             s.pending = None;
@@ -2860,7 +3113,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 15") && top.contains("▸ Endpoint") && !top.contains("Excluded apps"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 15") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -2972,6 +3225,129 @@ mod tests {
         press(&mut a, KeyCode::Home);
         let start = sized(&a, 60, 16);
         assert!(start.contains("{\"note\"") && !start.contains("the end"), "{start}");
+    }
+
+    fn security_settings() -> Screen {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Security).unwrap();
+        Screen::Settings { sel, edit: None }
+    }
+
+    #[test]
+    fn security_panel_lists_rules_and_saves_only_changed_actions() {
+        let (mut a, rx) = app_with(security_settings());
+        assert!(render(&a).contains(&format!("{} rules · all Redact", BUILTIN.len())));
+        press(&mut a, KeyCode::Enter);
+        let open = render(&a);
+        assert!(open.contains("Security rules") && open.contains("‹ Redact ›"));
+        let mut rest = open.as_str();
+        for b in &BUILTIN {
+            rest = rest.split_once(b.name).unwrap().1;
+        }
+        assert!(rest.contains("+ Add a rule"));
+        let first = &BUILTIN[0];
+        assert!(open.contains(first.pattern) && open.contains(first.until));
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.cfg.security[first.id], Action::Hold);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.security[first.id] == Action::Hold));
+        assert!(render(&a).contains("‹ Hold ›"));
+        press(&mut a, KeyCode::Left);
+        assert!(a.cfg.security.is_empty());
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.security[first.id], Action::Off);
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.security[first.id], Action::Stop);
+        press(&mut a, KeyCode::Right);
+        tap(&mut a, BUILTIN[1].name);
+        assert_eq!(a.cfg.security.len(), 1);
+        tap(&mut a, BUILTIN[1].name);
+        assert_eq!(a.cfg.security[BUILTIN[1].id], Action::Hold);
+        assert_eq!(Field::Security.value(&a.cfg), format!("Redact {} · Hold 1 · Off 1", BUILTIN.len() - 2));
+        press(&mut a, KeyCode::Delete);
+        assert!(!a.cfg.security.contains_key(BUILTIN[1].id));
+        assert_eq!(a.cfg.security[first.id], Action::Off);
+        press(&mut a, KeyCode::Esc);
+        assert!(a.security.is_none() && render(&a).contains("▸ Security"));
+    }
+
+    #[test]
+    fn security_add_and_edit_commit_only_after_until() {
+        let (mut a, rx) = app_with(security_settings());
+        press(&mut a, KeyCode::Char(' '));
+        press(&mut a, KeyCode::Up);
+        wheel_over(&mut a, "▸ + Add a rule", (60, 16), MouseEventKind::ScrollDown);
+        assert!(sized(&a, 60, 16).contains("▸ + Add a rule"));
+        assert!(render(&a).contains("Rust regular expressions"));
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "Notes");
+        press(&mut a, KeyCode::Enter);
+        a.paste("(?i)begin  notes\n");
+        press(&mut a, KeyCode::Enter);
+        a.paste("end notes");
+        assert!(a.cfg.security_rules.is_empty() && rx.try_recv().is_err());
+        press(&mut a, KeyCode::Enter);
+        let rule = Rule { name: "Notes".into(), pattern: "(?i)begin  notes".into(), until: "end notes".into(), action: Action::Redact };
+        assert_eq!(a.cfg.security_rules, [rule]);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.security_rules == a.cfg.security_rules));
+        let shown = render(&a);
+        assert!(shown.contains("▸ Notes") && shown.contains("Pattern: (?i)begin  notes") && shown.contains("Until: end notes"));
+        press(&mut a, KeyCode::Right);
+        let saved = a.cfg.clone();
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, " draft");
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, " draft");
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Esc);
+        assert!(a.cfg == saved);
+        tap(&mut a, "▸ Notes");
+        type_text(&mut a, " revised");
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Enter);
+        }
+        assert_eq!(a.cfg.security_rules.len(), 1);
+        assert_eq!(a.cfg.security_rules[0].name, "Notes revised");
+        assert_eq!(a.cfg.security_rules[0].action, Action::Hold);
+    }
+
+    #[test]
+    fn security_refuses_bad_patterns_and_accepts_an_empty_name_and_until() {
+        let mut a = app(security_settings());
+        for key in [KeyCode::Enter, KeyCode::Up, KeyCode::Enter, KeyCode::Enter] {
+            press(&mut a, key);
+        }
+        type_text(&mut a, "(");
+        press(&mut a, KeyCode::Enter);
+        let error = render(&a);
+        assert!(error.contains("▸ Pattern") && error.contains("Unclosed group"));
+        type_text(&mut a, "notes)");
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "x*");
+        press(&mut a, KeyCode::Enter);
+        let error = render(&a);
+        assert!(error.contains("▸ Until") && error.contains("It matches empty text"));
+        assert!(a.cfg.security_rules.is_empty());
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.security_rules, [Rule { name: "(notes)".into(), pattern: "(notes)".into(), ..Rule::default() }]);
+    }
+
+    #[test]
+    fn security_delete_needs_two_presses_on_the_same_rule() {
+        let mut a = app(security_settings());
+        for name in ["One", "Two"] {
+            a.cfg.security_rules.push(Rule { name: name.into(), pattern: name.into(), ..Rule::default() });
+        }
+        press(&mut a, KeyCode::Enter);
+        tap(&mut a, "One   ");
+        press(&mut a, KeyCode::Delete);
+        assert!(render(&a).contains("Press Del again to delete One"));
+        tap(&mut a, "Two   ");
+        press(&mut a, KeyCode::Delete);
+        assert_eq!(a.cfg.security_rules.len(), 2);
+        press(&mut a, KeyCode::Delete);
+        assert_eq!(a.cfg.security_rules.len(), 1);
+        assert_eq!(a.cfg.security_rules[0].name, "One");
+        assert!(render(&a).contains("▸ + Add a rule"));
     }
 
     /// Tools open from their row; each turns on and off, the last one stays.

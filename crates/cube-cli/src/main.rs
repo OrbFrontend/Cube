@@ -383,7 +383,11 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     if goal.trim().is_empty() {
         return Err("Enter a goal after cube agent. Run cube --help for task options.".into());
     }
-    let opts = agent::Options { allow_cursor, approval_policy, code, screen };
+    let guard = cube_core::security::Guard::new(&cfg.rules());
+    for e in &guard.errors {
+        eprintln!("Security rule not in use · {e}");
+    }
+    let opts = agent::Options { allow_cursor, approval_policy, code, screen, guard: std::sync::Arc::new(guard) };
     let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
     agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console)
 }

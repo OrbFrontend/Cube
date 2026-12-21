@@ -233,6 +233,8 @@ pub struct Options {
     pub code: Option<crate::tools::Tools>,
     /// Screen mode: look at the whole display the front window is on.
     pub screen: bool,
+    /// The security rules that are on, checked on every look.
+    pub guard: Arc<crate::security::Guard>,
 }
 
 /// What the task prompt says about the code tool.
@@ -322,10 +324,18 @@ pub(crate) fn answered(answer: &str) -> String {
 }
 
 /// Keep a refused command's result with the user's other decisions.
-pub(crate) fn note_shell(transcript: &mut Transcript, summary: String, result: Option<String>) {
+/// Shell output goes through the security rules: what they match is
+/// [redacted], and the model is told which rules hid it.
+pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::Guard, summary: String, result: Option<String>) {
     transcript.note(summary);
     match result {
-        Some(output) => transcript.note(output),
+        Some(output) => {
+            let (output, hit) = guard.scrub(&output);
+            transcript.note(output);
+            if !hit.is_empty() {
+                transcript.note(format!("[redacted] marks output hidden by the user's security rules ({}). Leave it hidden.", hit.join(", ")));
+            }
+        }
         None => transcript.note_user("Approval did not come through. Do not retry this command."),
     }
 }
@@ -439,6 +449,9 @@ fn wait_for_screen(console: &dyn Console, quiet_since: &mut u64) -> bool {
     true
 }
 
+/// While a security rule holds a task, capture again this often (seconds).
+const HOLD_RECHECK_SECS: u32 = 3;
+
 /// Words that make a click consequential regardless of what the model declared.
 const RISKY: [&str; 22] = [
     "pay", "purchase", "buy", "checkout", "check out", "place order", "order now", "send", "submit", "delete",
@@ -483,8 +496,8 @@ pub(crate) struct Ctx {
     zoom: Option<screen::Zoom>,
     zoom_exit: Option<&'static str>,
     /// Processes whose windows Cube never looks at or acts on: Cube itself
-    /// (its ghost), the terminal it runs in, and in always-on screen mode the
-    /// excluded apps.
+    /// (its ghost), the terminal it runs in, and in always-on mode the apps
+    /// connected to it.
     pub(crate) hidden: Vec<i32>,
     /// The view changed under the model, so remaining steps must stop.
     pub(crate) switched: bool,
@@ -677,7 +690,7 @@ impl Ctx {
         let pid = ax::app_at(gx, gy).filter(|p| *p != me).or_else(|| screen::topmost_at(gx, gy).map(|w| w.pid));
         match pid {
             Some(p) if self.hidden.contains(&p) || screen::is_protected(p) => {
-                Err("Target is in Cube’s terminal, an excluded app, or a protected system window".into())
+                Err("Target is in Cube’s terminal, an app connected to Cube, or a protected system window".into())
             }
             Some(p) if p > 0 => Ok(p),
             _ => Ok(self.pid),
@@ -860,6 +873,47 @@ pub(crate) struct Observation {
     pub(crate) n_ax: usize,
     pub(crate) ocr_ms: u128,
     pub(crate) ax_ms: u128,
+    /// What the security rules found (only with a guard). Marks it covers
+    /// are left out of `marks` and the listing.
+    pub(crate) verdict: crate::security::Verdict,
+    /// OCR failed: the rules couldn't read the screen.
+    pub(crate) ocr_error: Option<String>,
+}
+
+/// What a look shows the model, after the security rules.
+pub(crate) enum Gate {
+    /// This picture (blacked out where a rule redacts), and what to tell
+    /// the model about it ("" when nothing was hidden).
+    Send(Frame, String),
+    /// Show nothing: why.
+    Hold(String),
+    /// End the run, pause always-on mode: why.
+    Stop(String),
+}
+
+/// The security rules' decision for a look at `frame`.
+pub(crate) fn gate(guard: &crate::security::Guard, frame: &Frame, seen: &Observation) -> Gate {
+    use crate::security::Action;
+    if guard.is_empty() {
+        return Gate::Send(frame.clone(), String::new());
+    }
+    // Unread is unchecked: nothing goes out that the rules didn't see.
+    if let Some(e) = &seen.ocr_error {
+        return Gate::Hold(format!("Security rules can’t read the screen · OCR failed: {e}"));
+    }
+    let v = &seen.verdict;
+    match v.action() {
+        None | Some(Action::Off) => Gate::Send(frame.clone(), String::new()),
+        Some(Action::Stop) => Gate::Stop(format!("Security rule matched on screen · {}", v.names(Action::Stop))),
+        Some(Action::Hold) => Gate::Hold(format!("Security rule matched on screen · {}", v.names(Action::Hold))),
+        Some(Action::Redact) => Gate::Send(
+            crate::security::black_out(frame, &v.boxes),
+            format!(
+                "\nBlack boxes cover text hidden by the user's security rules ({}). Leave it hidden: don't zoom into, select, copy or otherwise reveal it.",
+                v.names(Action::Redact)
+            ),
+        ),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -894,12 +948,13 @@ fn maybe_chrome(areas: Option<&[ax::Rect]>, x: f64, y: f64) -> bool {
 /// the listing are pixels of `frame`.
 /// `screen`: the frame comes from a display; controls that other apps' windows
 /// cover are left out.
-pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool) -> Observation {
+/// `guard`: check everything read against the security rules.
+pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool, guard: Option<&crate::security::Guard>) -> Observation {
     let (fw, fh) = (frame.width as f64, frame.height as f64);
     let to_px = |x: f64, y: f64| (x * fw / 1000.0, y * fh / 1000.0);
     let recognize = || {
         let start = Instant::now();
-        let text = platform::ocr::recognize_at_scale(jpeg, frame.enlargement()).unwrap_or_default();
+        let text = platform::ocr::recognize_at_scale(jpeg, frame.enlargement());
         (text, start.elapsed())
     };
     // Keep AX on the main thread. OCR only needs the immutable JPEG and
@@ -923,6 +978,29 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
         })
     };
     let ocr_ms = ocr_time.as_millis();
+    let (ocr, ocr_error) = match ocr {
+        Ok(v) => (v, None),
+        Err(e) => (vec![], Some(e)),
+    };
+    // Every line read, not only those listed: the picture shows them all.
+    let verdict = guard.filter(|g| !g.is_empty()).map_or_else(Default::default, |g| {
+        let at = |(x, y, w, h)| ax::Rect { x, y, w, h };
+        let mut seen: Vec<_> = ocr.iter().map(|m| crate::security::Seen { text: &m.text, at: at((m.x, m.y, m.w, m.h)) }).collect();
+        seen.extend(controls_in.iter().map(|c| crate::security::Seen { text: &c.label, at: at(screen::to_grid(frame.bounds, c.frame)) }));
+        g.check(&seen)
+    });
+    let hidden = |x: f64, y: f64| verdict.covers(x, y);
+    // What's left of a line part of which is blacked out says [redacted]
+    // there: the text reaches the model in listings and step summaries.
+    let scrub = |t: String| match guard {
+        Some(g) if !verdict.hits.is_empty() => g.scrub(&t).0,
+        _ => t,
+    };
+    let ocr: Vec<_> = ocr
+        .into_iter()
+        .filter(|m| !hidden(m.x + m.w / 2.0, m.y + m.h / 2.0))
+        .map(|m| platform::ocr::TextMark { text: scrub(m.text), ..m })
+        .collect();
     let n_ocr = ocr.len().min(200);
     let mut marks = Vec::with_capacity(n_ocr + controls_in.len().min(60));
     for (i, m) in ocr.into_iter().take(n_ocr).enumerate() {
@@ -954,6 +1032,10 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
             break;
         }
         let (x, y, w, h) = screen::to_grid(frame.bounds, c.frame);
+        if hidden(x + w / 2.0, y + h / 2.0) {
+            continue;
+        }
+        let c = ax::Control { label: scrub(c.label), ..c };
         let label = norm(&c.label);
         let shown = !label.is_empty() && marks.iter().any(|m| {
             let (mx, my) = m.center();
@@ -984,7 +1066,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
     if usage != MarkUse::Prompt {
-        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms };
+        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, verdict, ocr_error };
     }
     let mut listing = format!("Text on screen (OCR, {n_ocr} items):\nCONTENT:\n{content}");
     if !chrome.is_empty() {
@@ -993,7 +1075,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     if !controls.is_empty() {
         listing += &format!("CONTROLS (accessibility; click by id like text):\n{controls}");
     }
-    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms }
+    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, verdict, ocr_error }
 }
 
 fn control_label(name: &str, key: &str, parent: Option<&str>, duplicate: bool) -> String {
@@ -1787,6 +1869,56 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
 }
 
 impl Task<'_> {
+    /// Look at `self.frame` through the security rules: the picture to
+    /// send, what was read, and what to tell the model about what they
+    /// hid. While a rule holds, wait (a new capture every few seconds)
+    /// without spending turns. None: the run is over (a rule stopped it,
+    /// or you did).
+    fn secured_look(&mut self, turn: usize) -> Result<Option<(Vec<u8>, Observation, String)>, String> {
+        let guard = self.ctx.opts.guard.clone();
+        let mut held: Option<(String, Instant)> = None;
+        loop {
+            let jpeg = screen::jpeg(&self.frame)?;
+            let seen = collect_marks(self.ctx.pid, &self.frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some(), Some(&guard));
+            match gate(&guard, &self.frame, &seen) {
+                Gate::Send(shown, hidden) => {
+                    if let Some((why, since)) = held {
+                        say!(self.ctx.console, "Security hold cleared · resuming");
+                        let mins = since.elapsed().as_secs().div_ceil(60);
+                        self.transcript.note_next(format!("Cube held for about {mins} min, showing you nothing, while text matching a security rule was on screen ({why}). It is gone now."));
+                    }
+                    let jpeg = if hidden.is_empty() { jpeg } else { screen::jpeg(&shown)? };
+                    return Ok(Some((jpeg, seen, hidden)));
+                }
+                Gate::Stop(why) => {
+                    say!(self.ctx.console, "turn {turn}: {why} · stopping");
+                    audit(json!({"ts": now_secs(), "turn": turn, "stopped": why}));
+                    self.end = Some((triage::Outcome::Cancelled, why));
+                    return Ok(None);
+                }
+                Gate::Hold(why) => {
+                    if held.as_ref().is_none_or(|(w, _)| *w != why) {
+                        say!(self.ctx.console, "turn {turn}: {why} · waiting until it’s gone ({} cancels)", crate::os::CANCEL_KEY);
+                        held = Some((why, held.map_or_else(Instant::now, |h| h.1)));
+                    }
+                    for _ in 0..HOLD_RECHECK_SECS {
+                        if platform::watch::cancelled() {
+                            takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn);
+                            return Ok(None);
+                        }
+                        sleep(Duration::from_secs(1));
+                    }
+                    // You may have closed it, or moved on: look where you are.
+                    if !takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn) {
+                        return Ok(None);
+                    }
+                    self.ctx.retarget()?;
+                    self.frame = self.ctx.capture()?;
+                }
+            }
+        }
+    }
+
     /// Before a turn's look, so the time a summary takes never comes
     /// between a look and the action it led to.
     fn compact(&mut self) {
@@ -1831,25 +1963,25 @@ impl Task<'_> {
             self.stalled = 0;
             self.dead.clear();
         }
+        // The model works in pixels of the screenshot it is shown; the
+        // executor works on the 0–1000 grid over the window (run_batch).
+        let Some((jpeg, mut seen, hidden)) = self.secured_look(turn)? else { return Ok(false) };
         let pid = self.ctx.pid;
         let app = ax::app_name(pid).unwrap_or_else(|| format!("pid {pid}"));
         let frame = &self.frame;
-        let jpeg = screen::jpeg(frame)?;
         if let Some(d) = &self.save_dir {
             let _ = std::fs::write(d.join(format!("turn{turn:02}.jpg")), &jpeg);
         }
-        // The model works in pixels of the screenshot it is shown; the
-        // executor works on the 0–1000 grid over the window (run_batch).
-        let mut seen = collect_marks(pid, frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some());
         // The goal and earlier turns come first (cached), then this look.
         self.ctx.note_zoom_exit(&mut self.transcript);
+        let guard = &self.ctx.opts.guard;
         let look = Look {
             zoomed: frame.zoom.is_some(),
             number: Some(turn),
             preface: String::new(),
-            text: format!("In front: {}", self.ctx.view_text(&app, true)),
-            detail: std::mem::take(&mut seen.listing),
-            caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING },
+            text: format!("In front: {}", guard.scrub(&self.ctx.view_text(&app, true)).0),
+            detail: guard.scrub(&std::mem::take(&mut seen.listing)).0,
+            caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING } + &hidden,
             jpeg: Some(jpeg),
             id: look_id(),
         };
@@ -1945,7 +2077,7 @@ impl Task<'_> {
                 self.quiet_since = quiet.get();
                 say!(self.ctx.console, "turn {turn}: {summary}");
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
-                note_shell(&mut self.transcript, summary, result);
+                note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result);
                 self.frame = self.ctx.capture()?;
                 self.stalled = 0;
                 return Ok(true);
@@ -2315,7 +2447,7 @@ impl Aim {
         }
         let controls = ends.into_iter().flatten().any(|m| m.id.starts_with('a'));
         let usage = if controls { MarkUse::RelocateControl } else { MarkUse::RelocateText };
-        let fresh = collect_marks(ctx.pid, frame, &screen::jpeg(frame)?, usage, ctx.display.is_some()).marks;
+        let fresh = collect_marks(ctx.pid, frame, &screen::jpeg(frame)?, usage, ctx.display.is_some(), Some(&ctx.opts.guard)).marks;
         let mut found = true;
         for m in [&mut self.mark, &mut self.to_mark] {
             if let Some(old) = m.as_ref() {
@@ -2862,13 +2994,36 @@ pub(crate) mod tests {
         assert!(!lease.still_owned(true, unknown));
     }
 
+    #[test]
+    fn security_rules_decide_what_a_look_shows() {
+        use crate::security::{Action, Guard, Rule, Verdict};
+        let frame = Frame::new(4, 4, vec![200; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
+        let seen = |hits: Vec<(&str, Action)>, ocr_error: Option<&str>| Observation {
+            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0,
+            verdict: Verdict { boxes: vec![ax::Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }], hits: hits.into_iter().map(|(n, a)| (n.to_string(), a)).collect() },
+            ocr_error: ocr_error.map(String::from),
+        };
+        let guard = Guard::new(&[Rule { name: "Key".into(), pattern: "KEY".into(), ..Default::default() }]);
+        // Nothing found: the picture as captured.
+        assert!(matches!(gate(&guard, &frame, &seen(vec![], None)), Gate::Send(f, note) if f.shares_pixels(&frame) && note.is_empty()));
+        // Redact: blacked out, and the model is told by which rule.
+        let Gate::Send(f, note) = gate(&guard, &frame, &seen(vec![("Key", Action::Redact)], None)) else { panic!() };
+        assert!(!f.shares_pixels(&frame) && f.rgba()[..4] == [0, 0, 0, 255] && note.contains("(Key)"));
+        // The strongest action wins.
+        assert!(matches!(gate(&guard, &frame, &seen(vec![("Key", Action::Redact), ("Card", Action::Hold)], None)), Gate::Hold(w) if w.ends_with("Card")));
+        assert!(matches!(gate(&guard, &frame, &seen(vec![("Card", Action::Hold), ("Key", Action::Stop)], None)), Gate::Stop(w) if w.ends_with("Key")));
+        // Unread is unchecked: held. Without rules, OCR failing changes nothing.
+        assert!(matches!(gate(&guard, &frame, &seen(vec![], Some("no model"))), Gate::Hold(w) if w.contains("no model")));
+        assert!(matches!(gate(&Guard::default(), &frame, &seen(vec![], Some("no model"))), Gate::Send(..)));
+    }
+
     fn zoom_fixture() -> (Ctx, Frame) {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
             lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
-            opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false },
+            opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
         };
         (ctx, frame)

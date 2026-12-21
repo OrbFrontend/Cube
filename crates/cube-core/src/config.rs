@@ -52,8 +52,10 @@ pub struct Config {
     pub busy_look_secs: f64,
     /// Hold once the last hour's model spend reaches this (USD).
     pub budget_per_hour: f64,
-    /// Never look at these apps (names, case-insensitive).
-    pub excluded_apps: Vec<String>,
+    /// Security rules Cube ships, by id: only actions that differ from Redact.
+    pub security: BTreeMap<String, crate::security::Action>,
+    /// Security rules of your own, after Cube's.
+    pub security_rules: Vec<crate::security::Rule>,
     /// Desktop notification for messages and approvals while you're elsewhere.
     pub notify: bool,
     /// Say aloud what Cube tells you and asks.
@@ -92,13 +94,8 @@ impl Default for Config {
             min_look_secs: 3.0,
             busy_look_secs: 30.0,
             budget_per_hour: 0.50,
-            excluded_apps: if cfg!(target_os = "linux") {
-                ["1Password", "Bitwarden", "KeePassXC", "KWalletManager", "Passwords and Keys"].map(String::from).to_vec()
-            } else if cfg!(windows) {
-                ["1Password", "Bitwarden", "KeePass", "KeePassXC", "Credential Manager"].map(String::from).to_vec()
-            } else {
-                ["1Password", "Bitwarden", "Keychain Access", "Passwords"].map(String::from).to_vec()
-            },
+            security: BTreeMap::new(),
+            security_rules: Vec::new(),
             notify: true,
             speak: false,
             speech_url: String::new(),
@@ -320,8 +317,24 @@ impl Config {
         TOOLS.iter().map(|t| t.0).filter(|t| self.tool_on(t)).collect()
     }
 
-    pub fn is_excluded(&self, app: &str) -> bool {
-        self.excluded_apps.iter().any(|a| a.trim().eq_ignore_ascii_case(app.trim()))
+    /// Every security rule, Cube's then yours, with the action in use.
+    pub fn rules(&self) -> Vec<crate::security::Rule> {
+        let ours = crate::security::BUILTIN.iter().map(|b| crate::security::Rule {
+            name: b.name.into(),
+            pattern: b.pattern.into(),
+            until: b.until.into(),
+            action: self.security.get(b.id).copied().unwrap_or_default(),
+        });
+        ours.chain(self.security_rules.iter().cloned()).collect()
+    }
+
+    /// Set the action of Cube's rule `id`, keeping only a change.
+    pub fn set_builtin_action(&mut self, id: &str, action: crate::security::Action) {
+        if action == crate::security::Action::default() {
+            self.security.remove(id);
+        } else {
+            self.security.insert(id.to_string(), action);
+        }
     }
 }
 

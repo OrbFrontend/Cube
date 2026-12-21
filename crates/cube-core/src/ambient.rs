@@ -10,9 +10,9 @@
 //!   with no input from you, and drops the rest of a batch the moment you
 //!   click or type. Your input always wins; Cube looks again later.
 //! - **Hold** (automatic, resumes by itself): screen locked or asleep,
-//!   secure input on (a password field), Cube's own terminal in front, an
-//!   excluded app in front, no window, the hourly budget spent, an approval
-//!   waiting, nothing said yet. Nothing is captured or sent while held,
+//!   secure input on (a password field), Cube's own terminal in front, a
+//!   security rule's text on screen, no window, the hourly budget spent, an
+//!   approval waiting, nothing said yet. Nothing is captured or sent while held,
 //!   with one exception: what you write while Cube's own window is in front
 //!   (you're talking to it) is answered at once, without a screenshot and
 //!   without acting (a chat). Anything on screen waits for the next look,
@@ -373,6 +373,8 @@ impl Drop for Guard<'_> {
 
 /// How Cube was paused when it starts paused.
 const STARTUP: &str = "startup";
+/// How a pause by a security rule's Stop is marked.
+const SECURITY_PAUSE: &str = "a security rule";
 
 /// What a model call answers when pausing ended it.
 const LOOK_PAUSED: &str = "Model request stopped: Cube was paused";
@@ -1081,6 +1083,9 @@ struct Engine<'a> {
     /// The terminal the TUI runs in.
     home: Option<i32>,
     held: Option<String>,
+    /// A security rule holds: why, and since when. Looks still come as the
+    /// screen changes, and the first that passes ends it.
+    secured: Option<(String, Instant)>,
     /// The conversation: looks, the model's calls, what came of them.
     transcript: Transcript,
     /// What the user said (clock time, words) in looks no longer in the
@@ -1094,8 +1099,6 @@ struct Engine<'a> {
     watches: std::collections::HashMap<u32, Watch>,
     /// Screen mode: the display your front window is on.
     here: Option<screen::Display>,
-    /// Screen mode: where the excluded apps' windows are (Linux can't hide them).
-    excluded: Vec<(ax::Rect, String)>,
     /// The view of the last look (dead spots belong to it).
     last_view: Option<u32>,
     last_look: Option<Instant>,
@@ -1218,13 +1221,13 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         quit: false,
         home,
         held: None,
+        secured: None,
         transcript,
         earlier,
         heard: vec![],
         inbox: vec![],
         watches: Default::default(),
         here: None,
-        excluded: vec![],
         last_view: None,
         last_look: None,
         follow_up: false,
@@ -1250,6 +1253,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         link.log(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
     }
     e.publish_said();
+    e.report_rules();
     if paused {
         let how = link.pause.how();
         link.set_state(State::Paused(how.clone()));
@@ -1280,7 +1284,7 @@ fn options(cfg: &Config) -> Result<agent::Options, String> {
 
 /// The settings' options, with shell commands off.
 fn options_without_shell(cfg: &Config) -> agent::Options {
-    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code: None, screen: cfg.whole_screen }
+    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code: None, screen: cfg.whole_screen, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 impl Engine<'_> {
@@ -1356,6 +1360,10 @@ impl Engine<'_> {
         self.client.options = cfg.options();
         if let Some(o) = opts {
             self.ctx.opts = o;
+        }
+        if cfg.rules() != self.cfg.rules() {
+            self.ctx.opts.guard = Arc::new(crate::security::Guard::new(&cfg.rules()));
+            self.report_rules();
         }
         if cfg.whole_screen != self.cfg.whole_screen {
             // Look again from scratch at the new view.
@@ -1578,7 +1586,11 @@ impl Engine<'_> {
             if let Some((at, by)) = self.paused_at.take()
                 && by != STARTUP
             {
-                self.transcript.note_next(format!("The user paused Cube at {at} and resumed it at {}.", clock()));
+                self.transcript.note_next(if by.starts_with(SECURITY_PAUSE) {
+                    format!("Cube paused itself at {at}, as text matching a security rule was on screen; the user resumed it at {}.", clock())
+                } else {
+                    format!("The user paused Cube at {at} and resumed it at {}.", clock())
+                });
             }
             self.held = None;
             self.relook();
@@ -1616,6 +1628,31 @@ impl Engine<'_> {
         self.relook();
     }
 
+    /// A security rule holds: show it, once; the next look that passes ends it.
+    fn secure_hold(&mut self, why: String) {
+        if self.secured.as_ref().is_none_or(|s| s.0 != why) {
+            let since = self.secured.take().map_or_else(Instant::now, |s| s.1);
+            self.ctx.release_cursor();
+            self.link.set_state(State::Held(why.clone()));
+            self.link.log(Kind::Hold, why.clone());
+            self.held = Some(why.clone());
+            self.secured = Some((why, since));
+        } else {
+            self.link.set_state(State::Held(why));
+        }
+    }
+
+    /// A security rule stops: pause, and tell you.
+    fn secure_stop(&mut self, why: String) {
+        self.secured = None;
+        self.link.log(Kind::Error, format!("{why} · pausing"));
+        if self.cfg.notify && !self.cube_in_front() {
+            session::notify("Cube paused", &why);
+        }
+        self.link.pause.set(true, &format!("{SECURITY_PAUSE}: {}", why.rsplit(" · ").next().unwrap_or(&why)));
+        self.sync_pause();
+    }
+
     fn spent_hour(&mut self) -> f64 {
         while self.spend.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
             self.spend.pop_front();
@@ -1650,7 +1687,7 @@ impl Engine<'_> {
             return;
         }
         if !self.target.as_ref().is_some_and(|(p, _)| *p == pid) {
-            let Some(app) = ax::app_name(pid).filter(|a| !self.cfg.is_excluded(a)) else { return };
+            let Some(app) = ax::app_name(pid) else { return };
             self.set_target(pid, &app);
         }
         self.target_win = screen::front_window(pid).map(|w| w.id);
@@ -1668,9 +1705,6 @@ impl Engine<'_> {
             self.link.shared.lock().target.clear();
             return Err("The app to act in has quit · switch to the one you want, and Cube looks there".into());
         };
-        if self.cfg.is_excluded(&app) {
-            return Err(format!("Not switching to {app}: it is excluded · switch to the app you want"));
-        }
         if Instant::now() > by {
             return Err(format!("Not switching to {app}: you asked over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
         }
@@ -1721,9 +1755,6 @@ impl Engine<'_> {
         }
         let name = ax::app_name(pid);
         let app = name.clone().unwrap_or_else(|| format!("pid {pid}"));
-        if self.cfg.is_excluded(&app) {
-            return Err(format!("Excluded app in front · {app}"));
-        }
         if name.is_some() {
             self.set_target(pid, &app);
         }
@@ -1765,25 +1796,11 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Screen mode: find the display you're on, and keep the excluded apps
-    /// out of view (their windows are left out of captures; where that can't
-    /// be done, Cube holds while one is on your display and skips the others
-    /// they are on).
+    /// Screen mode: find the display you're on, and keep Cube's own windows
+    /// out of view.
     fn screen_view(&mut self) -> Result<(), String> {
-        let excluded: Vec<(i32, ax::Rect, String)> = screen::windows()
-            .into_iter()
-            .filter_map(|w| ax::app_name(w.pid).filter(|n| self.cfg.is_excluded(n)).map(|n| (w.pid, w.bounds, n)))
-            .collect();
-        let mut hidden = self.own_pids();
-        hidden.extend(excluded.iter().map(|(p, _, _)| *p));
-        hidden.sort_unstable();
-        hidden.dedup();
-        self.ctx.hidden = hidden;
-        self.excluded = excluded.into_iter().map(|(_, b, n)| (b, n)).collect();
+        self.ctx.hidden = self.own_pids();
         let here = self.ctx.front_display()?;
-        if let Some(name) = self.excluded_on(&here) {
-            return Err(format!("Excluded app on this display · {name}"));
-        }
         if self.here.as_ref().map(|d| d.id) != Some(here.id) {
             let n = screen::displays().len();
             let others = if n > 1 { format!(" · {} other display{}", n - 1, if n == 2 { "" } else { "s" }) } else { String::new() };
@@ -1797,19 +1814,11 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// An excluded app whose window Cube would see on `d` (only where windows can't be hidden).
-    fn excluded_on(&self, d: &screen::Display) -> Option<String> {
-        if screen::HIDES_WINDOWS {
-            return None;
-        }
-        self.excluded.iter().find(|(b, _)| b.overlap(&d.bounds) > 0.0).map(|(_, n)| n.clone())
-    }
-
     /// What to check, in order: the window; or in screen mode the display
     /// you're on, then your other displays (left to right).
     fn views(&self) -> Vec<Option<screen::Display>> {
         let Some(here) = &self.here else { return vec![None] };
-        let others = screen::displays().into_iter().filter(|d| d.id != here.id && self.excluded_on(d).is_none());
+        let others = screen::displays().into_iter().filter(|d| d.id != here.id);
         std::iter::once(here.clone()).chain(others).map(Some).collect()
     }
 
@@ -1855,7 +1864,7 @@ impl Engine<'_> {
             }
             return Ok(());
         }
-        self.hold(None);
+        self.hold(self.secured.as_ref().map(|s| s.0.clone()));
         // A run looks at where you are, changed or not.
         if self.run.is_some() {
             self.relook();
@@ -1983,15 +1992,35 @@ impl Engine<'_> {
             self.dead.clear();
         }
         let jpeg = screen::jpeg(&frame)?;
-        let mut seen = agent::collect_marks(pid, &frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some());
-        let listing = std::mem::take(&mut seen.listing);
-        let window = self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false);
+        let guard = self.ctx.opts.guard.clone();
+        let mut seen = agent::collect_marks(pid, &frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some(), Some(&guard));
+        // Before anything is read from the inbox: a held look keeps what you wrote for the next.
+        let (jpeg, hidden) = match agent::gate(&guard, &frame, &seen) {
+            agent::Gate::Send(shown, hidden) => (if hidden.is_empty() { jpeg } else { screen::jpeg(&shown)? }, hidden),
+            agent::Gate::Hold(why) => {
+                self.secure_hold(why);
+                return Ok(());
+            }
+            agent::Gate::Stop(why) => {
+                self.secure_stop(why);
+                return Ok(());
+            }
+        };
+        if let Some((why, since)) = self.secured.take() {
+            self.held = None;
+            self.link.log(Kind::Hold, "Security hold cleared");
+            let mins = since.elapsed().as_secs().div_ceil(60);
+            self.transcript.note_next(format!("Cube held for about {mins} min, showing you nothing, while text matching a security rule was on screen ({why}). It is gone now."));
+        }
+        let listing = guard.scrub(&std::mem::take(&mut seen.listing)).0;
+        let window = guard.scrub(&self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false)).0;
         let woke = self.woke.as_ref().map(|w| format!("Your wake for {} is due: {}", w.at, w.check));
         let said = self.unread();
         let mut look = look_of(&said, woke.as_deref(), &window, &listing, self.ctx.shot_of(), &frame, jpeg);
         if !settled {
             look.caption.push_str(agent::STILL_CHANGING);
         }
+        look.caption.push_str(&hidden);
         self.call(look, said, Some(Shot { view, frame, seen }), started)
     }
 
@@ -2190,7 +2219,7 @@ impl Engine<'_> {
                     // own, the model might never read it. The time between
                     // looks still holds, so commands can't chain unpaced.
                     let ran = result.is_some();
-                    agent::note_shell(&mut self.transcript, summary, result);
+                    agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result);
                     if ran {
                         self.relook_view(view);
                         self.next_check = Instant::now();
@@ -2262,6 +2291,13 @@ impl Engine<'_> {
     /// connected app shows it.
     fn notify(&self, n: Notice) -> bool {
         self.cfg.notify && !self.cube_in_front() && !self.link.shown_by_app(n)
+    }
+
+    /// Rules that can't be used are said, not left out silently.
+    fn report_rules(&self) {
+        for e in &self.ctx.opts.guard.errors {
+            self.link.log(Kind::Error, format!("Security rule not in use · {e}"));
+        }
     }
 
     /// Cube itself, its terminal and its apps: never captured or acted on.

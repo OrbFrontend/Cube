@@ -9,6 +9,7 @@ publish.workspace = true
 platform = { package = "cube-platform", path = "../cube-platform" }
 cube-llm = { path = "../cube-llm" }
 cube-dirs = { path = "../cube-dirs" }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
 

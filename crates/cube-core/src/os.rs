@@ -27,7 +27,6 @@ mod imp {
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
     pub const CODE_HELP: &str = "Enable commands in sandboxed zsh. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
-    pub const EXCLUDED_HELP: &str = "Comma-separated app names. Cube holds when an excluded app has focus and hides its windows from ScreenCaptureKit display captures.";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. Active window captures one app window.";
     /// The TUI takes the mouse: how to select text anyway.
     pub const SELECT_TEXT: &str = "To select text, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
@@ -59,7 +58,6 @@ mod imp {
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as desktop notifications while another app has focus.";
     pub const CODE_HELP: &str = "Enable commands in Bash (or sh if Bash is unavailable) with bubblewrap. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
-    pub const EXCLUDED_HELP: &str = "Comma-separated app names. Cube holds when an excluded app has focus and skips displays containing its windows when it can detect them.";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. In Active window, some Wayland desktops supply the shared display.";
     /// The TUI takes the mouse: how to select text anyway.
     pub const SELECT_TEXT: &str = "To select text, hold Shift while dragging.";
@@ -91,7 +89,6 @@ mod imp {
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
     pub const CODE_HELP: &str = "Enable commands in Windows PowerShell inside an AppContainer sandbox. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
-    pub const EXCLUDED_HELP: &str = "Comma-separated app names. Cube holds when an excluded app has focus and skips displays containing its windows.";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. Active window captures one app window.";
     /// The TUI takes the mouse: how to select text anyway. Shift works in
     /// Windows Terminal only; the menu is the console window's own.

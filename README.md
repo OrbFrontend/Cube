@@ -29,7 +29,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 2. **Always-on mode**: Cube watches quietly, helps when it's useful, and waits while you're busy
 3. **Talk to it anytime**: type a message in the terminal, or press Ctrl+T and speak. Cube can say its replies out loud
 4. **Window or screen**: work in the window in front, or look at a whole display
-5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, risky actions ask first, and Cube holds off while apps you exclude are in front
+5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, risky actions ask first, and security rules black out secrets such as private keys and API tokens before the model sees the screen
 6. **Shell commands**: Cube can run commands in a sandbox when that's easier than clicking, and asks before each one
 7. **Ghost cursor**: on macOS and Windows you see where Cube is pointing without losing your own cursor
 8. **Any model**: OpenRouter, Anthropic, OpenAI, Gemini, or a local server like llama.cpp, Ollama or LM Studio
