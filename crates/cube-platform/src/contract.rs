@@ -127,8 +127,10 @@ fn contract() {
     let _: Result<(), String> = input::scroll(input::Route::Global, 0.0, 0.0, -3);
     // Err says why nothing (or not all) was typed.
     let _: Result<(), String> = input::type_text(0, "text");
-    // "cmd+shift+s", "ctrl+l", "enter"…
-    let _: Result<(), String> = input::key_combo(0, "cmd+s");
+    // "cmd+shift+s", "ctrl+l", "enter"…, held down `hold` and at least
+    // `input::TAP`. A hold ends early on your key or on cancel.
+    let _: Result<(), String> = input::key_combo(0, "cmd+s", Duration::ZERO);
+    let _: Duration = input::TAP;
     let _: f64 = input::user_idle_secs();
     let _: bool = input::wait_for_user_idle(1.5, 10.0);
 

@@ -94,7 +94,7 @@ pub(crate) fn flat_tools(screen: bool) -> Value {
 }
 
 /// Step shapes: the actions that take them and their keys, `effect` aside.
-const SHAPES: [(&[&str], &[&str]); 12] = [
+const SHAPES: [(&[&str], &[&str]); 13] = [
     (&["click", "double_click", "right_click", "hover"], &["target"]),
     (&["click", "double_click", "right_click", "hover"], &["x", "y"]),
     (&["drag"], &["target", "to_target"]),
@@ -104,6 +104,7 @@ const SHAPES: [(&[&str], &[&str]); 12] = [
     (&["scroll"], &["target", "dy"]),
     (&["scroll"], &["x", "y", "dy"]),
     (&["type_text", "key", "menu", "open_app", "display"], &["text"]),
+    (&["key"], &["text", "seconds"]),
     (&["wait"], &["seconds"]),
     (&["zoom"], &[]),
     (&["zoom"], &["x", "y", "x2", "y2"]),
@@ -177,7 +178,7 @@ fn base_tools() -> Value {
                     "y2":{"type":"number"},
                     "text":{"type":"string","description":text},
                     "dy":{"type":"integer","description":"scroll: how far the content moves, in screenshot pixels; positive shows what is below"},
-                    "seconds":{"type":"number","description":"wait: 0.2–5"}
+                    "seconds":{"type":"number","description":"wait: 0.2–5; key: hold it down this long, up to 5 (to move in a game), or leave out for a press"}
                 }}}}}
         }},
         {"type":"function","function":{
@@ -1302,17 +1303,22 @@ impl Ctx {
                 Ok((after, what.into(), true))
             }
             "menu" => self.menu(frame, text),
-            "key" => match menu_for_combo(self.pid, text) {
-                Some(item) => self.press_menu(frame, &item, &format!(" (shortcut {text})")),
-                None => match input::key_combo(self.pid, text) {
-                    Ok(()) => {
-                        let (after, what, ok) = self.observe(frame, None)?;
-                        let caret = !ok && moves_caret(text);
-                        Ok((after, if caret { CARET_ONLY.into() } else { what }, ok || caret))
-                    }
-                    Err(e) => refused(frame, format!("ERROR {e}")),
-                },
-            },
+            "key" => {
+                let hold = key_hold(st);
+                // A menu item does a shortcut's work, but holding it down is the point.
+                let item = if hold.is_zero() { menu_for_combo(self.pid, text) } else { None };
+                match item {
+                    Some(item) => self.press_menu(frame, &item, &format!(" (shortcut {text})")),
+                    None => match input::key_combo(self.pid, text, hold) {
+                        Ok(()) => {
+                            let (after, what, ok) = self.observe(frame, None)?;
+                            let caret = !ok && moves_caret(text);
+                            Ok((after, if caret { CARET_ONLY.into() } else { what }, ok || caret))
+                        }
+                        Err(e) => refused(frame, format!("ERROR {e}")),
+                    },
+                }
+            }
             "wait" => {
                 sleep(Duration::from_secs_f64(st["seconds"].as_f64().unwrap_or(1.0).clamp(0.2, 5.0)));
                 Ok((self.capture()?, "waited".into(), true))
@@ -2537,6 +2543,20 @@ fn approval_effects(effects: &[String]) -> String {
 
 /// One step, short, for approvals: ids come with the text they stand for,
 /// so the user can tell what "click a3" would press.
+/// How long a key step holds its key down: none for a press, which lasts
+/// the platform's `TAP`.
+fn key_hold(st: &Value) -> Duration {
+    Duration::from_secs_f64(st["seconds"].as_f64().filter(|s| s.is_finite()).unwrap_or(0.0).clamp(0.0, 5.0))
+}
+
+fn key_summary(st: &Value) -> String {
+    let text = st["text"].as_str().unwrap_or("");
+    match key_hold(st) {
+        d if d.is_zero() => format!("key {text}"),
+        d => format!("key {text} held {}s", d.as_secs_f64()),
+    }
+}
+
 fn step_summary(st: &Value, marks: &[Mark]) -> String {
     let a = st["action"].as_str().unwrap_or("?");
     let text = st["text"].as_str().unwrap_or("");
@@ -2549,7 +2569,8 @@ fn step_summary(st: &Value, marks: &[Mark]) -> String {
     };
     match a {
         "type_text" => format!("type {:?}", short(text)),
-        "key" | "menu" | "open_app" | "display" => format!("{a} {text}"),
+        "key" => key_summary(st),
+        "menu" | "open_app" | "display" => format!("{a} {text}"),
         "wait" => format!("wait {}s", st["seconds"].as_f64().unwrap_or(1.0)),
         "zoom" if ["x", "y", "x2", "y2"].iter().all(|k| st.get(k).is_none()) => "zoom out".into(),
         "zoom" => format!("zoom ({},{}) to ({},{})", st["x"], st["y"], st["x2"], st["y2"]),
@@ -2695,7 +2716,7 @@ impl Aim {
             "type_text" | "menu" | "open_app" => format!("{action} {text:?}"),
             "display" => format!("display {}", text.trim()),
             "zoom" => step_summary(st, &[]),
-            "key" => format!("key {text}"),
+            "key" => key_summary(st),
             "wait" => format!("wait {}s", st["seconds"].as_f64().unwrap_or(1.0)),
             "scroll" => format!("scroll {} dy={}", place(&None, self.at()), scroll_dy(st)),
             _ => {
@@ -3222,7 +3243,27 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(drags.len(), 4);
             assert!(drags.contains(&vec!["action", "x", "y", "x2", "y2", "effect"]));
+            let holds = branches.iter().filter(|b| b["properties"]["action"]["enum"] == json!(["key"])).count();
+            assert_eq!(holds, 1, "a key with seconds is a hold");
         }
+    }
+
+    /// A game reads keys once a frame: a key step can hold its key down.
+    #[test]
+    fn key_steps_hold_for_their_seconds() {
+        let (ctx, _) = zoom_fixture();
+        let step = |v: Value| check_steps(&[v], 1, &ctx);
+        assert!(step(json!({"action":"key","text":"w","effect":"none"})).is_ok());
+        assert!(step(json!({"action":"key","text":"w","seconds":1.5,"effect":"none"})).is_ok());
+        assert!(step(json!({"action":"key","seconds":1.5,"effect":"none"})).unwrap_err().contains("key needs text or text+seconds"));
+        let hold = |v: Value| key_hold(&v).as_secs_f64();
+        assert_eq!(hold(json!({"text":"w"})), 0.0);
+        assert_eq!(hold(json!({"text":"w","seconds":1.5})), 1.5);
+        assert_eq!(hold(json!({"text":"w","seconds":60})), 5.0);
+        assert_eq!(hold(json!({"text":"w","seconds":-1})), 0.0);
+        assert_eq!(hold(json!({"text":"w","seconds":"2"})), 0.0);
+        assert_eq!(step_summary(&json!({"action":"key","text":"w","seconds":2}), &[]), "key w held 2s");
+        assert_eq!(step_summary(&json!({"action":"key","text":"ctrl+s"}), &[]), "key ctrl+s");
     }
 
     #[test]

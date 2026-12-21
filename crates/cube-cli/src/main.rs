@@ -86,7 +86,8 @@ Desktop inspection
   cube ax press [TARGET] PATH [--action AXPress]
                              Run an accessibility action
   cube type [TARGET] TEXT    Send text to the target app
-  cube key [TARGET] COMBO    Send a shortcut to the target app
+  cube key [TARGET] COMBO [--hold SECS]
+                             Send a shortcut to the target app, held down SECS (0–30)
 
 Target options
   --app NAME                 Select a running app by name
@@ -550,8 +551,12 @@ fn scroll(mut a: Args) -> Result<(), String> {
     Ok(())
 }
 
-/// `cube type [TARGET] TEXT` · `cube key [TARGET] COMBO` (pid-posted, no focus change).
+/// `cube type [TARGET] TEXT` · `cube key [TARGET] COMBO [--hold SECS]`.
 fn type_or_key(sub: &str, mut a: Args) -> Result<(), String> {
+    let hold = if sub == "key" { a.num::<f64>("--hold")?.unwrap_or(0.0) } else { 0.0 };
+    if !(0.0..=30.0).contains(&hold) {
+        return Err("--hold takes seconds from 0 to 30".into());
+    }
     let text = a.rest.pop().ok_or("missing TEXT/COMBO")?;
     let pid = target_pid(&mut a)?;
     let t = std::time::Instant::now();
@@ -559,7 +564,7 @@ fn type_or_key(sub: &str, mut a: Args) -> Result<(), String> {
         platform::input::type_text(pid, &text)?;
         eprintln!("Text input requested for process {pid} · {} characters · {} ms", text.chars().count(), t.elapsed().as_millis());
     } else {
-        platform::input::key_combo(pid, &text)?;
+        platform::input::key_combo(pid, &text, Duration::from_secs_f64(hold))?;
         eprintln!("Shortcut {text:?} requested for process {pid} · {} ms", t.elapsed().as_millis());
     }
     Ok(())

@@ -14,7 +14,7 @@
 //! key events, so an input method (ibus) can't rewrite it.
 
 use std::collections::HashMap;
-pub use cube_frame::input::{Button, Route};
+pub use cube_frame::input::{Button, Route, TAP};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -337,7 +337,9 @@ impl Focus {
         key(k, true)
     }
 
-    fn send(mut self, plan: impl IntoIterator<Item = (Key, Vec<i32>)>) -> Result<(), String> {
+    /// Press each key with its modifiers. A key stays down `down` before
+    /// its release (typing: none); the wait ends early on your key or cancel.
+    fn send(mut self, plan: impl IntoIterator<Item = (Key, Vec<i32>)>, down: Duration) -> Result<(), String> {
         as_own(|| {
             let mut held = vec![];
             let mut failed_release = None;
@@ -364,6 +366,10 @@ impl Focus {
                         }
                     }
                     self.press(k)?;
+                    if !down.is_zero() {
+                        let since = watch::now();
+                        cube_frame::input::keep_down(down, || watch::user_key_since(since) || watch::cancelled());
+                    }
                     // Never wait for a focus read with a repeating key down.
                     // The last key may itself change focus (Return, Ctrl+O).
                     if let Err(e) = key(k, false) {
@@ -429,7 +435,9 @@ fn wait_modifiers_up() -> Result<(), String> {
     Ok(())
 }
 
-pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
+/// Press the combo, keep it down `hold` (at least `TAP`, so a game that
+/// checks keys once a frame sees it), then let go.
+pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
     let (flags, mut k) = parse_combo(combo)?;
     let focus = Focus::start(pid, 1)?;
     let mut mods: Vec<i32> = [(CTRL, KEY_LEFTCTRL), (SHIFT, KEY_LEFTSHIFT), (OPT, KEY_LEFTALT), (SUPER, KEY_LEFTMETA)]
@@ -447,7 +455,7 @@ pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
         crate::vinput::preload(&[sym])?;
     }
     wait_modifiers_up()?;
-    focus.send([(k, mods)])
+    focus.send([(k, mods)], hold.max(TAP))
 }
 
 /// Type text into `pid`'s focused field: inserted through accessibility when
@@ -462,7 +470,7 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         // Use keycodes here: KWin's keysym path can leave Shift held (lab 26).
         let plan = strokes(&keymap::current()?, text)?;
         focus.total = plan.len();
-        return focus.send(plan.into_iter().map(|s| (Key::Code(s.code), s.mods)));
+        return focus.send(plan.into_iter().map(|s| (Key::Code(s.code), s.mods)), Duration::ZERO);
     }
     let syms: Vec<i32> = text.chars().filter(|c| !c.is_control()).map(keysym).collect();
     if wlr() {
@@ -478,7 +486,7 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         c => Some(Key::Sym(keysym(c))),
     });
     focus.total = keys.clone().count();
-    focus.send(keys.map(|k| (k, vec![])))
+    focus.send(keys.map(|k| (k, vec![])), Duration::ZERO)
 }
 
 /// Keys and modifiers for typing `text` on `layout`, or the characters it has

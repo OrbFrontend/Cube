@@ -3,7 +3,7 @@
 //! ignore events while they are not frontmost (to be mapped in M2).
 
 use std::ffi::c_void;
-pub use cube_frame::input::{Button, Route};
+pub use cube_frame::input::{Button, Route, TAP};
 use objc2_core_foundation::CGPoint;
 use std::thread::sleep;
 use std::time::Duration;
@@ -88,7 +88,12 @@ impl Drop for Event {
     }
 }
 
-fn post_key(pid: i32, src: &Source, code: u16, flags: u64, text: Option<&[u16]>) -> Result<(), String> {
+/// How long a typed key stays down.
+const TYPE_DOWN: Duration = Duration::from_millis(8);
+
+/// A key down, `down` later its release. The release goes even when the
+/// wait ends early: you pressed a key, or cancelled Cube.
+fn post_key(pid: i32, src: &Source, code: u16, flags: u64, text: Option<&[u16]>, down: Duration) -> Result<(), String> {
     let make = |down| -> Result<Event, String> {
         unsafe {
             let ev = CGEventCreateKeyboardEvent(src.0, code, down);
@@ -102,16 +107,20 @@ fn post_key(pid: i32, src: &Source, code: u16, flags: u64, text: Option<&[u16]>)
             Ok(Event(ev))
         }
     };
-    for ev in [make(true)?, make(false)?] {
-        post(Route::Pid(pid), ev);
-        sleep(Duration::from_millis(8));
-    }
+    let (press, release) = (make(true)?, make(false)?);
+    post(Route::Pid(pid), press);
+    let since = crate::watch::now();
+    cube_frame::input::keep_down(down, || crate::watch::user_key_since(since) || crate::watch::cancelled());
+    post(Route::Pid(pid), release);
+    sleep(Duration::from_millis(8));
     Ok(())
 }
 
-pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
+/// Press the combo, keep it down `hold` (at least `TAP`, so a game that
+/// checks keys once a frame sees it), then let go.
+pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
     let (flags, code) = parse_combo(combo)?;
-    post_key(pid, &Source::new()?, code, flags, None)
+    post_key(pid, &Source::new()?, code, flags, None, hold.max(TAP))
 }
 
 /// UTF-16 units per keyboard event: several characters ride on one event
@@ -168,10 +177,10 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     let alone = !text.chars().any(char::is_alphabetic) || text.graphemes(true).filter(|g| !matches!(*g, "\n" | "\r\n")).nth(ONE_EACH).is_none();
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
-            post_key(pid, &src, 36, 0, None)?;
+            post_key(pid, &src, 36, 0, None, TYPE_DOWN)?;
         }
         for chunk in type_chunks(line.strip_suffix('\r').unwrap_or(line), alone) {
-            post_key(pid, &src, 0, 0, Some(&chunk))?;
+            post_key(pid, &src, 0, 0, Some(&chunk), TYPE_DOWN)?;
         }
     }
     Ok(())

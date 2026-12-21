@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-pub use cube_frame::input::{Button, Route};
+pub use cube_frame::input::{Button, Route, TAP};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -323,11 +323,29 @@ fn ensure_front(pid: i32) -> Result<(), String> {
     }
 }
 
-pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
+/// Let go of every key in `ups`. After a refused batch, each event goes
+/// once more on its own: a key left down reads as held in every app.
+fn release(ups: &[INPUT]) -> Result<(), String> {
+    let n = send(ups);
+    let refused = ups[n..].iter().filter(|e| send(std::slice::from_ref(*e)) != 1).count();
+    if refused > 0 {
+        return Err(format!("input was blocked: Windows refused {refused} of {} key releases, so a key may still read as held", ups.len()));
+    }
+    Ok(())
+}
+
+/// Press the combo, keep it down `hold` (at least `TAP`, so a game that
+/// checks keys once a frame sees it), then let go.
+pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
     let (mods, key) = parse_combo(combo)?;
     wait_modifiers_up()?;
     ensure_front(pid)?;
-    send_keys(&combo_inputs(mods, key))?;
+    let events = combo_inputs(mods, key);
+    let (downs, ups) = events.split_at(events.len() / 2);
+    send_keys(downs)?;
+    let since = crate::watch::now();
+    cube_frame::input::keep_down(hold.max(TAP), || crate::watch::user_key_since(since) || crate::watch::cancelled());
+    release(ups)?;
     sleep(Duration::from_millis(30));
     Ok(())
 }
@@ -719,6 +737,18 @@ mod tests {
         let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 });
         let keys: Vec<(u16, bool)> = v.iter().map(|i| unsafe { (i.Anonymous.ki.wVk.0, i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP)) }).collect();
         assert_eq!(keys, [(VK_CONTROL.0, false), (VK_SHIFT.0, false), (b'S' as u16, false), (b'S' as u16, true), (VK_SHIFT.0, true), (VK_CONTROL.0, true)]);
+    }
+
+    #[test]
+    fn combo_halves_are_presses_then_releases() {
+        // key_combo holds between the halves.
+        for (mods, key) in [(0, "w"), (SHIFT, "w"), (CTRL | SHIFT | ALT, "s"), (WIN, "e")] {
+            let v = combo_inputs(mods, parse_combo(key).unwrap().1);
+            let (downs, ups) = v.split_at(v.len() / 2);
+            assert!(downs.iter().all(|i| unsafe { !i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
+            assert!(ups.iter().all(|i| unsafe { i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
+            assert!(releases(downs).iter().zip(ups).all(|(a, b)| unsafe { a.Anonymous.ki.wVk == b.Anonymous.ki.wVk }));
+        }
     }
 
     #[test]

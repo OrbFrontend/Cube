@@ -1,5 +1,27 @@
 //! Input vocabulary shared by the platform layers.
 
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// How long a shortcut's key stays down at least. Games check which keys are
+/// down once a frame (33 ms at 30 fps): a key let go sooner can fall between
+/// two checks, and moving needs it seen down.
+pub const TAP: Duration = Duration::from_millis(40);
+
+/// Wait `hold` with a key down, in short naps, and stop early once `stop`
+/// is true (you pressed a key, or cancelled Cube): your keys would combine
+/// with the held one.
+pub fn keep_down(hold: Duration, stop: impl Fn() -> bool) {
+    let end = Instant::now() + hold;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || stop() {
+            return;
+        }
+        sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Button {
     Left,
@@ -34,6 +56,23 @@ pub fn scroll_steps(total: i64, unit: i64) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_down_waits_the_hold_or_stops_early() {
+        let t = Instant::now();
+        keep_down(Duration::from_millis(60), || false);
+        assert!(t.elapsed() >= Duration::from_millis(60));
+        let t = Instant::now();
+        keep_down(Duration::from_secs(5), || true);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let checks = std::cell::Cell::new(0);
+        let t = Instant::now();
+        keep_down(Duration::from_secs(5), || {
+            checks.set(checks.get() + 1);
+            checks.get() > 3
+        });
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn pixel_steps_keep_the_total() {
