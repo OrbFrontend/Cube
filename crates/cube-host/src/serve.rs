@@ -536,25 +536,6 @@ mod tests {
         assert!(gone, "all four are forgotten");
     }
 
-    /// Anything that connects can approve shell commands, so a shell command
-    /// the model wrote must not.
-    #[cfg(windows)]
-    #[test]
-    fn the_shell_sandbox_cannot_connect() {
-        let path = a_path("sandbox");
-        let (r, _rx) = reach();
-        let _serving = start(&path, r).unwrap();
-        let dir = std::env::temp_dir().join(format!("cube-serve-sandbox-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let cmd = format!("$p = New-Object IO.Pipes.NamedPipeClientStream('.', '{name}', 'InOut'); try {{ $p.Connect(2000); 'connected' }} catch {{ 'refused: ' + $_.Exception.InnerException.GetType().Name }}");
-        let outside = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&outside.stdout).trim(), "connected", "you can");
-        let inside = platform::sandbox::run(&cmd, &dir, true, Duration::from_secs(30), &|| false).unwrap();
-        assert_eq!(inside.stdout.trim(), "refused: UnauthorizedAccessException", "{}", inside.stderr);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A client that stops reading is dropped, and the others still get theirs.
     #[test]
     fn a_stuck_client_does_not_hold_up_the_rest() {

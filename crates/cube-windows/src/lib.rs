@@ -14,9 +14,9 @@ mod dup;
 pub mod input;
 pub mod ocr;
 pub mod overlay;
-pub mod sandbox;
 pub mod screen;
 pub mod session;
+pub mod shell;
 pub mod watch;
 mod win;
 

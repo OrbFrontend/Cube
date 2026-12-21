@@ -4,20 +4,21 @@
 //! shown and approved (once / this session, or trusted for full auto), and
 //! audited by the caller.
 //!
-//! No network (unless --net), writes only inside the work dir (+ temp),
-//! reads anywhere. Timeout. macOS: zsh under a `sandbox-exec` profile.
-//! Linux: bash (or POSIX sh where there is no bash) under `bwrap` (read-only
-//! root, the work dir bound writable, a private /tmp, a new session so it
-//! can't type into the terminal); without bwrap the tool refuses to run.
-//! Windows: Windows PowerShell in an AppContainer (cube-windows `sandbox`):
-//! no network unless allowed, writes only in the work dir, and reads limited
-//! to system and program folders.
+//! Commands start in the work dir and read and write whatever the user can:
+//! approval is the guard (lab 56; writes used to stop at the work dir, and
+//! models asked to write elsewhere couldn't). No network unless --net, where
+//! the OS can block it. Timeout. macOS: zsh under a `sandbox-exec` profile
+//! that only denies the network. Linux: bash (or POSIX sh where there is no
+//! bash) under `bwrap` (the root bound writable, its own network and PIDs, a
+//! new session so it can't type into the terminal); without bwrap the tool
+//! refuses to run. Windows: Windows PowerShell as a plain process in a job
+//! (cube-windows `shell`), always with the network.
 //!
 //! The shell is Cube's choice, never the user's login shell: the model writes
 //! one syntax, and the user's startup files (~/.zshenv, $BASH_ENV) stay out,
-//! so a command behaves the same on every machine. The sandbox holds the shell's own
-//! processes only: apps it asks to do something (Apple Events, `open`, the
-//! session bus) are not sandboxed, so approval is the guard for those.
+//! so a command behaves the same on every machine. The network block holds
+//! the shell's own processes only: apps it asks to do something (Apple
+//! Events, `open`, the session bus) are outside it.
 
 #[cfg(unix)]
 use std::io::{PipeReader, Read};
@@ -80,7 +81,7 @@ pub fn shell() -> &'static Shell {
 }
 
 /// Windows: Windows PowerShell 5.1, which every Windows 10 and 11 ships,
-/// without profile scripts; started by the sandbox (`-EncodedCommand`).
+/// without profile scripts; started by cube-windows `shell` (`-EncodedCommand`).
 #[cfg(windows)]
 pub fn shell() -> &'static Shell {
     static SHELL: OnceLock<Shell> = OnceLock::new();
@@ -105,16 +106,11 @@ fn find(cmd: &str) -> Option<PathBuf> {
 }
 
 pub fn schema(allow_net: bool) -> Value {
-    let scripting = if cfg!(target_os = "macos") {
-        " `osascript` scripts apps directly (AppleScript or JXA)."
-    } else if cfg!(windows) {
-        " Commands start in the working directory, mounted as the drive Work:. Files outside it and system folders can't be read."
-    } else {
-        ""
-    };
-    let network = if allow_net { "Network access enabled." } else { "Network access blocked." };
+    let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
+    // Windows can't keep one process off the network.
+    let network = if allow_net || cfg!(windows) { "Network access enabled." } else { "Network access blocked." };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a sandboxed {} command. Write files in the working directory or temporary storage. {network}{scripting} Background processes stop when the command ends. Returns exit status and truncated stdout and stderr.", shell().name),
+        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. {network}{scripting} Background processes stop when the command ends. Returns exit status and truncated stdout and stderr.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string"},"timeout_s":{"type":"number","description":"default 30, max 120"}}}}})
 }
@@ -136,7 +132,7 @@ impl Tools {
         let workdir = workdir.canonicalize().map_err(|e| e.to_string())?;
         // Without the `\\?\` that canonicalize adds: approvals show this path.
         #[cfg(windows)]
-        let workdir = platform::sandbox::plain_path(&workdir);
+        let workdir = platform::shell::plain_path(&workdir);
         Ok(Self { workdir, allow_net, session_approved })
     }
 
@@ -158,13 +154,11 @@ impl Tools {
         (format!("Shell {:?} → {}", truncate(&cmd, 80), r.lines().next().unwrap_or("")), Some(r))
     }
 
+    /// Everything but the network, unless allowed.
     #[cfg(target_os = "macos")]
     fn profile(&self) -> String {
-        let w = self.workdir.display();
         let net = if self.allow_net { "" } else { "(deny network*)\n(allow network* (local unix))\n" };
-        format!(
-            "(version 1)\n(allow default)\n{net}(deny file-write*)\n(allow file-write* (subpath \"{w}\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n"
-        )
+        format!("(version 1)\n(allow default)\n{net}")
     }
 
     #[cfg(unix)]
@@ -177,13 +171,13 @@ impl Tools {
 
     #[cfg(windows)]
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> String {
-        match platform::sandbox::run(cmd, &self.workdir, self.allow_net, Duration::from_secs_f64(timeout), halt) {
+        match platform::shell::run(cmd, &self.workdir, Duration::from_secs_f64(timeout), halt) {
             Ok(o) => report(o.code.map(|c| c.to_string()), timeout, o.halted, &o.stdout, &o.stderr),
             Err(e) => e,
         }
     }
 
-    /// The sandboxed shell running `cmd`, not yet started.
+    /// The shell running `cmd`, not yet started.
     #[cfg(target_os = "macos")]
     fn command(&self, cmd: &str) -> Result<Command, String> {
         let sh = shell();
@@ -192,14 +186,15 @@ impl Tools {
         Ok(c)
     }
 
-    /// bwrap arguments: read-only root, the work dir writable, private /tmp,
-    /// no network unless allowed, a new session (no TIOCSTI into our tty).
+    /// bwrap arguments: the root writable (the real /tmp too), no network
+    /// unless allowed, its own PIDs so a timeout can end them all, a new
+    /// session (no TIOCSTI into our tty).
     #[cfg(target_os = "linux")]
     fn sandbox_args(&self) -> Vec<String> {
         let w = self.workdir.display().to_string();
         let mut a: Vec<String> = [
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--bind", &w, &w, "--chdir", &w, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1",
+            "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--chdir", &w, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1",
         ].iter().map(|s| s.to_string()).collect();
         if !self.allow_net {
             a.push("--unshare-net".into());
@@ -438,6 +433,18 @@ mod process_tests {
         let (out, _) = shell_command("echo hi; echo err >&2; exit 7", 10.0, "normal");
         assert_eq!(out, "exit 7\nstdout:\nhi\n\nstderr:\nerr\n");
     }
+
+    /// Writes land outside the work dir: in home, and in the real temp dir.
+    pub(super) fn writes_anywhere() {
+        let probe = |dir: PathBuf| dir.join(format!(".cube-shell-write-{}", std::process::id()));
+        let home = probe(std::env::var_os("HOME").unwrap().into());
+        let temp = probe(std::env::temp_dir());
+        let (out, _) = shell_command(&format!("echo hi > '{}' && echo hi > '{}'", home.display(), temp.display()), 10.0, "anywhere");
+        let wrote = [&home, &temp].map(|p| std::fs::read_to_string(p).ok());
+        let _ = std::fs::remove_file(&home);
+        let _ = std::fs::remove_file(&temp);
+        assert_eq!(wrote, [Some("hi\n".to_string()), Some("hi\n".to_string())], "{out}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -477,19 +484,23 @@ mod linux_tests {
     }
 
     #[test]
-    fn shell_is_sandboxed() {
+    fn writes_anywhere() {
         if find("bwrap").is_none() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cube-sbx-{}", std::process::id()));
+        process_tests::writes_anywhere();
+    }
+
+    #[test]
+    fn starts_in_the_work_dir_without_network() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cube-net-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
         let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false);
-        assert!(out.contains("hi"), "work dir is writable: {out}");
+        assert!(out.contains("hi"), "{out}");
         assert!(dir.join("inside.txt").exists());
-        let home = std::env::var("HOME").unwrap();
-        let probe = format!("{home}/.cube-sandbox-escape-{}", std::process::id());
-        let out = t.run_shell(&format!("touch {probe}"), 10.0, &|| false);
-        assert!(!Path::new(&probe).exists(), "home is read-only: {out}");
         let out = t.run_shell("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' '", 10.0, &|| false);
         assert!(!out.contains("eth") && !out.contains("wl") && !out.contains("en"), "no network devices but lo: {out}");
         let _ = std::fs::remove_dir_all(dir);
@@ -537,6 +548,11 @@ mod macos_tests {
     #[test]
     fn preserves_output_and_exit_code() {
         process_tests::normal();
+    }
+
+    #[test]
+    fn writes_anywhere() {
+        process_tests::writes_anywhere();
     }
 
     #[test]

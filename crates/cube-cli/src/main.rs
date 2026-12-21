@@ -42,9 +42,9 @@ Task options
   --model ID                 Set the model ID
   --approve effects|all|none Approve flagged batches (default), every batch, or run automatically.
                              none also allows enabled shell commands.
-  --code                     Enable sandboxed shell commands
+  --code                     Enable shell commands
   --workdir DIR              Set the shell working directory
-  --net                      Enable network access for shell commands
+  --net                      Enable network access for shell commands (Windows always has it)
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
   A goal that starts with -- goes in quotes.
@@ -112,7 +112,7 @@ const START: &str = "  1. Run cube setup to check what Cube can reach.";
 const PLATFORM_USAGE: &str = r#"
 
 Windows setup
-  cube setup                 Check accessibility, capture, input, and the sandbox"#;
+  cube setup                 Check accessibility, capture, input, and the shell"#;
 
 #[cfg(target_os = "macos")]
 const START: &str = "  1. Allow your terminal app in System Settings › Privacy & Security under\n     Accessibility, Screen Recording and Input Monitoring.";

@@ -1,0 +1,310 @@
+//! The shell tool on Windows: Windows PowerShell, run as the user, so a
+//! command reads and writes whatever the user can. It used to run in an
+//! AppContainer (lab 20) that could write only in the work dir; models were
+//! asked to write elsewhere and couldn't (lab 56). Without the container
+//! Windows has no way to keep one process off the network (that takes a
+//! firewall rule, and an administrator), so commands always have it.
+//! A job object holds the whole process tree, so a timeout (or Cube quitting)
+//! ends every process the command started.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Read;
+use std::os::windows::io::FromRawHandle;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+};
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+use crate::win::wide;
+
+#[derive(Debug)]
+pub struct Output {
+    /// None: stopped, at the timeout or by `halt`.
+    pub code: Option<i32>,
+    /// `halt` stopped it.
+    pub halted: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Inheritable pipe: (read end for Cube, write end for the child).
+fn pipe() -> Result<(HANDLE, HANDLE), String> {
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: true.into() };
+    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
+    unsafe {
+        CreatePipe(&mut r, &mut w, Some(&sa), 0).map_err(|e| format!("pipe: {e}"))?;
+        // Only the child's end is inherited.
+        let _ = SetHandleInformation(r, HANDLE_FLAG_INHERIT.0, windows::Win32::Foundation::HANDLE_FLAGS(0));
+    }
+    Ok((r, w))
+}
+
+fn drain(h: HANDLE) -> std::thread::JoinHandle<String> {
+    let mut f = unsafe { File::from_raw_handle(h.0) };
+    std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = f.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    })
+}
+
+fn powershell() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Base64 of the command as UTF-16LE: what `-EncodedCommand` takes, so no
+/// quoting can go wrong.
+fn encoded(cmd: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = cmd.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
+/// The command line: UTF-8 output (pipes would get the OEM code page), no
+/// profile, no prompts, scripts allowed (they're approved one by one).
+/// PowerShell starts in the process's current directory, the work dir.
+fn command_line(cmd: &str) -> String {
+    let script = format!("$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$ProgressPreference = 'SilentlyContinue'\n{cmd}");
+    format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", powershell().display(), encoded(&script))
+}
+
+/// Windows PowerShell writes a redirected stderr as CLIXML when the command
+/// came with `-EncodedCommand` (`-OutputFormat Text` doesn't change that): a
+/// `#< CLIXML` line, then `<Objs>` with one `<S S="Error">` per line of error
+/// text. This turns it back into the text a console shows. Progress records
+/// are dropped; a native program's own stderr, written around the block, is
+/// kept as it is.
+fn plain_stderr(s: &str) -> String {
+    const HEADER: &str = "#< CLIXML";
+    let Some(h) = s.find(HEADER) else { return s.to_string() };
+    let mut out = s[..h].to_string();
+    let mut rest = s[h + HEADER.len()..].trim_start_matches(['\r', '\n']);
+    while let Some(i) = rest.find("<Objs ") {
+        out.push_str(&rest[..i]);
+        let end = rest[i..].find("</Objs>").map_or(rest.len(), |e| i + e + "</Objs>".len());
+        let mut objs = &rest[i..end];
+        while let Some(a) = objs.find("<S S=\"") {
+            objs = &objs[a + 6..];
+            let (Some(q), Some(c)) = (objs.find("\">"), objs.find("</S>")) else { break };
+            if q > c {
+                break;
+            }
+            let (stream, text) = (&objs[..q], unescape_clixml(&objs[q + 2..c]));
+            objs = &objs[c + 4..];
+            match stream {
+                "Error" => out.push_str(&text),
+                s if s.eq_ignore_ascii_case("progress") => {}
+                s => {
+                    out.push_str(&format!("{}: {text}", s.to_uppercase()));
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        rest = rest[end..].trim_start_matches(['\r', '\n']);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// CLIXML text: XML entities, then `_xHHHH_` for each UTF-16 unit the
+/// serializer escaped (line breaks, control characters, `_x` itself).
+fn unescape_clixml(s: &str) -> String {
+    let s = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
+    let b = s.as_bytes();
+    let mut units: Vec<u16> = Vec::with_capacity(s.len());
+    let mut i = 0;
+    let mut start = 0;
+    while i + 7 <= b.len() {
+        if b[i] == b'_' && b[i + 1] == b'x' && b[i + 6] == b'_' && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit) {
+            units.extend(s[start..i].encode_utf16());
+            units.push(u16::from_str_radix(&s[i + 2..i + 6], 16).unwrap_or(0xFFFD));
+            i += 7;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    units.extend(s[start..].encode_utf16());
+    String::from_utf16_lossy(&units)
+}
+
+/// `C:\dir` for `\\?\C:\dir`, the verbatim form `canonicalize` gives: as a
+/// current directory, cmd falls back to the Windows folder.
+pub fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Run a PowerShell command in `workdir` until it ends, the timeout passes
+/// or `halt` holds.
+pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
+    let workdir = &plain_path(workdir);
+    let (out_r, out_w) = pipe()?;
+    let (err_r, err_w) = pipe()?;
+    let inherit = [out_w, err_w];
+    // One attribute: exactly which handles the child inherits.
+    let mut size = 0usize;
+    let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+    let mut attr_buf = vec![0u8; size];
+    let attrs = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut c_void);
+    let started = unsafe {
+        InitializeProcThreadAttributeList(Some(attrs), 1, None, &mut size).map_err(|e| format!("attributes: {e}"))?;
+        UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, Some(inherit.as_ptr() as *const c_void), size_of_val(&inherit), None, None)
+            .map_err(|e| format!("handle attribute: {e}"))?;
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdOutput = out_w;
+        si.StartupInfo.hStdError = err_w;
+        si.lpAttributeList = attrs;
+        let mut line = wide(&command_line(cmd));
+        let dir = wide(&workdir.to_string_lossy());
+        let mut pi = PROCESS_INFORMATION::default();
+        let r = CreateProcessW(
+            None,
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            None,
+            PCWSTR(dir.as_ptr()),
+            &si.StartupInfo,
+            &mut pi,
+        );
+        DeleteProcThreadAttributeList(attrs);
+        // The child has its own copies now; closing ours lets the pipes end with it.
+        let _ = CloseHandle(out_w);
+        let _ = CloseHandle(err_w);
+        r.map(|()| pi).map_err(|e| {
+            let _ = CloseHandle(out_r);
+            let _ = CloseHandle(err_r);
+            format!("Could not start Windows PowerShell: {e}")
+        })?
+    };
+    let (to, te) = (drain(out_r), drain(err_r));
+    let mut halted = false;
+    let code = unsafe {
+        // One job for the whole tree: a timeout ends every process it started.
+        let job = CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("job: {e}"))?;
+        let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim as *const _ as *const c_void, size_of_val(&lim) as u32);
+        let _ = AssignProcessToJobObject(job, started.hProcess);
+        ResumeThread(started.hThread);
+        // Waited in slices, so a halt stops it as soon as a timeout would.
+        const SLICE: Duration = Duration::from_millis(50);
+        let deadline = Instant::now() + timeout;
+        let code = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if WaitForSingleObject(started.hProcess, left.min(SLICE).as_millis() as u32) != WAIT_TIMEOUT {
+                let mut c = 0u32;
+                let _ = GetExitCodeProcess(started.hProcess, &mut c);
+                break Some(c as i32);
+            }
+            halted = halt();
+            if halted || left <= SLICE {
+                let _ = TerminateJobObject(job, 1);
+                break None;
+            }
+        };
+        // Closing the job ends anything the command left running.
+        let _ = CloseHandle(job);
+        let _ = CloseHandle(started.hThread);
+        let _ = CloseHandle(started.hProcess);
+        code
+    };
+    Ok(Output { code, halted, stdout: to.join().unwrap_or_default(), stderr: plain_stderr(&te.join().unwrap_or_default()) })
+}
+
+/// For `cube setup`: Windows PowerShell starts and writes in a work dir.
+pub fn check() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("cube-shell-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let r = run("Set-Content probe.txt ok; Get-Content probe.txt", &dir, Duration::from_secs(30), &|| false);
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = r?;
+    if o.code == Some(0) && o.stdout.trim() == "ok" {
+        return Ok(());
+    }
+    let why = o.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Err(format!("Windows PowerShell failed (exit {:?}): {why}", o.code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clixml_stderr_reads_as_text() {
+        let raw = "#< CLIXML\r\nnative-err \r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN><MS><S N=\"Activity\">Preparing modules</S></MS></Obj><S S=\"Error\">Get-Item : Cannot find path 'C:\\nope'._x000D__x000A_</S><S S=\"Error\">x_y &amp; &lt;z&gt; _x005F_x41_ \u{e9}_x000D__x000A_</S><S S=\"warning\">warned</S></Objs>";
+        assert_eq!(plain_stderr(raw), "native-err \r\nGet-Item : Cannot find path 'C:\\nope'.\r\nx_y & <z> _x41_ \u{e9}\r\nWARNING: warned\n");
+        assert_eq!(plain_stderr("plain text\n"), "plain text\n");
+    }
+
+    /// Runs PowerShell for real: the work dir, a write outside it, and stderr.
+    #[test]
+    fn runs_in_the_work_dir_and_writes_anywhere() {
+        let dir = std::env::temp_dir().join(format!("cube-shell-test-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("cube-shell-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let cmd = format!("Set-Content f.txt hi; Get-Content f.txt; (Get-Location).Path; cmd /c cd; Set-Content -LiteralPath '{}' there; Write-Error 'boom'", outside.display());
+        let o = run(&cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
+        let wrote = std::fs::read_to_string(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+        let real = plain_path(&dir).display().to_string();
+        assert_eq!(o.code, Some(1), "{o:?}");
+        let lines: Vec<&str> = o.stdout.lines().collect();
+        assert_eq!(lines, ["hi", real.as_str(), real.as_str()], "PowerShell and native programs start in the work dir: {o:?}");
+        assert_eq!(wrote.unwrap().trim(), "there", "writes outside the work dir land: {o:?}");
+        assert!(o.stderr.contains("boom") && !o.stderr.contains("CLIXML"), "{}", o.stderr);
+    }
+
+    /// A halt ends the command and everything it started, as a timeout does.
+    #[test]
+    fn a_halt_stops_the_command() {
+        let dir = std::env::temp_dir().join(format!("cube-shell-halt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        let o = run("Start-Sleep 60; 'after'", &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        assert!(o.code.is_none() && o.halted && !o.stdout.contains("after"), "{o:?}");
+    }
+
+    #[test]
+    fn encoded_command_is_utf16le_base64() {
+        // [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("dir"))
+        assert_eq!(encoded("dir"), "ZABpAHIA");
+        assert_eq!(encoded("a"), "YQA=");
+        assert!(command_line("echo hi").contains("-EncodedCommand "));
+    }
+}

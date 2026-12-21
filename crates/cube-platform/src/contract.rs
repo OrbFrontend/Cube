@@ -177,10 +177,10 @@ fn contract() {
     #[cfg(windows)]
     {
         use std::path::{Path, PathBuf};
-        use crate::{clipboard, sandbox};
+        use crate::{clipboard, shell};
 
-        let _: fn(&str, &Path, bool, Duration, &dyn Fn() -> bool) -> Result<sandbox::Output, String> = sandbox::run;
-        let _: fn(&Path) -> PathBuf = sandbox::plain_path;
+        let _: fn(&str, &Path, Duration, &dyn Fn() -> bool) -> Result<shell::Output, String> = shell::run;
+        let _: fn(&Path) -> PathBuf = shell::plain_path;
         let _: fn(&str) -> std::io::Result<String> = session::console_line;
         let _: fn() -> Option<String> = clipboard::text;
         let _: fn(char) -> bool = clipboard::on_keyboard;

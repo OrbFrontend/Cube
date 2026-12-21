@@ -25,7 +25,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input Monitoring · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Grant access to this terminal app in System Settings › Privacy & Security, then restart Cube.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Enable commands in sandboxed zsh. Approve one command or the current shell session. Approval Off skips these prompts.";
+    pub const CODE_HELP: &str = "Enable commands in zsh. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. Active window captures one app window.";
     /// The TUI takes the mouse: how to select text anyway.
@@ -87,7 +87,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input hooks · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Run cube setup to check what Cube can reach. Apps running as administrator don't accept Cube's input unless Cube runs as administrator too.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Enable commands in Windows PowerShell inside an AppContainer sandbox. Approve one command or the current shell session. Approval Off skips these prompts.";
+    pub const CODE_HELP: &str = "Enable commands in Windows PowerShell. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. Active window captures one app window.";
     /// The TUI takes the mouse: how to select text anyway. Shift works in

@@ -188,8 +188,7 @@ mod imp {
     }
 
     /// The security descriptor every instance is made with: this user, and no
-    /// one else. Without one, Windows lets every account read the pipe. An
-    /// AppContainer (Cube's shell sandbox) isn't let in by the user's own entry.
+    /// one else. Without one, Windows lets every account read the pipe.
     struct OnlyMe(PSECURITY_DESCRIPTOR);
 
     // Only read after it is made.

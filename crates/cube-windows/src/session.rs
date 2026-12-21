@@ -153,13 +153,13 @@ pub fn setup() -> Vec<(bool, String, String)> {
     let cap = ds.first().is_some_and(|d| screen::capture_display(d, &[], 320).is_ok());
     let hooks = crate::watch::start();
     let ocr = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().is_ok();
-    let sandbox = crate::sandbox::check();
+    let shell = crate::shell::check();
     let mut out = vec![
         check(ua, "UI Automation · read and operate app controls".into(), "UI Automation didn't start: COM is unavailable to this process."),
         check(cap, format!("Screen capture · {} display{}", ds.len(), if ds.len() == 1 { "" } else { "s" }), "Screen capture failed: is the session remote and minimized?"),
         check(hooks, "Input hooks · detect takeover, Esc and the pause gesture".into(), "Windows refused the low-level input hooks."),
         check(ocr, "Text recognition · Windows OCR".into(), "Add a language with OCR support in Settings › Time & language › Language & region."),
-        (sandbox.is_ok(), "Shell sandbox · AppContainer".into(), sandbox.err().unwrap_or_default()),
+        (shell.is_ok(), "Shell commands · Windows PowerShell".into(), shell.err().unwrap_or_default()),
     ];
     if screen_unavailable().is_some() {
         out.push((false, "Desktop in front".into(), "Unlock the screen, then run cube setup again.".into()));
