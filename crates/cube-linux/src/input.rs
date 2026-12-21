@@ -420,6 +420,15 @@ fn combo_stroke(layout: &keymap::Layout, c: char) -> Result<keymap::Stroke, Stri
     us_key(c).map(|code| keymap::Stroke { code, mods: vec![] }).ok_or_else(|| format!("the keyboard layout has no key for {c:?}"))
 }
 
+/// Only X11 can tell which modifiers are held. Wait before as_own so
+/// the person's input still counts as theirs while we wait.
+fn wait_modifiers_up() -> Result<(), String> {
+    if via() == Via::X11 {
+        crate::x11::wait_modifiers_up()?;
+    }
+    Ok(())
+}
+
 pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
     let (flags, mut k) = parse_combo(combo)?;
     let focus = Focus::start(pid, 1)?;
@@ -437,9 +446,7 @@ pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
     if let (true, Key::Sym(sym)) = (wlr(), k) {
         crate::vinput::preload(&[sym])?;
     }
-    if via() == Via::X11 {
-        crate::x11::wait_modifiers_up()?;
-    }
+    wait_modifiers_up()?;
     focus.send([(k, mods)])
 }
 
@@ -462,8 +469,8 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         crate::vinput::preload(&syms)?;
     } else if via() == Via::X11 {
         crate::x11::preload(&syms)?;
-        crate::x11::wait_modifiers_up()?;
     }
+    wait_modifiers_up()?;
     let keys = text.chars().filter_map(|c| match c {
         '\n' => Some(Key::Code(KEY_ENTER)),
         '\t' => Some(Key::Code(KEY_TAB)),
@@ -529,6 +536,7 @@ pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) -> Resul
         return Err("This pointer action requires Borrow cursor on Linux".into());
     }
     let code = if button_ == Button::Left { BTN_LEFT } else { BTN_RIGHT };
+    wait_modifiers_up()?;
     as_own(|| {
         motion(x, y)?;
         sleep(Duration::from_millis(30));
@@ -546,6 +554,7 @@ pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) -> Resul
 
 /// Drag in small steps, leaving the cursor at (x2, y2).
 pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
+    wait_modifiers_up()?;
     as_own(|| {
         motion(x1, y1)?;
         sleep(Duration::from_millis(40));
@@ -594,6 +603,7 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
     if dy == 0 {
         return Ok(());
     }
+    wait_modifiers_up()?;
     as_own(|| {
         motion(x, y)?;
         sleep(Duration::from_millis(30));

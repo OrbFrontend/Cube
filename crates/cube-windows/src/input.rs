@@ -30,7 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
+    VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GetCursorPos, GetSystemMetrics,
@@ -50,6 +51,36 @@ const CTRL: u8 = 1;
 const SHIFT: u8 = 2;
 const ALT: u8 = 4;
 const WIN: u8 = 8;
+
+/// Only the modifiers: some IME and media keys can read as down forever.
+fn held_modifiers(state: impl Fn(VIRTUAL_KEY) -> i16) -> Vec<&'static str> {
+    [
+        ("Shift", VK_LSHIFT, VK_RSHIFT),
+        ("Ctrl", VK_LCONTROL, VK_RCONTROL),
+        ("Alt", VK_LMENU, VK_RMENU),
+        ("Win", VK_LWIN, VK_RWIN),
+    ]
+    .into_iter()
+    .filter_map(|(name, left, right)| (state(left) < 0 || state(right) < 0).then_some(name))
+    .collect()
+}
+
+/// SendInput combines with keys the person holds. Wait before even bringing
+/// the app forward (that can tap Alt). We only post mouse messages, which
+/// carry their own modifier flags in wParam, so Route::Pid skips this wait.
+fn wait_modifiers_up() -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        let held = held_modifiers(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) });
+        if held.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{} is held down on the keyboard, and keys sent now would combine with it; nothing was sent", held.join("+")));
+        }
+        sleep(Duration::from_millis(30));
+    }
+}
 
 /// A key: its virtual-key code, and whether it's an extended key (the
 /// navigation block, which otherwise reads as the numeric keypad).
@@ -294,6 +325,7 @@ fn ensure_front(pid: i32) -> Result<(), String> {
 
 pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
     let (mods, key) = parse_combo(combo)?;
+    wait_modifiers_up()?;
     ensure_front(pid)?;
     send_keys(&combo_inputs(mods, key))?;
     sleep(Duration::from_millis(30));
@@ -343,6 +375,7 @@ fn text_batches(text: &str) -> Vec<Vec<INPUT>> {
 /// all on screen at 2.5 s), and a click on another window meanwhile doesn't
 /// move it. Lab note 22.
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
+    wait_modifiers_up()?;
     ensure_front(pid)?;
     for (i, batch) in text_batches(text).iter().enumerate() {
         if i > 0 && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
@@ -512,6 +545,7 @@ pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) -> Result
     if let Route::Pid(pid) = route {
         return post_click(pid, x, y, button, count);
     }
+    wait_modifiers_up()?;
     check_point(x, y)?;
     move_to(x, y)?;
     sleep(Duration::from_millis(30));
@@ -529,6 +563,7 @@ pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) -> Result
 /// Drag in small steps, leaving the cursor at (x2, y2).
 /// Real input only: drag-and-drop reads the button state.
 pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
+    wait_modifiers_up()?;
     check_point(x1, y1)?;
     check_point(x2, y2)?;
     move_to(x1, y1)?;
@@ -594,6 +629,7 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
     let target = match route {
         Route::Pid(pid) => Some(target_at(pid, x, y)?),
         Route::Global => {
+            wait_modifiers_up()?;
             check_point(x, y)?;
             move_to(x, y)?;
             sleep(Duration::from_millis(30));
@@ -656,6 +692,13 @@ pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_modifiers_count_each_pair_once_and_ignore_the_low_bit() {
+        let down = [VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RWIN];
+        assert_eq!(held_modifiers(|vk| if down.contains(&vk) { i16::MIN } else { 0 }), ["Shift", "Ctrl", "Alt", "Win"]);
+        assert!(held_modifiers(|vk| if matches!(vk.0, 0x15 | 0xb3) { i16::MIN } else { 1 }).is_empty());
+    }
 
     #[test]
     fn combos() {

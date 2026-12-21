@@ -104,6 +104,11 @@ fn direct_monitors() -> Result<Vec<Monitor>, String> {
     Ok(outs.iter().enumerate().map(|(i, o)| Monitor { node: i as u32, x: o.x, y: o.y, w: o.w, h: o.h }).collect())
 }
 
+/// Restoring silently is useful only if the grant covers what we asked for.
+fn keep_token(input: bool, devices: u32, monitors: usize) -> bool {
+    monitors > 0 && (!input || devices & 3 == 3)
+}
+
 fn open() -> Result<Session, String> {
     let input = input_offered();
     if !input && !screencast_offered() {
@@ -172,13 +177,6 @@ fn open() -> Result<Session, String> {
     )?;
     // A backend that doesn't say is taken to have allowed what was asked.
     let devices = if input { portal::get::<u32>(&started, "devices").unwrap_or(3) } else { 0 };
-    if input && devices & 3 != 3 {
-        // Keep the screen for this session, but ask again next run.
-        let _ = std::fs::remove_file(token_file(true));
-    } else if let Some(t) = portal::get::<String>(&started, "restore_token") {
-        let _ = std::fs::create_dir_all(portal::state_dir());
-        let _ = std::fs::write(token_file(input), t);
-    }
     let streams: Vec<(u32, HashMap<String, OwnedVariant>)> = portal::get(&started, "streams").unwrap_or_default();
     let mut outputs = None;
     let mut unplaced = None;
@@ -186,6 +184,10 @@ fn open() -> Result<Session, String> {
     for (node, p) in streams {
         let pair = |k: &str| p.get(k).and_then(|v| <(i32, i32)>::try_from(v.clone()).ok()).map(|(a, b)| (a as f64, b as f64));
         let (w, h) = pair("size").unwrap_or((0.0, 0.0));
+        if w <= 0.0 || h <= 0.0 {
+            unplaced = Some("the portal didn't give a usable screen size".into());
+            continue;
+        }
         let at = match pair("position") {
             Some(at) => Ok(at),
             None => place((w, h), outputs.get_or_insert_with(|| crate::wlcopy::output_places().unwrap_or_default())),
@@ -195,8 +197,16 @@ fn open() -> Result<Session, String> {
             Err(e) => unplaced = Some(e),
         }
     }
+    if !keep_token(input, devices, monitors.len()) {
+        // Ask again next run. A screen without input still works for this session.
+        let _ = std::fs::remove_file(token_file(input));
+    } else if let Some(t) = portal::get::<String>(&started, "restore_token") {
+        let _ = std::fs::create_dir_all(portal::state_dir());
+        let _ = std::fs::write(token_file(input), t);
+    }
     if monitors.is_empty() {
-        return Err(unplaced.unwrap_or_else(|| "the portal shared no screen".into()));
+        let why = unplaced.unwrap_or_else(|| "the portal shared no screen".into());
+        return Err(format!("{NO_MONITOR}{why}"));
     }
     closer.0 = None;
     Ok(Session { path: session, input, devices, monitors, remote: None, pixel: HashMap::new(), landing: HashMap::new() })
@@ -267,14 +277,17 @@ pub(crate) fn input_session() -> Result<(OwnedObjectPath, Vec<Monitor>), String>
 
 const NOT_ALLOWED: &str = "the screen is shared, but mouse and keyboard weren't allowed in the desktop's sharing dialog (GNOME: \"Allow Remote Interaction\"); run `cube setup` to be asked again";
 
-/// For `cube setup`: if the last grant left out the mouse or keyboard, forget
-/// it (its restore token would bring back the same choice silently) and ask
-/// again, which shows the desktop's dialog.
+const NO_MONITOR: &str = "Cube couldn't use the screen share: ";
+
+/// For `cube setup`: ask once more after an unusable grant, never after cancellation.
 pub(crate) fn ask_input_again() -> Result<(OwnedObjectPath, Vec<Monitor>), String> {
     match input_session() {
-        Err(e) if e == NOT_ALLOWED => {
+        Err(e) if e == NOT_ALLOWED || e.starts_with(NO_MONITOR) => {
             reset();
-            let _ = std::fs::remove_file(token_file(true));
+            // For NO_MONITOR, open already removed the token for that session kind.
+            if e == NOT_ALLOWED {
+                let _ = std::fs::remove_file(token_file(true));
+            }
             input_session()
         }
         r => r,
@@ -395,6 +408,18 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_only_usable_grants() {
+        assert!(!super::keep_token(true, 3, 0));
+        assert!(!super::keep_token(false, 0, 0));
+        assert!(super::keep_token(false, 0, 1));
+        for devices in 0..3 {
+            assert!(!super::keep_token(true, devices, 1));
+        }
+        assert!(super::keep_token(true, 3, 1));
+        assert!(super::keep_token(true, 7, 2));
+    }
+
     /// Live (by hand, on a Wayland desktop): the outputs' places from xdg-output.
     #[test]
     #[ignore]
