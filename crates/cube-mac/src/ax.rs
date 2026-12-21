@@ -150,7 +150,42 @@ fn check(err: AXError, op: &'static str) -> Result<(), Error> {
 /// The AXUIElements in a CFArray value (other items skipped).
 fn elements(v: &CFType) -> Vec<CFRetained<AXUIElement>> {
     let Some(arr) = v.downcast_ref::<CFArray>() else { return vec![] };
-    array_items(arr).into_iter().filter_map(|c| c.downcast::<AXUIElement>().ok()).collect()
+    array_items(arr).into_iter().filter_map(|c| c.downcast::<AXUIElement>().ok()).map(bounded).collect()
+}
+
+// ---- messaging timeouts -----------------------------------------------------
+
+thread_local! {
+    /// The messaging timeout for elements read on this thread, in seconds
+    /// (0: the system's, 6 s).
+    static LIMIT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// While alive, `app` and every element read from it on this thread wait at
+/// most `secs` for an answer. A timeout belongs to one element: one read from
+/// a bounded parent waits the system's 6 s, so before this a hung app stalled
+/// a walk at its first child, node after node (opensky fddc913 sets one on
+/// every element).
+struct Limit(f32);
+
+fn limit(app: &AXUIElement, secs: f32) -> Limit {
+    unsafe { app.set_messaging_timeout(secs) };
+    Limit(LIMIT.replace(secs))
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        LIMIT.set(self.0);
+    }
+}
+
+/// `el`, bounded like the element it was read from (a local call, no IPC).
+fn bounded(el: CFRetained<AXUIElement>) -> CFRetained<AXUIElement> {
+    let secs = LIMIT.get();
+    if secs > 0.0 {
+        unsafe { el.set_messaging_timeout(secs) };
+    }
+    el
 }
 
 // ---- element access ---------------------------------------------------------
@@ -180,14 +215,14 @@ fn attr_bool(el: &AXUIElement, name: &str) -> Option<bool> {
 }
 
 fn parent(el: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
-    copy_attr(el, "AXParent").ok()?.downcast::<AXUIElement>().ok()
+    copy_attr(el, "AXParent").ok()?.downcast::<AXUIElement>().ok().map(bounded)
 }
 
 /// The deepest element of `app` at global point (x, y).
 fn element_at(app: &AXUIElement, x: f64, y: f64) -> Option<CFRetained<AXUIElement>> {
     let mut out: *const AXUIElement = std::ptr::null();
     check(unsafe { app.copy_element_at_position(x as f32, y as f32, NonNull::from(&mut out)) }, "element_at").ok()?;
-    Some(unsafe { CFRetained::from_raw(NonNull::new(out as *mut AXUIElement)?) })
+    Some(bounded(unsafe { CFRetained::from_raw(NonNull::new(out as *mut AXUIElement)?) }))
 }
 
 fn action_names(el: &AXUIElement) -> Vec<String> {
@@ -328,15 +363,19 @@ pub fn snapshot(pid: i32, opts: &WalkOptions) -> Result<Snapshot, Error> {
     }
     let start = Instant::now();
     let app = app_element(pid);
-    unsafe { app.set_messaging_timeout(opts.timeout.as_secs_f32()) };
+    let _limit = limit(&app, opts.timeout.as_secs_f32());
+    // A slow app answering just under the timeout, node after node.
+    let deadline = start + opts.timeout * 8;
     let mut visited = 0usize;
     let mut truncated = false;
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         el: &AXUIElement,
         path: String,
         depth: usize,
         opts: &WalkOptions,
+        deadline: Instant,
         visited: &mut usize,
         truncated: &mut bool,
         above: &mut Vec<CFRetained<AXUIElement>>,
@@ -350,7 +389,7 @@ pub fn snapshot(pid: i32, opts: &WalkOptions) -> Result<Snapshot, Error> {
         }
         above.push(objc2_core_foundation::Type::retain(el));
         for (i, k) in kids.iter().enumerate() {
-            if *visited >= opts.max_nodes {
+            if *visited >= opts.max_nodes || Instant::now() > deadline {
                 *truncated = true;
                 break;
             }
@@ -360,13 +399,13 @@ pub fn snapshot(pid: i32, opts: &WalkOptions) -> Result<Snapshot, Error> {
                 continue;
             }
             let p = if node.path.is_empty() { i.to_string() } else { format!("{}.{i}", node.path) };
-            node.children.push(walk(k, p, depth + 1, opts, visited, truncated, above));
+            node.children.push(walk(k, p, depth + 1, opts, deadline, visited, truncated, above));
         }
         above.pop();
         node
     }
 
-    let root = walk(&app, String::new(), 0, opts, &mut visited, &mut truncated, &mut vec![]);
+    let root = walk(&app, String::new(), 0, opts, deadline, &mut visited, &mut truncated, &mut vec![]);
     if root.role == "?" && root.children.is_empty() {
         // Probe once with a single call to report a useful error code.
         copy_attr(&app, "AXRole")?;
@@ -411,7 +450,7 @@ pub fn perform(pid: i32, path: &str, action: &str) -> Result<(), Error> {
 /// (`cube_frame::ax::climb`).
 fn targets_at(pid: i32, x: f64, y: f64, want: Want) -> ClickTargets<CFRetained<AXUIElement>> {
     let app = app_element(pid);
-    unsafe { app.set_messaging_timeout(0.25) };
+    let _limit = limit(&app, 0.25);
     let read = |el: &CFRetained<AXUIElement>| Some(read_node(el, "hit".into()).0);
     climb(element_at(&app, x, y), (x, y), want, read, |el| parent(el))
 }
@@ -429,6 +468,9 @@ pub fn pressable_at(pid: i32, x: f64, y: f64) -> Option<(CFRetained<AXUIElement>
 }
 
 pub fn press_element(el: &AXUIElement) -> Result<(), Error> {
+    // Found with a short hit-test timeout. A press that opens a dialog may
+    // not answer at all (CannotComplete), so wait a little, not 6 s.
+    unsafe { el.set_messaging_timeout(1.5) };
     check(unsafe { el.perform_action(&cfstr("AXPress")) }, "perform_action")
 }
 
@@ -475,14 +517,14 @@ pub fn raise_window(win: &WindowInfo) -> Result<(), Error> {
 /// Frame (global points) of the app's main window, falling back to its focused window.
 pub fn main_window_frame(pid: i32) -> Option<Rect> {
     let app = app_element(pid);
-    unsafe { app.set_messaging_timeout(0.5) };
+    let _limit = limit(&app, 0.5);
     // The watch loop needs only geometry. Avoid fetching the window's
     // children, labels and action list on every poll.
     let names = attr_names(&["AXPosition", "AXSize"]);
     for attr in ["AXMainWindow", "AXFocusedWindow"] {
         if let Ok(w) = copy_attr(&app, attr)
-            && let Some(w) = w.downcast_ref::<AXUIElement>()
-            && let Some(vals) = read_attrs(w, &names)
+            && let Ok(w) = w.downcast::<AXUIElement>().map(bounded)
+            && let Some(vals) = read_attrs(&w, &names)
             && let [pos, size] = vals.as_slice()
             && let Some(f) = frame(pos, size)
         {
@@ -511,11 +553,11 @@ pub struct ChromeMap {
 impl ChromeMap {
     pub fn new(pid: i32) -> Self {
         let app = app_element(pid);
-        unsafe { app.set_messaging_timeout(0.1) };
         Self { app, names: attr_names(&["AXRole", "AXSubrole", "AXParent"]), known: HashMap::new() }
     }
 
     pub fn at(&mut self, x: f64, y: f64) -> Option<bool> {
+        let _limit = limit(&self.app, 0.1);
         let el = element_at(&self.app, x, y)?;
         self.classify(el, 24)
     }
@@ -535,7 +577,7 @@ impl ChromeMap {
             "AXWebArea" => false,
             r if is_chrome(r, subrole.as_deref()) => true,
             "AXWindow" | "AXApplication" => false,
-            _ => self.classify(vals.get(2)?.clone().downcast::<AXUIElement>().ok()?, remaining - 1)?,
+            _ => self.classify(vals.get(2)?.clone().downcast::<AXUIElement>().ok().map(bounded)?, remaining - 1)?,
         };
         self.known.insert(el, chrome);
         Some(chrome)
@@ -560,6 +602,8 @@ pub fn text_input_at(pid: i32, x: f64, y: f64) -> Option<(CFRetained<AXUIElement
 /// Give an element keyboard focus (AXFocused), without the cursor. True if
 /// the app reports it focused afterwards.
 pub fn focus_element(el: &AXUIElement) -> bool {
+    // Found with a short hit-test timeout: a slow field may take longer.
+    unsafe { el.set_messaging_timeout(1.5) };
     let err = unsafe { el.set_attribute_value(&cfstr("AXFocused"), CFBoolean::new(true)) };
     err == AXError::Success && is_focused(el)
 }
@@ -587,8 +631,8 @@ fn attr_i64(el: &AXUIElement, name: &str) -> Option<i64> {
 /// works on them without opening anything), skipping the Apple menu.
 pub fn menu_items(pid: i32) -> Vec<MenuItem> {
     let app = app_element(pid);
-    unsafe { app.set_messaging_timeout(0.5) };
-    let Some(bar) = copy_attr(&app, "AXMenuBar").ok().and_then(|v| v.downcast::<AXUIElement>().ok()) else { return vec![] };
+    let _limit = limit(&app, 0.5);
+    let Some(bar) = copy_attr(&app, "AXMenuBar").ok().and_then(|v| v.downcast::<AXUIElement>().ok()).map(bounded) else { return vec![] };
     let mut out = vec![];
     fn go(kids: Vec<CFRetained<AXUIElement>>, crumbs: &mut Vec<String>, depth: usize, out: &mut Vec<MenuItem>) {
         if depth > 6 {
@@ -610,7 +654,9 @@ pub fn menu_items(pid: i32) -> Vec<MenuItem> {
                             path: [crumbs.as_slice(), &[title]].concat().join(" > "),
                             enabled: attr_bool(&c, "AXEnabled").unwrap_or(true),
                             cmd_char: attr_string(&c, "AXMenuItemCmdChar"),
-                            cmd_mods: attr_i64(&c, "AXMenuItemCmdModifiers").unwrap_or(0),
+                            // Unread (timed out): "no command", so it never matches a
+                            // shortcut. 0 would make Cmd+Shift+S match Cmd+S.
+                            cmd_mods: attr_i64(&c, "AXMenuItemCmdModifiers").unwrap_or(8),
                             el: c,
                         });
                     }
@@ -745,7 +791,12 @@ impl MenuItem {
         // AXEnabled read now: the walk's copy goes stale while the app is inactive.
         crate::wait_until(Duration::from_millis(1200), Duration::from_millis(40), || attr_bool(&self.el, "AXEnabled") == Some(true));
         let waited = t.elapsed().as_millis();
-        self.press().map_err(|e| e.to_string())?;
+        match self.press() {
+            // The command was sent; a slow one (a dialog opening) doesn't
+            // answer in time. The look after it tells, and it isn't retried.
+            Err(e) if !e.is_timeout() => return Err(e.to_string()),
+            _ => {}
+        }
         Ok((self.path.clone(), waited))
     }
 }

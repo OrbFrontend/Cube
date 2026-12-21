@@ -19,3 +19,4 @@ objc2-app-kit.workspace = true
 objc2-screen-capture-kit.workspace = true
 objc2-core-graphics.workspace = true
 block2.workspace = true
+unicode-segmentation = "1.14"

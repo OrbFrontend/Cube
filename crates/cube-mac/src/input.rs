@@ -118,18 +118,42 @@ pub fn key_combo(pid: i32, combo: &str) -> Result<(), String> {
 /// pair (as opensky does), so long text types in a fraction of the time.
 const TYPE_CHUNK: usize = 12;
 
-/// Split a line into chunks of at most `TYPE_CHUNK` UTF-16 units, never
-/// splitting a surrogate pair.
-fn type_chunks(line: &str) -> Vec<Vec<u16>> {
+/// Up to this many characters, or any text without letters (numbers,
+/// formulas), go one character per event. Apps without a text view
+/// (Calculator) read only an event's first character, so "38*12-17" arrived
+/// as "3" (opensky 27ba3b3). One event each costs ~16 ms, so long prose
+/// still goes in groups.
+const ONE_EACH: usize = 60;
+
+/// The events for one line of `text`: whole characters (emoji, accents,
+/// joined letters), alone or grouped up to `TYPE_CHUNK` UTF-16 units. A
+/// character longer than that (a long emoji sequence) is cut at code points.
+fn type_chunks(line: &str, alone: bool) -> Vec<Vec<u16>> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut out: Vec<Vec<u16>> = vec![];
     let mut cur: Vec<u16> = vec![];
-    for ch in line.chars() {
-        let mut buf = [0u16; 2];
-        let u = ch.encode_utf16(&mut buf);
-        if cur.len() + u.len() > TYPE_CHUNK {
+    for g in line.graphemes(true) {
+        let units: Vec<u16> = g.encode_utf16().collect();
+        if units.len() > TYPE_CHUNK {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            let mut part: Vec<u16> = vec![];
+            for ch in g.chars() {
+                let mut buf = [0u16; 2];
+                let u = ch.encode_utf16(&mut buf);
+                if part.len() + u.len() > TYPE_CHUNK {
+                    out.push(std::mem::take(&mut part));
+                }
+                part.extend_from_slice(u);
+            }
+            out.push(part);
+            continue;
+        }
+        if !cur.is_empty() && (alone || cur.len() + units.len() > TYPE_CHUNK) {
             out.push(std::mem::take(&mut cur));
         }
-        cur.extend_from_slice(u);
+        cur.extend(units);
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -139,12 +163,14 @@ fn type_chunks(line: &str) -> Vec<Vec<u16>> {
 
 /// Type text as Unicode keyboard events (layout independent). Newlines become Return.
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
+    use unicode_segmentation::UnicodeSegmentation;
     let src = Source::new()?;
+    let alone = !text.chars().any(char::is_alphabetic) || text.graphemes(true).filter(|g| !matches!(*g, "\n" | "\r\n")).nth(ONE_EACH).is_none();
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             post_key(pid, &src, 36, 0, None)?;
         }
-        for chunk in type_chunks(line) {
+        for chunk in type_chunks(line.strip_suffix('\r').unwrap_or(line), alone) {
             post_key(pid, &src, 0, 0, Some(&chunk))?;
         }
     }
@@ -384,13 +410,23 @@ mod tests {
     }
 
     #[test]
-    fn chunks_keep_surrogate_pairs() {
-        let s = "abcdefghijk😀xyz";
-        let c = type_chunks(s);
-        assert!(c.iter().all(|c| c.len() <= TYPE_CHUNK));
-        assert_eq!(c[0].len(), 11, "the emoji would straddle the boundary, so it moves to the next chunk");
-        let back: String = c.iter().map(|c| String::from_utf16(c).unwrap()).collect();
-        assert_eq!(back, s);
-        assert!(type_chunks("").is_empty());
+    fn chunks_keep_whole_characters() {
+        let text = |c: &[Vec<u16>]| c.iter().map(|c| String::from_utf16(c).unwrap()).collect::<Vec<_>>();
+        // Long prose goes in groups that never cut a character.
+        let long = format!("{} abcdefghijk😀xyz e\u{301}👍🏽", "word ".repeat(12));
+        let c = type_chunks(&long, false);
+        assert!(c.iter().all(|c| c.len() <= TYPE_CHUNK) && c.len() < long.chars().count() / 4);
+        assert_eq!(text(&c).concat(), long);
+        assert!(text(&c).iter().any(|t| t.starts_with("😀")), "the emoji would straddle a group, so it starts the next");
+        assert!(text(&c).iter().all(|t| !t.starts_with('\u{301}') && !t.starts_with('\u{1f3fd}')), "accents and skin tones stay with their letter");
+        // Short text and numbers: one character per event (Calculator).
+        assert_eq!(text(&type_chunks("38*12-17", true)), ["3", "8", "*", "1", "2", "-", "1", "7"]);
+        let digits = "1234567890".repeat(10);
+        assert_eq!(type_chunks(&digits, true).len(), 100);
+        assert_eq!(text(&type_chunks("ok 👍🏽", true)), ["o", "k", " ", "👍🏽"]);
+        // A family emoji longer than a group is cut at code points.
+        let family = "👨‍👩‍👧‍👦👨‍👩‍👧‍👦";
+        assert_eq!(text(&type_chunks(family, true)).concat(), family);
+        assert!(type_chunks("", true).is_empty());
     }
 }

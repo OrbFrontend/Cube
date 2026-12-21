@@ -441,6 +441,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-screen-capture-kit",
  "serde",
+ "unicode-segmentation",
 ]
 
 [[package]]
