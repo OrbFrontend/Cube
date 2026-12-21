@@ -19,7 +19,8 @@
 //!   once you're back in an app.
 //! - **Pause** (only you, until you resume): Esc in the TUI, a double tap
 //!   of right Option anywhere, or Esc *while Cube is acting* (any other Esc
-//!   belongs to your app). Nothing is captured or sent while paused.
+//!   belongs to your app). Nothing is captured or sent while paused; Cube
+//!   only keeps noting which app and window you're in, for a run.
 //!
 //! Pausing takes effect at once, whatever Cube is doing: it is a switch
 //! (`Pause`), not a message the engine reads when it gets to it. Whoever
@@ -1289,11 +1290,18 @@ impl Engine<'_> {
             if self.quit {
                 break;
             }
+            let now = Instant::now();
             if self.sync_pause() {
+                // Still note the app and window you're in (no capture), so
+                // a run after resuming goes where you were, not where you
+                // paused.
+                if now >= self.next_check {
+                    self.next_check = now + CHEAP_CHECKS;
+                    self.track_target();
+                }
                 overlay::pump(0.05);
                 continue;
             }
-            let now = Instant::now();
             if now < self.next_check {
                 overlay::pump((self.next_check - now).as_secs_f64().min(0.05));
                 continue;
