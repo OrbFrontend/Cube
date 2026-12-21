@@ -77,7 +77,6 @@ fn contract() {
     let _: bool = ax::activate(0);
     let _: bool = ax::bring_to_front(0);
     let _: Result<(), ax::Error> = ax::set_frontmost(0, true);
-    let _: Result<(), ax::Error> = ax::raise_window(0, ax::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
     let _: Option<ax::Rect> = ax::main_window_frame(0);
     // Run `f` and give focus back to whoever had it.
     let _: u8 = ax::keep_focus(|| 0u8);
@@ -90,6 +89,8 @@ fn contract() {
     let _: Option<screen::WindowInfo> = screen::window(0);
     let _: Option<screen::WindowInfo> = screen::topmost_at(0.0, 0.0);
     let win: Option<screen::WindowInfo> = screen::pick_window(0, Some("title"), None);
+    // Raise this window, also over its app's other windows (by id where the OS can).
+    let _: Result<(), ax::Error> = ax::raise_window(win.as_ref().unwrap());
     // Consent, password and lock-screen windows: never captured or clicked.
     let _: bool = screen::is_protected(0);
     // Display captures can leave windows of the given pids out.

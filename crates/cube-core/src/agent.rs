@@ -1420,7 +1420,7 @@ impl Ctx {
         let id = self.win.id;
         let ours = |&(x, y): &(f64, f64)| screen::topmost_at(x, y).is_some_and(|w| w.id == id);
         if !points.iter().all(ours) {
-            let _ = ax::raise_window(self.pid, self.win.bounds);
+            let _ = ax::raise_window(&self.win);
             sleep(Duration::from_millis(120));
             if !points.iter().all(ours) {
                 return Err("Another window covers the target point".into());

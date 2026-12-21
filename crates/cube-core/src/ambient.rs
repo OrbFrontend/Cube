@@ -1128,6 +1128,9 @@ struct Engine<'a> {
     ended: Option<String>,
     /// Where a run goes: the last app you were in that Cube may act on (pid, name).
     target: Option<(i32, String)>,
+    /// Its window you were last in: the one a run raises, not just any of
+    /// the app's (two Firefox windows: activation picks its own).
+    target_win: Option<u32>,
     /// A run waiting for its look.
     run: Option<Run>,
 }
@@ -1239,6 +1242,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         settle: None,
         ended: if said.is_empty() { None } else { crate::config::load_ended() },
         target: None,
+        target_win: None,
         run: None,
     };
     if let Some(cmd) = session::capture_fix() {
@@ -1603,12 +1607,14 @@ impl Engine<'_> {
     /// Before your first message too: where a run would go.
     fn track_target(&mut self) {
         let Ok(pid) = ax::frontmost_pid() else { return };
-        if self.target.as_ref().is_some_and(|(p, _)| *p == pid) || self.own(pid).is_some() {
+        if self.own(pid).is_some() {
             return;
         }
-        if let Some(app) = ax::app_name(pid).filter(|a| !self.cfg.is_excluded(a)) {
+        if !self.target.as_ref().is_some_and(|(p, _)| *p == pid) {
+            let Some(app) = ax::app_name(pid).filter(|a| !self.cfg.is_excluded(a)) else { return };
             self.set_target(pid, &app);
         }
+        self.target_win = screen::front_window(pid).map(|w| w.id);
     }
 
     /// A run, with Cube's own window in front: bring back the app you were
@@ -1619,6 +1625,7 @@ impl Engine<'_> {
         };
         let Some(app) = ax::app_name(pid) else {
             self.target = None;
+            self.target_win = None;
             self.link.shared.lock().target.clear();
             return Err("The app to act in has quit · switch to the one you want, and Cube looks there".into());
         };
@@ -1629,8 +1636,19 @@ impl Engine<'_> {
             return Err(format!("Not switching to {app}: you asked over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
         }
         self.link.set_state(State::WaitingForApp(app.clone()));
+        // Raised first so activation surfaces it, and again if the app
+        // brought another of its windows forward anyway.
+        let win = self.target_win.and_then(screen::window).filter(|w| w.pid == pid);
+        if let Some(w) = &win {
+            let _ = ax::raise_window(w);
+        }
         if !ax::bring_to_front(pid) {
             return Err(format!("Couldn’t bring {app} forward · switch to it, and Cube looks there"));
+        }
+        if let Some(w) = &win
+            && screen::front_window(pid).is_some_and(|f| f.id != w.id)
+        {
+            let _ = ax::raise_window(w);
         }
         Ok(app)
     }
@@ -1675,6 +1693,9 @@ impl Engine<'_> {
             None if self.ctx.opts.screen => agent::no_window(pid),
             None => return Err(format!("Waiting for a window in {app}")),
         };
+        if name.is_some() && win.id != 0 {
+            self.target_win = Some(win.id);
+        }
         if pid != self.ctx.pid {
             agent::wake_web(pid);
         }

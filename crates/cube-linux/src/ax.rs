@@ -1327,9 +1327,9 @@ pub fn keep_focus<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Raise (activate) the window of `pid` whose client area is `bounds`.
-pub fn raise_window(pid: i32, bounds: Rect) -> Result<(), Error> {
-    if desk::activate(pid, Some(bounds)) { Ok(()) } else { Err(Error::NoSuchPath("window with matching frame".into())) }
+/// Raise (activate) `win`, found by its pid and client area.
+pub fn raise_window(win: &cube_frame::WindowInfo) -> Result<(), Error> {
+    if desk::activate(win.pid, Some(win.bounds)) { Ok(()) } else { Err(Error::NoSuchPath("window with matching frame".into())) }
 }
 
 /// The client area of `pid`'s active (else front-most) window.

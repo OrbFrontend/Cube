@@ -72,6 +72,7 @@ pub use cube_frame::Rect;
 pub type Element = CFRetained<AXUIElement>;
 pub use cube_frame::ax::{ClickTargets, Control, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{Want, climb};
+use cube_frame::WindowInfo;
 
 // ---- small CF helpers -------------------------------------------------------
 
@@ -82,6 +83,8 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    /// Private but long-stable (yabai, Hammerspoon): a window element's CGWindowID.
+    fn _AXUIElementGetWindow(el: &AXUIElement, id: *mut u32) -> AXError;
 }
 
 fn cfstr(s: &str) -> CFRetained<CFString> {
@@ -431,17 +434,25 @@ pub fn keep_focus<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// AXRaise the window of `pid` whose frame matches `bounds` (global points).
-/// Raises it above other apps' windows without activating the app.
-pub fn raise_window(pid: i32, bounds: Rect) -> Result<(), Error> {
-    let app = app_element(pid);
-    for w in children(&app) {
-        let (n, _) = read_node(&w, String::new());
-        if n.role == "AXWindow" && n.frame.is_some_and(|f| f.approx_eq(&bounds, 2.0)) {
-            return check(unsafe { w.perform_action(&cfstr("AXRaise")) }, "AXRaise");
-        }
-    }
-    Err(Error::NoSuchPath("window with matching frame".into()))
+/// The CGWindowID of an AXWindow element.
+fn window_number(el: &AXUIElement) -> Option<u32> {
+    let mut id = 0u32;
+    (unsafe { _AXUIElementGetWindow(el, &mut id) } == AXError::Success && id != 0).then_some(id)
+}
+
+/// AXRaise `win` (by window number, else by frame) and make it its app's
+/// main window, so the app's next activation surfaces it rather than
+/// another of its windows. Raises it above other apps' windows without
+/// activating the app.
+pub fn raise_window(win: &WindowInfo) -> Result<(), Error> {
+    let app = app_element(win.pid);
+    let wins: Vec<_> = children(&app).into_iter().filter(|w| attr_string(w, "AXRole").as_deref() == Some("AXWindow")).collect();
+    let by_frame = || wins.iter().find(|w| read_node(w, String::new()).0.frame.is_some_and(|f| f.approx_eq(&win.bounds, 2.0)));
+    let Some(w) = wins.iter().find(|w| window_number(w) == Some(win.id)).or_else(by_frame) else {
+        return Err(Error::NoSuchPath("window with matching number or frame".into()));
+    };
+    let _ = unsafe { w.set_attribute_value(&cfstr("AXMain"), CFBoolean::new(true)) };
+    check(unsafe { w.perform_action(&cfstr("AXRaise")) }, "AXRaise")
 }
 
 /// Frame (global points) of the app's main window, falling back to its focused window.

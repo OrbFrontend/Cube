@@ -1085,9 +1085,11 @@ pub fn keep_focus<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Raise (activate) the window of `pid` whose frame is `bounds`.
-pub fn raise_window(pid: i32, bounds: Rect) -> Result<(), Error> {
-    let h = win::windows_of(pid).find(|&h| win::frame_of(h).is_some_and(|f| f.approx_eq(&bounds, 2.0)));
+/// Raise (activate) `win`: its own handle while it is still `pid`'s, else
+/// the window of `pid` with its frame.
+pub fn raise_window(w: &cube_frame::WindowInfo) -> Result<(), Error> {
+    let own = Some(win::hwnd(w.id)).filter(|&h| win::is_window(h) && win::window_pid(h) == w.pid);
+    let h = own.or_else(|| win::windows_of(w.pid).find(|&h| win::frame_of(h).is_some_and(|f| f.approx_eq(&w.bounds, 2.0))));
     match h {
         Some(h) if win::activate(h) => Ok(()),
         Some(_) => Err(Error::Ax { op: "activate window", code: -25200 }),
