@@ -31,24 +31,39 @@ pub struct Route {
     pub authoritative: bool,
 }
 
-/// Endpoints offered in settings: name, URL, and the environment variable a
-/// key is read from when none is saved.
-pub const PRESETS: [(&str, &str, &str); 7] = [
-    ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-    ("Anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY"),
-    ("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    ("Google AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
-    ("Ollama", "http://localhost:11434/v1", ""),
-    ("LM Studio", "http://localhost:1234/v1", ""),
-    ("llama.cpp", "http://localhost:8080/v1", ""),
+/// An endpoint offered in settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Preset {
+    pub name: &'static str,
+    pub url: &'static str,
+    /// The environment variable a key is read from when none is saved ("": none needed).
+    pub key_var: &'static str,
+    /// The model used until you choose one ("": you choose).
+    pub model: &'static str,
+    /// Where you make a key ("": none needed).
+    pub keys_page: &'static str,
+}
+
+const fn p(name: &'static str, url: &'static str, key_var: &'static str, model: &'static str, keys_page: &'static str) -> Preset {
+    Preset { name, url, key_var, model, keys_page }
+}
+
+pub const PRESETS: [Preset; 7] = [
+    p("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "anthropic/claude-haiku-5.5", "https://openrouter.ai/settings/keys"),
+    p("Anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY", "claude-haiku-5-5", "https://console.anthropic.com/settings/keys"),
+    p("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", "", "https://platform.openai.com/api-keys"),
+    p("Google AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "", "https://aistudio.google.com/apikey"),
+    p("Ollama", "http://localhost:11434/v1", "", "", ""),
+    p("LM Studio", "http://localhost:1234/v1", "", "", ""),
+    p("llama.cpp", "http://localhost:8080/v1", "", "", ""),
 ];
 
-pub const DEFAULT_ENDPOINT: &str = PRESETS[0].1;
+pub const DEFAULT_ENDPOINT: &str = PRESETS[0].url;
 
 /// The preset an endpoint URL belongs to, by host.
-pub fn preset(url: &str) -> Option<(&'static str, &'static str, &'static str)> {
+pub fn preset(url: &str) -> Option<Preset> {
     let host = split(url.trim()).map(|u| u.host.to_ascii_lowercase())?;
-    PRESETS.into_iter().find(|p| split(p.1).is_some_and(|u| u.host == host))
+    PRESETS.into_iter().find(|p| split(p.url).is_some_and(|u| u.host == host))
 }
 
 /// Whether the endpoint is on this machine, where servers rarely want a key.
@@ -295,7 +310,7 @@ mod tests {
         assert_eq!(Dialect::of("http://notz.ai.example/v1"), Dialect::Generic);
         assert_eq!(Dialect::Google.normalize_model_id("models/gemini-3"), "gemini-3");
         assert!(Dialect::OpenAi.extra_headers("s").is_empty());
-        assert_eq!(preset("https://api.anthropic.com/v1").map(|p| p.2), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(preset("https://api.anthropic.com/v1").map(|p| p.key_var), Some("ANTHROPIC_API_KEY"));
         assert_eq!(preset("https://example.com"), None);
         assert!(is_local("http://localhost:11434/v1") && is_local("http://127.0.0.1:8080") && is_local("http://[::1]:1234/v1"));
         assert!(!is_local("https://openrouter.ai/api/v1"));

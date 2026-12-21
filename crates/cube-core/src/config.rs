@@ -22,7 +22,12 @@ pub struct Config {
     /// Older configs: one key for whichever endpoint was in use.
     #[serde(rename = "api_key", skip_serializing)]
     pub legacy_api_key: Option<String>,
-    pub model: String,
+    /// The model for each endpoint, by URL. None for the one in use: `CUBE_MODEL`,
+    /// else the provider's usual one (`route::PRESETS`), else you choose.
+    pub models: BTreeMap<String, String>,
+    /// Older configs: one model for whichever endpoint was in use.
+    #[serde(rename = "model", skip_serializing)]
+    pub legacy_model: Option<String>,
     /// Request options by endpoint, then model: only those that differ from Cube's.
     pub request_options: BTreeMap<String, BTreeMap<String, cube_llm::options::Options>>,
     /// Tier 3: borrow the real cursor when nothing gentler works.
@@ -81,7 +86,8 @@ impl Default for Config {
             added_endpoints: Vec::new(),
             api_keys: BTreeMap::new(),
             legacy_api_key: None,
-            model: DEFAULT_MODEL.into(),
+            models: BTreeMap::new(),
+            legacy_model: None,
             request_options: BTreeMap::new(),
             allow_cursor: false,
             whole_screen: false,
@@ -108,7 +114,8 @@ impl Default for Config {
     }
 }
 
-pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
+/// The model on the default endpoint until you choose one.
+pub const DEFAULT_MODEL: &str = cube_llm::route::PRESETS[0].model;
 
 /// The always-on tools, in the order the model is given them, and whether
 /// each is on until you change it.
@@ -131,7 +138,7 @@ impl KeySource {
             KeySource::Settings => "API key saved in settings".into(),
             KeySource::Env(var) => format!("API key from {var}"),
             KeySource::NotNeeded => "No API key needed (endpoint on this machine)".into(),
-            KeySource::Missing => "API key: set one in Settings or in the environment".into(),
+            KeySource::Missing => "No API key: add one in Settings › API key (Tab in cube)".into(),
         }
     }
 }
@@ -152,7 +159,7 @@ impl Config {
 
     /// The endpoints to step through: the presets, then the ones you added.
     pub fn endpoints(&self) -> Vec<String> {
-        cube_llm::route::PRESETS.iter().map(|p| p.1.to_string()).chain(self.added_endpoints.iter().cloned()).collect()
+        cube_llm::route::PRESETS.iter().map(|p| p.url.to_string()).chain(self.added_endpoints.iter().cloned()).collect()
     }
 
     /// Use an endpoint you typed, keeping it among the ones to step through.
@@ -179,6 +186,7 @@ impl Config {
         let at = cube_llm::route::PRESETS.len() + i;
         self.added_endpoints.remove(i);
         self.api_keys.remove(&e);
+        self.models.remove(&e);
         self.request_options.remove(&e);
         let all = self.endpoints();
         self.endpoint = all[at.min(all.len() - 1)].clone();
@@ -192,7 +200,7 @@ impl Config {
         if let Some(k) = self.api_keys.get(&endpoint).map(|k| k.trim()).filter(|k| !k.is_empty()) {
             return (k.into(), KeySource::Settings);
         }
-        let named = cube_llm::route::preset(&endpoint).map(|p| p.2).filter(|v| !v.is_empty());
+        let named = cube_llm::route::preset(&endpoint).map(|p| p.key_var).filter(|v| !v.is_empty());
         for var in named.into_iter().chain(["CUBE_API_KEY"]) {
             if let Some(k) = self.env(var) {
                 return (k, KeySource::Env(var));
@@ -209,9 +217,20 @@ impl Config {
         };
     }
 
-    /// The model in use: settings, else `CUBE_MODEL`.
+    /// The model in use: the one saved for this endpoint, else `CUBE_MODEL`,
+    /// else the provider's usual one. Empty: none chosen yet.
     pub fn model(&self) -> String {
-        Some(self.model.trim().to_string()).filter(|m| !m.is_empty()).or_else(|| self.env("CUBE_MODEL")).unwrap_or_else(|| DEFAULT_MODEL.into())
+        let endpoint = self.endpoint();
+        let saved = self.models.get(&endpoint).map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        saved.or_else(|| self.env("CUBE_MODEL")).unwrap_or_else(|| cube_llm::route::preset(&endpoint).map_or("", |p| p.model).into())
+    }
+
+    /// Save the model for the endpoint in use; empty forgets it.
+    pub fn set_model(&mut self, model: &str) {
+        match model.trim() {
+            "" => self.models.remove(&self.endpoint()),
+            m => self.models.insert(self.endpoint(), m.into()),
+        };
     }
 
     /// The request options for the endpoint and model in use.
@@ -240,17 +259,37 @@ impl Config {
         c
     }
 
-    /// Why requests can't go out yet: no key for an endpoint that needs one.
+    /// Why requests can't go out yet: no key for an endpoint that needs one,
+    /// or no model chosen.
+    pub fn not_ready(&self) -> Option<String> {
+        self.missing_key().or_else(|| self.missing_model())
+    }
+
+    /// No key for an endpoint that needs one: what to do about it.
     pub fn missing_key(&self) -> Option<String> {
         if self.api_key().1 != KeySource::Missing {
             return None;
         }
         let e = self.endpoint();
+        let p = cube_llm::route::preset(&e);
+        let page = p.map(|p| p.keys_page).filter(|u| !u.is_empty()).map(|u| format!(" Make one at {u}.")).unwrap_or_default();
+        let var = p.map(|p| p.key_var).filter(|v| !v.is_empty()).unwrap_or("CUBE_API_KEY");
         if self.settings_only {
-            return Some(format!("No API key for {e}. Set one in Settings › API key (Tab in cube)."));
+            // Tasks don't read the environment: say so when the key is there.
+            let ignored = [var, "CUBE_API_KEY"].into_iter().find(|v| env(v).is_some());
+            return Some(match ignored {
+                Some(v) => format!("No API key saved for {e}. Tasks use only Settings, not {v}: save the key in Settings › API key (Tab in cube)."),
+                None => format!("No API key for {e}. Set one in Settings › API key (Tab in cube).{page}"),
+            });
         }
-        let var = cube_llm::route::preset(&e).map(|p| p.2).filter(|v| !v.is_empty()).unwrap_or("CUBE_API_KEY");
-        Some(format!("No API key for {e}. Set one in Settings › API key (Tab), or in {var}."))
+        Some(format!("No API key for {e}. Set one in Settings › API key (Tab), or in {var}.{page}"))
+    }
+
+    /// No model chosen for this endpoint (one with no usual model).
+    pub fn missing_model(&self) -> Option<String> {
+        let e = self.endpoint();
+        let tab = if self.settings_only { "Tab in cube" } else { "Tab" };
+        self.model().is_empty().then(|| format!("No model chosen for {e}. Choose one in Settings › Model ({tab})."))
     }
 
     /// Setting the endpoint or key in use changes, which needs a new client.
@@ -284,6 +323,10 @@ impl Config {
         if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
             let e = c.endpoint();
             c.api_keys.entry(e).or_insert(k);
+        }
+        if let Some(m) = c.legacy_model.take().filter(|m| !m.trim().is_empty()) {
+            let e = c.endpoint();
+            c.models.entry(e).or_insert_with(|| m.trim().into());
         }
         if let Some(on) = c.legacy_shell.take() {
             c.set_tool(crate::tools::NAME, c.tools.get(crate::tools::NAME).copied().unwrap_or(on));
@@ -477,19 +520,23 @@ mod tests {
     #[test]
     fn settings_only_ignores_the_environment() {
         // Whatever this shell has set, none of it counts.
-        let mut c = Config { endpoint: "https://llm.example.com/v1".into(), model: String::new(), settings_only: true, ..Config::default() };
-        assert_eq!((c.api_key().1, c.model()), (KeySource::Missing, DEFAULT_MODEL.to_string()));
+        let mut c = Config { endpoint: "https://llm.example.com/v1".into(), settings_only: true, ..Config::default() };
+        assert_eq!((c.api_key().1, c.model()), (KeySource::Missing, String::new()));
         let said = c.missing_key().unwrap();
-        assert!(said.contains("Settings › API key") && !said.contains("CUBE_API_KEY"), "{said}");
+        assert!(said.contains("Settings › API key"), "{said}");
+        assert_eq!(c.not_ready(), Some(said));
         c.set_api_key("sk-saved");
         assert_eq!((c.api_key(), c.missing_key()), (("sk-saved".into(), KeySource::Settings), None));
+        assert!(c.not_ready().is_some_and(|e| e.contains("Settings › Model")));
+        c.set_model("my/model");
+        assert_eq!(c.not_ready(), None);
         let local = Config { endpoint: "http://localhost:11434/v1".into(), settings_only: true, ..Config::default() };
         assert_eq!(local.missing_key(), None);
     }
 
     #[test]
     fn each_endpoint_keeps_its_own_key() {
-        let a = cube_llm::route::PRESETS[0].1;
+        let a = cube_llm::route::PRESETS[0].url;
         let mut c = Config::default();
         c.set_endpoint(a);
         c.set_api_key("sk-a");
@@ -512,11 +559,40 @@ mod tests {
     }
 
     #[test]
+    fn each_endpoint_keeps_its_own_model() {
+        if std::env::var_os("CUBE_MODEL").is_some() {
+            return;
+        }
+        let [router, anthropic, openai, ..] = cube_llm::route::PRESETS;
+        let mut c = Config::default();
+        assert_eq!(c.model(), router.model);
+        // A provider's usual model until you choose; none where it has none.
+        c.set_endpoint(anthropic.url);
+        assert_eq!(c.model(), anthropic.model);
+        c.set_endpoint(openai.url);
+        assert_eq!((c.model(), c.missing_model().is_some()), (String::new(), true));
+        c.set_model("gpt-x");
+        c.set_endpoint(router.url);
+        assert_eq!(c.model(), router.model);
+        c.set_endpoint(openai.url);
+        assert_eq!(c.model(), "gpt-x");
+        // Forgetting an added endpoint forgets its model.
+        c.set_endpoint("http://gpu-box:9000/v1");
+        c.set_model("local/m");
+        assert!(c.delete_endpoint());
+        assert!(!c.models.contains_key("http://gpu-box:9000/v1"));
+        // An older config's one model goes to the endpoint it was used with.
+        let old = Config::parse(br#"{"endpoint": "http://localhost:11434/v1", "model": "qwen"}"#).unwrap();
+        assert_eq!(old.models.get("http://localhost:11434/v1").map(String::as_str), Some("qwen"));
+        assert!(!serde_json::to_string(&old).unwrap().contains(r#""model""#));
+    }
+
+    #[test]
     fn typed_endpoints_are_added_after_the_presets() {
         let n = cube_llm::route::PRESETS.len();
         let mut c = Config::default();
         c.set_endpoint(" http://gpu-box:9000/v1 ");
-        c.set_endpoint(cube_llm::route::PRESETS[1].1);
+        c.set_endpoint(cube_llm::route::PRESETS[1].url);
         c.set_endpoint("http://gpu-box:9000/v1");
         assert_eq!(c.added_endpoints, ["http://gpu-box:9000/v1"]);
         assert_eq!((c.endpoints().len(), c.endpoints()[n].as_str()), (n + 1, "http://gpu-box:9000/v1"));
@@ -532,9 +608,9 @@ mod tests {
         assert!(c.delete_endpoint());
         assert_eq!(c.endpoint, "http://gpu-box:9000/v1");
         assert!(c.delete_endpoint());
-        assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, cube_llm::route::PRESETS[n - 1].1));
+        assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, cube_llm::route::PRESETS[n - 1].url));
         assert!(!c.delete_endpoint());
-        assert_eq!(c.endpoint, cube_llm::route::PRESETS[n - 1].1);
+        assert_eq!(c.endpoint, cube_llm::route::PRESETS[n - 1].url);
     }
 
     #[test]

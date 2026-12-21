@@ -71,7 +71,9 @@ cargo install --path crates/cube-cli   # builds the `cube` command
 cube                                   # open the terminal UI
 ```
 
-In the terminal UI, press Tab for Settings and enter your endpoint, API key and model. Then type to Cube, or run a one-off task with `cube agent "your task"`. `cube setup` checks permissions and your key, and `cube help` lists every command.
+On Linux and Windows, run `cube setup` first: it switches on what Cube needs and checks your desktop and key. On macOS, Settings shows which permissions are missing.
+
+In the terminal UI, press Tab for Settings and choose your endpoint, API key and model; each endpoint keeps its own key and model. Then type to Cube, or run a one-off task with `cube agent "your task"`. Cube looks at nothing until your first message. `cube help` lists every command.
 
 ## License
 

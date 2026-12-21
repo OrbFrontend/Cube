@@ -16,6 +16,11 @@ use platform::ax::{self, Node, WalkOptions};
 
 const USAGE: &str = r#"Cube operates desktop apps through screenshots, accessibility, and input.
 
+Getting started
+{START}
+  2. Run cube, press Tab for Settings, and choose an endpoint, API key and model.
+  3. Type what you want done, or run one task: cube agent "rename the files on my Desktop by date"
+
 Usage
   cube                       Open the terminal UI
   cube --version             Print Cube's version
@@ -39,6 +44,26 @@ Task options
   --net                      Enable network access for shell commands
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
+  A goal that starts with -- goes in quotes.
+
+Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
+Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
+variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
+or CUBE_API_KEY, and CUBE_MODEL. cube agent uses only Settings, never these
+variables; --model overrides the model for one task.{SETUP}
+
+Voice
+  cube hear [FILE.wav]       Print what Whisper hears: what you say now (until you
+                             pause), or a 16-bit WAV. The first use downloads it (250 MB).
+  cube speak TEXT...         Say TEXT in the voice set in Settings
+  In the TUI, Ctrl+T talks to Cube instead of typing; Speak replies says its replies aloud.
+
+Apps (a desktop pet, a voice loop, a script)
+  cube rehearse              Play every state to a connected app and check how it behaves.
+                             Needs no model; nothing is clicked. A pet to start from: examples/pet
+  They connect to a running cube or cube ambient at cube.sock: in Cube's settings
+  folder on macOS, and on Linux in $XDG_RUNTIME_DIR/cube (else the settings folder).
+  On Windows it is the named pipe \\.\pipe\cube-USERNAME. Protocol: examples/README.md.
 
 Desktop inspection
   cube shot [TARGET] [--window ID|TITLE] [--zoom x,y,x2,y2] FILE.jpg
@@ -65,27 +90,10 @@ Target options
   --pid PID                  Select a process by ID
   --delay SECS               Wait before choosing the active app
   With no target option, Cube uses the active app.
-  PATH is a dotted child path from ax dump, or '#identifier' when the app provides one.
+  PATH is a dotted child path from ax dump, or '#identifier' when the app provides one."#;
 
-Voice
-  cube hear [FILE.wav]       Print what Whisper hears: what you say now (until you
-                             pause), or a 16-bit WAV. The first use downloads it (250 MB).
-  cube speak TEXT...         Say TEXT in the voice set in Settings
-  In the TUI, Ctrl+T talks to Cube instead of typing; Speak replies says its replies aloud.
-
-Apps (a desktop pet, a voice loop, a script)
-  cube rehearse              Play every state to a connected app and check how it behaves.
-                             Needs no model; nothing is clicked. A pet to start from: examples/pet
-  They connect to a running cube or cube ambient at cube.sock: in Cube's settings
-  folder on macOS, and on Linux in $XDG_RUNTIME_DIR/cube (else the settings folder).
-  On Windows it is the named pipe \\.\pipe\cube-USERNAME. Protocol: examples/README.md.
-
-Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
-Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
-variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
-or CUBE_API_KEY, and CUBE_MODEL. cube agent uses only Settings, never these
-variables; --model overrides the model for one task."#;
-
+#[cfg(target_os = "linux")]
+const START: &str = "  1. Run cube setup to switch on what Cube needs and check this desktop.";
 #[cfg(target_os = "linux")]
 const PLATFORM_USAGE: &str = r#"
 
@@ -96,16 +104,20 @@ Linux setup
   cube pause                 Toggle pause in the running Cube"#;
 
 #[cfg(windows)]
+const START: &str = "  1. Run cube setup to check what Cube can reach.";
+#[cfg(windows)]
 const PLATFORM_USAGE: &str = r#"
 
 Windows setup
   cube setup                 Check accessibility, capture, input, and the sandbox"#;
 
 #[cfg(target_os = "macos")]
+const START: &str = "  1. Allow your terminal app in System Settings › Privacy & Security under\n     Accessibility, Screen Recording and Input Monitoring.";
+#[cfg(target_os = "macos")]
 const PLATFORM_USAGE: &str = "";
 
 fn usage() -> String {
-    format!("{USAGE}{PLATFORM_USAGE}")
+    USAGE.replace("{START}", START).replace("{SETUP}", PLATFORM_USAGE)
 }
 
 struct Args {
@@ -127,6 +139,25 @@ impl Args {
         let Some(i) = self.rest.iter().position(|a| a == name) else { return Ok(None) };
         self.rest.remove(i);
         if i < self.rest.len() { Ok(Some(self.rest.remove(i))) } else { Err(format!("{name} needs a value")) }
+    }
+    /// A number option: one that isn't a number is an error, never the default.
+    fn num<T: std::str::FromStr>(&mut self, name: &str) -> Result<Option<T>, String> {
+        self.opt(name)?.map(|v| v.parse().map_err(|_| format!("{name} expects a number, not '{v}'"))).transpose()
+    }
+    /// Refuse an option left over once the known ones are taken: a typo
+    /// must not become part of a goal or a message.
+    fn no_options(&self) -> Result<(), String> {
+        match self.rest.iter().find(|a| a.starts_with("--")) {
+            Some(o) => Err(format!("Unknown option {o}. Run cube --help for the options.")),
+            None => Ok(()),
+        }
+    }
+    /// Refuse anything left over, for commands that take nothing more.
+    fn done(&self) -> Result<(), String> {
+        match self.rest.first() {
+            Some(a) => Err(format!("Unexpected argument '{a}'. Run cube --help for usage.")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -214,13 +245,13 @@ fn run() -> Result<(), String> {
         "ocr" => ocr(a),
         "hear" => voice::hear_cmd(a.rest.first().map(String::as_str)),
         "speak" => voice::speak_cmd(&a.rest.join(" ")),
-        "rehearse" => rehearse::run(),
+        "rehearse" => a.done().and_then(|_| rehearse::run()),
         #[cfg(not(target_os = "macos"))]
-        "setup" => setup(),
+        "setup" => a.done().and_then(|_| setup()),
         #[cfg(target_os = "linux")]
         "grant-capture" => grant_capture(a),
         #[cfg(target_os = "linux")]
-        "pause" => match platform::shortcuts::send_pause() {
+        "pause" => match a.done().map(|_| platform::shortcuts::send_pause())? {
             // Presses the pause shortcut of the running Cube: bind a key to this.
             0 => Err("No running Cube session found".into()),
             _ => Ok(()),
@@ -253,13 +284,14 @@ fn run() -> Result<(), String> {
         }
         "shot" => shot(a),
         "ax" => ax_cmd(a),
-        _ => Err(usage()),
+        _ => Err(format!("Unknown command '{sub}'. Run cube --help for the commands.")),
     }
 }
 
 /// `cube ambient [--paused] [MESSAGE...]`: always-on mode without the TUI.
 fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let paused = a.flag("--paused");
+    a.no_options()?;
     let cfg = config::Config::load();
     let (host, link) = cube_host::start(&cfg);
     let cube = host.cube.clone();
@@ -368,21 +400,24 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     };
     let code_on = a.flag("--code");
     let allow_net = a.flag("--net");
-    let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join(format!("work/{}", agent::now_secs())));
-    let code = if code_on { Some(tools::Tools::new(workdir, allow_net, approval_policy == agent::ApprovalPolicy::Never)?) } else { None };
-    // Tasks use what Settings shows, not the environment.
-    let mut cfg = config::Config { settings_only: true, ..config::Config::load() };
-    if let Some(e) = cfg.missing_key() {
-        return Err(e);
-    }
-    if let Some(m) = a.opt("--model")? {
-        cfg.model = m;
-    }
-    let max_turns = a.opt("--steps")?.and_then(|s| s.parse().ok()).unwrap_or(15);
+    let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from);
+    let model = a.opt("--model")?;
+    let max_turns = a.num("--steps")?.unwrap_or(15);
+    a.no_options()?;
     let goal = a.rest.join(" ");
     if goal.trim().is_empty() {
         return Err("Enter a goal after cube agent. Run cube --help for task options.".into());
     }
+    // Tasks use what Settings shows, not the environment.
+    let mut cfg = config::Config { settings_only: true, ..config::Config::load() };
+    if let Some(m) = model {
+        cfg.set_model(&m);
+    }
+    if let Some(e) = cfg.not_ready() {
+        return Err(e);
+    }
+    let workdir = workdir.unwrap_or_else(|| config::dir().join(format!("work/{}", agent::now_secs())));
+    let code = if code_on { Some(tools::Tools::new(workdir, allow_net, approval_policy == agent::ApprovalPolicy::Never)?) } else { None };
     let guard = cube_core::security::Guard::new(&cfg.rules());
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
@@ -574,14 +609,30 @@ fn setup() -> Result<(), String> {
     let cfg = config::Config::load();
     let source = cfg.api_key().1;
     let key = source != config::KeySource::Missing;
-    println!("{} Endpoint {} · model {}", os::YES, cfg.endpoint(), cfg.model());
+    let model = cfg.model();
+    println!("{} Endpoint {}", os::YES, cfg.endpoint());
     println!("{} {}", if key { os::YES } else { os::NO }, source.describe());
+    if source == config::KeySource::Missing
+        && let Some(p) = cube_llm::route::preset(&cfg.endpoint())
+    {
+        println!("    or set {}. Make one at {}", p.key_var, p.keys_page);
+    }
     // Tasks never read the environment: a key found only there isn't theirs.
     if matches!(source, config::KeySource::Env(_)) {
         println!("    cube agent needs the key saved in Settings › API key (Tab in cube)");
     }
+    match cfg.missing_model() {
+        None => println!("{} Model {model}", os::YES),
+        Some(e) => println!("{} No model\n    {e}", os::NO),
+    }
     println!("Settings and logs · {}", config::dir().display());
-    if all && key { Ok(()) } else { Err(format!("Setup checks flagged the items marked {}", os::NO)) }
+    let ready = key && !model.is_empty();
+    if all && ready {
+        println!("Next: run cube and tell it what to do.");
+    } else if all {
+        println!("Next: run cube and press Tab to finish Settings.");
+    }
+    if all && ready { Ok(()) } else { Err(format!("Setup checks flagged the items marked {}", os::NO)) }
 }
 
 /// `cube grant-capture [--force]` (the user's opt-in: Cube only prints this command).
@@ -697,7 +748,7 @@ fn ax_cmd(mut a: Args) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err(usage()),
+        _ => Err(format!("Unknown command 'cube ax {cmd}'. Run cube --help for the ax commands.")),
     }
 }
 

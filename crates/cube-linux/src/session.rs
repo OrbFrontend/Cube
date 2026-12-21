@@ -58,7 +58,9 @@ pub fn setup() -> Vec<(bool, String, String)> {
     let mut out = Vec::new();
     let r = route();
     let env = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    out.push((true, format!("Desktop: {}{}", r.name(), if env.is_empty() { String::new() } else { format!(" ({env})") }), String::new()));
+    // The session's own name, where the route's doesn't already say it.
+    let named = env.is_empty() || r.name().to_lowercase().contains(&env.to_lowercase());
+    out.push((true, format!("Desktop: {}{}", r.name(), if named { String::new() } else { format!(" ({env})") }), String::new()));
     let ax = crate::ax::is_trusted() || crate::ax::enable();
     out.push((
         ax,
@@ -114,6 +116,11 @@ pub fn setup() -> Vec<(bool, String, String)> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     match crate::shortcuts::status() {
+        Some(Ok(trigger)) if trigger.is_empty() => out.push((
+            false,
+            "Pause shortcut: registered, but no key yet".into(),
+            "in System Settings › Shortcuts, find \"Pause or resume Cube\" (KDE lists it under the terminal Cube runs in, e.g. Konsole) and give it a key; Meta+Shift+P is suggested".into(),
+        )),
         Some(Ok(trigger)) => out.push((true, format!("Pause shortcut: {trigger}"), String::new())),
         Some(Err(e)) => out.push((false, "Pause shortcut".into(), e)),
         None => out.push((false, "Pause shortcut".into(), "no answer from the GlobalShortcuts portal yet".into())),
@@ -233,8 +240,10 @@ fn exec_program(v: &str) -> String {
 }
 
 /// None when fast capture is set up for this binary; else the command that sets it up.
+/// The file is checked first; KWin itself has the last word (another desktop
+/// entry may grant it), as `cube setup` asks it.
 pub fn capture_fix() -> Option<String> {
-    (route() == Route::Kwin && !granted_on_disk()).then(grant_command)
+    (route() == Route::Kwin && !granted_on_disk() && !crate::screen::kwin_capture_allowed()).then(grant_command)
 }
 
 /// `cube grant-capture`: write ~/.local/share/applications/cube.desktop for

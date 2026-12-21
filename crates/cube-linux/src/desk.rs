@@ -49,7 +49,10 @@ pub fn route() -> Route {
     static R: OnceLock<Route> = OnceLock::new();
     *R.get_or_init(|| {
         let r = detect();
-        eprintln!("desktop route: {}", r.name());
+        // For the log (the TUI's stderr); `cube setup` says it in its own words.
+        if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            eprintln!("desktop route: {}", r.name());
+        }
         r
     })
 }

@@ -24,7 +24,7 @@ pub mod route;
 pub mod transcript;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -125,6 +125,8 @@ pub struct Client {
     abort: Arc<AtomicBool>,
     /// Like `abort`, with its own answer: Cube paused, the task cancelled.
     halt: Option<(Halt, String)>,
+    /// The HTTP status the last request ended on, if it failed on one (else 0).
+    failed_status: AtomicU16,
 }
 
 /// What a call answers when it was aborted.
@@ -226,6 +228,7 @@ impl Client {
             facts: Default::default(),
             abort: Default::default(),
             halt: None,
+            failed_status: AtomicU16::new(0),
         }
     }
 
@@ -394,6 +397,7 @@ impl Client {
         if model.is_empty() {
             return Err("No model is selected. Pick one in Settings › Model.".into());
         }
+        self.failed_status.store(0, Ordering::Relaxed);
         let facts = self.load(&model);
         let learned = facts.route.or_else(|| self.load("").route);
         let routes = route::candidates(&self.endpoint, learned.as_ref());
@@ -450,6 +454,7 @@ impl Client {
                     eprintln!("Model recovery: HTTP {status}; retrying without cache markers.");
                     continue;
                 }
+                self.failed_status.store(status, Ordering::Relaxed);
                 return Err(match first {
                     Some(f) if matches!(status, 404 | 405) => format!("{f} ({} other routes on this host answered {status} too.)", routes.len() - 1),
                     _ => self.describe(r, status, &text),
@@ -469,6 +474,12 @@ impl Client {
             _ => "",
         };
         format!("Model provider returned HTTP {status} for {} at {}: {said}.{hint}", self.model, r.url)
+    }
+
+    /// Whether the last request was refused for its credentials (HTTP 401 or
+    /// 403): asking again with the same key would be refused again.
+    pub fn auth_refused(&self) -> bool {
+        matches!(self.failed_status.load(Ordering::Relaxed), 401 | 403)
     }
 
     /// One request; the model must answer with exactly one tool call. A model

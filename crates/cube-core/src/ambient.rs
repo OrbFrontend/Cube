@@ -1080,6 +1080,8 @@ struct Engine<'a> {
     /// Since when, and how (clock time, how).
     paused_at: Option<(String, String)>,
     quit: bool,
+    /// Why the engine stopped for settings it can't run with.
+    stopped: Option<String>,
     /// The terminal the TUI runs in.
     home: Option<i32>,
     held: Option<String>,
@@ -1185,9 +1187,9 @@ struct Wake {
 }
 
 pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
-    // Without a key nothing would work: don't start capture (and its
-    // screen-sharing dialog) for that.
-    if let Some(e) = cfg.missing_key() {
+    // Without a key or a model nothing would work: don't start capture (and
+    // its screen-sharing dialog) for that.
+    if let Some(e) = cfg.not_ready() {
         return Err(e);
     }
     let client = link.client(&cfg);
@@ -1219,6 +1221,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         paused,
         paused_at: paused.then(|| (clock(), link.pause.how())),
         quit: false,
+        stopped: None,
         home,
         held: None,
         secured: None,
@@ -1259,7 +1262,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         link.set_state(State::Paused(how.clone()));
         let resume = format!("Resume with {}", crate::os::PAUSE_SHORT);
         link.log(Kind::Pause, if how == STARTUP { format!("Started paused. {resume}.") } else { format!("paused ({how}). {resume}.") });
-    } else if said.is_empty() {
+    } else if said.is_empty() && !link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
         link.log(Kind::Info, "Send a message to start watching");
     } else {
         link.log(Kind::Info, format!("watching · model {}", e.client.model));
@@ -1269,7 +1272,10 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     if let Some(g) = e.ctx.ghost.as_mut() {
         g.hide();
     }
-    Ok(())
+    if e.stopped.is_some() {
+        e.hand_back_unread();
+    }
+    e.stopped.map_or(Ok(()), Err)
 }
 
 fn options(cfg: &Config) -> Result<agent::Options, String> {
@@ -1328,7 +1334,13 @@ impl Engine<'_> {
                     break;
                 }
                 Cmd::Answer(..) | Cmd::Reply(_) => {}
-                Cmd::Config(cfg) => self.apply(*cfg),
+                Cmd::Config(cfg) => {
+                    self.apply(*cfg);
+                    // Settings it can't run with: what follows waits for the next start.
+                    if self.quit {
+                        break;
+                    }
+                }
                 Cmd::Say(text, at) => self.hear(text, at),
                 Cmd::Run(text, at) => self.go(text, at),
                 Cmd::Forget => self.forget(),
@@ -1337,6 +1349,13 @@ impl Engine<'_> {
     }
 
     fn apply(&mut self, cfg: Config) {
+        // No key or no model now: stop rather than send requests that can't
+        // work (`run_until_quit` shows why and starts again with the next settings).
+        if let Some(why) = cfg.not_ready() {
+            self.stopped = Some(why);
+            self.quit = true;
+            return;
+        }
         let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.whole_screen != self.cfg.whole_screen;
         // What the settings say always applies, the approval policy first;
         // shell commands that can't get their folder stay off, and say so.
@@ -1351,9 +1370,12 @@ impl Engine<'_> {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
             self.warned_cost = false;
+            // Looks that failed on the old endpoint or key say nothing about this one.
+            self.failed_looks = 0;
             self.link.shared.lock().model = self.client.model.clone();
             self.link.log(Kind::Info, format!("endpoint {} · model {}", self.client.endpoint, self.client.model));
         } else if cfg.model() != self.client.model {
+            self.failed_looks = 0;
             self.client.model = cfg.model();
             self.link.shared.lock().model = self.client.model.clone();
         }
@@ -1402,6 +1424,21 @@ impl Engine<'_> {
         self.save_said();
         self.relook();
         self.next_check = Instant::now();
+    }
+
+    /// Stopping for settings it can't run with: what you said that no look
+    /// has read goes back to being sent, so the next start takes it in again
+    /// (else it would come back as already read).
+    fn hand_back_unread(&mut self) {
+        let inbox = std::mem::take(&mut self.inbox);
+        if inbox.is_empty() {
+            return;
+        }
+        self.save_said();
+        self.publish_said();
+        let shown: Vec<_> = inbox.iter().map(|(t, m)| (clock_at(*t), m.clone())).collect();
+        self.link.shared.lock().sent.splice(0..0, shown);
+        self.link.deferred.lock().unwrap().splice(0..0, inbox.into_iter().map(|(t, m)| Cmd::Say(m, t)));
     }
 
     /// Run: take in what you wrote, if anything, then bring back the app
@@ -2077,7 +2114,10 @@ impl Engine<'_> {
         // have cost something.
         if result.is_err() {
             self.failed_looks += 1;
-            if (!self.inbox.is_empty() || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
+            // A key the endpoint refused is refused again: wait for new settings or a new message.
+            if self.client.auth_refused() {
+                self.failed_looks = FAILED_LOOK_RETRIES + 1;
+            } else if (!self.inbox.is_empty() || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
                 self.relook_view(view);
             }
         }

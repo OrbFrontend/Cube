@@ -87,7 +87,8 @@ fn run() -> Result<(), String> {
         .and_then(|list| list.into_iter().find(|(id, _)| id == ID))
         .and_then(|(_, p)| portal::get::<String>(&p, "trigger_description"))
         .unwrap_or_default();
-    set_status(Ok(if trigger.is_empty() { "registered, but no key yet: in System Settings › Shortcuts, find \"Pause or resume Cube\" (KDE lists it under the terminal Cube runs in, e.g. Konsole) and give it a key; Meta+Shift+P is suggested".into() } else { trigger }));
+    // Empty: registered, but no key given to it yet (`session::setup` says how).
+    set_status(Ok(trigger));
 
     for msg in iter {
         let Ok(msg) = msg else { continue };

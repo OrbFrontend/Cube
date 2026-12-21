@@ -358,8 +358,8 @@ impl Field {
             Field::Endpoint => {
                 let e = c.endpoint();
                 let from = if c.endpoint.trim().is_empty() && std::env::var_os("CUBE_LLM_URL").is_some() { " (CUBE_LLM_URL)" } else { "" };
-                match PRESETS.iter().find(|p| p.1 == e) {
-                    Some(p) => format!("{} · {e}{from}", p.0),
+                match PRESETS.iter().find(|p| p.url == e) {
+                    Some(p) => format!("{} · {e}{from}", p.name),
                     None => format!("{e}{from}"),
                 }
             }
@@ -367,9 +367,12 @@ impl Field {
                 (k, KeySource::Settings) => format!("Saved · ••••{}", k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
                 (_, KeySource::Env(var)) => format!("From {var}"),
                 (_, KeySource::NotNeeded) => "None (endpoint on this machine)".into(),
-                (_, KeySource::Missing) => "Not set".into(),
+                (_, KeySource::Missing) => match cube_llm::route::preset(&c.endpoint()).map(|p| p.keys_page).filter(|u| !u.is_empty()) {
+                    Some(page) => format!("Not set · make one at {page}"),
+                    None => "Not set".into(),
+                },
             },
-            Field::Model => c.model(),
+            Field::Model => Some(c.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "None chosen · Enter lists the endpoint’s models".into()),
             Field::Options => c.options().summary(),
             Field::Screen => if c.whole_screen { "Displays" } else { "Active window" }.into(),
             Field::Cursor => onoff(c.allow_cursor),
@@ -438,7 +441,7 @@ impl Field {
         match self {
             Field::Endpoint => c.set_endpoint(v),
             Field::ApiKey => c.set_api_key(v),
-            Field::Model => c.model = v.trim().to_string(),
+            Field::Model => c.set_model(v),
             _ => {}
         }
     }
@@ -515,6 +518,11 @@ struct App {
     forget_armed: bool,
     /// Del was pressed once on an added endpoint or rule: again deletes it.
     delete_armed: bool,
+    /// An endpoint stepped to with ←→ is saved but reaches the engine only
+    /// once you leave its row: passing a provider doesn't switch to it.
+    unsent: bool,
+    /// The setting selected when help opened, to go back to.
+    help_back: usize,
     /// The approval on screen: a new question starts at the top.
     approval: RefCell<Option<Shown>>,
     /// The reply, look or message shown in full in the activity log, by its
@@ -983,6 +991,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Result<
             Event::Paste(text) => app.paste(&text),
             _ => {}
         }
+        app.settle();
     };
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     #[cfg(unix)]
@@ -1015,7 +1024,7 @@ fn redraw_tails(buf: &mut Buffer, wide: &mut Vec<Position>) {
 fn state_style(st: &State) -> (&'static str, Color) {
     match st {
         State::Starting => ("STARTING", Color::Blue),
-        State::Unavailable(_) => ("UNAVAILABLE", Color::LightRed),
+        State::Unavailable(_) => ("NOT READY", Color::Yellow),
         State::WaitingForApp(_) => ("WAITING FOR APP", Color::Blue),
         State::Paused(_) => ("PAUSED", Color::Yellow),
         State::Pausing => ("PAUSING", Color::Yellow),
@@ -1135,7 +1144,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None, security: None }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None, security: None }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1160,6 +1169,17 @@ impl App {
             shared.touch();
         });
         Models::Loading
+    }
+
+    /// Why the endpoint refused to list its models with the key saved for it:
+    /// a key that may be wrong, found without sending a screenshot.
+    fn key_trouble(&self) -> Option<String> {
+        let list = self.models.lock().unwrap();
+        let from = (self.cfg.endpoint(), self.cfg.api_key().0);
+        match &list.state {
+            Models::Failed(e) if list.from == from && self.cfg.api_key().1 == KeySource::Settings => Some(e.clone()),
+            _ => None,
+        }
     }
 
     fn open_picker(&mut self) {
@@ -1192,7 +1212,7 @@ impl App {
                 self.picker = None;
                 if let Some(model) = chosen {
                     let mut cfg = self.cfg.clone();
-                    cfg.model = model;
+                    cfg.set_model(&model);
                     self.commit(cfg);
                 }
             }
@@ -1349,10 +1369,34 @@ impl App {
         changed
     }
 
+    /// An endpoint stepped to: shown and saved, sent to the engine by `settle`.
+    fn browse(&mut self, cfg: Config) {
+        if cfg != self.cfg {
+            self.save(cfg);
+            self.unsent = true;
+        }
+    }
+
+    /// Send a stepped-to endpoint once its row is left (or settings closed).
+    fn settle(&mut self) {
+        let browsing = matches!(self.screen, Screen::Settings { sel, edit: None } if FIELDS[sel].0 == Field::Endpoint);
+        if self.unsent && !browsing {
+            self.unsent = false;
+            let _ = self.cube.configure(self.cfg.clone());
+        }
+    }
+
     fn commit(&mut self, cfg: Config) {
         if cfg == self.cfg {
             return;
         }
+        self.save(cfg.clone());
+        self.unsent = false;
+        let _ = self.cube.configure(cfg);
+    }
+
+    /// Save settings and show them here; the engine hears of them separately.
+    fn save(&mut self, cfg: Config) {
         // Tests change settings here: never over yours.
         let saved = if cfg!(test) { Ok(()) } else { cfg.save() };
         let moved = !cfg.same_endpoint(&self.cfg);
@@ -1360,15 +1404,20 @@ impl App {
             Err(e) => (format!("Could not save settings: {e}"), Color::LightRed),
             // A new key counts as a new endpoint (the models depend on it), but say which.
             Ok(()) if moved && cfg.endpoint() == self.cfg.endpoint() => ("API key saved".into(), Color::Green),
-            Ok(()) if moved => ("Endpoint saved. Choose a model it serves under Model.".into(), Color::Green),
+            Ok(()) if moved && cfg.model().is_empty() => ("Endpoint saved. Choose a model for it under Model.".into(), Color::Yellow),
+            Ok(()) if moved => (format!("Endpoint saved · model {}", cfg.model()), Color::Green),
             Ok(()) => ("Settings saved".into(), Color::Green),
         });
         if moved {
-            self.perms = Perms::check(&cfg);
+            self.perms.key = cfg.api_key().1;
+        }
+        if moved && cfg.endpoint() == self.cfg.endpoint() && cfg.api_key().1 == KeySource::Settings {
+            // A new key: try it on the model list, which sends nothing of yours.
+            self.cfg = cfg.clone();
+            self.models();
         }
         self.voice.set(&cfg);
-        self.cfg = cfg.clone();
-        let _ = self.cube.configure(cfg);
+        self.cfg = cfg;
     }
 
     /// A draft answer belongs to the question it was typed for: once that
@@ -1463,7 +1512,8 @@ impl App {
                 let help = self.help.get_mut();
                 match scroll_step(k.code, help.rows).filter(|_| help.max() > 0) {
                     Some(by) => _ = help.scroll(by),
-                    None => self.screen = Screen::Home,
+                    // Help opens from the settings: back to the one you were on.
+                    None => self.screen = Screen::Settings { sel: self.help_back, edit: None },
                 }
             }
         }
@@ -1581,6 +1631,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => return self.screen = Screen::Home,
             KeyCode::Tab => {
                 self.help.take();
+                self.help_back = *sel;
                 return self.screen = Screen::Help;
             }
             KeyCode::Up | KeyCode::Char('k') => return *sel = (*sel + FIELDS.len() - 1) % FIELDS.len(),
@@ -1599,6 +1650,9 @@ impl App {
         };
         let mut cfg = self.cfg.clone();
         field.adjust(&mut cfg, dir);
+        if field == Field::Endpoint {
+            return self.browse(cfg);
+        }
         self.commit(cfg);
     }
 
@@ -1826,10 +1880,10 @@ impl App {
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
+                ("Ctrl+R", "act now", Some((KeyCode::Char('r'), KeyModifiers::CONTROL))),
                 ("Ctrl+T", if s.hearing == Hearing::Listening { "done talking" } else { "talk" }, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
-                ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
                 ("Ctrl+C", "quit", None),
             ],
             Screen::Settings { .. } if self.picker.is_some() => &[
@@ -2041,7 +2095,7 @@ impl App {
             items.push(("Wakes", if check.is_empty() { at.clone() } else { format!("{at} · {check}") }, Style::new()));
         }
         let session = format!(
-            "Looks {} · Desktop plans {} · Model cost ${:.4}{}",
+            "Looks {} · Times acted {} · Model cost ${:.4}{}",
             s.looks,
             s.action_batches,
             s.spent_total,
@@ -2144,7 +2198,13 @@ impl App {
                 let row = Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner);
                 let room = (inner.width as usize).saturating_sub(label.width());
                 let arrows = on && fl.steps();
-                let shown = ellipsize(&fl.value(&self.cfg), room.saturating_sub(if arrows { 4 } else { 0 }));
+                let mut value = fl.value(&self.cfg);
+                if fl == Field::ApiKey
+                    && let Some(e) = self.key_trouble()
+                {
+                    value += &format!(" · model list failed: {e}");
+                }
+                let shown = ellipsize(&value, room.saturating_sub(if arrows { 4 } else { 0 }));
                 if edit.is_none() && self.picker.is_none() && opts.is_none() {
                     if arrows {
                         // The ‹ › arrows around the value step it down and up.
@@ -2400,6 +2460,9 @@ impl App {
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
         let t = vec![
+            h("Getting started"),
+            Line::from("In Settings, choose an endpoint, add its API key (or use a server on this machine) and pick a model. Then write what you want done on the main screen. Cube waits for your first message before it looks at anything."),
+            Line::from(""),
             h("Checks and looks"),
             Line::from("Cube checks the active window or your displays for changes with small captures that stay on this machine. When a look is due, Cube sends a screenshot, recognized text, available controls, and recent context to the model. Each look is one model call and counts toward the hourly budget."),
             Line::from("A look is due when the screen changed and you are idle, after the look interval while you work, or as soon as you send a message. Cube keeps recent messages across restarts. Press Ctrl+L twice on the main screen to clear the conversation context."),
@@ -2482,7 +2545,8 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
     let mut shown = 0;
     let mut opens = false;
     for (i, (at, text)) in said.iter().enumerate().rev() {
-        let queued = if i + 1 == said.len() && i >= read { " · queued for the next look" } else { "" };
+        let waits = if matches!(s.state, State::Unavailable(_)) { " · waits until Cube is ready" } else { " · queued for the next look" };
+        let queued = if i + 1 == said.len() && i >= read { waits } else { "" };
         let style = if i >= read { Style::new().green() } else { Style::new() };
         let mut wrapped = wrap(&format!("{text}{queued}"), room);
         if shown > 0 && rows.len() + wrapped.len() > usual {
@@ -2748,7 +2812,7 @@ mod tests {
         assert_eq!(differ.len(), 1, "{differ:?}");
         a.flash = None;
         a.screen = Screen::Help;
-        assert!(render(&a).contains("Pause and resume"));
+        assert!(render(&a).contains("Getting started"));
         a.screen = Screen::Home;
         a.shared.lock().pending = Some(Approval {
             id: 7,
@@ -2907,6 +2971,8 @@ mod tests {
         a.key(k(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(a.screen, Screen::Help));
         a.key(k(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(a.screen, Screen::Settings { .. }), "help goes back to the settings");
+        a.key(k(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(a.screen, Screen::Home) && a.input.value() == "x");
     }
 
@@ -3008,9 +3074,8 @@ mod tests {
         tap(&mut a, "pause   Tab");
         assert!(a.shared.lock().pause.is_on());
         tap(&mut a, "Ctrl+C quit");
-        tap(&mut a, "Ctrl+L clear");
-        tap(&mut a, "Ctrl+L clear");
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget)), "clear context still takes two");
+        tap(&mut a, "Ctrl+R act now");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(..))), "{:?}", rx.try_recv().map(|_| ()));
         tap(&mut a, "settings");
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }));
         // A setting: the first click chooses it, the next changes it.
@@ -3043,8 +3108,8 @@ mod tests {
         a.shared.lock().pending = None;
         // Help: a click anywhere goes back.
         a.screen = Screen::Help;
-        tap(&mut a, "Pause and resume");
-        assert!(matches!(a.screen, Screen::Home));
+        tap(&mut a, "Checks and looks");
+        assert!(matches!(a.screen, Screen::Settings { .. }));
     }
 
     /// Help taller than the window scrolls, by key and by wheel; any other
@@ -3060,7 +3125,7 @@ mod tests {
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
         let start = at(&a, 20);
-        assert!(start.contains("Checks and looks") && start.contains("lines 1–15 of ") && !start.contains("Click a reply"), "{start}");
+        assert!(start.contains("Getting started") && start.contains("lines 1–15 of ") && !start.contains("Click a reply"), "{start}");
         assert!(start.contains("↑↓ scroll") && start.contains("any other key back"), "{start}");
         press(&mut a, KeyCode::Up);
         assert_eq!(at(&a, 20), start, "already at the top");
@@ -3076,10 +3141,9 @@ mod tests {
         assert!(end.contains("Click a reply") && end.contains(last) && !end.contains("Checks and looks"), "{end}");
         press(&mut a, KeyCode::Up);
         assert_ne!(at(&a, 20), end, "one press up from the end moves at once");
-        // Back, and it opens at the top again.
+        // Back to the settings, and it opens at the top again.
         press(&mut a, KeyCode::Enter);
-        assert!(matches!(a.screen, Screen::Home));
-        press(&mut a, KeyCode::Tab);
+        assert!(matches!(a.screen, Screen::Settings { sel: 0, edit: None }));
         press(&mut a, KeyCode::Tab);
         assert_eq!(at(&a, 20), start);
         // It all fits: the wheel does nothing, and ↓ is any key.
@@ -3088,7 +3152,7 @@ mod tests {
         wheel(&mut a, MouseEventKind::ScrollDown);
         assert!(matches!(a.screen, Screen::Help));
         press(&mut a, KeyCode::Down);
-        assert!(matches!(a.screen, Screen::Home));
+        assert!(matches!(a.screen, Screen::Settings { .. }));
     }
 
     fn sized(a: &App, width: u16, height: u16) -> String {
@@ -3799,18 +3863,48 @@ mod tests {
         text.chars().for_each(|c| press(a, KeyCode::Char(c)));
     }
 
+    /// Stepping through providers only shows them: the engine hears of the
+    /// one chosen once you leave the row, and never of those passed on the way.
+    #[test]
+    fn passing_a_provider_does_not_switch_to_it() {
+        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Endpoint).unwrap();
+        let (mut a, rx) = app_with(Screen::Settings { sel, edit: None });
+        a.cfg.endpoint = PRESETS[0].url.into();
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Right);
+            a.settle();
+        }
+        assert_eq!(a.cfg.endpoint, PRESETS[3].url);
+        assert!(rx.try_recv().is_err(), "nothing sent while on the row");
+        press(&mut a, KeyCode::Down);
+        a.settle();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[3].url));
+        assert!(rx.try_recv().is_err(), "once");
+        // Leaving settings from the row sends it too.
+        press(&mut a, KeyCode::Up);
+        press(&mut a, KeyCode::Left);
+        press(&mut a, KeyCode::Esc);
+        a.settle();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[2].url));
+    }
+
     #[test]
     fn endpoint_steps_through_presets_and_takes_any_url() {
         let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Endpoint).unwrap();
         let mut a = app(Screen::Settings { sel, edit: None });
-        a.cfg.endpoint = PRESETS[0].1.into();
+        a.cfg.endpoint = PRESETS[0].url.into();
         assert!(render(&a).contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"));
         press(&mut a, KeyCode::Right);
         assert_eq!(a.cfg.endpoint, "https://api.anthropic.com/v1/messages");
-        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")));
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains(PRESETS[1].model)), "its own model");
+        press(&mut a, KeyCode::Right);
+        if std::env::var_os("CUBE_MODEL").is_none() {
+            assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")), "OpenAI has no usual model");
+        }
         press(&mut a, KeyCode::Left);
         press(&mut a, KeyCode::Left);
-        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].1);
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].url);
         press(&mut a, KeyCode::Enter);
         press(&mut a, KeyCode::Char('u'));
         a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -3820,16 +3914,16 @@ mod tests {
         assert!(render(&a).contains("‹ http://gpu-box:9000/v1/ ›"));
         // What you typed stays among the providers, after them.
         press(&mut a, KeyCode::Right);
-        assert_eq!(a.cfg.endpoint, PRESETS[0].1);
+        assert_eq!(a.cfg.endpoint, PRESETS[0].url);
         press(&mut a, KeyCode::Left);
         assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
         press(&mut a, KeyCode::Left);
-        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].1);
+        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].url);
         // Del on a provider does nothing.
         press(&mut a, KeyCode::Delete);
         press(&mut a, KeyCode::Delete);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("can’t be deleted")));
-        assert_eq!((a.cfg.endpoint.as_str(), a.cfg.added_endpoints.len()), (PRESETS[PRESETS.len() - 1].1, 1));
+        assert_eq!((a.cfg.endpoint.as_str(), a.cfg.added_endpoints.len()), (PRESETS[PRESETS.len() - 1].url, 1));
         // Del twice forgets only the selected URL you added.
         press(&mut a, KeyCode::Enter);
         a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -3877,23 +3971,23 @@ mod tests {
         type_text(&mut a, "son 5.5");
         assert!(render(&a).contains("Models · 1 of 4"));
         press(&mut a, KeyCode::Enter);
-        assert_eq!(a.cfg.model, "anthropic/claude-sonnet-5.5");
+        assert_eq!(a.cfg.model(), "anthropic/claude-sonnet-5.5");
         assert!(a.picker.is_none());
         // Nothing matches: what you typed is the model. Esc keeps the old one.
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, "my/finetune");
         assert!(render(&a).contains("No match. Enter uses “my/finetune”"));
         press(&mut a, KeyCode::Enter);
-        assert_eq!(a.cfg.model, "my/finetune");
+        assert_eq!(a.cfg.model(), "my/finetune");
         press(&mut a, KeyCode::Enter);
         press(&mut a, KeyCode::Down);
         press(&mut a, KeyCode::Esc);
-        assert_eq!(a.cfg.model, "my/finetune");
+        assert_eq!(a.cfg.model(), "my/finetune");
         // A click on a model chooses it.
         press(&mut a, KeyCode::Enter);
         let at = spot(&a, "google/gemini-3-flash");
         click(&mut a, at);
-        assert_eq!(a.cfg.model, "google/gemini-3-flash");
+        assert_eq!(a.cfg.model(), "google/gemini-3-flash");
         // A list that couldn't be fetched says why.
         a.models.lock().unwrap().state = Models::Failed("http://x/v1/models answered HTTP 404".into());
         a.picker = Some(Picker { filter: Editor::default(), sel: None });
@@ -3981,7 +4075,7 @@ mod tests {
         assert!(render(&a).contains("temperature provider default · Top P 0.9 · tool choice required"), "{}", render(&a));
         // Another model has its own.
         let mut cfg = a.cfg.clone();
-        cfg.model = "openai/gpt-5.2".into();
+        cfg.set_model("openai/gpt-5.2");
         a.commit(cfg);
         assert!(a.cfg.options().is_default());
     }
