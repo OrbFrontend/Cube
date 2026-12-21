@@ -89,10 +89,19 @@ pub struct Options {
     /// reasoning fields on a request).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drop_reasoning: bool,
+    /// Tokens a request may hold before the oldest turns are summarized,
+    /// never more than the endpoint lists. None: Cube's (`transcript::CONTEXT`).
+    /// Not a request field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
     /// Merged last, top level: a value adds or replaces a field, `null`
     /// removes one.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
+}
+
+pub fn token_count(n: u64) -> String {
+    if n.is_multiple_of(1000) { format!("{}k", n / 1000) } else { n.to_string() }
 }
 
 impl Options {
@@ -172,17 +181,29 @@ impl Options {
         f
     }
 
+    /// The same fields for an answer in words (a summary): the tools stay,
+    /// since they are part of the cached prefix, but none may be called.
+    /// Where no tool choice is sent, none is added.
+    pub fn prose_fields(&self, protocol: Protocol, dialect: Dialect, has_tools: bool) -> Map<String, Value> {
+        let choice = if self.tool_choice == ToolChoice::Off { ToolChoice::Off } else { ToolChoice::Auto };
+        let mut f = Options { tool_choice: choice, ..self.clone() }.fields(protocol, dialect, has_tools);
+        if let Some(c) = f.get_mut("tool_choice") {
+            *c = if protocol == Protocol::Anthropic { json!({"type":"none"}) } else { "none".into() };
+        }
+        f
+    }
+
     /// One line on what differs from Cube's, for the settings row.
     pub fn summary(&self) -> String {
         let num = |v: f64| format!("{v}");
         let mut parts = vec![];
         match &self.temperature {
             Param::Cube => {}
-            Param::Off => parts.push("temperature not sent".into()),
+            Param::Off => parts.push("temperature provider default".into()),
             Param::Set(t) => parts.push(format!("temperature {}", num(*t))),
         }
         if let Some(p) = self.top_p {
-            parts.push(format!("top_p {}", num(p)));
+            parts.push(format!("Top P {}", num(p)));
         }
         if let Some(n) = self.max_tokens {
             parts.push(format!("max tokens {n}"));
@@ -192,22 +213,35 @@ impl Options {
         }
         match self.tool_choice {
             ToolChoice::Auto => {}
-            ToolChoice::Forced => parts.push("tool choice forced".into()),
-            ToolChoice::Off => parts.push("tool choice not sent".into()),
+            ToolChoice::Forced => parts.push("tool choice required".into()),
+            ToolChoice::Off => parts.push("tool choice provider default".into()),
         }
         if self.drop_reasoning {
-            parts.push("reasoning not kept".into());
+            parts.push("keep reasoning off".into());
+        }
+        if let Some(n) = self.context.filter(|&n| n != crate::transcript::CONTEXT) {
+            parts.push(format!("soft context limit {} tokens", token_count(n)));
         }
         if !self.extra.is_empty() {
             parts.push(format!("extra {}", self.extra.keys().cloned().collect::<Vec<_>>().join(", ")));
         }
-        if parts.is_empty() { "Cube’s defaults".into() } else { parts.join(" · ") }
+        if parts.is_empty() { "Defaults".into() } else { parts.join(" · ") }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_summary_keeps_the_tools_and_calls_none() {
+        let forced = Options { tool_choice: ToolChoice::Forced, ..Default::default() };
+        assert_eq!(forced.prose_fields(Protocol::OpenAi, Dialect::Generic, true)["tool_choice"], "none");
+        let messages = forced.prose_fields(Protocol::Anthropic, Dialect::OpenAi, true);
+        assert_eq!(Value::Object(messages), json!({"max_tokens":4096,"tool_choice":{"type":"none"}}), "no forced temperature while Claude may think");
+        let off = Options { tool_choice: ToolChoice::Off, ..Default::default() };
+        assert!(off.prose_fields(Protocol::OpenAi, Dialect::Generic, true).get("tool_choice").is_none());
+    }
 
     #[test]
     fn cubes_defaults_on_each_protocol() {
@@ -218,7 +252,7 @@ mod tests {
             json!({"max_tokens":4096,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})
         );
         assert!(o.fields(Protocol::Anthropic, Dialect::OpenAi, false).get("tool_choice").is_none());
-        assert_eq!(o.summary(), "Cube’s defaults");
+        assert_eq!(o.summary(), "Defaults");
         // A local server's template is asked to keep reasoning; never OpenAI's own.
         assert_eq!(o.fields(Protocol::OpenAi, Dialect::Generic, true)["chat_template_kwargs"], json!({"preserve_thinking":true,"clear_thinking":false}));
         assert!(o.fields(Protocol::OpenAi, Dialect::OpenRouter, true).get("chat_template_kwargs").is_none());
@@ -229,7 +263,7 @@ mod tests {
         let off = Options { drop_reasoning: true, ..Default::default() };
         assert!(off.fields(Protocol::OpenAi, Dialect::Generic, true).get("chat_template_kwargs").is_none());
         assert!(off.fields(Protocol::OpenAi, Dialect::ZAi, true).get("thinking").is_none());
-        assert_eq!(off.summary(), "reasoning not kept");
+        assert_eq!(off.summary(), "keep reasoning off");
         assert_eq!(serde_json::to_value(&off).unwrap(), json!({"drop_reasoning":true}));
     }
 
@@ -237,7 +271,7 @@ mod tests {
     fn forced_and_explicit_temperature() {
         let forced: Options = serde_json::from_value(json!({"tool_choice":"forced"})).unwrap();
         assert_eq!(serde_json::to_value(&forced).unwrap(), json!({"tool_choice":"forced"}));
-        assert_eq!(forced.summary(), "tool choice forced");
+        assert_eq!(forced.summary(), "tool choice required");
         assert_eq!(forced.fields(Protocol::OpenAi, Dialect::OpenAi, true)["tool_choice"], "required");
         let m = forced.fields(Protocol::Anthropic, Dialect::OpenAi, true);
         assert_eq!(m["tool_choice"]["type"], "any");
@@ -259,8 +293,10 @@ mod tests {
             reasoning: Some("low".into()),
             tool_choice: ToolChoice::Auto,
             drop_reasoning: false,
+            context: Some(64_000),
             extra: json!({"parallel_tool_calls":null,"provider":{"order":["x"]},"model":"nope"}).as_object().unwrap().clone(),
         };
+        assert!(o.summary().contains("soft context limit 64k tokens"));
         assert_eq!(
             Value::Object(o.fields(Protocol::OpenAi, Dialect::OpenRouter, true)),
             json!({"max_tokens":2048,"tool_choice":"auto","top_p":0.9,"reasoning":{"effort":"low"},"provider":{"order":["x"]}})

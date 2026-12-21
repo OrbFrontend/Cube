@@ -6,36 +6,138 @@
 //! Requests repeat it byte for byte, so the prompt cache holds from one look
 //! to the next. Two things change it, each in a batch so the cache breaks
 //! rarely: earlier looks lose their screenshot and listing (only the newest
-//! few keep them), and past a size budget the oldest turns become short lines.
-//! Reasoning goes back only to the endpoint and model that wrote it, and not
-//! at all when the request options say not to keep it.
+//! few keep them), and past a token limit the oldest turns are retired into a
+//! rolling summary the model writes itself, as Orb's rolling compression does
+//! (`compact`). Reasoning goes back only to the endpoint and model that wrote
+//! it, and not at all when the request options say not to keep it.
+//!
+//! Size is counted in tokens. The provider's count of the last request is
+//! the truth; what changed since (a reply, results, a look, turns retired,
+//! screenshots dropped) is estimated: text at `CHARS_PER_TOKEN`, a screenshot
+//! by its pixels as the model's family tokenizes images (`Vision`). Without a
+//! count from the provider everything is estimated.
 
 use serde_json::{Value, json};
 
+use crate::route::Dialect;
 use crate::{ANTHROPIC_THINKING, Client, REASONING_FIELDS, ToolCall, Ttl, cache_control, image_part, system_message};
 
 /// Earlier looks keep their screenshots up to `SHOTS_MAX`; past that only the
 /// newest `SHOTS_MIN` do. With the look being sent, the model sees 3 to 5.
 const SHOTS_MAX: usize = 4;
 const SHOTS_MIN: usize = 2;
-/// How big the conversation may grow before its oldest turns go, in
-/// characters, a kept screenshot counted as `SHOT_CHARS`. A smaller context
-/// lowers it (`fit`); a larger one doesn't raise it, since every look reads
-/// all of it again.
-const BUDGET: usize = 60_000;
-const MIN_BUDGET: usize = 8_000;
-/// Tokens a request needs besides the conversation: system and tools, the
-/// look being sent, and the reply with its reasoning.
-const RESERVE_TOKENS: u64 = 10_000;
-/// Characters per token, on the low side: listings and JSON run short.
+/// Cube's context, in tokens, unless Request options set one: what the
+/// endpoint lists for the model, at most this, since every look reads all of
+/// it again.
+pub const CONTEXT: u64 = 32_000;
+/// Room in the context for the reply and its reasoning.
+const REPLY: u64 = 4_000;
+const MIN_LIMIT: u64 = 3_000;
+/// The system prompt and tools, while the provider hasn't counted a request.
+const FIXED: u64 = 3_000;
+/// Characters (bytes) per token, on the low side: listings and JSON run short.
 const CHARS_PER_TOKEN: u64 = 3;
-const SHOT_CHARS: usize = 6_000;
+/// A screenshot whose size can't be read.
+const SHOT_TOKENS: u64 = 1_600;
 /// In place of a look's listing and screenshot once they are gone.
 pub const GONE: &str = "(This look's screenshot and on-screen text are no longer kept.)";
 /// The result of a call nothing was said about.
 const NO_RESULT: &str = "(no result)";
 const EARLIER: &str = "Earlier in this conversation (older turns, summarized):";
 const LINE_CHARS: usize = 400;
+/// Asked after the turns being retired. `{words}` is filled in.
+const SUMMARY: &str = "Cube is shortening this conversation: the turns above will be replaced by what you write now. \
+Do not call a tool. Write only the next paragraph of the summary of this session, covering the turns after the summary \
+at the start of the conversation (from the beginning if there is none), without repeating it. Keep what the rest of the \
+work needs: what the user asked or answered, what you did and what came of it, what worked and what didn't, where things \
+are and in which app or window, exact names, numbers and text read off the screen that are needed later, and what is \
+still to do. Plain prose in under {words} words. No headings, lists or preamble.";
+const CONSOLIDATE: &str = "Cube is shortening this conversation: the summary at its start and the turns above will be \
+replaced by what you write now. Do not call a tool. Rewrite them together as one summary of this session in under \
+{words} words. Keep what the rest of the work needs: what the user asked or answered, what you did and what came of it, \
+what worked and what didn't, where things are and in which app or window, exact names, numbers and text read off the \
+screen that are needed later, and what is still to do. Plain prose. No headings, lists or preamble.";
+
+fn tokens(chars: usize) -> u64 {
+    (chars as u64).div_ceil(CHARS_PER_TOKEN)
+}
+
+/// How a model family turns a screenshot into tokens, from what each
+/// provider documents. Only an estimate: the provider's own count of each
+/// request replaces it once a request has been answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Vision {
+    /// Claude: (w × h) / 750, scaled to a 1568 px long edge, ~1600 at most.
+    Claude,
+    /// OpenAI's high detail: within 2048², the short side at most 768, then
+    /// 170 per 512 px tile plus 85.
+    Gpt,
+    /// Gemini: 258 for a small image, else 258 per 768 px tile.
+    Gemini,
+    /// Open vision models (Qwen-VL, most llama.cpp projectors): one token per
+    /// 28 × 28 px.
+    Patches,
+}
+
+impl Vision {
+    fn of(client: &Client) -> Self {
+        let model = client.model.to_lowercase();
+        let name = model.rsplit('/').next().unwrap_or(&model);
+        let o_series = name.len() > 1 && name.starts_with('o') && name.as_bytes()[1].is_ascii_digit();
+        match Dialect::of(&client.endpoint) {
+            _ if model.contains("claude") => Vision::Claude,
+            _ if model.contains("gemini") => Vision::Gemini,
+            _ if name.starts_with("gpt-") || name.starts_with("chatgpt") || o_series => Vision::Gpt,
+            Dialect::Google => Vision::Gemini,
+            Dialect::OpenAi => Vision::Gpt,
+            _ => Vision::Patches,
+        }
+    }
+
+    fn tokens(self, w: u64, h: u64) -> u64 {
+        let fit = |(w, h): (u64, u64), side: u64, by_short: bool| {
+            let edge = if by_short { w.min(h) } else { w.max(h) };
+            if edge <= side { (w, h) } else { (w * side / edge, h * side / edge) }
+        };
+        match self {
+            Vision::Claude => {
+                let (w, h) = fit((w, h), 1568, false);
+                (w * h).div_ceil(750).min(1600)
+            }
+            Vision::Gpt => {
+                let (w, h) = fit(fit((w, h), 2048, false), 768, true);
+                85 + 170 * w.div_ceil(512) * h.div_ceil(512)
+            }
+            Vision::Gemini if w <= 384 && h <= 384 => 258,
+            Vision::Gemini => 258 * w.div_ceil(768) * h.div_ceil(768),
+            Vision::Patches => w.div_ceil(28) * h.div_ceil(28),
+        }
+    }
+}
+
+/// Width and height from a JPEG's frame header.
+fn jpeg_size(jpeg: &[u8]) -> Option<(u64, u64)> {
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 9 <= jpeg.len() {
+        if jpeg[i] != 0xFF {
+            return None;
+        }
+        let marker = jpeg[i + 1];
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        let be = |at: usize| u64::from(u16::from_be_bytes([jpeg[at], jpeg[at + 1]]));
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return Some((be(i + 7), be(i + 5)));
+        }
+        i += 2 + be(i + 2) as usize;
+    }
+    None
+}
 
 /// What the model is shown at one look.
 #[derive(Clone, Debug, Default)]
@@ -57,14 +159,16 @@ pub struct Look {
     pub id: u128,
 }
 
+/// A line or paragraph of the summary, and how many turns it stands for.
 #[derive(Debug)]
 struct Line {
     text: String,
     user: bool,
+    turns: usize,
 }
 
 /// One line, including the ellipsis if it needs one.
-fn compact(text: &str, limit: usize) -> String {
+fn one_line(text: &str, limit: usize) -> String {
     let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((cut, _)) = line.char_indices().nth(limit) {
         line.truncate(cut);
@@ -77,6 +181,8 @@ fn compact(text: &str, limit: usize) -> String {
 #[derive(Debug)]
 struct Turn {
     look: Look,
+    /// The screenshot's tokens while it is kept.
+    shot: u64,
     /// The assistant message, with the id `result` answers.
     reply: Value,
     /// `reply`'s size as sent.
@@ -91,11 +197,16 @@ struct Turn {
 }
 
 impl Turn {
-    fn size(&self) -> usize {
-        let shot = if self.look.jpeg.is_some() { SHOT_CHARS } else { 0 };
-        self.look.preface.len() + self.look.text.len() + self.look.detail.len() + self.look.caption.len() + shot + self.reply_chars + self.result.iter().map(|l| l.text.len()).sum::<usize>()
+    fn look_tokens(&self) -> u64 {
+        let l = &self.look;
+        tokens(l.preface.len() + l.text.len() + l.detail.len() + l.caption.len()) + if l.jpeg.is_some() { self.shot } else { 0 }
     }
 
+    fn tokens(&self) -> u64 {
+        self.look_tokens() + tokens(self.reply_chars + self.result.iter().map(|l| l.text.len()).sum::<usize>())
+    }
+
+    /// The turn as one line: the summary when the model's can't be had.
     fn summary(&self) -> Line {
         let view = &self.look.text;
         let call = if !view.is_empty() && view.chars().count() <= 100 { format!("{view}; {}", self.call) } else { self.call.clone() };
@@ -111,19 +222,20 @@ impl Turn {
         // Reserve up to half the line for results. If they won't fit, put
         // the user's answer before any long list of steps.
         let room = self.result.iter().map(|l| l.text.chars().count() + 2).sum::<usize>();
-        let call = compact(&call, LINE_CHARS - room.min(LINE_CHARS / 2));
+        let call = one_line(&call, LINE_CHARS - room.min(LINE_CHARS / 2));
         if user && call.chars().count() + room > LINE_CHARS {
             results.sort_by_key(|l| !l.user);
         }
         let mut parts = vec![call.as_str()];
         parts.extend(results.iter().map(|l| l.text.as_str()));
-        Line { text: compact(&parts.join("; "), LINE_CHARS), user }
+        Line { text: one_line(&parts.join("; "), LINE_CHARS), user, turns: 1 }
     }
 }
 
 #[derive(Debug, Default)]
 struct Earlier {
     lines: Vec<Line>,
+    /// Turns whose summary was dropped to stay small.
     omitted: usize,
 }
 
@@ -136,15 +248,17 @@ impl Earlier {
         if self.lines.is_empty() && self.omitted == 0 {
             return 0;
         }
-        EARLIER.len() + self.missing().len() + self.lines.iter().map(|l| 1 + l.text.chars().count()).sum::<usize>()
+        EARLIER.len() + self.missing().len() + self.lines.iter().map(|l| 1 + l.text.len()).sum::<usize>()
     }
 
+    /// Past `limit` characters the oldest lines go, an answer from the user
+    /// last; the line just added stays.
     fn push(&mut self, line: Line, limit: usize) {
         self.lines.push(line);
-        while self.size() > limit && !self.lines.is_empty() {
-            let oldest = self.lines.iter().position(|l| !l.user).unwrap_or(0);
-            self.lines.remove(oldest);
-            self.omitted += 1;
+        while self.size() > limit && self.lines.len() > 1 {
+            let older = &self.lines[..self.lines.len() - 1];
+            let oldest = older.iter().position(|l| !l.user).unwrap_or(0);
+            self.omitted += self.lines.remove(oldest).turns;
         }
     }
 
@@ -165,6 +279,16 @@ impl Earlier {
     }
 }
 
+/// What `compact` did, for the log.
+#[derive(Debug, Default)]
+pub struct Compaction {
+    /// The retired turns' looks, oldest first, so the caller can keep what
+    /// it needs from them.
+    pub looks: Vec<Look>,
+    /// None when nothing was retired.
+    pub note: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Transcript {
     /// First in the conversation whatever is dropped: the goal, or what the
@@ -177,8 +301,11 @@ pub struct Transcript {
     /// its own led to (a reply that couldn't be used).
     next: Vec<String>,
     calls: usize,
-    /// See `BUDGET`.
-    budget: usize,
+    /// Tokens a request may hold before the oldest turns are retired (`fit`).
+    limit: u64,
+    /// The provider's count of the last request, and Cube's estimate of the
+    /// conversation as it was then.
+    counted: Option<(u64, u64)>,
 }
 
 /// The reasoning fields Cube replays, all of them.
@@ -213,38 +340,40 @@ fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option
 
 impl Transcript {
     pub fn new(head: impl Into<String>, ttl: Ttl) -> Self {
-        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, budget: BUDGET }
+        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, counted: None }
     }
 
-    /// Size the conversation for a model whose context holds this many
-    /// tokens, where the endpoint says. Returns the new budget in characters
-    /// when it changed.
-    pub fn fit(&mut self, context_tokens: Option<u64>) -> Option<usize> {
-        let room = |n: u64| usize::try_from(n.saturating_sub(RESERVE_TOKENS).saturating_mul(CHARS_PER_TOKEN)).unwrap_or(usize::MAX);
-        let budget = context_tokens.map_or(BUDGET, room).clamp(MIN_BUDGET, BUDGET);
-        (std::mem::replace(&mut self.budget, budget) != budget).then_some(budget)
+    /// Size the conversation for the context set in the client's Request
+    /// options, else `CONTEXT`, either way no more than the `listed` context
+    /// where the endpoint says. Returns the new limit in tokens when it
+    /// changed.
+    pub fn fit(&mut self, client: &Client, listed: Option<u64>) -> Option<u64> {
+        let chosen = client.options.context.unwrap_or(CONTEXT);
+        let limit = listed.map_or(chosen, |l| l.min(chosen)).saturating_sub(REPLY).max(MIN_LIMIT);
+        (std::mem::replace(&mut self.limit, limit) != limit).then_some(limit)
     }
 
     /// The request for `look`: system, every turn so far, then the look.
     pub fn messages(&self, client: &Client, system: &str, look: &Look) -> Vec<Value> {
-        self.render(client, system, look, &|_, jpeg| image_part(jpeg))
+        self.render(client, system, self.turns.len(), Some(look), &|_, jpeg| image_part(jpeg))
     }
 
     /// The same request for keeping on disk: without the system prompt, and
     /// each screenshot named by its look's id.
     pub fn record(&self, client: &Client, look: &Look) -> Vec<Value> {
-        let mut out = self.render(client, "", look, &|l, _| json!({"type":"image_url","image_url":{"url":format!("look:{}", l.id)}}));
+        let mut out = self.render(client, "", self.turns.len(), Some(look), &|l, _| json!({"type":"image_url","image_url":{"url":format!("look:{}", l.id)}}));
         out.remove(0);
         out
     }
 
-    fn render(&self, client: &Client, system: &str, look: &Look, image: &dyn Fn(&Look, &[u8]) -> Value) -> Vec<Value> {
+    /// System, the first `upto` turns, then `look` if there is one.
+    fn render(&self, client: &Client, system: &str, upto: usize, look: Option<&Look>, image: &dyn Fn(&Look, &[u8]) -> Value) -> Vec<Value> {
         let me = (client.endpoint.as_str(), client.model.as_str());
         let keep = !client.options.drop_reasoning;
         let first = self.earlier.after(&self.head);
         let mut head = Some(first.as_str());
         let mut out = vec![system_message(system, self.ttl)];
-        for t in &self.turns {
+        for t in &self.turns[..upto] {
             out.push(look_message(head.take(), &[], &t.look, None, image));
             let mut reply = t.reply.clone();
             if !keep || (t.by.0.as_str(), t.by.1.as_str()) != me {
@@ -254,12 +383,15 @@ impl Transcript {
             let result = if t.result.is_empty() { NO_RESULT.into() } else { t.result.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") };
             out.push(json!({"role":"tool","tool_call_id":t.id,"content":result}));
         }
-        out.push(look_message(head, &self.next, look, Some(self.ttl), image));
+        if let Some(look) = look {
+            out.push(look_message(head, &self.next, look, Some(self.ttl), image));
+        }
         out
     }
 
     /// The model answered `look` with `call`: from now on both are part of
-    /// the conversation, and what follows is the call's result.
+    /// the conversation, and what follows is the call's result. The call's
+    /// token count, where the provider gave one, measures the conversation.
     pub fn push(&mut self, client: &Client, mut look: Look, call: &ToolCall) {
         self.calls += 1;
         let mut reply = call.message.clone();
@@ -279,7 +411,14 @@ impl Transcript {
             let next = std::mem::take(&mut self.next).join("\n");
             look.preface = if look.preface.is_empty() { next } else { format!("{next}\n\n{}", look.preface) };
         }
-        let reply_chars = reply.to_string().len();
+        // As sent: reasoning that won't go back isn't counted.
+        let reply_chars = if client.options.drop_reasoning {
+            let mut sent = reply.clone();
+            strip_reasoning(&mut sent);
+            sent.to_string().len()
+        } else {
+            reply.to_string().len()
+        };
         let mut description = call.name.clone();
         if let Some(args) = call.args.as_object() {
             for (key, value) in args {
@@ -288,7 +427,12 @@ impl Transcript {
                 }
             }
         }
-        self.turns.push(Turn { look, reply, reply_chars, by: (client.endpoint.clone(), client.model.clone()), id, call: compact(&description, LINE_CHARS), result: vec![] });
+        let shot = look.jpeg.as_deref().map_or(0, |j| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h)));
+        let by = (client.endpoint.clone(), client.model.clone());
+        self.turns.push(Turn { look, shot, reply, reply_chars, by, id, call: one_line(&description, LINE_CHARS), result: vec![] });
+        if call.prompt_tokens > 0 {
+            self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
+        }
     }
 
     /// Something that came of the last call; before any call, something the
@@ -305,7 +449,7 @@ impl Transcript {
 
     fn result(&mut self, text: String, user: bool) {
         match self.turns.last_mut() {
-            Some(t) => t.result.push(Line { text, user }),
+            Some(t) => t.result.push(Line { text, user, turns: 1 }),
             None => self.next.push(text),
         }
     }
@@ -315,41 +459,94 @@ impl Transcript {
         self.next.push(line.into());
     }
 
-    /// Summarize the oldest turns in batches. Return their looks so the
-    /// caller can keep what it needs from them.
-    pub fn trim(&mut self) -> Vec<Look> {
-        let shots = self.turns.iter().filter(|t| t.look.jpeg.is_some()).count();
-        if shots > SHOTS_MAX {
-            let mut drop = shots - SHOTS_MIN;
-            for t in self.turns.iter_mut().filter(|t| t.look.jpeg.is_some()) {
-                if drop == 0 {
-                    break;
-                }
-                t.look.jpeg = None;
-                t.look.detail = GONE.into();
-                t.look.caption.clear();
-                drop -= 1;
-            }
+    /// Keep the next request under the limit, in batches so the cache breaks
+    /// rarely. Earlier looks lose their screenshots first. Then, past the
+    /// limit, the oldest turns are retired down to half of it: `write` (the
+    /// model, asked over this same conversation) sums them up in a paragraph
+    /// that joins the summary at the start, or once that summary has grown
+    /// to a fifth of the limit, rewrites it whole with them. A failed or
+    /// rambling summary leaves a line for each turn instead; a stopped one
+    /// retires nothing (screenshots still go). Call it between turns: the
+    /// summary takes a model call.
+    pub fn compact(&mut self, client: &Client, system: &str, write: &mut dyn FnMut(&[Value]) -> Result<String, String>) -> Compaction {
+        self.shed_screenshots();
+        let next = self.turns.last().map_or(0, Turn::look_tokens);
+        let size = self.tokens() + next;
+        if size <= self.limit {
+            return Compaction::default();
         }
-        // Past the budget, down to a quarter under it.
-        let mut size = self.size();
-        if size <= self.budget {
-            return vec![];
-        }
-        let keep = self.budget - self.budget / 4;
-        size -= self.earlier.size();
-        let mut cut = 0;
-        while cut + 1 < self.turns.len() && size + self.earlier.size() > keep {
-            let turn = &self.turns[cut];
-            size -= turn.size();
-            self.earlier.push(turn.summary(), self.budget / 6);
+        let (mut cut, mut retiring) = (0, 0);
+        while cut + 1 < self.turns.len() && size.saturating_sub(retiring) > self.limit / 2 {
+            retiring += self.turns[cut].tokens();
             cut += 1;
         }
-        self.turns.drain(..cut).map(|t| t.look).collect()
+        if cut == 0 {
+            return Compaction::default();
+        }
+        let previous = tokens(self.earlier.size());
+        let whole = previous > 0 && previous >= self.limit / 5;
+        let mut failed = String::new();
+        let mut summary = None;
+        for whole in if whole { &[true, false][..] } else { &[false][..] } {
+            let words = if *whole { (self.limit / 16).min(1_500) } else { (retiring / 20).clamp(60, 400) };
+            let ask = if *whole { CONSOLIDATE } else { SUMMARY }.replace("{words}", &words.to_string());
+            let mut messages = self.render(client, system, cut, None, &|_, jpeg| image_part(jpeg));
+            messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
+            let replaces = retiring + if *whole { previous } else { 0 };
+            match write(&messages) {
+                Ok(text) if tokens(text.len()) >= replaces => failed = "The summary was too long.".into(),
+                Ok(text) => {
+                    summary = Some((text, *whole));
+                    break;
+                }
+                Err(_) if client.is_stopped() => return Compaction::default(),
+                Err(e) => failed = e,
+            }
+        }
+        let cap = usize::try_from(self.limit / 4 * CHARS_PER_TOKEN).unwrap_or(usize::MAX);
+        let note = match summary {
+            Some((text, whole)) => {
+                let text = text.trim().to_string();
+                let turns = cut + if whole { self.earlier.lines.drain(..).map(|l| l.turns).sum::<usize>() } else { 0 };
+                self.earlier.push(Line { text, user: false, turns }, cap);
+                "Summarized earlier activity".into()
+            }
+            None => {
+                for t in &self.turns[..cut] {
+                    self.earlier.push(t.summary(), cap);
+                }
+                format!("Kept brief notes on earlier activity. {failed}")
+            }
+        };
+        Compaction { looks: self.turns.drain(..cut).map(|t| t.look).collect(), note: Some(note) }
     }
 
-    fn size(&self) -> usize {
-        self.head.len() + self.earlier.size() + self.next.iter().map(String::len).sum::<usize>() + self.turns.iter().map(Turn::size).sum::<usize>()
+    /// Past `SHOTS_MAX` earlier screenshots, all but the newest `SHOTS_MIN` go.
+    fn shed_screenshots(&mut self) {
+        let shots = self.turns.iter().filter(|t| t.look.jpeg.is_some()).count();
+        if shots <= SHOTS_MAX {
+            return;
+        }
+        for t in self.turns.iter_mut().filter(|t| t.look.jpeg.is_some()).take(shots - SHOTS_MIN) {
+            t.look.jpeg = None;
+            t.look.detail = GONE.into();
+            t.look.caption.clear();
+        }
+    }
+
+    /// Cube's estimate of the conversation, without system and tools.
+    fn estimate(&self) -> u64 {
+        tokens(self.head.len() + self.earlier.size() + self.next.iter().map(String::len).sum::<usize>()) + self.turns.iter().map(Turn::tokens).sum::<u64>()
+    }
+
+    /// The next request's tokens before its look: the provider's count of
+    /// the last one, plus what changed since.
+    pub fn tokens(&self) -> u64 {
+        let now = self.estimate();
+        match self.counted {
+            Some((counted, then)) => (counted + now).saturating_sub(then),
+            None => FIXED + now,
+        }
     }
 
     /// The looks still in the conversation, oldest first.
@@ -366,11 +563,15 @@ impl Transcript {
         self.earlier = Earlier::default();
         self.turns.clear();
         self.next.clear();
+        self.counted = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     fn client(model: &str) -> Client {
@@ -387,6 +588,21 @@ mod tests {
         Look { text: format!("Now 12:00:0{n}."), detail: "t1 OK".into(), caption: format!("Above: screenshot {n}."), jpeg: Some(vec![255, 216]), ..Default::default() }
     }
 
+    /// A summary that can't be had: each turn keeps a line.
+    fn no_summary(_: &[Value]) -> Result<String, String> {
+        Err("off".into())
+    }
+
+    /// The start of a JPEG `w` × `h`: SOI, an APP0, then the frame header.
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
+        j.extend(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        j.extend([0xFF, 0xC0, 0, 17, 8]);
+        j.extend(h.to_be_bytes());
+        j.extend(w.to_be_bytes());
+        j.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        j
+    }
     #[test]
     fn each_request_extends_the_last() {
         let c = client("m");
@@ -419,25 +635,29 @@ mod tests {
         assert_eq!(third[6]["content"], NO_RESULT);
     }
 
+
     #[test]
     fn dropped_turns_leave_a_summary_in_the_cached_prefix() {
         let c = client("m");
         let mut t = Transcript::new("Goal: g", Ttl::Short);
-        t.fit(Some(4096));
+        t.fit(&client("m"), Some(4096));
         let mut computer = call("computer", "x", "private reasoning");
         computer.args = json!({"note":"save draft","steps":[{"action":"click","target":"t3"}],"wake":{"minutes":5}});
         t.push(&c, look(1), &computer);
         t.note("1. click t3 → changed");
         t.note("2. wait → unchanged");
         t.push(&c, look(2), &call("idle", "y", ""));
-        assert_eq!(t.trim().len(), 1);
+        let done = t.compact(&c, "sys", &mut no_summary);
+        assert_eq!(done.looks.len(), 1);
+        assert_eq!(done.note.as_deref(), Some("Kept brief notes on earlier activity. off"));
         let next = Look { text: "Now".into(), ..Default::default() };
         let mut first = t.messages(&c, "sys", &next);
         let text = first[1]["content"][0]["text"].as_str().unwrap();
         assert_eq!(text, format!("Goal: g\n\n{EARLIER}\nNow 12:00:01.; computer note=\"save draft\" wake={{\"minutes\":5}}; 1. click t3 → changed; 2. wait → unchanged\n\nNow 12:00:02.\n\nt1 OK"));
         assert_eq!(t.record(&c, &next)[0]["content"][0]["text"], text);
         t.push(&c, next, &call("tell", "z", ""));
-        assert!(t.trim().is_empty());
+        t.fit(&c, None);
+        assert!(t.compact(&c, "sys", &mut no_summary).looks.is_empty());
         let second = t.messages(&c, "sys", &look(3));
         first.last_mut().unwrap()["content"][0].as_object_mut().unwrap().remove("cache_control");
         assert_eq!(serde_json::to_vec(&second[..first.len()]).unwrap(), serde_json::to_vec(&first).unwrap());
@@ -446,33 +666,133 @@ mod tests {
     }
 
     #[test]
+    fn the_model_summarizes_over_the_same_prefix() {
+        let c = client("m");
+        let mut t = Transcript::new("Goal: g", Ttl::Short);
+        t.fit(&client("m"), Some(4096));
+        for n in 1..=3 {
+            t.push(&c, look(n), &call("computer", &format!("c{n}"), ""));
+            t.note("x".repeat(3_000));
+        }
+        let sent = t.messages(&c, "sys", &look(4));
+        let mut asked = vec![];
+        let done = t.compact(&c, "sys", &mut |m| {
+            asked = m.to_vec();
+            Ok("Opened the draft in Notes and typed the title.".into())
+        });
+        // The newest turn stays; the request is the conversation up to the
+        // retired turns' last result, then the ask.
+        assert_eq!(done.looks.len(), 2);
+        assert_eq!(done.note.as_deref(), Some("Summarized earlier activity"));
+        assert_eq!(asked.len(), 1 + 2 * 3 + 1);
+        assert_eq!(serde_json::to_vec(&asked[..7]).unwrap(), serde_json::to_vec(&sent[..7]).unwrap());
+        let ask = asked[7]["content"][0]["text"].as_str().unwrap();
+        assert!(ask.starts_with("Cube is shortening") && ask.contains("under 266 words") && !ask.contains("{words}"));
+        let text = t.messages(&c, "sys", &look(4))[1]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with(&format!("Goal: g\n\n{EARLIER}\nOpened the draft in Notes and typed the title.\n\nLook")) || text.contains("Now 12:00:03."), "{text}");
+        assert_eq!(t.earlier.lines[0].turns, 2);
+        // Once the summary is a fifth of the limit, it is rewritten whole
+        // with the next turns, and stands for all of them.
+        t.earlier.lines[0].text = "y ".repeat(1_000);
+        for n in 4..=5 {
+            t.push(&c, look(n), &call("computer", &format!("c{n}"), ""));
+            t.note("x".repeat(3_000));
+        }
+        let mut asks = vec![];
+        let done = t.compact(&c, "sys", &mut |m| {
+            asks.push(m.last().unwrap()["content"][0]["text"].as_str().unwrap().to_string());
+            Ok("All of it, short.".into())
+        });
+        assert_eq!(asks.len(), 1);
+        assert!(asks[0].contains("Rewrite them together") && asks[0].contains("under 187 words"));
+        assert_eq!(done.note.as_deref(), Some("Summarized earlier activity"));
+        assert_eq!((t.earlier.lines.len(), t.earlier.lines[0].text.as_str(), t.earlier.lines[0].turns), (1, "All of it, short.", 2 + done.looks.len()));
+    }
+
+    #[test]
+    fn a_failed_rewrite_adds_a_paragraph_and_a_rambling_one_keeps_lines() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.fit(&client("m"), Some(4096));
+        t.earlier.push(Line { text: "y ".repeat(1_000), user: false, turns: 3 }, usize::MAX);
+        for n in 1..=3 {
+            t.push(&c, look(n), &call("computer", "", ""));
+            t.note("x".repeat(3_000));
+        }
+        let mut tries = 0;
+        t.compact(&c, "", &mut |_| {
+            tries += 1;
+            if tries == 1 { Err("HTTP 500".into()) } else { Ok("Then the title.".into()) }
+        });
+        assert_eq!(tries, 2);
+        assert_eq!(t.earlier.lines.iter().map(|l| l.turns).collect::<Vec<_>>(), [3, 2]);
+        for n in 4..=5 {
+            t.push(&c, look(n), &call("computer", "", ""));
+            t.note("x".repeat(3_000));
+        }
+        let done = t.compact(&c, "", &mut |_| Ok("z ".repeat(20_000)));
+        let note = done.note.unwrap();
+        assert!(note.contains("The summary was too long."), "{note}");
+        assert!(t.earlier.lines.last().unwrap().text.starts_with("Now 12:00:04."));
+    }
+
+    #[test]
+    fn a_summary_over_the_cap_stays_and_a_low_count_retires_all_but_the_newest() {
+        let mut e = Earlier::default();
+        e.push(Line { text: "a".into(), user: true, turns: 2 }, 100);
+        e.push(Line { text: "b".repeat(500), user: false, turns: 3 }, 100);
+        assert_eq!((e.lines.len(), e.omitted, e.lines[0].turns), (1, 2, 3));
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.fit(&client("m"), Some(4096));
+        for n in 1..=3 {
+            let mut counted = call("idle", "", "");
+            counted.prompt_tokens = 3_100;
+            t.push(&c, Look { text: "x".repeat(9_000), ..look(n) }, &counted);
+        }
+        assert_eq!(t.compact(&c, "", &mut no_summary).looks.len(), 2);
+    }
+
+    #[test]
+    fn a_stopped_summary_changes_nothing() {
+        let c = client("m").with_abort(Arc::new(AtomicBool::new(true)));
+        let mut t = Transcript::new("", Ttl::Short);
+        t.fit(&client("m"), Some(4096));
+        for n in 1..=3 {
+            t.push(&c, look(n), &call("computer", "", ""));
+        }
+        let done = t.compact(&c, "", &mut |_| Err(crate::ABORTED.into()));
+        assert!(done.looks.is_empty() && done.note.is_none());
+        assert_eq!((t.turns.len(), t.earlier.size()), (3, 0));
+    }
+
+    #[test]
     fn user_answers_outlast_other_turns_then_the_oldest_answer_goes() {
         let c = client("m");
         let mut t = Transcript::new("", Ttl::Short);
-        t.fit(Some(4096));
-        // The smallest budget holds three full summary lines.
-        for n in 0..=7 {
+        t.fit(&client("m"), Some(4096));
+        // The smallest limit's summary holds five full lines.
+        for n in 0..=8 {
             t.push(&c, look(n), &call("computer", "", ""));
             t.note("x".repeat(500));
-            if matches!(n, 0 | 3 | 5 | 6) {
+            if !matches!(n, 1 | 2) {
                 t.note_user(format!("The user answered: choice {n}"));
             }
-            t.trim();
-            assert!(t.earlier.size() <= t.budget / 6);
-            if n == 5 {
+            t.compact(&c, "", &mut no_summary);
+            assert!(t.earlier.size() <= 2_250);
+            if n == 7 {
                 let shown = t.earlier.after("");
                 assert!(shown.contains("(2 earlier turns not shown)"));
-                assert!(shown.contains("choice 0") && shown.contains("choice 3") && shown.contains("12:00:04."));
+                assert!(shown.contains("choice 0") && shown.contains("choice 6") && !shown.contains("12:00:01."));
             }
         }
-        let messages = t.messages(&c, "sys", &look(8));
+        let messages = t.messages(&c, "sys", &look(9));
         let text = messages[1]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("(4 earlier turns not shown)") && !text.contains("choice 0"));
-        assert!(text.contains("choice 3") && text.contains("choice 5") && text.contains("choice 6"));
+        assert!(text.contains("(3 earlier turns not shown)") && !text.contains("choice 0"));
+        assert!(text.contains("choice 3") && text.contains("choice 7"));
         t.clear();
-        assert_eq!(t.size(), 0);
+        assert_eq!(t.estimate(), 0);
     }
-
     #[test]
     fn zoom_survives_a_long_view_and_a_dropped_caption() {
         let mut t = Transcript::new("", Ttl::Short);
@@ -499,9 +819,9 @@ mod tests {
         tell.args = json!({"message":"Draft ready"});
         t.push(&c, look(1), &tell);
         t.note(format!("Shown.\n{}", "🌏".repeat(500)));
-        t.fit(Some(4096));
+        t.fit(&client("m"), Some(4096));
         t.push(&c, look(2), &call("idle", "", ""));
-        t.trim();
+        t.compact(&c, "", &mut no_summary);
         let line = &t.earlier.lines[0].text;
         assert!(line.contains("tell message=\"Draft ready\"; Shown. 🌏"));
         assert!(line.ends_with('…') && line.chars().count() == LINE_CHARS);
@@ -518,6 +838,7 @@ mod tests {
         assert!(t.messages(&off, "s", &look(2))[2].get("reasoning_content").is_none());
     }
 
+
     #[test]
     fn screenshots_and_old_turns_go_in_batches() {
         let c = client("m");
@@ -526,40 +847,104 @@ mod tests {
         let mut seen = vec![];
         for n in 0..9 {
             t.push(&c, look(n), &call("idle", "", ""));
-            assert!(t.trim().is_empty());
+            assert!(t.compact(&c, "", &mut no_summary).looks.is_empty());
             seen.push(shots(&t));
         }
         assert_eq!(seen, [1, 2, 3, 4, 2, 3, 4, 2, 3]);
         assert_eq!(t.looks().next().unwrap().detail, GONE);
         assert_eq!(t.messages(&c, "sys", &look(9))[1]["content"], json!([{"type":"text","text":format!("Goal: g\n\nNow 12:00:00.\n\n{GONE}")}]));
-        // Past the budget the oldest turns go, a quarter of it at once; the head stays.
+        // Past the limit the oldest turns go, down to half of it; the head stays.
         let big = "x".repeat(10_000);
         let mut dropped = 0;
         for n in 0..12 {
             t.push(&c, Look { text: big.clone(), ..look(n) }, &call("idle", "", ""));
-            dropped += t.trim().len();
+            dropped += t.compact(&c, "", &mut no_summary).looks.len();
+            assert!(t.tokens() <= t.limit, "{}", t.tokens());
         }
-        assert!(dropped > 0 && t.size() <= BUDGET);
+        assert!(dropped > 0);
         assert!(t.messages(&c, "s", &look(0))[1]["content"][0]["text"].as_str().unwrap().starts_with("Goal: g\n\n"));
     }
 
     #[test]
-    fn a_small_context_lowers_the_budget() {
+    fn the_context_sets_the_limit() {
         let mut t = Transcript::new("", Ttl::Short);
-        for (ctx, budget) in [(None, BUDGET), (Some(200_000), BUDGET), (Some(32_768), BUDGET), (Some(26_384), 49_152), (Some(4_096), MIN_BUDGET)] {
-            t.fit(ctx);
-            assert_eq!(t.budget, budget, "{ctx:?}");
-            assert_eq!(t.fit(ctx), None, "unchanged");
-        }
         let c = client("m");
+        for (ctx, limit) in [(None, 28_000), (Some(200_000), 28_000), (Some(32_000), 28_000), (Some(26_384), 22_384), (Some(4_096), MIN_LIMIT)] {
+            t.fit(&c, ctx);
+            assert_eq!(t.limit, limit, "{ctx:?}");
+            assert_eq!(t.fit(&c, ctx), None, "unchanged");
+        }
+        // A context set in Request options goes past Cube's, never past the listed one.
+        let mut wide = client("m");
+        wide.options.context = Some(128_000);
+        for (ctx, limit) in [(None, 124_000), (Some(200_000), 124_000), (Some(32_768), 28_768)] {
+            t.fit(&wide, ctx);
+            assert_eq!(t.limit, limit, "{ctx:?}");
+        }
+        wide.options.context = Some(8_000);
+        assert_eq!(t.fit(&wide, Some(200_000)), Some(4_000));
+        t.fit(&c, Some(4_096));
         for n in 0..10 {
             t.push(&c, Look { text: "x".repeat(3_000), ..look(n) }, &call("idle", "", ""));
-            t.trim();
+            t.compact(&c, "", &mut no_summary);
         }
         // The newest turn stays even when it alone is over.
         assert_eq!(t.looks().count(), 1);
     }
 
+    #[test]
+    fn the_providers_count_holds_and_only_changes_are_estimated() {
+        let c = client("claude-haiku-5-5");
+        let mut t = Transcript::new("", Ttl::Short);
+        assert_eq!(t.tokens(), FIXED, "nothing counted yet");
+        let mut first = call("idle", "", "");
+        first.prompt_tokens = 5_000;
+        t.push(&c, Look { jpeg: Some(jpeg(1440, 777)), ..look(1) }, &first);
+        let reply = tokens(t.turns[0].reply_chars);
+        assert_eq!(t.turns[0].shot, 1_492);
+        assert_eq!(t.tokens(), 5_000 + reply);
+        t.note("x".repeat(300));
+        assert_eq!(t.tokens(), 5_000 + tokens(t.turns[0].reply_chars + 300));
+        // A provider that doesn't count leaves the last count standing.
+        t.push(&c, look(2), &call("idle", "", ""));
+        let before = t.tokens();
+        assert!(before > 5_000 + reply + 100);
+        // A screenshot that goes takes its estimate with it.
+        let gone = t.turns[0].shot + tokens(t.turns[0].look.detail.len() + t.turns[0].look.caption.len()) - tokens(GONE.len());
+        t.turns[0].look.jpeg = None;
+        t.turns[0].look.detail = GONE.into();
+        t.turns[0].look.caption.clear();
+        assert!(t.tokens().abs_diff(before - gone) <= 2, "{} vs {}", t.tokens(), before - gone);
+    }
+
+    #[test]
+    fn screenshots_are_counted_as_each_family_reads_images() {
+        assert_eq!(jpeg_size(&jpeg(1440, 777)), Some((1440, 777)));
+        assert_eq!(jpeg_size(&[0xFF, 0xD8]), None);
+        assert_eq!(jpeg_size(b"not a jpeg"), None);
+        let cases = [
+            (Vision::Claude, 1440, 777, 1_492),
+            (Vision::Claude, 2880, 1800, 1_600),
+            (Vision::Gpt, 1440, 777, 85 + 170 * 6),
+            (Vision::Gpt, 512, 512, 85 + 170),
+            (Vision::Gemini, 1440, 777, 258 * 4),
+            (Vision::Gemini, 300, 200, 258),
+            (Vision::Patches, 1440, 777, 52 * 28),
+        ];
+        for (vision, w, h, want) in cases {
+            assert_eq!(vision.tokens(w, h), want, "{vision:?} {w}×{h}");
+        }
+        let of = |endpoint: &str, model: &str| Vision::of(&Client::new(endpoint, "", model));
+        assert_eq!(of("https://openrouter.ai/api/v1", "anthropic/claude-haiku-5-5"), Vision::Claude);
+        assert_eq!(of("https://api.anthropic.com", "claude-opus-5-5"), Vision::Claude);
+        assert_eq!(of("https://openrouter.ai/api/v1", "openai/gpt-5.2"), Vision::Gpt);
+        assert_eq!(of("https://openrouter.ai/api/v1", "openai/o4-mini"), Vision::Gpt);
+        assert_eq!(of("https://api.openai.com/v1", "some-model"), Vision::Gpt);
+        assert_eq!(of("https://openrouter.ai/api/v1", "google/gemini-3-flash"), Vision::Gemini);
+        assert_eq!(of("https://generativelanguage.googleapis.com/v1beta/openai", "x"), Vision::Gemini);
+        assert_eq!(of("http://localhost:5000/v1", "qwen3-vl"), Vision::Patches);
+        assert_eq!(of("http://localhost:5000/v1", "ollama"), Vision::Patches, "o, then no digit");
+    }
     #[test]
     fn the_record_names_screenshots() {
         let c = client("m");

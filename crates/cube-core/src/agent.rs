@@ -1787,8 +1787,27 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
 }
 
 impl Task<'_> {
+    /// Before a turn's look, so the time a summary takes never comes
+    /// between a look and the action it led to.
+    fn compact(&mut self) {
+        let (client, tools, u) = (&self.client, &self.tools, &mut self.usage);
+        let t0 = Instant::now();
+        let done = self.transcript.compact(client, &self.system, &mut |m| {
+            let p = client.prose(m, tools)?;
+            u.cost += p.cost.unwrap_or(0.0);
+            u.cost_unknown |= p.cost.is_none();
+            (u.prompt, u.cached) = (u.prompt + p.prompt_tokens, u.cached + p.cached_tokens);
+            Ok(p.text)
+        });
+        if let Some(note) = done.note {
+            self.usage.model_ms += t0.elapsed().as_millis();
+            say!(self.ctx.console, "{note}");
+        }
+    }
+
     /// One turn: look, ask the model, act. False: the task is over.
     fn turn(&mut self, turn: usize) -> Result<bool, String> {
+        self.compact();
         let started = Instant::now();
         if !takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn) {
             return Ok(false);
@@ -1865,10 +1884,7 @@ impl Task<'_> {
         self.bad_replies = 0;
         self.transcript.push(&self.client, look, &call);
         self.shown.push(turn);
-        if let Some(chars) = self.transcript.fit(context) {
-            say!(self.ctx.console, "{} · conversation kept under {chars} characters", context_note(&self.client));
-        }
-        self.transcript.trim();
+        self.transcript.fit(&self.client, context);
         let model_ms = t0.elapsed().as_millis();
         let timing = format!("turn {turn}: {n_ocr} OCR marks in {ocr_ms} ms, {n_ax} AX controls in {ax_ms} ms, model {model_ms} ms, {}", call.usage_note());
         if call.name != "computer" {
@@ -2103,14 +2119,6 @@ fn check_evidence(args: &Value, shown: &[usize], acted: usize) -> Result<Vec<(us
         ));
     }
     Ok(out)
-}
-
-/// "muse context 32768 tokens", from the endpoint's model list.
-pub(crate) fn context_note(client: &Client) -> String {
-    match client.context_tokens() {
-        Some(n) => format!("{} context {n} tokens", client.model),
-        None => format!("{} context not listed", client.model),
-    }
 }
 
 /// "62% of 48210 prompt tokens from cache".
@@ -2661,7 +2669,7 @@ pub(crate) mod tests {
         let jpeg = screen::jpeg(&frame).unwrap();
         let (system, tools) = (system(false), tools(false));
         let mut t = Transcript::new("Goal: say whether the window is blank, then call done.", cube_llm::Ttl::Short);
-        eprintln!("{} · budget {:?}", context_note(&client), t.fit(client.context_tokens()));
+        t.fit(&client, client.context_tokens());
         let mut seen = vec![];
         for turn in 1..=3 {
             let look = Look { text: "In front: Preview · window \"blank\"".into(), caption: format!("Above: screenshot of the window, 64x48 px (turn {turn})."), jpeg: Some(jpeg.clone()), ..Default::default() };

@@ -37,6 +37,7 @@ use cube_core::agent::ApprovalPolicy;
 use cube_core::config::{Config, KeySource};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
 use cube_llm::route::PRESETS;
+use cube_llm::transcript::CONTEXT;
 
 use cube_host::Voice;
 
@@ -320,7 +321,7 @@ const FIELDS: [(Field, &str, &str); 15] = [
     (Field::Endpoint, "Endpoint", "Where model requests go. ←→ choose a provider; Enter types any OpenAI-compatible or Anthropic URL, which is kept with the providers. A base URL is probed for its chat route; one ending in /chat/completions or /messages is used as is. Del twice forgets the selected URL, if it’s one you added."),
     (Field::ApiKey, "  API key", "The key for the endpoint above: each endpoint keeps its own, and choosing one switches to its key. Saved in config.json, readable only by you. Left empty, Cube uses the provider’s environment variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or CUBE_API_KEY. Servers on this machine usually need none."),
     (Field::Model, "Model", "Enter lists the models the endpoint offers (OpenRouter: only those that take images); type to filter. If it can’t list them, Enter uses what you type."),
-    (Field::Options, "  Request options", "What each request sends besides the conversation, for the endpoint and model above: temperature, top_p, max tokens, reasoning effort, tool choice, whether reasoning is kept, and any extra field. Enter opens them. When a provider refuses a field, the log shows its words: change that field here."),
+    (Field::Options, "  Request options", "Press Enter to adjust how much history the model sees, how long replies can be, and other model settings."),
     (Field::Screen, "Capture scope", cube_core::os::SCREEN_HELP),
     (Field::Cursor, "Borrow cursor", "Lets Cube move your pointer for hover, drag, and pointer actions it can’t perform through accessibility. Cube waits for idle input before using it."),
     (Field::Tools, "Tools", "Which tools the model has while Cube is always on. One that’s on is in the model’s tools and allowed; one that’s off is left out, and refused if the model calls it anyway. Enter opens them."),
@@ -628,20 +629,22 @@ enum Opt {
     Temperature,
     TopP,
     MaxTokens,
+    Context,
     Reasoning,
     ToolChoice,
     KeepReasoning,
     Extra,
 }
 
-const OPTS: [(Opt, &str, &str); 7] = [
-    (Opt::Temperature, "Temperature", "Cube uses 0.2 except on Anthropic Messages, where it leaves temperature to Claude unless tool choice is Forced. ←→ steps, Enter types a value."),
-    (Opt::TopP, "Top P", "Not sent unless you set it. ←→ steps, Enter types a value."),
-    (Opt::MaxTokens, "Max output tokens", "Caps the answer. Cube’s: 4096 on Anthropic Messages, which requires it; not sent elsewhere. Models that want max_completion_tokens instead: add it under Extra fields."),
-    (Opt::Reasoning, "Reasoning effort", "Sent as reasoning_effort, OpenRouter’s reasoning.effort or Anthropic’s output_config.effort. Enter types any level the provider knows (minimal, xhigh, …)."),
-    (Opt::ToolChoice, "Tool choice", "Auto (Cube’s) lets Claude think before calling a tool. If the model answers in prose, Cube asks once more. Forced requires a tool call. Not sent leaves tool_choice out."),
-    (Opt::KeepReasoning, "Keep reasoning", "Kept (Cube’s): the model’s reasoning goes back to it with its earlier calls, and a local server (llama.cpp, vLLM, …) is asked to keep it in its template (chat_template_kwargs), Z.ai with thinking.clear_thinking. Not kept: for a provider that refuses reasoning fields in a request."),
-    (Opt::Extra, "Extra fields", "A JSON object merged into the request last: a value adds or replaces a field, null removes one. Example: {\"parallel_tool_calls\": null, \"top_k\": 40}"),
+const OPTS: [(Opt, &str, &str); 8] = [
+    (Opt::Temperature, "Temperature", "Higher values make responses more varied."),
+    (Opt::TopP, "Top P", "Lower values narrow the range of words the model considers."),
+    (Opt::MaxTokens, "Max output tokens", "Limits the length of each response. For models that use max_completion_tokens, set it under Extra fields."),
+    (Opt::Context, "Soft context limit", "A larger context keeps more conversation detail before Cube summarizes older activity. Smaller settings can save time and money. If your model has a lower limit, Cube uses that limit."),
+    (Opt::Reasoning, "Reasoning effort", "Choose how much effort the model spends thinking. Use a level your provider supports."),
+    (Opt::ToolChoice, "Tool choice", "Auto lets the model choose when to use a tool. Required asks the provider to enforce a tool call."),
+    (Opt::KeepReasoning, "Keep reasoning", "Include earlier reasoning so the model can build on it."),
+    (Opt::Extra, "Extra fields", "Add or override request fields with a JSON object like {\"top_k\": 40}. Use null to remove a field."),
 ];
 
 /// What each always-on tool lets the model do, by its name in `config::TOOLS`.
@@ -660,6 +663,7 @@ fn tool_help(name: &str) -> &'static str {
 const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
 const MAX_TOKENS: [Option<u64>; 6] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384)];
+const CONTEXTS: [u64; 7] = [8_000, 16_000, CONTEXT, 64_000, 128_000, 200_000, 1_000_000];
 const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
 const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
 
@@ -682,20 +686,24 @@ impl Opt {
     fn value(self, o: &Options, protocol: cube_llm::route::Protocol) -> String {
         match self {
             Opt::Temperature => match &o.temperature {
-                Param::Cube => o.cube_temperature(protocol).map_or_else(|| "Cube’s (not sent)".into(), |t| format!("Cube’s ({t})")),
-                Param::Off => "Not sent".into(),
+                Param::Cube => o.cube_temperature(protocol).map_or_else(|| "Cube default".into(), |t| format!("Cube default ({t})")),
+                Param::Off => "Provider default".into(),
                 Param::Set(t) => num(*t),
             },
-            Opt::TopP => o.top_p.map_or("Not sent".into(), num),
-            Opt::MaxTokens => o.max_tokens.map_or("Cube’s".into(), |n| n.to_string()),
-            Opt::Reasoning => o.reasoning.clone().unwrap_or_else(|| "Not sent".into()),
+            Opt::TopP => o.top_p.map_or("Provider default".into(), num),
+            Opt::MaxTokens => o.max_tokens.map_or_else(|| match protocol {
+                cube_llm::route::Protocol::Anthropic => format!("Cube default ({})", cube_llm::options::MAX_TOKENS),
+                cube_llm::route::Protocol::OpenAi => "Provider default".into(),
+            }, |n| n.to_string()),
+            Opt::Context => format!("{} tokens", cube_llm::options::token_count(o.context.unwrap_or(CONTEXT))),
+            Opt::Reasoning => o.reasoning.clone().unwrap_or_else(|| "Provider default".into()),
             Opt::ToolChoice => match o.tool_choice {
-                ToolChoice::Auto => "Auto (Cube’s)".into(),
-                ToolChoice::Forced => "Forced".into(),
-                ToolChoice::Off => "Not sent".into(),
+                ToolChoice::Auto => "Auto".into(),
+                ToolChoice::Forced => "Required".into(),
+                ToolChoice::Off => "Provider default".into(),
             },
-            Opt::KeepReasoning if o.drop_reasoning => "Not kept".into(),
-            Opt::KeepReasoning => "Kept (Cube’s)".into(),
+            Opt::KeepReasoning if o.drop_reasoning => "Off".into(),
+            Opt::KeepReasoning => "On".into(),
             Opt::Extra if o.extra.is_empty() => "None".into(),
             Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
         }
@@ -709,6 +717,7 @@ impl Opt {
             Opt::Temperature => if let Param::Set(t) = o.temperature { num(t) } else { String::new() },
             Opt::TopP => o.top_p.map(num).unwrap_or_default(),
             Opt::MaxTokens => o.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
+            Opt::Context => o.context.map(|n| n.to_string()).unwrap_or_default(),
             Opt::Reasoning => o.reasoning.clone().unwrap_or_default(),
             Opt::ToolChoice | Opt::KeepReasoning => String::new(),
             Opt::Extra if o.extra.is_empty() => String::new(),
@@ -720,6 +729,17 @@ impl Opt {
             Opt::Temperature => o.temperature = step(&TEMPERATURES, &o.temperature, dir),
             Opt::TopP => o.top_p = step(&TOP_PS, &o.top_p, dir),
             Opt::MaxTokens => o.max_tokens = step(&MAX_TOKENS, &o.max_tokens, dir),
+            Opt::Context => {
+                let current = o.context.unwrap_or(CONTEXT);
+                let next = if dir < 0 {
+                    CONTEXTS.iter().rev().find(|&&n| n < current)
+                } else {
+                    CONTEXTS.iter().find(|&&n| n > current)
+                };
+                if let Some(&size) = next {
+                    o.context = (size != CONTEXT).then_some(size);
+                }
+            }
             Opt::Reasoning => o.reasoning = step(&EFFORTS, &o.reasoning.as_deref(), dir).map(String::from),
             Opt::ToolChoice => o.tool_choice = step(&TOOL_CHOICES, &o.tool_choice, dir),
             Opt::KeepReasoning => o.drop_reasoning = !o.drop_reasoning,
@@ -732,6 +752,7 @@ impl Opt {
             Opt::Temperature => o.temperature = d.temperature,
             Opt::TopP => o.top_p = d.top_p,
             Opt::MaxTokens => o.max_tokens = d.max_tokens,
+            Opt::Context => o.context = d.context,
             Opt::Reasoning => o.reasoning = d.reasoning,
             Opt::ToolChoice => o.tool_choice = d.tool_choice,
             Opt::KeepReasoning => o.drop_reasoning = d.drop_reasoning,
@@ -746,6 +767,14 @@ impl Opt {
             Opt::Temperature => o.temperature = if v.is_empty() { Param::Cube } else { Param::Set(number()?) },
             Opt::TopP => o.top_p = if v.is_empty() { None } else { Some(number()?) },
             Opt::MaxTokens => o.max_tokens = if v.is_empty() { None } else { Some(v.parse().map_err(|_| format!("“{v}” isn’t a whole number"))?) },
+            Opt::Context if v.is_empty() => o.context = None,
+            Opt::Context => {
+                let (digits, scale) = v.strip_suffix(['k', 'K']).map_or((v, 1), |digits| (digits, 1000));
+                let size = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(scale))
+                    .filter(|&n| n >= CONTEXTS[0])
+                    .ok_or("Enter at least 8,000 tokens, like 16k or 16000.")?;
+                o.context = (size != CONTEXT).then_some(size);
+            }
             Opt::Reasoning => o.reasoning = Some(v.to_string()).filter(|v| !v.is_empty()),
             Opt::ToolChoice | Opt::KeepReasoning => {}
             Opt::Extra => {
@@ -1647,7 +1676,7 @@ impl App {
             ],
             Screen::Settings { edit: Some(_), .. } => &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))],
             Screen::Settings { .. } if self.opts.as_ref().is_some_and(|p| p.edit.is_some()) => {
-                &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("empty", "Cube’s", None), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))]
+                &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("Blank", "use default", None), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))]
             }
             Screen::Settings { .. } if self.tool_sel.is_some() => &[
                 ("↑↓", "choose", None),
@@ -1657,7 +1686,7 @@ impl App {
             Screen::Settings { .. } if self.opts.is_some() => &[
                 ("↑↓", "choose", None),
                 ("←→ Enter", "change", None),
-                ("Del", "Cube’s", Some((KeyCode::Delete, NONE))),
+                ("Del", "reset", Some((KeyCode::Delete, NONE))),
                 ("Esc", "back", Some((KeyCode::Esc, NONE))),
             ],
             Screen::Settings { sel, .. } if FIELDS[*sel].0 == Field::Endpoint => &[
@@ -3504,10 +3533,10 @@ mod tests {
             t.draw(|f| a.draw(f)).unwrap();
             format!("{}", t.backend())
         };
-        assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Cube’s defaults")), "{}", render(&a));
+        assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Defaults")), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
         let open = tall(&a);
-        assert!(open.contains("Request options · anthropic/claude-haiku-5.5 at https://openrouter.ai/api/v1") && open.contains("‹ Cube’s (0.2) ›"), "{open}");
+        assert!(open.contains("Request options · anthropic/claude-haiku-5.5 at https://openrouter.ai/api/v1") && open.contains("‹ Cube default (0.2) ›"), "{open}");
         assert!(open.contains(r#"Sends (chat/completions): {"tool_choice":"auto","parallel_tool_calls":false,"temperature":0.2}"#), "{open}");
         // ←→ steps: temperature not sent.
         press(&mut a, KeyCode::Right);
@@ -3522,9 +3551,31 @@ mod tests {
         type_text(&mut a, "0.9");
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.options().top_p, Some(0.9));
+        assert!(open.contains("Soft context limit"), "{open}");
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Down);
+        assert!(tall(&a).contains("‹ 32k tokens ›"));
+        press(&mut a, KeyCode::Right);
+        assert!(tall(&a).contains("‹ 64k tokens ›"));
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.cfg.options().context, None);
+        press(&mut a, KeyCode::Left);
+        assert!(tall(&a).contains("‹ 16k tokens ›"));
+        press(&mut a, KeyCode::Delete);
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "4000");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least 8,000 tokens")) && a.opts.as_ref().unwrap().edit.is_some());
+        for _ in 0..4 {
+            press(&mut a, KeyCode::Backspace);
+        }
+        type_text(&mut a, "64k");
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.cfg.options().context, Some(128_000));
         // Tool choice: Enter steps too.
-        assert!(open.contains("Auto (Cube’s)"), "{open}");
-        for _ in 0..3 {
+        assert!(open.lines().any(|line| line.contains("Tool choice") && line.contains("Auto")), "{open}");
+        for _ in 0..2 {
             press(&mut a, KeyCode::Down);
         }
         press(&mut a, KeyCode::Enter);
@@ -3532,7 +3583,7 @@ mod tests {
         // Keep reasoning: Enter switches it off and back on.
         press(&mut a, KeyCode::Down);
         press(&mut a, KeyCode::Enter);
-        assert!(a.cfg.options().drop_reasoning && tall(&a).contains("‹ Not kept ›"));
+        assert!(a.cfg.options().drop_reasoning && tall(&a).contains("‹ Off ›"));
         press(&mut a, KeyCode::Enter);
         assert!(!a.cfg.options().drop_reasoning);
         // Extra fields: a JSON object, and never the conversation's own.
@@ -3551,7 +3602,7 @@ mod tests {
         press(&mut a, KeyCode::Delete);
         press(&mut a, KeyCode::Esc);
         assert!(a.opts.is_none());
-        assert!(render(&a).contains("temperature not sent · top_p 0.9 · tool choice forced"), "{}", render(&a));
+        assert!(render(&a).contains("temperature provider default · Top P 0.9 · tool choice required"), "{}", render(&a));
         // Another model has its own.
         let mut cfg = a.cfg.clone();
         cfg.model = "openai/gpt-5.2".into();

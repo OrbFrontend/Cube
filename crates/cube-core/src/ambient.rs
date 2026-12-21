@@ -1494,6 +1494,37 @@ impl Engine<'_> {
         self.inbox.iter().map(|(t, m)| (clock_at(*t), m.clone())).collect()
     }
 
+    /// After a look and what it led to, so a summary never comes between
+    /// a look and its action. What the user said in a retired look moves
+    /// to the head.
+    fn compact(&mut self) {
+        let on = self.tools_on();
+        let (system, tools) = (system_prompt(&on, self.ctx.display.is_some()), tools(&on));
+        // Spent: the oldest turns keep a line each instead.
+        let spent = self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour;
+        let (client, spend, total) = (&self.client, &mut self.spend, &mut self.total);
+        let done = self.transcript.compact(client, &system, &mut |m| {
+            if spent {
+                return Err("Hourly model budget reached.".into());
+            }
+            let p = client.prose(m, &tools)?;
+            let cost = p.cost.unwrap_or(0.0);
+            spend.push_back((Instant::now(), cost));
+            *total += cost;
+            Ok(p.text)
+        });
+        if let Some(note) = done.note {
+            self.link.log(Kind::Info, note);
+            let (hour, total) = (self.spent_hour(), self.total);
+            let mut s = self.link.shared.lock();
+            (s.spent_hour, s.spent_total) = (hour, total);
+        }
+        if keep_earlier(&mut self.earlier, &mut self.heard, &done.looks) {
+            self.transcript.head = head(&self.earlier);
+            self.publish_said();
+        }
+    }
+
     /// Show what the user said; after a change, also keep it for next time.
     fn publish_said(&self) {
         let said = self.said();
@@ -1815,6 +1846,7 @@ impl Engine<'_> {
             let due = may_look(!self.inbox.is_empty(), since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && chats(&self.tools_on()) {
                 let chatted = self.chat(&e);
+                self.compact();
                 // Unless the chat ended the conversation, or you paused meanwhile.
                 if self.ended.is_none() && !self.paused {
                     self.link.set_state(State::Held(e));
@@ -1931,6 +1963,7 @@ impl Engine<'_> {
                 _ => (frame, true),
             };
             self.look(frame, t, settled)?;
+            self.compact();
             if burst {
                 self.settle = Some((key, Instant::now() + SETTLE));
             }
@@ -2029,12 +2062,7 @@ impl Engine<'_> {
         self.inbox.clear();
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         self.transcript.push(&self.client, look, &call);
-        if let Some(chars) = self.transcript.fit(context) {
-            self.link.log(Kind::Info, format!("{} · conversation kept under {chars} characters", agent::context_note(&self.client)));
-        }
-        if keep_earlier(&mut self.earlier, &mut self.heard, &self.transcript.trim()) {
-            self.transcript.head = head(&self.earlier);
-        }
+        self.transcript.fit(&self.client, context);
         self.publish_said();
         let cost = call.cost.unwrap_or(0.0);
         self.spend.push_back((Instant::now(), cost));
@@ -2697,7 +2725,7 @@ mod tests {
     fn a_decline_outlasts_its_look_without_repeating_the_users_message() {
         let c = Client::new("http://localhost:5000/v1", "", "m");
         let mut t = Transcript::new("", cube_llm::Ttl::Hour);
-        t.fit(Some(4096));
+        t.fit(&c, Some(4096));
         let said = [("12:00:00".into(), "check the draft".into())];
         let look = look_of(&said, None, "Notes", "", "the window", &blank(4, 4), vec![1]);
         let mut heard = vec![(look.id, said[0].0.clone(), said[0].1.clone())];
@@ -2709,7 +2737,8 @@ mod tests {
         t.push(&c, look, &call);
         declined(&mut t, "click Save");
         t.push(&c, Look { jpeg: Some(vec![2]), ..Default::default() }, &call);
-        assert!(keep_earlier(&mut earlier, &mut heard, &t.trim()));
+        let done = t.compact(&c, "sys", &mut |_| Err("off".into()));
+        assert!(keep_earlier(&mut earlier, &mut heard, &done.looks));
         t.head = head(&earlier);
         let messages = t.messages(&c, "sys", &Look::default());
         let text = messages[1]["content"][0]["text"].as_str().unwrap();

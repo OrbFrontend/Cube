@@ -171,6 +171,16 @@ impl ToolCall {
     }
 }
 
+/// An answer in words (`Client::prose`).
+#[derive(Debug)]
+pub struct Prose {
+    pub text: String,
+    pub cost: Option<f64>,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+
 /// One parsed answer.
 struct Reply {
     call: Option<(String, Value)>,
@@ -324,9 +334,10 @@ impl Client {
     }
 
     /// The request body for this route, with or without cache markers.
-    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool) -> Result<Vec<u8>, String> {
+    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, prose: bool) -> Result<Vec<u8>, String> {
         let has_tools = tools.as_array().is_some_and(|t| !t.is_empty());
-        let fields = self.options.fields(r.protocol, Dialect::of(&self.endpoint), has_tools);
+        let (dialect, o) = (Dialect::of(&self.endpoint), &self.options);
+        let fields = if prose { o.prose_fields(r.protocol, dialect, has_tools) } else { o.fields(r.protocol, dialect, has_tools) };
         let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
         match r.protocol {
             Protocol::OpenAi => {
@@ -378,7 +389,7 @@ impl Client {
     /// 404/405, and as a last resort drop the cache markers. Only status codes
     /// decide; the provider's words go into the error as they are.
     /// Ok: the answer, its protocol and the bytes sent for it, retries included.
-    fn request(&self, messages: &[Value], tools: &Value) -> Result<(Value, Protocol, usize), String> {
+    fn request(&self, messages: &[Value], tools: &Value, prose: bool) -> Result<(Value, Protocol, usize), String> {
         let model = self.model.clone();
         if model.is_empty() {
             return Err("No model is selected. Pick one in Settings › Model.".into());
@@ -394,7 +405,7 @@ impl Client {
         'routes: for (i, r) in routes.iter().enumerate() {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
-                let body = self.body(r, messages, tools, markers)?;
+                let body = self.body(r, messages, tools, markers, prose)?;
                 let (status, text) = self.post(r, auth, body, &mut sent)?;
                 let (status, text) = if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -463,7 +474,7 @@ impl Client {
     /// One request; the model must answer with exactly one tool call. A model
     /// that answers in prose is asked once more.
     pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
-        let (v, protocol, mut sent_bytes) = self.request(messages, tools)?;
+        let (v, protocol, mut sent_bytes) = self.request(messages, tools, false)?;
         let mut reply = parse(&v, protocol)?;
         if reply.call.is_none() {
             eprintln!("{} answered without a tool call; asking again.", self.model);
@@ -477,7 +488,7 @@ impl Client {
                 again.push(reply.message);
             }
             again.push(json!({"role":"user","content":NUDGE}));
-            let (v, protocol, sent) = self.request(&again, tools)?;
+            let (v, protocol, sent) = self.request(&again, tools, false)?;
             sent_bytes += sent;
             let mut second = parse(&v, protocol)?;
             second.prepend_prose(&reply.text);
@@ -492,6 +503,28 @@ impl Client {
             name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens,
             sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text,
         })
+    }
+
+    /// One request answered in words, with the same tools sent (they are
+    /// part of the cached prefix) and none allowed. An answer cut off at the
+    /// token limit is refused: its end is missing.
+    pub fn prose(&self, messages: &[Value], tools: &Value) -> Result<Prose, String> {
+        let (v, protocol, _) = self.request(messages, tools, true)?;
+        let reply = parse(&v, protocol)?;
+        let stop = v["choices"][0]["finish_reason"].as_str().or(v["stop_reason"].as_str()).unwrap_or("");
+        if matches!(stop, "length" | "max_tokens") {
+            return Err("The summary reached the model’s output limit. Check Max output tokens in Request options.".into());
+        }
+        let text = reply.text.trim().to_string();
+        if text.is_empty() {
+            return Err(format!("{} returned an empty summary.", self.model));
+        }
+        Ok(Prose { text, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens })
+    }
+
+    /// Whether calls end now: Cube is quitting, or the halt holds.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped().is_some()
     }
 
     /// Only trimming needs the context, so the first look can ask for it
@@ -997,6 +1030,21 @@ mod tests {
         );
         assert_eq!(m[3], json!({"role":"tool","tool_call_id":"abc","content":"watching"}));
         assert_eq!(m[4]["content"][0]["text"], "2");
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_summary_is_asked_in_words_and_a_cut_one_is_refused() {
+        let words = |finish: &str| json!({"choices":[{"message":{"content":" Opened Notes. "},"finish_reason":finish}],"usage":{"prompt_tokens":900,"cost":0.001}}).to_string();
+        let (addr, server) = serve(vec![(200, words("stop")), (200, words("length")), (200, json!({"choices":[{"message":{"content":""}}]}).to_string())]);
+        let c = test_client(format!("{addr}/v1"));
+        let tools = json!([{"type":"function","function":{"name":"idle","parameters":{"type":"object"}}}]);
+        let p = c.prose(&turn(), &tools).unwrap();
+        assert_eq!((p.text.as_str(), p.prompt_tokens, p.cost), ("Opened Notes.", 900, Some(0.001)));
+        assert!(c.prose(&turn(), &tools).unwrap_err().contains("Max output tokens"));
+        assert!(c.prose(&turn(), &tools).unwrap_err().contains("empty summary"));
+        let seen = server.join().unwrap();
+        assert_eq!((&seen[0].2["tool_choice"], &seen[0].2["tools"]), (&json!("none"), &tools));
     }
 
     #[test]
