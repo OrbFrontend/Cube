@@ -1008,12 +1008,14 @@ fn watch_change(seen: Option<&Frame>, looked: Option<&Frame>, thumb: &Frame) -> 
 }
 
 /// A change outside the crop can matter too, for example a new dialog.
-fn plan_change(planned: &Frame, fresh: &Frame, whole: Option<(&Frame, &Frame)>) -> f64 {
+/// `moving` (in the crop, in the whole view) counts as unchanged: what moves
+/// by itself, such as a game or a video (lab 55).
+fn plan_change(planned: &Frame, fresh: &Frame, whole: Option<(&Frame, &Frame)>, moving: [Option<&screen::Moving>; 2]) -> f64 {
     if planned.zoom.is_some() != fresh.zoom.is_some() {
         return 1.0;
     }
-    let local = screen::diff(planned, fresh, None).global;
-    whole.map_or(local, |(old, new)| local.max(screen::diff(old, new, None).global))
+    let local = screen::changed_share(planned, fresh, moving[0]);
+    whole.map_or(local, |(old, new)| local.max(screen::changed_share(old, new, moving[1])))
 }
 
 /// Change tracking for one view: the window (window mode) or one display.
@@ -2431,18 +2433,39 @@ impl Engine<'_> {
             return Ok(());
         }
         // While zoomed, check both the whole view and the picture used to aim.
-        let (mut frame, moved) = if self.ctx.zoomed() {
-            let display = self.ctx.display.clone();
-            let baseline = self.watches.get(&view_key(display.as_ref())).and_then(|w| w.looked.as_ref());
-            let (thumb, frame) = self.ctx.grab_watch(display, THUMB_SIDE, |_| true)?;
-            let frame = frame.expect("requested a look");
-            let moved = baseline.map_or(1.0, |old| plan_change(planned, &frame, Some((old, &thumb))));
-            (frame, moved)
-        } else {
-            let frame = self.ctx.grab()?;
-            let moved = plan_change(planned, &frame, None);
-            (frame, moved)
+        let zoomed = self.ctx.zoomed();
+        let display = self.ctx.display.clone();
+        let baseline = zoomed.then(|| self.watches.get(&view_key(display.as_ref())).and_then(|w| w.looked.clone())).flatten();
+        let grab = |ctx: &mut agent::Ctx| -> Result<(Frame, Option<Frame>), String> {
+            if !zoomed {
+                return Ok((ctx.grab()?, None));
+            }
+            let (thumb, frame) = ctx.grab_watch(display.clone(), THUMB_SIDE, |_| true)?;
+            Ok((frame.expect("requested a look"), Some(thumb)))
         };
+        let change = |frame: &Frame, thumb: Option<&Frame>, moving| match (&baseline, thumb) {
+            (Some(old), Some(thumb)) => plan_change(planned, frame, Some((old, thumb)), moving),
+            _ if zoomed => 1.0,
+            _ => plan_change(planned, frame, None, moving),
+        };
+        let (mut frame, thumb) = grab(&mut self.ctx)?;
+        let mut moved = change(&frame, thumb.as_ref(), [None, None]);
+        // The look and this capture, no input between: a sample of what
+        // moves by itself for the batch's checks too.
+        let before = frame.clone();
+        if moved > STALE && (baseline.is_some() || !zoomed) {
+            // Before giving up, leave out what moves by itself: changed since
+            // the look and again a moment later (lab 55).
+            overlay::pump(agent::MOVING_GAP.as_secs_f64());
+            let (later, later_thumb) = grab(&mut self.ctx)?;
+            let local = screen::Moving::between((planned, &frame), (&frame, &later));
+            let whole = match (&baseline, &thumb, &later_thumb) {
+                (Some(old), Some(t), Some(t2)) => screen::Moving::between((old, t), (t, t2)),
+                _ => None,
+            };
+            moved = change(&later, later_thumb.as_ref(), [local.as_ref(), whole.as_ref()]);
+            frame = later;
+        }
         if moved > STALE {
             self.link.log(Kind::Yield, format!("Skipped the plan after {:.0}% of the captured view changed", moved * 100.0));
             self.transcript.note("Not done: the screen changed before acting. Look again.");
@@ -2459,7 +2482,8 @@ impl Engine<'_> {
         let mut log = vec![];
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
         let link = self.link;
-        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, planned, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on }, &mut acting);
+        let seen = agent::Seen { frame: planned.clone(), sample: Some((planned.clone(), before)) };
+        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on }, &mut acting);
         if !acted {
             self.link.log(Kind::Act, steps);
         }
@@ -2769,18 +2793,43 @@ mod tests {
         let zoom = screen::Zoom::from_whole(whole.bounds, agent::MAX_SIDE, [0., 0., 25., 25.]).unwrap();
         let crop = |f| zoom.crop(f, agent::MAX_SIDE).unwrap();
         let planned = crop(&whole);
-        let change = |f| plan_change(&planned, &crop(f), Some((&whole, f)));
+        let change = |f| plan_change(&planned, &crop(f), Some((&whole, f)), [None, None]);
         assert_eq!(change(&whole), 0.0);
         let mut pixels = whole.rgba().to_vec();
         pixels[5000 * 4..].fill(0);
         let outside = Frame::new(100, 100, pixels, whole.bounds);
-        assert_eq!(plan_change(&planned, &crop(&outside), None), 0.0);
+        assert_eq!(plan_change(&planned, &crop(&outside), None, [None, None]), 0.0);
         assert!(change(&outside) > STALE);
         let mut pixels = whole.rgba().to_vec();
         pixels[..1000 * 4].fill(0);
         let inside = Frame::new(100, 100, pixels, whole.bounds);
-        assert!(plan_change(&whole, &inside, None) < STALE);
+        assert!(plan_change(&whole, &inside, None, [None, None]) < STALE);
         assert!(change(&inside) > STALE);
+    }
+
+    /// Lab 55: a video beside the plan's target made every plan stale. What
+    /// changed since the look and again a moment later is left out; a dialog
+    /// that came up meanwhile still counts.
+    #[test]
+    fn what_moves_by_itself_does_not_make_a_plan_stale() {
+        let shot = |t: u8, dialog: bool| {
+            let (w, h) = (160, 100);
+            let mut px = vec![0u8; w * h * 4];
+            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = i % w;
+                let v = if x < 80 { 40 + t * 60 } else if dialog && x >= 100 { 255 } else { 0 };
+                p[..3].fill(v);
+            }
+            Frame::new(w, h, px, ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+        };
+        let stale = |planned: &Frame, pre: &Frame, later: &Frame| {
+            let moving = screen::Moving::between((planned, pre), (pre, later));
+            (plan_change(planned, pre, None, [None, None]), plan_change(planned, later, None, [moving.as_ref(), None]))
+        };
+        let (before, after) = stale(&shot(0, false), &shot(1, false), &shot(2, false));
+        assert!(before > STALE && after == 0.0, "{before} {after}");
+        let (_, after) = stale(&shot(0, false), &shot(1, true), &shot(2, true));
+        assert!(after > STALE, "the dialog: {after}");
     }
 
     #[test]

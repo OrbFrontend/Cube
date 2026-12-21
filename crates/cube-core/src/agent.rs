@@ -485,6 +485,9 @@ pub(crate) struct Ctx {
     /// A scroll needs the next look's settling pass before it can report
     /// its distance. Don't wait again if that picture is still current.
     settled_scroll: Option<(Frame, bool, Instant)>,
+    /// The last settling pass's final two captures, with no input between
+    /// them: what moved by itself before the look (lab 55).
+    pub(crate) sample: Option<(Frame, Frame)>,
     lease: Option<Lease>,
     pub(crate) ghost: Option<platform::overlay::Overlay>,
     /// The terminal Cube was started from: never worked in, focus returns there.
@@ -525,6 +528,7 @@ impl Ctx {
         Self {
             console,
             settled_scroll: None,
+            sample: None,
             lease: None,
             ghost: platform::overlay::Overlay::new(),
             home,
@@ -809,14 +813,16 @@ pub(crate) const STILL_CHANGING: &str = " The screen was still changing after 1.
 /// Capture until the screen holds still, starting from `last`. With
 /// `changed` (the screen changed since the last action, or the view is new)
 /// it must stay still for `SETTLE_HOLD`; otherwise one matching capture
-/// will do. `clock` is the time since the call. The bool: it settled.
+/// will do. `clock` is the time since the call. Returns the last capture,
+/// whether it settled, and the capture before it (or `last`): a pair with
+/// no input between them, to tell what moves by itself (lab 55).
 pub(crate) fn settle(
     last: &Frame,
     changed: bool,
     mut capture: impl FnMut() -> Result<Frame, String>,
     mut clock: impl FnMut() -> Duration,
     mut pause: impl FnMut(Duration),
-) -> Result<(Frame, bool), String> {
+) -> Result<(Frame, bool, Frame), String> {
     let mut prev: Option<(Frame, Duration)> = None;
     let mut hold = changed;
     let mut still_since = None;
@@ -824,22 +830,22 @@ pub(crate) fn settle(
         let started = clock();
         let frame = capture()?;
         let now = clock();
+        let (before, before_at) = prev.as_ref().map_or((last, Duration::ZERO), |(f, t)| (f, *t));
         // No new picture comes (a full-screen app): nothing to wait for.
         if frame.maybe_old {
-            return Ok((frame, true));
+            return Ok((frame, true, before.clone()));
         }
-        let (before, before_at) = prev.as_ref().map_or((last, Duration::ZERO), |(f, t)| (f, *t));
         if screen::changed_more_than(before, &frame, STILL) {
             still_since = None;
             hold = true;
         } else {
             let since = *still_since.get_or_insert(before_at);
             if !hold || now.saturating_sub(since) >= SETTLE_HOLD {
-                return Ok((frame, true));
+                return Ok((frame, true, before.clone()));
             }
         }
         if now >= SETTLE_CAP {
-            return Ok((frame, false));
+            return Ok((frame, false, before.clone()));
         }
         prev = Some((frame, now));
         if let Some(rest) = (started + SETTLE_GAP).checked_sub(clock()) {
@@ -1496,7 +1502,9 @@ impl Ctx {
             return Ok((frame.clone(), settled));
         }
         let t = Instant::now();
-        settle(frame, changed, || self.capture(), || t.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))
+        let (frame, settled, before) = settle(frame, changed, || self.capture(), || t.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))?;
+        self.sample = Some((before, frame.clone()));
+        Ok((frame, settled))
     }
 
     pub(crate) fn capture(&mut self) -> Result<Frame, String> {
@@ -1906,6 +1914,8 @@ struct Task<'a> {
     transcript: Transcript,
     /// The latest capture of what Cube looks at.
     frame: Frame,
+    /// The look's last two captures, with no input between them (`Seen`).
+    look_sample: Option<(Frame, Frame)>,
     dead: DeadSpots,
     /// Takeover is measured from the end of Cube's previous action.
     quiet_since: u64,
@@ -1990,7 +2000,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let frame = ctx.capture()?;
     let mut t = Task {
-        goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, dead: vec![], quiet_since,
+        goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, look_sample: None, dead: vec![], quiet_since,
         bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
     };
     let mut result = Ok(());
@@ -2127,6 +2137,7 @@ impl Task<'_> {
         }
         let (frame, settled) = self.ctx.settled(&self.frame, fresh || std::mem::take(&mut self.changed))?;
         self.frame = frame;
+        self.look_sample = self.ctx.sample.clone();
         if std::mem::take(&mut self.ctx.switched) || fresh {
             self.stalled = 0;
             self.dead.clear();
@@ -2326,7 +2337,7 @@ impl Task<'_> {
             self.transcript.note(format!("NOTE: you have only waited for {} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.", self.idle_batches));
         }
         let mut log = vec![];
-        let seen = self.frame.clone();
+        let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone() };
         let end = run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
         for line in log {
             self.transcript.note(line);
@@ -2609,6 +2620,12 @@ impl Aim {
         self.to_mark.as_ref().map_or(self.end, Mark::center)
     }
 
+    /// `moved`'s test, between the look and `now`, leaving out `moving`.
+    fn moved_except(&self, seen: &Frame, now: &Frame, drag: bool, moving: &screen::Moving) -> bool {
+        let near = |p| screen::diff_near_except(seen, now, p, Some(moving)) > 0.02;
+        near(self.at()) || drag && near(self.to())
+    }
+
     /// Recapture `frame`; whether it changed around either end since.
     fn moved(&self, ctx: &mut Ctx, frame: &mut Frame, drag: bool) -> Result<bool, String> {
         let fresh = ctx.capture()?;
@@ -2623,8 +2640,9 @@ impl Aim {
     /// model chose it, so it was a guess at what would be there (opensky
     /// guard.js pauses at any such click). Small changes nearby, such as typed
     /// text or a button turning enabled, still let it through. Scrolls are
-    /// exempt: they move whatever pane is there.
-    fn guessed_redrawn(&self, action: &str, planned: &Frame, now: &Frame) -> bool {
+    /// exempt: they move whatever pane is there. What moves by itself (a game,
+    /// a video) is left out with `moving`.
+    fn guessed_redrawn(&self, action: &str, planned: &Frame, now: &Frame, moving: Option<&screen::Moving>) -> bool {
         /// Share of the square around the point that must change. Unmeasured:
         /// the square's side is a third of the frame's long side (at least
         /// 128 px), so a button turning enabled is ~1–7% of it even in a
@@ -2635,7 +2653,7 @@ impl Aim {
             return false;
         }
         let r = (planned.width.max(planned.height) as i64 / 6).max(64);
-        let redrawn = |p| screen::changed_around(planned, now, p, r).1 > REDRAWN;
+        let redrawn = |p| screen::changed_around(planned, now, p, r, moving).1 > REDRAWN;
         self.mark.is_none() && redrawn(self.at()) || action == "drag" && self.to_mark.is_none() && redrawn(self.to())
     }
 
@@ -2761,6 +2779,30 @@ fn user_took_over(since_ms: u64, paused: &std::sync::atomic::AtomicBool) -> Opti
     }
 }
 
+/// What the model saw when it planned a batch, and two captures from before
+/// the batch with no input between them: the look's last two (task mode), or
+/// the look and the capture before acting (always-on).
+pub(crate) struct Seen {
+    pub(crate) frame: Frame,
+    pub(crate) sample: Option<(Frame, Frame)>,
+}
+
+/// How long after a capture the one that tells what moves by itself comes.
+pub(crate) const MOVING_GAP: Duration = Duration::from_millis(120);
+
+/// Before refusing a step for what changed since the look, capture again a
+/// moment later: what changed both in `seen`'s sample and since `frame`
+/// moves by itself (a game, a video), and the batch didn't draw it (lab 55).
+/// `frame` becomes the newer capture. None: no sample, or the view changed.
+fn moving_now(ctx: &mut Ctx, seen: &Seen, frame: &mut Frame) -> Result<Option<screen::Moving>, String> {
+    let Some((a, b)) = &seen.sample else { return Ok(None) };
+    platform::overlay::pump(MOVING_GAP.as_secs_f64());
+    let later = ctx.capture()?;
+    let moving = screen::Moving::between((a, b), (frame, &later));
+    *frame = later;
+    Ok(moving)
+}
+
 /// Run one `computer` batch planned on `frame` with ids from `marks`.
 /// Step results go to `log`; `frame` ends as the latest capture.
 #[allow(clippy::too_many_arguments)]
@@ -2769,7 +2811,7 @@ pub(crate) fn run_batch(
     turn: usize,
     plan: &Plan,
     marks: &[Mark],
-    seen: &Frame,
+    seen: &Seen,
     frame: &mut Frame,
     dead: &mut DeadSpots,
     log: &mut Vec<String>,
@@ -2817,14 +2859,19 @@ pub(crate) fn run_batch(
         }
         if recheck && moved {
             dead.clear();
-            if aim.mark.is_none() || action == "drag" && aim.to_mark.is_none() {
+            if (aim.mark.is_none() || action == "drag" && aim.to_mark.is_none())
+                && moving_now(ctx, seen, frame)?.is_none_or(|m| aim.moved_except(&seen.frame, frame, action == "drag", &m))
+            {
                 log.push("1. SKIPPED: the screen changed since you picked these coordinates; look again".into());
                 break;
             }
         }
         // Later steps were aimed at what the model saw, before the earlier
         // ones ran (or waited: a dialog may have come up meanwhile).
-        if i > 0 && aim.guessed_redrawn(action, seen, frame) {
+        if i > 0
+            && aim.guessed_redrawn(action, &seen.frame, frame, None)
+            && moving_now(ctx, seen, frame)?.is_none_or(|m| aim.guessed_redrawn(action, &seen.frame, frame, Some(&m)))
+        {
             log.push(format!(
                 "{n}. {} → SKIPPED: the earlier steps redrew the screen at this point, so these coordinates were a guess; look again",
                 aim.describe(st, frame)
@@ -2902,7 +2949,11 @@ pub(crate) mod tests {
             now.set(now.get() + Duration::from_millis(cost));
             Ok(shot(shows[i.min(shows.len() - 1)]))
         };
-        let (frame, settled) = settle(&shot(0), changed, capture, || now.get(), |d| now.set(now.get() + d)).unwrap();
+        let (frame, settled, before) = settle(&shot(0), changed, capture, || now.get(), |d| now.set(now.get() + d)).unwrap();
+        // The pair it returns is its last two captures, or `last` and the one.
+        let i = taken.get();
+        let shown = |i: usize| if i == 0 { 0 } else { shows[(i - 1).min(shows.len() - 1)] };
+        assert_eq!((before.rgba()[0] / 50, frame.rgba()[0] / 50), (shown(i - 1), shown(i)));
         (frame.rgba()[0] / 50, settled, now.get().as_millis() as u64, taken.get())
     }
 
@@ -2945,8 +2996,8 @@ pub(crate) mod tests {
         let mut old = Frame::new(8, 8, vec![9; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
         old.maybe_old = true;
         let last = Frame::new(8, 8, vec![0; 8 * 8 * 4], old.bounds);
-        let (frame, settled) = settle(&last, true, || Ok(old.clone()), || Duration::ZERO, |_| {}).unwrap();
-        assert!(settled && frame.maybe_old);
+        let (frame, settled, before) = settle(&last, true, || Ok(old.clone()), || Duration::ZERO, |_| {}).unwrap();
+        assert!(settled && frame.maybe_old && before.shares_pixels(&last));
     }
 
     fn change(global: f64, near: Option<f64>) -> screen::Change {
@@ -3286,7 +3337,7 @@ pub(crate) mod tests {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
-            settled_scroll: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
+            settled_scroll: None, sample: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
@@ -3336,7 +3387,7 @@ pub(crate) mod tests {
         let now = Frame::new(w, h, px, bounds);
         let at = |x: f64, y: f64, action: &str| {
             let st = json!({"action": action, "x": x, "y": y, "x2": 1300, "y2": 100});
-            Aim::new(&st, &[], &planned).guessed_redrawn(action, &planned, &now)
+            Aim::new(&st, &[], &planned).guessed_redrawn(action, &planned, &now, None)
         };
         assert!(at(250.0, 300.0, "click") && at(250.0, 300.0, "hover"));
         assert!(!at(1030.0, 712.0, "click"), "a small change near the point");
@@ -3344,7 +3395,7 @@ pub(crate) mod tests {
         assert!(!at(1300.0, 100.0, "click") && !at(800.0, 300.0, "drag"));
         let menu = Mark { id: "t1".into(), text: "Save".into(), x: 150.0, y: 300.0, w: 50.0, h: 30.0 };
         let st = json!({"action": "click", "target": "t1"});
-        assert!(!Aim::new(&st, &[menu], &planned).guessed_redrawn("click", &planned, &now), "an id is relocated instead");
+        assert!(!Aim::new(&st, &[menu], &planned).guessed_redrawn("click", &planned, &now, None), "an id is relocated instead");
         // A small window: Send turning enabled in the corner, a menu opening.
         let (w, h) = (600, 400);
         let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
@@ -3356,9 +3407,37 @@ pub(crate) mod tests {
             }
             Frame::new(w, h, px, bounds)
         };
-        let click = |x: f64, y: f64, now: &Frame| Aim::new(&json!({"action":"click","x":x,"y":y}), &[], &planned).guessed_redrawn("click", &planned, now);
+        let click = |x: f64, y: f64, now: &Frame| Aim::new(&json!({"action":"click","x":x,"y":y}), &[], &planned).guessed_redrawn("click", &planned, now, None);
         assert!(!click(550.0, 376.0, &painted(510, 360, 80, 32)), "Send in the corner");
         assert!(click(150.0, 150.0, &painted(50, 50, 200, 250)), "an item of a menu that just opened");
+    }
+
+    /// Lab 55: what moves by itself around a later step's point (a video) is
+    /// left out, at step 1 and later; a menu that opened over it is not.
+    #[test]
+    fn what_moves_by_itself_is_not_a_redraw() {
+        let (w, h) = (600, 400);
+        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
+        let shot = |t: u8, menu: bool| {
+            let mut px = vec![0u8; w * h * 4];
+            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let v = if x < 300 { 40 + t * 50 } else if menu && (320..560).contains(&x) && (40..360).contains(&y) { 255 } else { 0 };
+                p[..3].fill(v);
+            }
+            Frame::new(w, h, px, bounds)
+        };
+        let (l0, seen) = (shot(0, false), shot(1, false));
+        let aim = Aim::new(&json!({"action":"click","x":330,"y":200}), &[], &seen);
+        let (n, n2) = (shot(3, false), shot(4, false));
+        assert!(aim.guessed_redrawn("click", &seen, &n, None));
+        let moving = screen::Moving::between((&l0, &seen), (&n, &n2)).unwrap();
+        assert!(!aim.guessed_redrawn("click", &seen, &n2, Some(&moving)));
+        assert!(screen::diff_near(&seen, &n2, aim.at()) > 0.02 && !aim.moved_except(&seen, &n2, false, &moving), "step 1");
+        let (n, n2) = (shot(3, true), shot(4, true));
+        let moving = screen::Moving::between((&l0, &seen), (&n, &n2)).unwrap();
+        assert!(aim.guessed_redrawn("click", &seen, &n2, Some(&moving)), "the menu");
+        assert!(aim.moved_except(&seen, &n2, false, &moving));
     }
 
     /// The whole batch is checked before its first step: a step without an

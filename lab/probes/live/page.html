@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<!-- Lab 55: scenes for the "moving anyway" probe. page.html?s=<scene>.
+     Static UI, games and video stand-ins, all local, 1440x900. capture.mjs
+     reads window.scene = {a, b, step} for the points it uses. -->
+<html><head><meta charset="utf-8"><style>
+  html, body { margin: 0; width: 1440px; height: 900px; overflow: hidden; font: 15px/1.4 sans-serif; background: #f4f4f4; color: #222; }
+  .bar { height: 40px; background: #ddd; display: flex; gap: 4px; padding: 0 8px; align-items: center; }
+  .bar span { padding: 6px 12px; }
+  .panel { position: absolute; background: #fff; border: 1px solid #999; box-shadow: 0 6px 24px #0004; }
+  .panel div { padding: 10px 18px; border-bottom: 1px solid #eee; }
+  p { margin: 0 0 12px; }
+  .doc { padding: 24px 60px; width: 900px; }
+  button { font: inherit; padding: 8px 18px; border: 1px solid #888; background: #e8e8e8; border-radius: 6px; }
+  button.on { background: #2a6df4; color: #fff; border-color: #2a6df4; }
+  canvas { display: block; }
+  .shade { position: absolute; inset: 0; background: #0006; }
+  .sk { position: absolute; background: #ccc; border-radius: 4px; }
+</style></head><body><script>
+const s = new URLSearchParams(location.search).get('s');
+const W = 1440, H = 900;
+const el = (tag, css, html = '') => { const e = document.createElement(tag); if (css) e.style.cssText = css; e.innerHTML = html; document.body.append(e); return e; };
+const lorem = 'The quick brown fox jumps over the lazy dog while the committee reviews the quarterly figures and the weather holds. ';
+const doc = (n = 14) => el('div', '', '').appendChild(Object.assign(document.createElement('div'), { className: 'doc', innerHTML: Array.from({ length: n }, () => `<p>${lorem.repeat(3)}</p>`).join('') }));
+const bar = () => el('div', '', '').appendChild(Object.assign(document.createElement('div'), { className: 'bar', innerHTML: '<span id=file>File</span><span>Edit</span><span>View</span><span>Help</span>' }));
+// A seeded generator, so every rep draws the same scene.
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+// A game stand-in: scrolling tiles, sprites, a static HUD. sparse: still background, a few sprites.
+function game(sparse) {
+  const c = el('canvas', 'position:absolute;left:0;top:0'); c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const sprites = Array.from({ length: sparse ? 5 : 24 }, () => ({ x: rnd() * W, y: 80 + rnd() * (H - 160), vx: (rnd() - .5) * 400, vy: (rnd() - .5) * 300, hue: rnd() * 360 }));
+  const bursts = [];
+  c.addEventListener('mousedown', e => bursts.push({ x: e.clientX, y: e.clientY, t: performance.now() }));
+  const t0 = performance.now(); let last = t0;
+  (function frame(now) {
+    const dt = (now - last) / 1000; last = now; const t = (now - t0) / 1000;
+    if (sparse) { g.fillStyle = '#2b5d34'; g.fillRect(0, 0, W, H); for (let i = 0; i < 9; i++) for (let j = 0; j < 6; j++) { g.strokeStyle = '#1d4425'; g.strokeRect(120 + i * 135, 60 + j * 135, 135, 135); } }
+    else {
+      const off = (t * 90) % 64;
+      for (let x = -64; x < W + 64; x += 64) for (let y = 0; y < H; y += 64) { g.fillStyle = ((Math.floor((x + 64 - off) / 64) + y / 64) % 2) ? '#3a4f7a' : '#26365a'; g.fillRect(x + off, y, 64, 64); }
+      for (let i = 0; i < 60; i++) { const sx = (i * 197 + t * (40 + i % 5 * 30)) % W, sy = (i * 131) % H; g.fillStyle = '#fff'; g.fillRect(W - sx, sy, 3, 3); }
+    }
+    for (const p of sprites) {
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      if (p.x < 20 || p.x > W - 20) p.vx *= -1; if (p.y < 60 || p.y > H - 20) p.vy *= -1;
+      g.fillStyle = `hsl(${p.hue},80%,60%)`; g.beginPath(); g.arc(p.x, p.y, 22, 0, 7); g.fill();
+    }
+    for (const b of bursts) { const a = (now - b.t) / 400; if (a < 1) { g.strokeStyle = '#ff0'; g.lineWidth = 4; g.beginPath(); g.arc(b.x, b.y, 10 + a * 30, 0, 7); g.stroke(); } }
+    g.fillStyle = '#000a'; g.fillRect(0, 0, W, 44); g.fillStyle = '#fff'; g.font = '20px sans-serif'; g.fillText('SCORE 004200   LIVES 3', 20, 29); g.fillText('≡', W - 40, 30);
+    requestAnimationFrame(frame);
+  })(t0);
+  return c;
+}
+
+// A video stand-in: a moving gradient with noise in a 854x480 box.
+function video(x, y) {
+  const c = el('canvas', `position:absolute;left:${x}px;top:${y}px`); c.width = 854; c.height = 480;
+  const g = c.getContext('2d'); const t0 = performance.now();
+  (function frame(now) {
+    const t = (now - t0) / 1000;
+    const gr = g.createLinearGradient(0, 0, 854, 480); gr.addColorStop(0, `hsl(${t * 40 % 360},70%,45%)`); gr.addColorStop(1, `hsl(${(t * 40 + 140) % 360},70%,35%)`);
+    g.fillStyle = gr; g.fillRect(0, 0, 854, 480);
+    for (let i = 0; i < 14; i++) { g.fillStyle = `hsla(${i * 25},60%,70%,.8)`; g.beginPath(); g.arc(427 + Math.sin(t * 1.3 + i) * 330, 240 + Math.cos(t * 0.9 + i * 2) * 170, 30 + i * 3, 0, 7); g.fill(); }
+    requestAnimationFrame(frame);
+  })(t0);
+}
+
+const scenes = {
+  // Static UI: File opens a menu; step 2 clicks inside it.
+  menu() {
+    bar(); doc();
+    document.getElementById('file').onmousedown = () => el('div', 'left:8px;top:40px;width:320px;height:420px', Array.from({ length: 9 }, (_, i) => `<div>Item ${i + 1}</div>`).join('')).className = 'panel';
+    return { a: [40, 20], b: [160, 200], step: 'click' };
+  },
+  // A dialog comes up while the model thinks; step 1 is a key, step 2 a click under the dialog.
+  dialog_think() {
+    bar(); doc();
+    setTimeout(() => { el('div', '', '').className = 'shade'; el('div', 'left:470px;top:300px;width:500px;height:300px', '<div>Session expired</div><div>Sign in again to continue.</div><div><button>OK</button></div>').className = 'panel'; }, 2600);
+    return { a: [700, 500], b: [720, 450], step: 'key' };
+  },
+  // A link loads a new page that fills in over ~2 s; step 2 aims at where content will be.
+  load() {
+    const links = el('div', 'padding:40px', Array.from({ length: 12 }, (_, i) => `<p><a href=# id=l${i}>Result number ${i + 1}: a page about foxes</a></p>`).join(''));
+    links.onmousedown = () => {
+      document.body.innerHTML = ''; bar();
+      const t0 = performance.now(); let n = 0;
+      const sp = el('div', 'position:absolute;left:700px;top:420px;width:40px;height:40px;border:5px solid #888;border-top-color:transparent;border-radius:50%');
+      sp.animate([{ transform: 'rotate(0)' }, { transform: 'rotate(360deg)' }], { duration: 700, iterations: Infinity });
+      const add = () => { if (n >= 14) { sp.remove(); return; } el('div', `left:60px;top:${70 + n * 56}px;width:${600 + (n * 137) % 600}px;height:36px`).className = 'sk'; n++; setTimeout(add, 150); };
+      setTimeout(add, 200);
+    };
+    return { a: [120, 52], b: [400, 300], step: 'click' };
+  },
+  // Typing turns Send on next to the point: a small change.
+  button_enable() {
+    bar(); doc(10);
+    el('div', 'position:absolute;left:60px;top:780px;display:flex;gap:10px', '<input id=t style="width:1100px;font:inherit;padding:8px"><button id=send>Send</button>');
+    document.getElementById('t').oninput = () => document.getElementById('send').className = 'on';
+    return { a: [600, 800], b: [1215, 800], step: 'type' };
+  },
+  // A game: everything moves. Step 1 clicks the playfield, step 2 another spot.
+  game() { game(false); return { a: [500, 400], b: [900, 500], step: 'click' }; },
+  // A board game: still background, five pieces moving.
+  game_sparse() { game(true); return { a: [500, 400], b: [900, 500], step: 'click' }; },
+  // The game's menu button opens a still panel over the moving game; step 2 inside it.
+  game_menu() {
+    const c = game(false);
+    c.addEventListener('mousedown', e => { if (e.clientX > W - 60 && e.clientY < 44) el('div', 'left:980px;top:60px;width:420px;height:360px', '<div>Resume</div><div>Options</div><div>Save game</div><div>Load game</div><div>Quit to title</div>').className = 'panel'; });
+    return { a: [W - 35, 22], b: [1150, 200], step: 'click' };
+  },
+  // A video plays above; step 1 clicks Subscribe, step 2 Like (just below the video).
+  video() {
+    bar(); video(60, 60);
+    el('div', 'position:absolute;left:60px;top:560px;display:flex;gap:12px', '<button id=like>Like</button><button>Share</button><button id=sub>Subscribe</button>');
+    el('div', 'position:absolute;left:960px;top:60px;width:420px', `<p>${lorem.repeat(8)}</p>`);
+    document.getElementById('sub').onmousedown = e => e.target.className = 'on';
+    return { a: [250, 578], b: [95, 578], step: 'click' };
+  },
+  // Share opens a still dialog next to the video; step 2 clicks inside it.
+  video_dialog() {
+    bar(); video(60, 60);
+    el('div', 'position:absolute;left:60px;top:560px;display:flex;gap:12px', '<button>Like</button><button id=share>Share</button><button>Subscribe</button>');
+    document.getElementById('share').onmousedown = () => el('div', 'left:200px;top:300px;width:460px;height:330px', '<div>Share</div><div>Copy link</div><div>Email</div><div>Embed</div><div>Close</div>').className = 'panel';
+    return { a: [165, 578], b: [400, 450], step: 'click' };
+  },
+  // A paint canvas: step 1's bucket fill paints the wall; step 2 drags inside it (a door).
+  paint_fill() {
+    const c = el('canvas', 'position:absolute;left:0;top:0'); c.width = W; c.height = H; const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); g.strokeStyle = '#000'; g.lineWidth = 3; g.strokeRect(420, 350, 420, 320);
+    g.beginPath(); g.moveTo(400, 350); g.lineTo(630, 180); g.lineTo(860, 350); g.closePath(); g.stroke();
+    c.onmousedown = () => { g.fillStyle = '#c33'; g.fillRect(422, 352, 416, 316); };
+    return { a: [600, 500], b: [620, 560], step: 'click' };
+  },
+};
+window.scene = scenes[s]();
+</script></body></html>

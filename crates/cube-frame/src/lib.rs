@@ -301,18 +301,24 @@ pub fn changed_more_than(a: &Frame, b: &Frame, threshold: f64) -> bool {
 }
 
 /// Change inside the box around a 0–1000 grid point, without a full-frame scan.
-pub fn diff_near(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> f64 {
+pub fn diff_near(a: &Frame, b: &Frame, at: (f64, f64)) -> f64 {
+    diff_near_except(a, b, at, None)
+}
+
+/// `diff_near`, with what moves by itself left out (counted as unchanged).
+pub fn diff_near_except(a: &Frame, b: &Frame, (nx, ny): (f64, f64), moving: Option<&Moving>) -> f64 {
     if a.width != b.width || a.height != b.height {
         return 1.0;
     }
     let r = (a.width.max(a.height) as i64 / 12).max(24);
-    changed_around(a, b, (nx, ny), r).0
+    changed_around(a, b, (nx, ny), r, moving).0
 }
 
 /// How much of the square of half-side `r` pixels around grid point (nx, ny)
 /// changed between two frames of one size: (share of the part inside the
-/// frame, share of the whole square, off-frame counting as unchanged).
-pub fn changed_around(a: &Frame, b: &Frame, (nx, ny): (f64, f64), r: i64) -> (f64, f64) {
+/// frame, share of the whole square, off-frame counting as unchanged). With
+/// `moving`, its blocks count as unchanged too.
+pub fn changed_around(a: &Frame, b: &Frame, (nx, ny): (f64, f64), r: i64, moving: Option<&Moving>) -> (f64, f64) {
     if a.width != b.width || a.height != b.height {
         return (1.0, 1.0);
     }
@@ -325,13 +331,105 @@ pub fn changed_around(a: &Frame, b: &Frame, (nx, ny): (f64, f64), r: i64) -> (f6
     if x1 <= x0 || y1 <= y0 {
         return (0.0, 0.0);
     }
+    let count = changed_in(a, b, (x0 as usize, x1 as usize), (y0 as usize, y1 as usize), moving);
+    (count as f64 / ((x1 - x0) * (y1 - y0)) as f64, count as f64 / (4 * r * r) as f64)
+}
+
+/// Share of the frame that changed, `moving`'s blocks counting as unchanged.
+/// Without them, `diff(a, b, None).global`.
+pub fn changed_share(a: &Frame, b: &Frame, moving: Option<&Moving>) -> f64 {
+    if a.width != b.width || a.height != b.height {
+        return 1.0;
+    }
+    changed_in(a, b, (0, a.width), (0, a.height), moving) as f64 / (a.width * a.height) as f64
+}
+
+/// Changed pixels in a box of two frames of one size, skipping `moving`'s blocks.
+fn changed_in(a: &Frame, b: &Frame, (x0, x1): (usize, usize), (y0, y1): (usize, usize), moving: Option<&Moving>) -> usize {
     let mut count = 0;
     for y in y0..y1 {
-        let row = y as usize * a.width;
-        let range = (row + x0 as usize) * 4..(row + x1 as usize) * 4;
-        count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
+        let row = y * a.width;
+        let Some(m) = moving else {
+            let range = (row + x0) * 4..(row + x1) * 4;
+            count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
+            continue;
+        };
+        let mut x = x0;
+        while x < x1 {
+            let end = ((x / Moving::BLOCK + 1) * Moving::BLOCK).min(x1);
+            if !m.holds(x, y) {
+                let range = (row + x) * 4..(row + end) * 4;
+                count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
+            }
+            x = end;
+        }
     }
-    (count as f64 / ((x1 - x0) * (y1 - y0)) as f64, count as f64 / (4 * r * r) as f64)
+    count
+}
+
+/// Where a view moves by itself, such as a game or a video: 16 px blocks
+/// that changed in both of two samples taken with no input, each sample's
+/// blocks grown by one first (lab 55). A change that happened once, such as
+/// a dialog coming up or a page starting to load, is in one sample only.
+pub struct Moving {
+    cols: usize,
+    blocks: Vec<bool>,
+}
+
+impl Moving {
+    const BLOCK: usize = 16;
+    /// Any visible change counts: a slow video gradient stays under
+    /// `changed`'s 48 for 100 ms. Static pixels match exactly between captures.
+    const DISTANCE: u16 = 8;
+
+    /// From two pairs of captures, each with no input between them. None
+    /// when the four aren't of one view (size, place or zoom differ).
+    pub fn between(earlier: (&Frame, &Frame), later: (&Frame, &Frame)) -> Option<Self> {
+        let first = earlier.0;
+        let same = |f: &Frame| (f.width, f.height, f.bounds, f.zoom) == (first.width, first.height, first.bounds, first.zoom);
+        if ![earlier.1, later.0, later.1].into_iter().all(same) {
+            return None;
+        }
+        let (a, b) = (Self::sample(earlier.0, earlier.1), Self::sample(later.0, later.1));
+        let blocks = a.blocks.iter().zip(&b.blocks).map(|(p, q)| *p && *q).collect();
+        Some(Self { cols: a.cols, blocks })
+    }
+
+    /// Blocks that changed between two captures, grown by one.
+    fn sample(a: &Frame, b: &Frame) -> Self {
+        let (cols, rows) = (a.width.div_ceil(Self::BLOCK), a.height.div_ceil(Self::BLOCK));
+        let mut hit = vec![false; cols * rows];
+        for y in 0..a.height {
+            let row = y * a.width;
+            for bx in 0..cols {
+                let i = y / Self::BLOCK * cols + bx;
+                if hit[i] {
+                    continue;
+                }
+                let range = (row + bx * Self::BLOCK) * 4..(row + ((bx + 1) * Self::BLOCK).min(a.width)) * 4;
+                let (p, q) = (&a.rgba()[range.clone()], &b.rgba()[range]);
+                hit[i] = p != q
+                    && p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0).any(|(p, q)| {
+                        p[0].abs_diff(q[0]) as u16 + p[1].abs_diff(q[1]) as u16 + p[2].abs_diff(q[2]) as u16 > Self::DISTANCE
+                    });
+            }
+        }
+        let mut blocks = vec![false; cols * rows];
+        for (i, _) in hit.iter().enumerate().filter(|(_, h)| **h) {
+            let (bx, by) = (i % cols, i / cols);
+            for y in by.saturating_sub(1)..(by + 2).min(rows) {
+                for x in bx.saturating_sub(1)..(bx + 2).min(cols) {
+                    blocks[y * cols + x] = true;
+                }
+            }
+        }
+        Self { cols, blocks }
+    }
+
+    /// Whether pixel (x, y) is in a moving block.
+    fn holds(&self, x: usize, y: usize) -> bool {
+        self.blocks[y / Self::BLOCK * self.cols + x / Self::BLOCK]
+    }
 }
 
 /// Vertical scroll in screenshot pixels around a 0–1000 grid point.
@@ -590,6 +688,40 @@ mod tests {
         let far = diff(&a, &b, Some((900.0, 900.0)));
         assert_eq!(far.near, Some(0.0));
         assert_eq!(diff(&a, &a, None).global, 0.0);
+    }
+
+    /// Lab 55: blocks that changed in both no-input samples are left out; a
+    /// change in one sample only (a dialog, a page starting to load) is not.
+    #[test]
+    fn moving_blocks_are_left_out_one_off_changes_are_not() {
+        let (w, h) = (320, 160);
+        // A "video" in x 0..96 whose shade steps by 4 per capture: under
+        // `changed`'s 48, over Moving's 8 (two steps).
+        let shot = |t: usize, panel: bool| frame(w, h, move |x, y| match (x, y) {
+            (0..96, _) => (t * 8 % 200) as u8 + 20,
+            (200..280, 40..120) if panel => 255,
+            _ => 0,
+        });
+        let (l0, s, p, p2) = (shot(0, false), shot(1, false), shot(7, false), shot(8, false));
+        let m = Moving::between((&l0, &s), (&p, &p2)).unwrap();
+        assert!(m.holds(10, 10) && m.holds(95 + 16, 10), "grown by one block");
+        assert!(!m.holds(140, 10) && !m.holds(240, 80));
+        let at = (150.0, 500.0); // x 48: the square reaches into the video
+        assert!(changed_around(&s, &p2, at, 80, None).1 > 0.3);
+        assert_eq!(changed_around(&s, &p2, at, 80, Some(&m)).1, 0.0);
+        assert!(changed_share(&s, &p2, None) > 0.25 && changed_share(&s, &p2, Some(&m)) == 0.0);
+        assert!(diff_near_except(&s, &p2, at, Some(&m)) < diff_near(&s, &p2, at));
+        // A panel that came up after the samples' first pair still counts.
+        let n2 = shot(9, true);
+        let m = Moving::between((&l0, &s), (&p2, &n2)).unwrap();
+        assert!(!m.holds(240, 80), "changed in the later sample only");
+        assert!(changed_around(&s, &n2, (750.0, 500.0), 80, Some(&m)).1 > 0.2);
+        // A still screen has nothing moving; a different view gives no answer.
+        assert!(!Moving::between((&s, &s), (&p, &p)).unwrap().blocks.contains(&true));
+        assert!(Moving::between((&s, &frame(w, h + 1, |_, _| 0)), (&p, &p2)).is_none());
+        let mut moved = p2.clone();
+        moved.bounds.x += 10.0;
+        assert!(Moving::between((&l0, &s), (&p, &moved)).is_none());
     }
 
     /// Lab 50: a 3 px brush stroke in JS Paint was 1% of the box around

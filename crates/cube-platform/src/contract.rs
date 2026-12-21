@@ -5,7 +5,7 @@
 //! this file compile.
 //!
 //! Shared types live in cube-frame and are re-exported by each platform:
-//! `Rect`, `WindowInfo`, `Display`, `Frame`, `Change` (screen), `Node`,
+//! `Rect`, `WindowInfo`, `Display`, `Frame`, `Change`, `Moving` (screen), `Node`,
 //! `WalkOptions`, `Snapshot`, `Control` (ax), `TextMark` (ocr), `Button`,
 //! `Route` (input). Roles and actions use macOS AX names everywhere.
 //! Coordinates are global points with a top-left origin, the space that
@@ -107,6 +107,10 @@ fn contract() {
     let _: Result<(screen::Frame, Option<screen::Frame>), String> = screen::capture_watch(&w, 160, 1440, |_| true);
     let _: Result<(screen::Frame, Option<screen::Frame>), String> = screen::capture_display_watch(&ds[0], &[], 160, 1440, |_| true);
     let _: fn(&screen::Frame, &screen::Frame, (f64, f64), i64) -> Option<i32> = screen::scroll_shift;
+    let _: fn((&screen::Frame, &screen::Frame), (&screen::Frame, &screen::Frame)) -> Option<screen::Moving> = screen::Moving::between;
+    let _: fn(&screen::Frame, &screen::Frame, (f64, f64), Option<&screen::Moving>) -> f64 = screen::diff_near_except;
+    let _: fn(&screen::Frame, &screen::Frame, (f64, f64), i64, Option<&screen::Moving>) -> (f64, f64) = screen::changed_around;
+    let _: fn(&screen::Frame, &screen::Frame, Option<&screen::Moving>) -> f64 = screen::changed_share;
     let _: Result<Vec<u8>, String> = screen::jpeg(&f.unwrap());
 
     // ---- input: tiers 2 and 3 ----------------------------------------------
