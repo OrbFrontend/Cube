@@ -26,8 +26,7 @@ Getting started
 Usage
   cube                       Open the terminal UI
   cube --version             Print Cube's version
-  cube update [--check]      Install the latest release, or only say whether there is one.
-                             The TUI offers a new one when it starts (Settings › Updates).
+  cube update [--check]      Update Cube, or only check for an update
   cube ambient [--paused] [MESSAGE...]
                              Run the watcher with activity on stderr.
                              Send messages on stdin, one per line.
@@ -310,7 +309,7 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let cfg = config::Config::load();
     let (host, link) = cube_host::start(&cfg);
     let release = update::check();
-    std::thread::spawn(move || release.iter().for_each(|r| eprintln!("cube {} is out (this is {}): run cube update to install it.", r.tag, update::version())));
+    std::thread::spawn(move || release.iter().for_each(|r| eprintln!("{}", r.available())));
     let cube = host.cube.clone();
     cube.say(&a.rest.join(" "))?;
     // What Cube shows goes to stderr, from what it writes in `shared`.

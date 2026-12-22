@@ -195,6 +195,8 @@ fn contract() {
     #[cfg(target_os = "macos")]
     {
         let _: fn() -> String = crate::left::rule;
+        // Tells a Cube restarted by an update its terminal's process id.
+        let _: &str = session::TERMINAL;
         let _: fn() -> Result<(), String> = crate::left::guard;
         let _: fn(&str) = crate::left::stop;
     }

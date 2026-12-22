@@ -5,11 +5,12 @@
 //! The release workflow (.github/workflows/release.yml) attaches one archive
 //! per desktop and their SHA256SUMS. Cube downloads its own archive, checks it
 //! against SHA256SUMS and puts the new `cube`, and the ONNX Runtime library if
-//! one sits beside it, in place of the old ones. A running Cube keeps the
-//! version it started with; the next start runs the new one. Builds from
-//! source have no release version and never update.
+//! one sits beside it, in place of the old ones. The TUI then restarts into
+//! the new one (`restart`); any other running Cube keeps its version until its
+//! next start. Builds from source have no release version and never update.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -96,7 +97,7 @@ fn latest(http: &ureq::Agent) -> Result<(String, Option<Release>), String> {
         .header("Accept", "application/vnd.github+json")
         .call()
         .and_then(|mut r| r.body_mut().read_json())
-        .map_err(|e| format!("asking GitHub for Cube's latest release: {e}"))?;
+        .map_err(|e| format!("couldn't reach GitHub: {e}"))?;
     let tag = json["tag_name"].as_str().ok_or("GitHub's answer has no release tag")?.to_string();
     let notes = printable(json["body"].as_str().unwrap_or_default());
     let archive = asset_name(&tag);
@@ -128,7 +129,7 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     } else {
         PathBuf::from("tar")
     };
-    let out = std::process::Command::new(&tar)
+    let out = Command::new(&tar)
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -163,7 +164,7 @@ impl Lock {
         std::fs::create_dir_all(&base).map_err(|e| io(&base, e))?;
         let path = base.join("update.lock");
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| io(&path, e))?;
-        file.try_lock().map_err(|_| "another Cube is installing an update".to_string())?;
+        file.try_lock().map_err(|_| "another Cube is updating right now".to_string())?;
         let scratch = base.join("update");
         if scratch.exists() {
             std::fs::remove_dir_all(&scratch).map_err(|e| io(&scratch, e))?;
@@ -287,16 +288,21 @@ fn kept_by_update(file: &str, names: &[String]) -> bool {
 
 /// The release `exe` says it is, if it says.
 fn version_of(exe: &Path) -> Option<String> {
-    let out = std::process::Command::new(exe).arg("--version").output().ok()?;
+    let out = Command::new(exe).arg("--version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.trim().strip_prefix("cube ").map(String::from)
 }
 
 impl Release {
     /// Download, check and install it, in place of the cube that's running:
-    /// where that is.
+    /// where that is. Nothing to do if another Cube already did.
     pub fn install(&self) -> Result<PathBuf, String> {
         install(&agent(Some(DOWNLOAD)), self)
+    }
+
+    /// Said where there's no screen to offer it on.
+    pub fn available(&self) -> String {
+        format!("Update available: {} → {}. To update, run: cube update", version(), self.tag)
     }
 
     /// One to show, that goes nowhere.
@@ -311,6 +317,13 @@ fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
     let target = installed_exe()?;
     let dir = target.parent().ok_or_else(|| format!("{} has no folder", target.display()))?.to_path_buf();
     let lock = Lock::take()?;
+    // Another Cube may have installed this one, or a newer one, since this one started.
+    if let Some(there) = version_of(&target)
+        && numbers(&there).is_some()
+        && !newer(&r.tag, &there)
+    {
+        return Ok(target);
+    }
     let sums = http
         .get(&r.sums_url)
         .call()
@@ -344,15 +357,54 @@ fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
         staged.push(stage(&dir.join(lib), &top.join(lib))?);
     }
     staged.push(stage(&target, &exe)?);
-    // Another Cube may have installed this one, or a newer one, meanwhile.
-    if let Some(there) = version_of(&target)
-        && numbers(&there).is_some()
-        && !newer(&r.tag, &there)
-    {
-        return Err(format!("cube {there} is already installed in {}", dir.display()));
-    }
     commit(staged)?;
     Ok(target)
+}
+
+/// Tells a restarted Cube the version it was updated from.
+const UPDATED_FROM: &str = "CUBE_UPDATED_FROM";
+
+/// Whether this Cube was just started by an update (`restart`).
+pub fn just_updated() -> bool {
+    std::env::var(UPDATED_FROM).is_ok_and(|from| newer(version(), &from))
+}
+
+/// Run the new cube in this one's place, with the terminal's own `stderr`.
+/// `terminal`: the app this one runs in, for macOS. Comes back only if that failed.
+#[cfg(unix)]
+pub fn restart(exe: &Path, stderr: Stdio, terminal: Option<i32>) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new(exe);
+    // The same process goes on as the new cube: the shell notices nothing.
+    #[cfg(target_os = "macos")]
+    if let Some(pid) = terminal {
+        c.env(platform::session::TERMINAL, pid.to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = terminal;
+    c.env(UPDATED_FROM, version()).stderr(stderr).exec()
+}
+
+/// Windows can't replace a running program: this one waits for the new cube
+/// and ends as it does, so the shell doesn't take the console back meanwhile.
+#[cfg(windows)]
+pub fn restart(_: &Path, stderr: Stdio, _: Option<i32>) -> std::io::Error {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+    /// Ctrl+C and Ctrl+Break are for the new cube.
+    extern "system" fn ignore(event: u32) -> i32 {
+        const CTRL_BREAK: u32 = 1;
+        (event <= CTRL_BREAK) as i32
+    }
+    unsafe { SetConsoleCtrlHandler(ignore, 1) };
+    // Still the path this one was started from, which the new cube has now.
+    let ran = std::env::current_exe().and_then(|exe| Command::new(exe).env(UPDATED_FROM, version()).stderr(stderr).status());
+    match ran {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => e,
+    }
 }
 
 /// `cube update [--check]`: install the latest release now, or only say
@@ -360,28 +412,28 @@ fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
 pub fn command(check_only: bool) -> Result<(), String> {
     let current = version();
     if numbers(current).is_none() {
-        return Err(format!("This cube was built from source ({current}), not downloaded from a release: update it with git pull and cargo install --path crates/cube-cli."));
+        return Err("Cube was built from source. To update it, run: git pull && cargo install --path crates/cube-cli".into());
     }
     tidy();
     let (tag, ready) = latest(&agent(Some(ASK)))?;
     if numbers(&tag).is_none() {
-        return Err(format!("The latest release is {tag}, which isn't a version this cube ({current}) can compare with its own."));
+        return Err(format!("Can't tell if {tag} is newer than {current}."));
     }
     if !newer(&tag, current) {
-        println!("cube {current} is the latest release.");
+        println!("Cube is up to date ({current}).");
         return Ok(());
     }
     let Some(r) = ready else {
-        println!("cube {tag} is out, but its {} and checksums aren't on the release yet: it may still be uploading. Try again in a few minutes.", asset_name(&tag));
+        println!("Cube {tag} isn't ready to download yet. Try again in a few minutes.");
         return Ok(());
     };
     if check_only {
-        println!("cube {} is out (this is {current}). Run cube update to install it.", r.tag);
+        println!("{}", r.available());
         return Ok(());
     }
-    println!("Downloading cube {} ({})…", r.tag, r.archive);
-    let path = install(&agent(Some(DOWNLOAD)), &r)?;
-    println!("Installed cube {} as {}. A Cube that's running keeps {current} until you restart it.", r.tag, path.display());
+    println!("Updating to {}…", r.tag);
+    r.install().map_err(|e| format!("Update failed: {e}"))?;
+    println!("Updated to {}. If Cube is open, restart it.", r.tag);
     Ok(())
 }
 

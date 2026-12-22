@@ -193,6 +193,7 @@ pub struct Serving {
     _bound: sock::Bound,
     stop: Arc<AtomicBool>,
     clients: Clients,
+    accepting: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Serving {
@@ -201,6 +202,11 @@ impl Drop for Serving {
         // Under the lock `accept` registers with: no client slips in after.
         for c in self.clients.lock().unwrap().drain(..) {
             sock::close(&c.stream);
+        }
+        // On Windows the name is free only once this lets go of the pipe: a
+        // Cube restarting after an update takes it next.
+        if let Some(t) = self.accepting.take() {
+            let _ = t.join();
         }
     }
 }
@@ -242,11 +248,11 @@ fn start(path: &Path, reach: Reach) -> Result<Serving, String> {
         let (shared, clients, stop) = (reach.cube.shared.clone(), clients.clone(), stop.clone());
         std::thread::spawn(move || send_news(&shared, &clients, &stop));
     }
-    {
+    let accepting = {
         let (clients, stop) = (clients.clone(), stop.clone());
-        std::thread::spawn(move || accept(listener, &reach, &clients, &stop));
-    }
-    Ok(Serving { _bound: bound, stop, clients })
+        std::thread::spawn(move || accept(listener, &reach, &clients, &stop))
+    };
+    Ok(Serving { _bound: bound, stop, clients, accepting: Some(accepting) })
 }
 
 /// Take connections until Cube stops serving.

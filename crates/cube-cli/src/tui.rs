@@ -11,7 +11,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, mpsc};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -45,6 +47,9 @@ use cube_host::Voice;
 
 pub fn run() -> Result<(), String> {
     let cfg = Config::load();
+    // Now, while it is in front (macOS): an update may end behind another app.
+    #[cfg(target_os = "macos")]
+    let _ = TERMINAL.set(platform::session::terminal_pid());
     // Anything printed to stderr would scribble over the screen.
     let log_path = redirect_stderr();
     let (host, link) = cube_host::start(&cfg);
@@ -62,7 +67,25 @@ pub fn run() -> Result<(), String> {
     // settings may fix it, and the engine starts again with them.
     ambient::run_until_quit(cfg, &link, true);
     drop(host);
-    ui.join().map_err(|_| "the TUI crashed".to_string())?
+    if let Some(exe) = ui.join().map_err(|_| "the TUI crashed".to_string())?? {
+        restart(&exe);
+    }
+    Ok(())
+}
+
+/// The terminal's stderr, while the TUI's goes to the log.
+static STDERR: Mutex<Option<Stdio>> = Mutex::new(None);
+/// The app Cube runs in, found at start where a restart can't tell (macOS).
+static TERMINAL: OnceLock<Option<i32>> = OnceLock::new();
+
+/// Restart into the updated cube, once the terminal is restored. Comes back
+/// only if that failed, having said so.
+fn restart(exe: &std::path::Path) {
+    // Held until this process ends: the engine's end and the last resort in
+    // `ui_main` may both get here.
+    let mut stderr = STDERR.lock().unwrap();
+    let e = update::restart(exe, stderr.take().unwrap_or_else(Stdio::inherit), TERMINAL.get().copied().flatten());
+    println!("Cube was updated but couldn't restart: {e}. Run cube to open it.");
 }
 
 /// Send stderr to Cube's log file while the TUI owns the terminal (capped by
@@ -70,6 +93,11 @@ pub fn run() -> Result<(), String> {
 fn redirect_stderr() -> String {
     let path = cube_core::config::dir().join("cube.log");
     if let Some(f) = cube_core::config::open_log("cube.log") {
+        #[cfg(unix)]
+        let kept = std::os::fd::AsFd::as_fd(&std::io::stderr()).try_clone_to_owned();
+        #[cfg(windows)]
+        let kept = std::os::windows::io::AsHandle::as_handle(&std::io::stderr()).try_clone_to_owned();
+        *STDERR.lock().unwrap() = kept.ok().map(Stdio::from);
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -328,7 +356,7 @@ const FIELDS: [(Field, &str, &str); 16] = [
     (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Read replies and questions aloud."),
-    (Field::Updates, "Check for updates", "Check for new releases at startup. You decide when to install them."),
+    (Field::Updates, "Check for updates", "Look for updates when Cube starts. You choose when to update."),
 ];
 
 /// The settings in two columns, for a window with the width: each group's
@@ -457,8 +485,9 @@ const OFFER_GRACE: Duration = Duration::from_secs(1);
 
 enum Install {
     Asked,
-    Running(mpsc::Receiver<Result<std::path::PathBuf, String>>),
-    Done(Result<std::path::PathBuf, String>),
+    /// Hands back the updated cube, to restart into.
+    Running(mpsc::Receiver<Result<PathBuf, String>>),
+    Failed(String),
 }
 
 struct Perms {
@@ -532,6 +561,8 @@ struct App {
     delete_armed: bool,
     /// Quitting waits for you to say what happens to what commands left running.
     quitting: Option<Vec<String>>,
+    /// The updated cube: quitting restarts into it.
+    restart: Option<PathBuf>,
     /// An endpoint stepped to with ←→ is saved but reaches the engine only
     /// once you leave its row: passing a provider doesn't switch to it.
     unsent: bool,
@@ -979,7 +1010,8 @@ fn one_line(text: &str) -> String {
 }
 
 /// `offered`: a newer release, if the check at start finds one (`update::check`).
-fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>) -> Result<(), String> {
+/// Hands back the updated cube, if quitting was to restart into it.
+fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>) -> Result<Option<PathBuf>, String> {
     let mut term = ratatui::init();
     // ratatui's panic hook restores the terminal but not the mouse.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -995,6 +1027,9 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         hook(info);
     }));
     let mut app = App::new(cube, voice, cfg, log_path);
+    if update::just_updated() {
+        app.flash = Some((format!("Updated to {}", update::version()), Color::Green));
+    }
     let mut last_age = None;
     let mut input = true;
     let mut wide = vec![];
@@ -1015,6 +1050,9 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked, shown: None });
         }
         input |= app.tend_offer();
+        if app.restart.is_some() && app.quitting.is_none() {
+            break Ok(app.quit());
+        }
         if (app.needs_draw(&mut last_age) || input)
             && let Err(e) = term.draw(|f| {
                 app.draw(f);
@@ -1040,16 +1078,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         match ev {
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if !app.key(k) {
-                    app.cube.quit();
-                    // The engine stops within a moment once its waits end. A
-                    // wait nothing interrupts mustn't keep the terminal from
-                    // you: a last resort, and the log says when it was needed.
-                    std::thread::spawn(|| {
-                        std::thread::sleep(QUIT_GRACE);
-                        eprintln!("The engine didn't stop within {} s of quitting; exiting anyway.", QUIT_GRACE.as_secs_f64());
-                        std::process::exit(0);
-                    });
-                    break Ok(());
+                    break Ok(app.quit());
                 }
             }
             Event::Mouse(m) => app.mouse(m),
@@ -1069,9 +1098,6 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     #[cfg(unix)]
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
-    if let Some(Offer { release, state: Install::Done(Ok(_)), .. }) = &app.offer {
-        println!("Installed cube {}: start cube again to use it.", release.tag);
-    }
     r
 }
 
@@ -1247,7 +1273,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, quitting: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1525,6 +1551,26 @@ impl App {
         }
     }
 
+    /// Stop the engine: Cube ends, or restarts into the updated cube this hands back.
+    fn quit(&mut self) -> Option<PathBuf> {
+        self.cube.quit();
+        let updated = self.restart.take();
+        // The engine stops within a moment once its waits end. A wait nothing
+        // interrupts mustn't keep the terminal from you: a last resort, and
+        // the log says when it was needed.
+        let exe = updated.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(QUIT_GRACE);
+            match exe {
+                // On Windows this waits for good if Cube has restarted.
+                Some(exe) => restart(&exe),
+                None => eprintln!("The engine didn't stop within {} s of quitting; exiting anyway.", QUIT_GRACE.as_secs_f64()),
+            }
+            std::process::exit(0);
+        });
+        updated
+    }
+
     /// False means quit.
     fn key(&mut self, k: KeyEvent) -> bool {
         self.forget_stale_reply();
@@ -1534,6 +1580,7 @@ impl App {
         let delete_armed = std::mem::take(&mut self.delete_armed);
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             // Pressed again, it quits: they stop, as when Cube ends any other way.
+            self.restart = None;
             let left = if self.quitting.is_none() { platform::session::left_running() } else { vec![] };
             if left.is_empty() {
                 return false;
@@ -1549,7 +1596,13 @@ impl App {
                     platform::session::leave_running();
                     return false;
                 }
-                KeyCode::Esc => self.quitting = None,
+                KeyCode::Esc => {
+                    self.quitting = None;
+                    if self.restart.take().is_some() {
+                        self.screen = Screen::Home;
+                        self.flash = Some(("Updated. Restart Cube to finish.".into(), Color::Green));
+                    }
+                }
                 _ => {}
             }
             return true;
@@ -1620,20 +1673,29 @@ impl App {
 
     /// Open the update screen for a release offered, once, from the main
     /// screen while you aren't writing and nothing waits for your answer;
-    /// and see an install end.
+    /// and once it is installed, restart (`restart`), asking first about what
+    /// commands left running, as quitting does.
     /// True when there is something new to draw.
     fn tend_offer(&mut self) -> bool {
         let Some(o) = &mut self.offer else { return false };
-        if let Install::Running(rx) = &o.state
-            && let Ok(done) = rx.try_recv()
-        {
-            o.state = Install::Done(done);
-            return true;
-        }
         let idle = || {
             let s = self.shared.lock();
             s.pending.is_none() && !matches!(s.state, State::Question(_))
         };
+        if let Install::Running(rx) = &o.state
+            && self.quitting.is_none()
+            && idle()
+            && let Ok(done) = rx.try_recv()
+        {
+            match done {
+                Ok(exe) => {
+                    self.restart = Some(exe);
+                    self.quitting = Some(platform::session::left_running()).filter(|l| !l.is_empty());
+                }
+                Err(e) => o.state = Install::Failed(e),
+            }
+            return true;
+        }
         // It would open behind the frame a selection holds still.
         if self.select.is_some() {
             return false;
@@ -1657,18 +1719,18 @@ impl App {
         let settled = o.shown.is_none_or(|at| at.elapsed() >= OFFER_GRACE);
         match (&o.state, k.code) {
             (Install::Running(_), _) => {}
-            (Install::Asked | Install::Done(Err(_)), KeyCode::Enter) if settled => {
+            (Install::Asked | Install::Failed(_), KeyCode::Enter) if settled => {
                 let (tx, rx) = mpsc::channel();
                 let r = o.release.clone();
                 std::thread::spawn(move || tx.send(r.install()));
                 o.state = Install::Running(rx);
             }
             (Install::Asked, KeyCode::Esc) => {
-                self.flash = Some((format!("Not now · cube update installs {} when you want it", o.release.tag), Color::Yellow));
+                self.flash = Some(("To update later, run: cube update".into(), Color::Yellow));
                 self.screen = Screen::Home;
             }
-            (Install::Asked, _) | (Install::Done(Err(_)), KeyCode::Enter) => {}
-            (Install::Done(_), _) => self.screen = Screen::Home,
+            (Install::Asked, _) | (Install::Failed(_), KeyCode::Enter) => {}
+            (Install::Failed(_), _) => self.screen = Screen::Home,
         }
     }
 
@@ -2072,6 +2134,7 @@ impl App {
         const ANY: FootKey = ("any key", "back", Some((KeyCode::Esc, NONE)));
         let talk = if s.hearing == Hearing::Listening { "done talking" } else { "talk" };
         let keys: &[FootKey] = match &self.screen {
+            _ if self.quitting.is_some() && self.restart.is_some() => &[("s", "stop them and restart", None), ("l", "leave them running and restart", None), ("Esc", "restart later", Some((KeyCode::Esc, NONE)))],
             _ if self.quitting.is_some() => &[("s", "stop them and quit", None), ("l", "leave them running and quit", None), ("Esc", "don't quit", Some((KeyCode::Esc, NONE)))],
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
@@ -2119,9 +2182,9 @@ impl App {
             Screen::Help if self.help.borrow().max() > 0 => &[SCROLL, ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Help => &[ANY],
             Screen::Update => match self.offer.as_ref().map(|o| &o.state) {
-                Some(Install::Asked) => &[("Enter", "install", Some((KeyCode::Enter, NONE))), ("Esc", "not now", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
+                Some(Install::Asked) => &[("Enter", "update", Some((KeyCode::Enter, NONE))), ("Esc", "later", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
                 Some(Install::Running(_)) => &[QUIT],
-                Some(Install::Done(Err(_))) => &[("Enter", "try again", Some((KeyCode::Enter, NONE))), BACK],
+                Some(Install::Failed(_)) => &[("Enter", "try again", Some((KeyCode::Enter, NONE))), BACK],
                 _ => &[ANY],
             },
         };
@@ -2211,7 +2274,7 @@ impl App {
             if fit < left.len() {
                 lines.push(Row::from(Line::from(format!("  and {} more", left.len() - fit))));
             }
-            self.boxed(f, body, "Quit Cube?", lines);
+            self.boxed(f, body, if self.restart.is_some() { "Restart Cube to finish updating?" } else { "Quit Cube?" }, lines);
             self.draw_footer(f, foot, &keys, gap, &rows);
             return;
         }
@@ -2828,12 +2891,11 @@ impl App {
     fn draw_update(&self, f: &mut Frame, area: Rect) {
         let Some(o) = &self.offer else { return };
         let r = &o.release;
-        let mut t = vec![Line::from(Span::styled(format!("Cube {} is out. This is {}.", r.tag, update::version()), Style::new().bold())), Line::from("")];
+        let mut t = vec![Line::from(Span::styled(format!("Update available: {} → {}", update::version(), r.tag), Style::new().bold())), Line::from("")];
         t.push(match &o.state {
-            Install::Asked => Line::from("Press Enter to install the update from GitHub. Restart Cube to use it."),
-            Install::Running(_) => Line::styled("Downloading and installing…", Style::new().fg(Color::Yellow)),
-            Install::Done(Ok(_)) => Line::styled(format!("Installed {}. Quit and start cube again to use it.", r.tag), Style::new().fg(Color::Green)),
-            Install::Done(Err(e)) => Line::styled(format!("Couldn’t install it: {e}"), Style::new().fg(Color::LightRed)),
+            Install::Asked => Line::from("Press Enter to update. Cube will restart."),
+            Install::Running(_) => Line::styled("Updating… Cube will restart when it’s done.", Style::new().fg(Color::Yellow)),
+            Install::Failed(e) => Line::styled(format!("Update failed: {e}"), Style::new().fg(Color::LightRed)),
         });
         if !r.notes.trim().is_empty() {
             t.extend([Line::from(""), Line::from(Span::styled("What’s new", Style::new().bold()))]);
@@ -2845,8 +2907,7 @@ impl App {
         pane.show(match &o.state {
             Install::Asked => "asked",
             Install::Running(_) => "running",
-            Install::Done(Ok(_)) => "installed",
-            Install::Done(Err(_)) => "failed",
+            Install::Failed(_) => "failed",
         });
         self.text_box(f, area, "Update", "", lines, &mut pane);
     }
@@ -4422,16 +4483,51 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert!(matches!(a.offer.as_ref().unwrap().state, Install::Asked), "an Enter at once doesn't install");
         let out = sized(&a, 100, 30);
-        assert!(out.contains("Cube v9.0.0 is out") && out.contains("- Faster looks") && out.contains("Enter install") && out.contains("Esc not now"), "{out}");
+        assert!(out.contains("→ v9.0.0") && out.contains("- Faster looks") && out.contains("Enter update") && out.contains("Esc later"), "{out}");
         press(&mut a, KeyCode::Esc);
         assert!(matches!(a.screen, Screen::Home) && matches!(a.offer.as_ref().unwrap().state, Install::Asked));
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("cube update")));
         assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "only once");
         // An install that failed says why and can be tried again.
-        a.offer.as_mut().unwrap().state = Install::Done(Err("permission denied".into()));
+        a.offer.as_mut().unwrap().state = Install::Failed("permission denied".into());
         a.screen = Screen::Update;
         let out = sized(&a, 100, 30);
-        assert!(out.contains("Couldn’t install it: permission denied") && out.contains("Enter try again"), "{out}");
+        assert!(out.contains("Update failed: permission denied") && out.contains("Enter try again"), "{out}");
+    }
+
+    /// An update restarts Cube once nothing waits for your answer. What
+    /// commands left running is asked about first, and Esc or Ctrl+C there
+    /// doesn't restart.
+    #[test]
+    fn restarts_after_an_update() {
+        let updated = || {
+            let mut a = app(Screen::Update);
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(PathBuf::from("cube"))).unwrap();
+            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "")), state: Install::Running(rx), shown: Some(Instant::now()) });
+            a
+        };
+        let mut a = updated();
+        a.shared.lock().state = State::Question("Which one?".into());
+        assert!(!a.tend_offer() && a.restart.is_none(), "not over a question");
+        a.shared.lock().state = State::Watching;
+        assert!(a.tend_offer() && a.restart.is_some() && a.quitting.is_none());
+
+        let asking = || {
+            let mut a = updated();
+            a.tend_offer();
+            a.quitting = Some(vec!["python3 -m http.server".into()]);
+            a
+        };
+        let mut a = asking();
+        let out = sized(&a, 100, 30);
+        assert!(out.contains("Restart Cube to finish updating?") && out.contains("s stop them and restart"), "{out}");
+        assert!(!a.key(KeyEvent::from(KeyCode::Char('s'))) && a.restart.is_some());
+        let mut a = asking();
+        press(&mut a, KeyCode::Esc);
+        assert!(a.restart.is_none() && a.quitting.is_none() && matches!(a.screen, Screen::Home));
+        let mut a = asking();
+        assert!(!a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)) && a.restart.is_none(), "Ctrl+C quits");
     }
 
     fn type_text(a: &mut App, text: &str) {

@@ -82,10 +82,18 @@ pub fn capture_fix() -> Option<String> {
 
 /// The terminal Cube runs in: on macOS, the app in front when Cube starts
 /// (the process tree doesn't lead to it through launchd).
+/// A Cube restarted by an update gets it in `TERMINAL`: another app may be in
+/// front by then.
 pub fn terminal_pid() -> Option<i32> {
     let me = std::process::id() as i32;
-    crate::ax::frontmost_pid().ok().filter(|p| *p > 0 && *p != me && crate::screen::windows().iter().any(|w| w.pid == *p))
+    let told = std::env::var(TERMINAL).ok().and_then(|p| p.parse().ok());
+    let windows = crate::screen::windows();
+    let usable = |p: &i32| *p > 0 && *p != me && windows.iter().any(|w| w.pid == *p);
+    told.filter(usable).or_else(|| crate::ax::frontmost_pid().ok().filter(usable))
 }
+
+/// The variable that tells a restarted Cube its terminal's process id.
+pub const TERMINAL: &str = "CUBE_TERMINAL_PID";
 
 /// Nothing on macOS waits on a dialog for long.
 pub fn cancel_waits() {}
