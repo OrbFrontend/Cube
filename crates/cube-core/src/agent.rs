@@ -411,7 +411,7 @@ pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, 
 /// (they overlap; `ax_ms` includes telling toolbars from content), whether
 /// each was done while the screen settled, and the model call.
 pub(crate) fn look_timing(started: Instant, sent: Instant, o: &Observation) -> Value {
-    json!({"prep_ms": sent.duration_since(started).as_millis(), "ocr_ms": o.ocr_ms, "ax_ms": o.ax_ms, "ahead": o.ahead, "model_ms": sent.elapsed().as_millis()})
+    json!({"prep_ms": sent.duration_since(started).as_millis(), "ocr_ms": o.ocr_ms, "ax_ms": o.ax_ms, "ahead": o.ahead, "miss": o.miss, "model_ms": sent.elapsed().as_millis()})
 }
 
 /// Handle Esc / takeover since `quiet_since`: false means stop the run.
@@ -909,6 +909,8 @@ pub(crate) struct Observation {
     pub(crate) ax_ms: u128,
     /// The text, the controls: read while the screen settled (lab 57).
     pub(crate) ahead: (bool, bool),
+    /// Why the text wasn't. None too when nothing settled before this look.
+    pub(crate) miss: Option<String>,
     /// What the security rules found (only with a guard). Marks it covers
     /// are left out of `marks` and the listing.
     pub(crate) verdict: crate::security::Verdict,
@@ -1001,7 +1003,7 @@ fn already_shown(marks: &[Mark], label: &str, state: Option<ax::ControlState>, (
 pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool, guard: Option<&crate::security::Guard>, early: Early) -> Observation {
     let (fw, fh) = (frame.width as f64, frame.height as f64);
     let to_px = |x: f64, y: f64| (x * fw / 1000.0, y * fh / 1000.0);
-    let ahead = (early.text.is_some(), early.walk.is_some());
+    let (ahead, miss) = ((early.text.is_some(), early.walk.is_some()), early.miss);
     // OCR only needs the immutable JPEG and can run while the application
     // answers the accessibility queries.
     let ((ocr, ocr_time), (ax::Controls { list: controls_in, chrome: chrome_areas }, walk_time)) = if usage == MarkUse::RelocateText {
@@ -1096,7 +1098,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
     if usage != MarkUse::Prompt {
-        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, verdict, ocr_error };
+        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, verdict, ocr_error };
     }
     let mut listing = format!("Text on screen (OCR, {n_ocr} items):\nCONTENT:\n{content}");
     if !chrome.is_empty() {
@@ -1105,7 +1107,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     if !controls.is_empty() {
         listing += &format!("CONTROLS (accessibility; click by id like text):\n{controls}");
     }
-    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, ahead, verdict, ocr_error }
+    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, verdict, ocr_error }
 }
 
 fn control_label(name: &str, key: &str, parent: Option<&str>, duplicate: bool) -> String {
@@ -2053,6 +2055,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         client.model, ax::app_name(ctx.pid).unwrap_or_default(), b.x, b.y, b.w, b.h,
         if ctx.opts.allow_cursor { "on" } else { "off" }
     );
+    ahead::warm();
     if let Some(d) = &save_dir {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -3468,7 +3471,7 @@ pub(crate) mod tests {
         use crate::security::{Action, Guard, Rule, Verdict};
         let frame = Frame::new(4, 4, vec![200; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
         let seen = |hits: Vec<(&str, Action)>, ocr_error: Option<&str>| Observation {
-            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false),
+            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false), miss: None,
             verdict: Verdict { boxes: vec![ax::Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }], hits: hits.into_iter().map(|(n, a)| (n.to_string(), a)).collect() },
             ocr_error: ocr_error.map(String::from),
         };

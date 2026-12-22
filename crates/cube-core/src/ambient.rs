@@ -1202,6 +1202,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     if !watch::start() {
         link.log(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
     }
+    crate::ahead::warm();
     let ctx = Ctx::new(home, options(&cfg)?, true, Arc::new(agent::Terminal { home }));
     link.shared.lock().model = client.model.clone();
     let said = crate::config::load_said().unwrap_or_else(|| {

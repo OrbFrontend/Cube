@@ -334,6 +334,23 @@ pub fn only_caret_differs(a: &Frame, b: &Frame) -> bool {
     true
 }
 
+/// How two pictures of the same place differ: pixels that are not the same,
+/// however faintly, and the box around them (x, y, w, h). None: another place or size.
+pub fn differing(a: &Frame, b: &Frame) -> Option<(usize, [usize; 4])> {
+    if (a.width, a.height, a.bounds, a.zoom) != (b.width, b.height, b.bounds, b.zoom) {
+        return None;
+    }
+    let (mut n, mut x0, mut y0, mut x1, mut y1) = (0, usize::MAX, usize::MAX, 0, 0);
+    for (i, (p, q)) in a.rgba().as_chunks::<4>().0.iter().zip(b.rgba().as_chunks::<4>().0).enumerate() {
+        if p != q {
+            let (x, y) = (i % a.width, i / a.width);
+            n += 1;
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+    }
+    Some((n, if n == 0 { [0; 4] } else { [x0, y0, x1 - x0, y1 - y0] }))
+}
+
 /// Change inside the box around a 0–1000 grid point, without a full-frame scan.
 pub fn diff_near(a: &Frame, b: &Frame, at: (f64, f64)) -> f64 {
     diff_near_except(a, b, at, None)
@@ -834,6 +851,8 @@ mod tests {
         let caret = frame(200, 100, |x, y| if (50..52).contains(&x) && (20..40).contains(&y) { 255 } else { 0 });
         let check = frame(200, 100, |x, y| if (50..60).contains(&x) && (20..30).contains(&y) { 255 } else { 0 });
         assert!(only_caret_differs(&blank, &caret) && only_caret_differs(&blank, &blank.clone()));
+        assert_eq!(differing(&blank, &caret), Some((40, [50, 20, 2, 20])));
+        assert_eq!(differing(&blank, &blank.clone()), Some((0, [0; 4])));
         assert!(!only_caret_differs(&blank, &check) && !only_caret_differs(&caret, &check));
         assert!(!blank.same_picture(&caret) && blank.same_picture(&frame(200, 100, |_, _| 0)));
         let elsewhere = Frame { bounds: Rect { x: 9.0, ..blank.bounds }, ..blank.clone() };

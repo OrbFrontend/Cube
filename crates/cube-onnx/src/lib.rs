@@ -163,7 +163,7 @@ pub fn session_on(path: &Path, threads: usize) -> Result<Session, String> {
 /// that moment too. One at a time: two models loading at once (OCR and
 /// Whisper) would otherwise save each other's /dev/null as the stderr to
 /// put back. Put back even if `f` panics.
-#[cfg(unix)]
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
 fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
     /// fd 2 as it was, put back when dropped.
     struct Restore(i32);
@@ -193,7 +193,8 @@ fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-#[cfg(not(unix))]
+/// The linked runtime loads quietly, and Cube prints while it does.
+#[cfg(any(not(unix), all(target_os = "macos", target_arch = "aarch64")))]
 fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
     f()
 }

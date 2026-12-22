@@ -34,6 +34,11 @@ fn err(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
 /// frame against ~80 ms as is.
 const UPSCALE: f64 = 3.0;
 
+/// Nothing to load: Windows keeps the engine.
+pub fn prepare() -> Result<String, String> {
+    Ok("Windows OCR".into())
+}
+
 /// Recognize text in an encoded image (JPEG/PNG bytes).
 pub fn recognize(image: &[u8]) -> Result<Vec<TextMark>, String> {
     recognize_at_scale(image, 1.0)

@@ -26,11 +26,19 @@ pub(crate) type Text = (Result<Vec<TextMark>, String>, Duration);
 type Read = Result<(Vec<u8>, Text), String>;
 pub(crate) type Walk = (ax::Controls, Duration);
 
+/// Load text recognition now, off to the side: ~0.2 s that the first look
+/// would wait for. A failure shows at that look.
+pub(crate) fn warm() {
+    std::thread::spawn(platform::ocr::prepare);
+}
+
 /// What was ready for a look, if anything.
 #[derive(Default)]
 pub(crate) struct Early {
     pub(crate) text: Option<Text>,
     pub(crate) walk: Option<Walk>,
+    /// Why the text wasn't, for the timing in saved looks (`miss`).
+    pub(crate) miss: Option<String>,
 }
 
 struct Job<T> {
@@ -87,12 +95,30 @@ impl Ahead {
     /// that still runs.
     pub(crate) fn finish(self, pid: i32, screen: bool, frame: &Frame) -> (Option<Vec<u8>>, Early) {
         if (self.pid, self.screen) != (pid, screen) || self.at.elapsed() > FRESH {
-            return Default::default();
+            let why = if self.at.elapsed() > FRESH { "too old" } else { "another app or view" };
+            return (None, Early { miss: Some(why.into()), ..Default::default() });
         }
+        let miss = crate::agent::saving_looks().then(|| self.miss(frame)).flatten();
         let read = self.reads.into_iter().find(|r| r.of.same_picture(frame)).and_then(|r| r.worker.join().ok()?.ok());
         let walk = self.walk.filter(|w| walk_holds(&w.of, frame, self.strict)).and_then(|w| w.worker.join().ok());
         let (jpeg, text) = read.unzip();
-        (jpeg, Early { text, walk })
+        (jpeg, Early { text, walk, miss })
+    }
+
+    /// Why no text read is of `frame`, in numbers only: how far the nearest
+    /// picture read is from it. None: one is.
+    fn miss(&self, frame: &Frame) -> Option<String> {
+        if self.reads.iter().any(|r| r.of.same_picture(frame)) {
+            return None;
+        }
+        if self.reads.is_empty() {
+            return Some("nothing held still".into());
+        }
+        let nearest = self.reads.iter().filter_map(|r| screen::differing(&r.of, frame)).min_by_key(|d| d.0);
+        Some(match nearest {
+            Some((n, [x, y, w, h])) => format!("{n} px differ in {w}x{h} at {x},{y}"),
+            None => "the view moved or changed size".into(),
+        })
     }
 }
 
@@ -162,6 +188,17 @@ mod tests {
         let old = Ahead { at: Instant::now().checked_sub(FRESH * 2).unwrap(), ..made() };
         let (jpeg, early) = old.finish(7, false, &frame(2));
         assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_none());
+    }
+
+    #[test]
+    fn a_miss_says_how_far_off_it_was() {
+        let mut px = vec![1; 64 * 64 * 4];
+        px[(3 * 64 + 5) * 4] = 9;
+        let near = Frame::new(64, 64, px, frame(1).bounds);
+        let made = ahead(vec![done(frame(1), "one"), done(frame(2), "two")], frame(1));
+        assert_eq!(made.miss(&near).as_deref(), Some("1 px differ in 1x1 at 5,3"));
+        assert_eq!(made.miss(&frame(2)), None);
+        assert_eq!(ahead(vec![], frame(1)).miss(&near).as_deref(), Some("nothing held still"));
     }
 
     #[test]

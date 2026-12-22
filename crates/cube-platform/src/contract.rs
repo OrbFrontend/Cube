@@ -110,6 +110,7 @@ fn contract() {
     let _: fn((&screen::Frame, &screen::Frame), (&screen::Frame, &screen::Frame)) -> Option<screen::Moving> = screen::Moving::between;
     let _: fn(&screen::Frame, &screen::Frame, (f64, f64), Option<&screen::Moving>) -> f64 = screen::diff_near_except;
     let _: fn(&screen::Frame, &screen::Frame) -> bool = screen::only_caret_differs;
+    let _: fn(&screen::Frame, &screen::Frame) -> Option<(usize, [usize; 4])> = screen::differing;
     let _: fn(&screen::Frame, &screen::Frame, (f64, f64), i64, Option<&screen::Moving>) -> (f64, f64) = screen::changed_around;
     let _: fn(&screen::Frame, &screen::Frame, Option<&screen::Moving>) -> f64 = screen::changed_share;
     let _: Result<Vec<u8>, String> = screen::jpeg(&f.unwrap());
@@ -148,6 +149,8 @@ fn contract() {
     let _: u64 = watch::pause_taps();
 
     // ---- ocr ----------------------------------------------------------------
+    // Load what recognition needs, ahead of the first look; says what it is.
+    let _: fn() -> Result<String, String> = ocr::prepare;
     let _: Result<Vec<ocr::TextMark>, String> = ocr::recognize(&[]);
     let _: Result<Vec<ocr::TextMark>, String> = ocr::recognize_at_scale(&[], 2.0);
 

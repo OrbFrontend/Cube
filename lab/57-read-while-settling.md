@@ -60,6 +60,6 @@ Codex reviewed the diff. Fixed from it: reuse of the previous window's picture a
 - **Action results aren't scrubbed.** An accessibility press puts the control's label, read fresh, into the step's result, which reaches the model without `Guard::scrub`. Older than this lab.
 
 - **A live run on each OS.** On macOS the walk now runs off the main thread, which nothing here has exercised against a real app. Read `timing.ahead` for how often the text was ready.
-- **Reuse `SCShareableContent` across captures** (lab 51, point 4): 2–4 captures a turn, maybe 50–80 ms each. Still the largest item outside the model call, and it needs the live screen: the time split, new dialogs, and that Cube's own windows stay hidden.
+- **Reuse `SCShareableContent` across captures** (lab 51, point 4). Measured in lab 58: ~27 ms each, not built.
 - **The first reply waits for the endpoint's model list** if that is slower (`call_for_look`, once per run).
 - **Fewer turns, fewer tokens, smaller uploads**: lab 51, points 1–3. The model call is still most of a turn.

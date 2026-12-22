@@ -16,7 +16,8 @@ fn run() {
         rounds = rounds.max(1);
         args.drain(i..i + 2);
     }
-    println!("{}", cube_ocr::prepare().expect("OCR loads"));
+    let t = std::time::Instant::now();
+    println!("{} · loaded in {:.0} ms", cube_ocr::prepare().expect("OCR loads"), t.elapsed().as_secs_f64() * 1000.0);
     let shots: Vec<Vec<u8>> = args.iter().map(|p| std::fs::read(p).expect("a readable JPEG")).collect();
     let mut all = vec![];
     for (i, shot) in shots.iter().enumerate() {
