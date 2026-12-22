@@ -1959,10 +1959,10 @@ impl App {
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
-                ("Ctrl+R", "act now", Some((KeyCode::Char('r'), KeyModifiers::CONTROL))),
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
+                ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
                 ("Ctrl+C", "quit", None),
             ],
             Screen::Settings { .. } if self.picker.is_some() => &[
@@ -2199,8 +2199,10 @@ impl App {
             })
             .collect();
         let now = lines.len() as u16 + 2;
-        // Where a run goes, beside where you type: the footer is full.
-        let title = if s.target.is_empty() { "Message Cube".to_string() } else { format!("Message Cube · Ctrl+R to execute immediately in {}", s.target) };
+        // Ctrl+R and where it goes, beside where you type: the footer is full.
+        let run = if s.target.is_empty() { "Ctrl+R to execute immediately".to_string() } else { format!("Ctrl+R to execute immediately in {}", s.target) };
+        let before = "Message Cube · ";
+        let title = format!("{before}{run}");
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
         let (height, message) = input_box(&title, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
@@ -2228,6 +2230,9 @@ impl App {
         f.render_widget(Paragraph::new(lines).block(panel(&title)), activity);
 
         f.render_widget(message, input);
+        // The title starts after the corner and a space.
+        let tip = Rect { x: input.x + 2 + before.width() as u16, width: run.width() as u16, height: 1, ..input };
+        self.hit(tip.intersection(input), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL));
     }
 
     /// What the Now panel says: label, value and its style.
@@ -3288,7 +3293,7 @@ mod tests {
     fn footer_wraps_when_narrow() {
         let (mut a, _rx) = app_with(Screen::Home);
         let size = (40, 24);
-        let rows: Vec<u16> = ["Enter send", "Ctrl+R act now", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+C quit"]
+        let rows: Vec<u16> = ["Enter send", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+L clear context", "Ctrl+C quit"]
             .iter()
             .map(|key| spot_in(&a, key, size).1)
             .collect();
@@ -3317,8 +3322,13 @@ mod tests {
         tap(&mut a, "pause   Tab");
         assert!(a.shared.lock().pause.is_on());
         tap(&mut a, "Ctrl+C quit");
-        tap(&mut a, "Ctrl+R act now");
+        tap(&mut a, "Ctrl+R to execute immediately");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(..))), "{:?}", rx.try_recv().map(|_| ()));
+        while rx.try_recv().is_ok() {}
+        tap(&mut a, "Ctrl+L clear context");
+        assert!(rx.try_recv().is_err(), "one click only asks");
+        tap(&mut a, "Ctrl+L clear context");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget)));
         tap(&mut a, "settings");
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }));
         // A setting: the first click chooses it, the next changes it.
@@ -3910,17 +3920,17 @@ mod tests {
         let short = at(&a, 30);
         type_text(&mut a, &format!("The brown fox jumps{}The end", " over the lazy dog".repeat(8)));
         let out = at(&a, 30);
-        assert!(out.contains("The brown fox") && out.contains("The end") && out.contains("╭ Message Cube ─"), "{out}");
+        assert!(out.contains("The brown fox") && out.contains("The end") && out.contains("╭ Message Cube · Ctrl+R to execute immediately ─"), "{out}");
         assert!(out.contains("Session") && out.contains("The guard accepted your offer."), "{out}");
         a.input = Editor::new(&(1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
         for height in [30, 24, 20] {
             a.input.at = a.input.text.len();
             let end = at(&a, height);
-            assert!(end.contains("word200") && !end.contains("word1 ") && end.contains("Message Cube · lines "), "{end}");
+            assert!(end.contains("word200") && !end.contains("word1 ") && end.contains("immediately · lines "), "{end}");
             assert!(end.contains("Session") && end.contains("kindest option") && end.contains("The guard accepted your offer."), "{end}");
             press(&mut a, KeyCode::Home);
             let start = at(&a, height);
-            assert!(start.contains("word1 ") && !start.contains("word200") && start.contains("Message Cube · lines 1–"), "{start}");
+            assert!(start.contains("word1 ") && !start.contains("word200") && start.contains("immediately · lines 1–"), "{start}");
         }
         // Once it's gone the box is one row again.
         a.input = Editor::default();
