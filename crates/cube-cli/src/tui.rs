@@ -547,8 +547,8 @@ struct App {
     screen: Screen,
     perms: Perms,
     log_path: String,
-    /// One message in the status row, cleared by the next key. It has its
-    /// own row so it never takes the footer's keys or moves anything.
+    /// One message in the bottom border of the lowest box, cleared by the
+    /// next key. There it never takes the footer's keys or moves anything.
     flash: Option<(String, Color)>,
     /// What you're typing to Cube; kept while you visit settings.
     input: Editor,
@@ -1223,6 +1223,10 @@ fn share<const N: usize>(mut room: u16, steps: &[(usize, u16)]) -> [u16; N] {
 /// The most rows "Your messages" takes, unless you open a longer message.
 const TOLD_ROWS: usize = 6;
 
+/// The column text starts in: past a box's border and padding. The rows under
+/// the boxes start there too, so everything lines up.
+const INSET: u16 = 2;
+
 /// A footer key: what to press, what it does, and the key a click presses.
 type FootKey = (&'static str, &'static str, Option<(KeyCode, KeyModifiers)>);
 
@@ -1232,14 +1236,14 @@ type FootKey = (&'static str, &'static str, Option<(KeyCode, KeyModifiers)>);
 /// never splits from what it does.
 fn pack_keys(keys: &[FootKey], width: u16) -> (u16, Vec<Vec<(u16, usize)>>) {
     let widths: Vec<u16> = keys.iter().map(|(k, what, _)| (k.width() + 1 + what.width()) as u16).collect();
-    let one_row = 1 + widths.iter().sum::<u16>() + 3 * widths.len().saturating_sub(1) as u16;
+    let one_row = INSET + widths.iter().sum::<u16>() + 3 * widths.len().saturating_sub(1) as u16;
     let gap = if one_row <= width { 3 } else { 2 };
     let mut rows: Vec<Vec<(u16, usize)>> = vec![Vec::new()];
-    let mut x = 1;
+    let mut x = INSET;
     for (i, &w) in widths.iter().enumerate() {
         if x + w > width && !rows.last().is_some_and(Vec::is_empty) {
             rows.push(Vec::new());
-            x = 1;
+            x = INSET;
         }
         if let Some(row) = rows.last_mut() {
             row.push((x, i));
@@ -2191,11 +2195,25 @@ impl App {
         keys.to_vec()
     }
 
+    /// The message, in the bottom border of the lowest box in `body`, as the
+    /// titles are in the top ones.
+    fn draw_flash(&self, f: &mut Frame, body: Rect) {
+        let Some((m, color)) = &self.flash else { return };
+        let corner = |y: &u16| f.buffer_mut().cell((body.x, *y)).is_some_and(|c| c.symbol() == "╰");
+        let Some(y) = (body.y..body.bottom()).rev().find(corner) else { return };
+        let m = ellipsize(&one_line(m), body.width.saturating_sub(2 * INSET) as usize);
+        let at = Rect { x: body.x + INSET, y, width: m.width() as u16, height: 1 }.intersection(body);
+        // A space on each side, inside the corners.
+        let around = Rect { x: at.x - 1, width: at.width + 2, ..at }.intersection(body);
+        f.render_widget(Clear, around);
+        self.text(f, at, vec![Line::styled(m, Style::new().fg(*color)).into()]);
+    }
+
     fn draw_footer(&self, f: &mut Frame, foot: Rect, keys: &[FootKey], gap: u16, rows: &[Vec<(u16, usize)>]) {
         // More rows than were laid out (the keys changed while drawing) are cut.
         for (i, row) in rows.iter().enumerate().take(foot.height as usize) {
             let y = foot.y + i as u16;
-            let mut spans: Vec<Span> = vec![Span::raw(" ")];
+            let mut spans: Vec<Span> = vec![Span::raw(" ".repeat(INSET as usize))];
             for &(x, n) in row {
                 let (k, what, key) = keys[n];
                 if let Some((code, mods)) = key {
@@ -2231,8 +2249,7 @@ impl App {
         // so every one of them can still be read and tapped.
         let keys = self.footer_keys(&s);
         let (gap, rows) = pack_keys(&keys, area.width);
-        let [head, body, status, foot] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(rows.len() as u16)]).areas(area);
+        let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(rows.len() as u16)]).areas(area);
 
         // Header: name, state badge, model and spend.
         let (badge, color, _) = state_shown(&s.shown_state());
@@ -2259,10 +2276,6 @@ impl App {
         spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
         spans.push(Span::styled(right, Style::new().dark_gray()));
         f.render_widget(Line::from(spans), head);
-        if let Some((m, color)) = &self.flash {
-            let at = Rect { x: status.x + 1, width: status.width.saturating_sub(1), ..status };
-            self.text(f, at, vec![Line::styled(m.clone(), Style::new().fg(*color)).into()]);
-        }
 
         if let Some(left) = &self.quitting {
             let width = body.width.saturating_sub(4) as usize;
@@ -2275,6 +2288,7 @@ impl App {
                 lines.push(Row::from(Line::from(format!("  and {} more", left.len() - fit))));
             }
             self.boxed(f, body, if self.restart.is_some() { "Restart Cube to finish updating?" } else { "Quit Cube?" }, lines);
+            self.draw_flash(f, body);
             self.draw_footer(f, foot, &keys, gap, &rows);
             return;
         }
@@ -2286,6 +2300,7 @@ impl App {
             asked.show(q);
             self.text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
             self.boxed(f, answer, &title, reply);
+            self.draw_flash(f, body);
             self.draw_footer(f, foot, &keys, gap, &rows);
             return;
         }
@@ -2299,6 +2314,7 @@ impl App {
         // Asked again: drawing the body can change them (help learns whether it scrolls).
         let keys = self.footer_keys(&s);
         let (gap, rows) = pack_keys(&keys, area.width);
+        self.draw_flash(f, body);
         self.draw_footer(f, foot, &keys, gap, &rows);
 
         if let Some(q) = &s.pending {
@@ -3659,8 +3675,29 @@ mod tests {
         assert!(matches!(a.screen, Screen::Settings { .. }));
         // Wide enough, they stay on one row.
         assert_eq!(spot(&a, "Esc back").1, spot(&a, "Tab help").1);
-        assert_eq!(pack_keys(&[("Enter", "send", None), ("Tab", "settings", None)], 80), (3, vec![vec![(1, 0), (14, 1)]]));
-        assert_eq!(pack_keys(&[("Enter", "send", None), ("Tab", "settings", None)], 20), (2, vec![vec![(1, 0)], vec![(1, 1)]]));
+        assert_eq!(pack_keys(&[("Enter", "send", None), ("Tab", "settings", None)], 80), (3, vec![vec![(2, 0), (15, 1)]]));
+        assert_eq!(pack_keys(&[("Enter", "send", None), ("Tab", "settings", None)], 20), (2, vec![vec![(2, 0)], vec![(2, 1)]]));
+    }
+
+    /// The message sits in the lowest box's bottom border, and it and the
+    /// footer keys start in the column of the text in the box.
+    #[test]
+    fn a_message_sits_in_the_bottom_border() {
+        let mut a = app(Screen::Home);
+        a.input = Editor::new("typed here");
+        a.flash = Some(("Copied".into(), Color::Green));
+        assert_eq!(["typed here", "Copied", "Enter send"].map(|t| spot(&a, t)), [(INSET, 27), (INSET, 28), (INSET, 29)]);
+        assert!(render(&a).contains("╰ Copied ─"));
+        // Settings don't fill a tall window: it stays on their last box.
+        a.screen = settings(Field::Notify);
+        for size in [(110, 30), (110, 80), (40, 24)] {
+            let (x, y) = spot_in(&a, "╰ Copied ─", size);
+            assert!(x == 0 && y < size.1 - 1, "{size:?}: {y}");
+        }
+        // One too long is cut inside the corners.
+        a.flash = Some(("long ".repeat(40), Color::Red));
+        let out = render(&a);
+        assert!(out.lines().any(|l| l.contains("╰ long") && l.contains("… ╯")), "{out}");
     }
 
     #[test]
@@ -3729,26 +3766,26 @@ mod tests {
         let at = |a: &App, height| sized(a, 110, height);
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
-        let start = at(&a, 20);
+        let start = at(&a, 19);
         assert!(start.contains("Getting started") && start.contains("lines 1–15 of ") && !start.contains("Click a message"), "{start}");
         assert!(start.contains("↑↓ scroll") && start.contains("any other key back"), "{start}");
         press(&mut a, KeyCode::Up);
-        assert_eq!(at(&a, 20), start, "already at the top");
+        assert_eq!(at(&a, 19), start, "already at the top");
         press(&mut a, KeyCode::Down);
-        assert!(at(&a, 20).contains("lines 2–16 of "));
+        assert!(at(&a, 19).contains("lines 2–16 of "));
         let wheel = |a: &mut App, kind| a.mouse(MouseEvent { kind, column: 5, row: 5, modifiers: KeyModifiers::NONE });
         wheel(&mut a, MouseEventKind::ScrollDown);
-        assert!(at(&a, 20).contains("lines 3–17 of "));
+        assert!(at(&a, 19).contains("lines 3–17 of "));
         press_keys(&mut a, [KeyCode::PageDown; 10]);
-        let end = at(&a, 20);
+        let end = at(&a, 19);
         assert!(end.contains("Click a message") && end.contains(last) && !end.contains("What the model sees"), "{end}");
         press(&mut a, KeyCode::Up);
-        assert_ne!(at(&a, 20), end, "one press up from the end moves at once");
+        assert_ne!(at(&a, 19), end, "one press up from the end moves at once");
         // Back to the settings, and it opens at the top again.
         press(&mut a, KeyCode::Enter);
         assert!(matches!(a.screen, Screen::Settings { sel: 0, edit: None }));
         press(&mut a, KeyCode::Tab);
-        assert_eq!(at(&a, 20), start);
+        assert_eq!(at(&a, 19), start);
         // It all fits: the wheel does nothing, and ↓ is any key.
         let tall = at(&a, 80);
         assert!(tall.contains("What the model sees") && tall.contains(last) && !tall.contains("lines 1–") && tall.contains(" any key back"), "{tall}");
@@ -3775,7 +3812,7 @@ mod tests {
     /// texts under them with PgUp and PgDn.
     #[test]
     fn settings_scroll_in_a_short_window() {
-        let (w, h) = (116, 23);
+        let (w, h) = (116, 22);
         let mut a = app(Screen::Settings { sel: 0, edit: None });
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
@@ -3805,19 +3842,19 @@ mod tests {
 
         // A text longer than its box comes first; another setting's starts at its top.
         a.screen = Screen::Settings { sel: 1, edit: None };
-        let key = sized(&a, 34, 24);
+        let key = sized(&a, 34, 23);
         assert!(key.contains("About this setting · lines 1–3") && !key.contains("key."), "{key}");
         press(&mut a, KeyCode::PageDown);
-        let rest = sized(&a, 34, 24);
+        let rest = sized(&a, 34, 23);
         assert!(rest.contains("key.") && rest.contains("Setup · lines 1–4 of "), "{rest}");
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, 34, 24).contains("Choose a provider"));
+        assert!(sized(&a, 34, 23).contains("Choose a provider"));
         // While a value is typed too, and the keys don't reach it.
         a.screen = Screen::Settings { sel: 1, edit: Some(Editor::new("sk")) };
-        sized(&a, 34, 24);
+        sized(&a, 34, 23);
         press(&mut a, KeyCode::PageDown);
         assert!(matches!(&a.screen, Screen::Settings { edit: Some(e), .. } if e.value() == "sk"));
-        assert!(!sized(&a, 34, 24).contains("About this setting · lines 1–"));
+        assert!(!sized(&a, 34, 23).contains("About this setting · lines 1–"));
 
         // With the room, nothing scrolls and all of it shows.
         let tall = sized(&a, 80, 44);
@@ -4155,7 +4192,7 @@ mod tests {
         assert!(short.contains("Session") && short.contains("…") && short.contains("The guard accepted"), "{short}");
         // Too short even for one row each: the wheel over it scrolls, and
         // your message says it is cut. (The footer takes two rows here.)
-        let size = (60, 17);
+        let size = (60, 16);
         let mut a = a;
         let start = sized(&a, size.0, size.1);
         assert!(start.contains("Now · lines 1–2 of 4") && start.contains("appears, pi…") && start.contains("The guard accepted"), "{start}");
