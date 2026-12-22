@@ -1,28 +1,65 @@
-//! Reading text someone pastes into Cube's own terminal. Never read unasked.
+//! Text someone pastes into Cube's own terminal, or copies from it. Never read
+//! unasked.
 
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows::Win32::Foundation::HGLOBAL;
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
 
 const CF_UNICODETEXT: u32 = 13;
 
 /// The text on the clipboard, if it holds any.
 pub fn text() -> Option<String> {
-    // Another app can have it open for a moment.
-    let open = || unsafe { OpenClipboard(None) }.is_ok();
-    if !open() && !(0..10).any(|_| {
-        sleep(Duration::from_millis(10));
-        open()
-    }) {
+    if !open() {
         return None;
     }
     let text = unsafe { locked_text() };
     let _ = unsafe { CloseClipboard() };
     text
+}
+
+/// Put `text` on the clipboard, with the line breaks Windows apps expect.
+pub fn set(text: &str) -> Result<(), String> {
+    let text: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    if !open() {
+        return Err("another app is using the clipboard".into());
+    }
+    let done = unsafe { put(&text) };
+    let _ = unsafe { CloseClipboard() };
+    done.map_err(|e| e.message())
+}
+
+/// Open it, waiting a little: another app can have it open for a moment.
+fn open() -> bool {
+    let open = || unsafe { OpenClipboard(None) }.is_ok();
+    open() || (0..10).any(|_| {
+        sleep(Duration::from_millis(10));
+        open()
+    })
+}
+
+/// The clipboard must be open. `text` ends in a 0.
+unsafe fn put(text: &[u16]) -> windows::core::Result<()> {
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text))?;
+        let p = GlobalLock(mem) as *mut u16;
+        if p.is_null() {
+            let e = windows::core::Error::from_thread();
+            let _ = GlobalFree(Some(mem));
+            return Err(e);
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+        let _ = GlobalUnlock(mem);
+        // Once set, the memory is the clipboard's.
+        let done = EmptyClipboard().and_then(|()| SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))));
+        if done.is_err() {
+            let _ = GlobalFree(Some(mem));
+        }
+        done.map(|_| ())
+    }
 }
 
 /// The clipboard must be open.

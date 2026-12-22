@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod paste;
+mod select;
 mod rehearse;
 mod tui;
 mod update;

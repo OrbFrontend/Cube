@@ -7,6 +7,7 @@
 pub mod ax;
 mod bus;
 mod cast;
+pub mod clipboard;
 mod desk;
 mod generic;
 mod hypr;

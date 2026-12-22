@@ -4,8 +4,8 @@
 //! The mouse works where a click has one obvious meaning: the approval
 //! buttons, the keys in the footer, entries that open in the activity log,
 //! a long message of yours, and settings rows; the wheel scrolls what is
-//! under it. On Windows the right button pastes (`paste`). Everything else
-//! stays keyboard only.
+//! under it. Dragging over text in a box copies it (`select`). On Windows the
+//! right button pastes (`paste`). Everything else stays keyboard only.
 //! The always-on engine runs on the main thread (AppKit needs it); the TUI
 //! draws and reads keys on its own thread.
 
@@ -34,6 +34,7 @@ use cube_core::ambient::Cmd;
 use cube_core::agent::ApprovalPolicy;
 use cube_core::config::{Config, KeySource};
 
+use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
@@ -514,21 +515,22 @@ impl Perms {
 }
 
 /// Cut text to `width` columns, line by line.
-fn wrap_hard(text: &str, width: usize) -> Vec<String> {
+fn wrap_hard(text: &str, width: usize) -> Vec<(Join, String)> {
     let width = width.max(1);
     let mut rows = vec![];
     for line in text.lines() {
-        let (mut start, mut used) = (0, 0);
+        let (mut start, mut used, mut join) = (0, 0, Join::Break);
         for (i, c) in line.char_indices() {
             let cols = c.width().unwrap_or(0);
             if used + cols > width && used > 0 {
-                rows.push(line[start..i].to_string());
+                rows.push((join, line[start..i].to_string()));
+                join = Join::Split;
                 start = i;
                 used = 0;
             }
             used += cols;
         }
-        rows.push(line[start..].to_string());
+        rows.push((join, line[start..].to_string()));
     }
     rows
 }
@@ -582,6 +584,15 @@ struct App {
     log_view: Cell<LogView>,
     /// Clickable regions of the last frame.
     hits: RefCell<Vec<(Rect, Hit)>>,
+    /// Text that can be selected in the last frame, and the frame itself.
+    texts: RefCell<Vec<TextArea>>,
+    last: RefCell<Buffer>,
+    /// What waited for your answer in it.
+    last_asks: RefCell<Asks>,
+    /// The left button is down on text.
+    select: Option<Select>,
+    /// Text to put on the clipboard (`ui_main` does).
+    copy: Option<String>,
     /// Choosing a model from the endpoint's list.
     picker: Option<Picker>,
     /// The endpoint's model list, fetched in the background.
@@ -595,6 +606,30 @@ struct App {
     offer: Option<Offer>,
     update_view: RefCell<Pane>,
 }
+
+/// The left button went down on text: letting go there is a click, and
+/// dragging selects. Until then the screen stays as it was, so the text
+/// doesn't move under the pointer.
+struct Select {
+    text: TextArea,
+    from: Position,
+    to: Position,
+    dragged: bool,
+    /// What a click there does.
+    hit: Option<Hit>,
+    screen: Buffer,
+    /// What waits for your answer in `screen`. Anything new has to show at once.
+    asks: Asks,
+    /// When the pointer last moved.
+    at: Instant,
+}
+
+/// The approval and the question waiting for your answer.
+type Asks = (Option<Approval>, Option<String>);
+
+/// Some terminals don't say when the button is let go outside the window:
+/// a selection left alone this long ends, so the screen goes on.
+const SELECT_IDLE: Duration = Duration::from_secs(10);
 
 /// An approval as drawn, and when it first showed.
 struct Shown {
@@ -1000,10 +1035,19 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     let mut last_age = None;
     let mut input = true;
     let mut wide = vec![];
+    let mut copying: Option<mpsc::Receiver<(String, Result<(), String>)>> = None;
     #[cfg(windows)]
     let mut reader = crate::paste::Reader::default();
     let r = loop {
         app.forget_stale_reply();
+        input |= app.tend_select();
+        if let Some(Ok((text, set))) = copying.as_ref().map(mpsc::Receiver::try_recv) {
+            copying = None;
+            app.flash = Some(copied(&text, set));
+            // It may have replaced the warning that said so.
+            (app.forget_armed, app.delete_armed) = (false, false);
+            input = true;
+        }
         if let Ok(r) = offered.try_recv() {
             app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked, shown: None });
         }
@@ -1027,8 +1071,9 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             Ok(None) => continue,
             Err(e) => break Err(e.to_string()),
         };
-        // Redraw for anything but the pointer moving (resizes included).
-        input = !matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
+        // Redraw for anything but the pointer moving (resizes included),
+        // unless it is selecting.
+        input = app.select.is_some() || !matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
         match ev {
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if !app.key(k) {
@@ -1046,7 +1091,14 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             }
             Event::Mouse(m) => app.mouse(m),
             Event::Paste(text) => app.paste(&text),
+            Event::Resize(..) => app.select = None,
             _ => {}
+        }
+        // One at a time, so the last one stays on the clipboard.
+        if copying.is_none()
+            && let Some(text) = app.copy.take()
+        {
+            copying = Some(copy(text));
         }
         app.settle();
     };
@@ -1058,6 +1110,35 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         println!("Installed cube {}: start cube again to use it.", release.tag);
     }
     r
+}
+
+/// Put `text` on the clipboard, on a thread as another app can hold it up.
+/// Hands back what was copied and how it went, for `copied`.
+fn copy(mut text: String) -> mpsc::Receiver<(String, Result<(), String>)> {
+    // Control characters don't show, so you can't know they are there: a
+    // carriage return would run what you paste in a shell.
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    let (tx, rx) = mpsc::channel();
+    // Over SSH this machine's clipboard isn't yours: only the terminal reaches it.
+    if ["SSH_CONNECTION", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some()) {
+        let _ = tx.send((text, Err("over SSH".into())));
+        return rx;
+    }
+    std::thread::spawn(move || {
+        let set = platform::clipboard::set(&text);
+        let _ = tx.send((text, set));
+    });
+    rx
+}
+
+/// What to say about a copy, which the terminal gets to make if Cube couldn't.
+fn copied(text: &str, set: Result<(), String>) -> (String, Color) {
+    let Err(why) = set else { return ("Copied".into(), Color::Green) };
+    // Terminals don't answer, and some ignore it.
+    match execute!(std::io::stdout(), crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)) {
+        Ok(()) => (format!("Asked the terminal to copy it ({why})"), Color::Yellow),
+        Err(e) => (format!("Could not copy: {why}; {e}"), Color::LightRed),
+    }
 }
 
 /// The terminal's next event, waiting up to `wait` for one.
@@ -1156,15 +1237,6 @@ fn scroll_step(code: KeyCode, rows: usize) -> Option<isize> {
 /// After the title of a box these keys scroll.
 const PAGE_KEYS: &str = " · PgUp PgDn";
 
-/// Wrapped text in a box. What doesn't fit scrolls: the title then says
-/// which lines show, and `keys`.
-fn text_box(f: &mut Frame, area: Rect, title: &str, keys: &str, lines: Vec<Line<'static>>, pane: &mut Pane) {
-    pane.fit(area, area.height.saturating_sub(2) as usize, lines.len());
-    let title = if pane.max() > 0 { format!("{title} · {}{keys}", pane.range()) } else { title.to_string() };
-    let shown: Vec<Line> = lines.into_iter().skip(pane.top).take(pane.rows).collect();
-    f.render_widget(Paragraph::new(shown).block(panel(&title)), area);
-}
-
 /// Share `room` rows among boxes. Each step, in order, raises a box to a
 /// height, as far as the rows go; a box too short for its frame gets none.
 fn share<const N: usize>(mut room: u16, steps: &[(usize, u16)]) -> [u16; N] {
@@ -1214,23 +1286,23 @@ fn newest_told(s: &Shared) -> Option<&String> {
 /// The most rows of text a message box grows to; past that it scrolls.
 const INPUT_ROWS: u16 = 6;
 
-/// What you're typing, boxed: the box's height and the box. It grows with the
+/// What you're typing, boxed: the box's height, title and rows. It grows with the
 /// text up to `rows` (at least one, at most `INPUT_ROWS`), then scrolls with
 /// the cursor, and the title says which lines show.
-fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, Paragraph<'static>) {
+fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, Vec<Row>) {
     let (lines, at) = ed.wrapped(width.saturating_sub(4) as usize);
     let all = lines.len();
     let rows = all.min(rows.clamp(1, INPUT_ROWS) as usize);
     let top = (at + 1).saturating_sub(rows);
     let title = if rows < all { format!("{title} · lines {}–{} of {all}", top + 1, top + rows) } else { title.to_string() };
-    let shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
-    (rows as u16 + 2, Paragraph::new(shown).block(panel(&title)))
+    let shown = lines.into_iter().skip(top).take(rows).map(|l| Row { join: Join::Split, ..l.into() }).collect();
+    (rows as u16 + 2, title, shown)
 }
 
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1523,6 +1595,7 @@ impl App {
     fn key(&mut self, k: KeyEvent) -> bool {
         self.forget_stale_reply();
         self.flash = None;
+        self.select = None;
         let forget_armed = std::mem::take(&mut self.forget_armed);
         let delete_armed = std::mem::take(&mut self.delete_armed);
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1623,6 +1696,10 @@ impl App {
             let s = self.shared.lock();
             s.pending.is_none() && !matches!(s.state, State::Question(_))
         };
+        // It would open behind the frame a selection holds still.
+        if self.select.is_some() {
+            return false;
+        }
         let writing = !self.input.text.is_empty() || self.reply_for.is_some();
         if o.shown.is_none() && self.cfg.check_updates && matches!(self.screen, Screen::Home) && !writing && idle() {
             o.shown = Some(Instant::now());
@@ -1679,6 +1756,7 @@ impl App {
     fn paste(&mut self, text: &str) {
         self.forget_stale_reply();
         self.flash = None;
+        self.select = None;
         self.forget_armed = false;
         self.delete_armed = false;
         let s = self.shared.lock();
@@ -1736,6 +1814,14 @@ impl App {
                 Ok(false) => self.flash = Some(("Nothing to act on yet · write what Cube should do".into(), Color::Yellow)),
                 Err(e) => self.flash = Some((e, Color::Red)),
             },
+            KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                let s = self.shared.lock();
+                let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize));
+                match open {
+                    Some(e) => self.copy = Some(e.text.clone()),
+                    None => self.flash = Some(("Open an activity entry with ↑ to copy it".into(), Color::Yellow)),
+                }
+            }
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 if forget_armed {
                     let _ = self.cube.forget();
@@ -1806,14 +1892,55 @@ impl App {
         }
     }
 
+    fn asks(s: &Shared) -> Asks {
+        (s.pending.clone(), if let State::Question(q) = &s.state { Some(q.clone()) } else { None })
+    }
+
+    /// Something to answer came up, or went: stop selecting, and show it.
+    /// True when the screen has to be drawn again.
+    fn tend_select(&mut self) -> bool {
+        let ends = self.select.as_ref().is_some_and(|sel| sel.at.elapsed() > SELECT_IDLE || sel.asks != Self::asks(&self.shared.lock()));
+        if ends {
+            self.select = None;
+        }
+        ends
+    }
+
     fn mouse(&mut self, m: MouseEvent) {
+        self.tend_select();
+        let at = Position::new(m.column, m.row);
         let pending = self.shared.lock().pending.clone();
+        if let Some(mut sel) = self.select.take() {
+            sel.dragged |= at != sel.from;
+            (sel.to, sel.at) = (at, Instant::now());
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => return self.select = Some(sel),
+                MouseEventKind::Up(MouseButton::Left) if sel.dragged => {
+                    self.copy = Some(sel.text.text(sel.from, sel.to)).filter(|t| !t.is_empty());
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(hit) = sel.hit {
+                        self.click(hit, pending);
+                    }
+                    return;
+                }
+                // Anything else: the button was let go outside the window.
+                _ => {}
+            }
+        }
         match m.kind {
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(Position::new(m.column, m.row), m.kind == MouseEventKind::ScrollDown),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(at, m.kind == MouseEventKind::ScrollDown),
             MouseEventKind::Down(MouseButton::Left) => {
-                let at = Position::new(m.column, m.row);
-                let Some(hit) = self.hits.borrow().iter().find(|(r, _)| r.contains(at)).map(|&(_, h)| h) else { return };
-                self.click(hit, pending);
+                let hit = self.hits.borrow().iter().find(|(r, _)| r.contains(at)).map(|&(_, h)| h);
+                let text = self.texts.borrow().iter().find(|t| t.area.contains(at)).cloned();
+                if let Some(text) = text {
+                    self.select = Some(Select { text, from: at, to: at, dragged: false, hit, screen: self.last.borrow().clone(), asks: self.last_asks.borrow().clone(), at: Instant::now() });
+                    // Something came up since that was drawn.
+                    self.tend_select();
+                } else if let Some(hit) = hit {
+                    self.click(hit, pending);
+                }
             }
             _ => {}
         }
@@ -1935,6 +2062,30 @@ impl App {
         if !r.is_empty() {
             self.hits.borrow_mut().push((r, hit));
         }
+    }
+
+    /// Draw rows of text that can be selected.
+    fn text(&self, f: &mut Frame, area: Rect, rows: Vec<Row>) {
+        if !area.is_empty() && !rows.is_empty() {
+            self.texts.borrow_mut().push(TextArea::new(area, &rows));
+        }
+        f.render_widget(Paragraph::new(rows.into_iter().map(|r| r.line).collect::<Vec<_>>()), area);
+    }
+
+    /// The same in a box.
+    fn boxed(&self, f: &mut Frame, area: Rect, title: &str, rows: Vec<Row>) {
+        let block = panel(title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.text(f, inner, rows);
+    }
+
+    /// Wrapped text in a box. What doesn't fit scrolls: the title then says
+    /// which lines show, and `keys`.
+    fn text_box(&self, f: &mut Frame, area: Rect, title: &str, keys: &str, rows: Vec<Row>, pane: &mut Pane) {
+        pane.fit(area, area.height.saturating_sub(2) as usize, rows.len());
+        let title = if pane.max() > 0 { format!("{title} · {}{keys}", pane.range()) } else { title.to_string() };
+        self.boxed(f, area, &title, rows.into_iter().skip(pane.top).take(pane.rows).collect());
     }
 
     /// Move the expanded entry to the next older (or newer) entry that
@@ -2068,8 +2219,22 @@ impl App {
     }
 
     fn draw(&self, f: &mut Frame) {
+        if let Some(sel) = self.select.as_ref().filter(|sel| sel.screen.area == f.area()) {
+            f.buffer_mut().clone_from(&sel.screen);
+            if sel.dragged {
+                sel.text.highlight(sel.from, sel.to, f.buffer_mut());
+            }
+            return;
+        }
+        self.draw_screen(f);
+        self.last.borrow_mut().clone_from(f.buffer_mut());
+    }
+
+    fn draw_screen(&self, f: &mut Frame) {
         let s = self.shared.lock();
+        *self.last_asks.borrow_mut() = Self::asks(&s);
         self.hits.borrow_mut().clear();
+        self.texts.borrow_mut().clear();
         let area = f.area();
         // The footer's keys wrap onto more rows in a narrow window (a phone),
         // so every one of them can still be read and tapped.
@@ -2103,15 +2268,19 @@ impl App {
         spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
         spans.push(Span::styled(right, Style::new().dark_gray()));
         f.render_widget(Line::from(spans), head);
+        if let Some((m, color)) = &self.flash {
+            let at = Rect { x: status.x + 1, width: status.width.saturating_sub(1), ..status };
+            self.text(f, at, vec![Line::styled(m.clone(), Style::new().fg(*color)).into()]);
+        }
 
         if let State::Question(q) = &s.state {
-            let (height, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
+            let (height, title, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
             let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
-            let lines = q.lines().flat_map(|l| wrap(l, question.width.saturating_sub(4) as usize)).map(Line::from).collect();
+            let lines = q.lines().flat_map(|l| wrap_rows(l, question.width.saturating_sub(4) as usize)).map(Row::from).collect();
             let mut asked = self.asked.borrow_mut();
             asked.show(q);
-            text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
-            f.render_widget(reply, answer);
+            self.text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
+            self.boxed(f, answer, &title, reply);
             self.draw_footer(f, foot, &keys, gap, &rows);
             return;
         }
@@ -2126,9 +2295,6 @@ impl App {
         let keys = self.footer_keys(&s);
         let (gap, rows) = pack_keys(&keys, area.width);
         self.draw_footer(f, foot, &keys, gap, &rows);
-        if let Some((m, color)) = &self.flash {
-            f.render_widget(Line::from(Span::styled(format!(" {m}"), Style::new().fg(*color))), status);
-        }
 
         if let Some(q) = &s.pending {
             // Wrapped here, not by the paragraph, so the box knows its height:
@@ -2156,16 +2322,23 @@ impl App {
             let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height.saturating_sub(h)) / 2, width: w, height: h };
             f.render_widget(Clear, r);
             let rows = h.saturating_sub(reserved) as usize;
-            let mut shown = self.approval.borrow_mut();
-            let pane = match &mut *shown {
+            let mut drawn = self.approval.borrow_mut();
+            let pane = match &mut *drawn {
                 Some(v) if v.q == *q => &mut v.pane,
                 slot => &mut slot.insert(Shown { q: q.clone(), at: Instant::now(), pane: Pane::default() }).pane,
             };
             pane.fit(r, rows, lines.len());
-            let mut t = Text::from(lines.iter().skip(pane.top).take(rows).map(|l| Line::from(l.clone())).collect::<Vec<_>>());
+            let shown: Vec<Row> = lines.into_iter().skip(pane.top).take(rows).map(Row::from).collect();
+            let mut t = Text::from(shown.iter().map(|r| r.line.clone()).collect::<Vec<_>>());
             // The approval is modal: nothing under it takes clicks.
             self.hits.borrow_mut().retain(|(h, _)| !h.intersects(r));
             let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: r.height.saturating_sub(2) };
+            // Nor can what it covers be selected.
+            let mut texts = self.texts.borrow_mut();
+            texts.clear();
+            if !shown.is_empty() {
+                texts.push(TextArea::new(Rect { height: shown.len() as u16, ..inner }.intersection(inner), &shown));
+            }
             let first = inner.y + t.lines.len() as u16 + 1;
             for (n, x, w, key) in spots {
                 let at = Rect { x: inner.x + x as u16, y: first + n as u16, width: w as u16, height: 1 };
@@ -2198,16 +2371,16 @@ impl App {
         // is cut to one, so none pushes another out.
         let room = width.saturating_sub(NOW_LABEL);
         let spare = area.height.saturating_sub(told.rows.len() as u16 + 2 + 3 + 5 + 2) as usize;
-        let mut values: Vec<Vec<String>> = items.iter().map(|(_, v, _)| wrap(v, room)).collect();
+        let mut values: Vec<Vec<(Join, String)>> = items.iter().map(|(_, v, _)| wrap_rows(v, room)).collect();
         if values.iter().map(Vec::len).sum::<usize>() > spare {
-            values = values.iter().map(|v| vec![ellipsize(&v.join(" "), room)]).collect();
+            values = items.iter().map(|(_, v, _)| vec![(Join::Break, ellipsize(&one_line(v), room))]).collect();
         }
-        let lines: Vec<Line> = items
+        let lines: Vec<Row> = items
             .iter()
             .zip(values)
             .flat_map(|(&(label, _, style), rows)| {
                 let labels = std::iter::once(label).chain(std::iter::repeat(""));
-                labels.zip(rows).map(move |(l, v)| Line::from(vec![Span::styled(format!("{l:<NOW_LABEL$}"), Style::new().dark_gray()), Span::styled(v, style)]))
+                labels.zip(rows).map(move |(l, v)| Row::from(v).style(style).after(Span::styled(format!("{l:<NOW_LABEL$}"), Style::new().dark_gray())))
             })
             .collect();
         let now = lines.len() as u16 + 2;
@@ -2217,7 +2390,7 @@ impl App {
         let title = format!("{before}{run}");
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
-        let (height, message) = input_box(&title, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
+        let (height, title, message) = input_box(&title, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
         if told.opens && self.told_open.as_ref() == newest_told(s) {
             told = self::told(s, width, most.max(area.height.saturating_sub(now + 2 + 3 + height) as usize));
         }
@@ -2225,23 +2398,26 @@ impl App {
         let [now, told_area, activity, input] =
             Layout::vertical([Constraint::Length(now), Constraint::Length(told_height), Constraint::Min(3), Constraint::Length(height)]).areas(area);
 
-        text_box(f, now, "Now", "", lines, &mut self.now_view.borrow_mut());
-        let block = panel(&told.title);
+        self.text_box(f, now, "Now", "", lines, &mut self.now_view.borrow_mut());
         if told.opens {
-            self.hit(block.inner(told_area), Hit::Told);
+            self.hit(panel("").inner(told_area), Hit::Told);
         }
-        f.render_widget(Paragraph::new(told.rows).block(block), told_area);
+        self.boxed(f, told_area, &told.title, told.rows);
 
-        let (title, lines, hits) = self.activity(s, activity.height.saturating_sub(2) as usize, activity.width.saturating_sub(4) as usize);
-        let inner = panel(&title).inner(activity);
+        let (log_title, lines, hits) = self.activity(s, activity.height.saturating_sub(2) as usize, activity.width.saturating_sub(4) as usize);
+        let inner = panel("").inner(activity);
         for (n, hit) in hits.into_iter().enumerate() {
             if let Some(hit) = hit {
                 self.hit(Rect { y: inner.y + n as u16, height: 1, ..inner }.intersection(inner), hit);
             }
         }
-        f.render_widget(Paragraph::new(lines).block(panel(&title)), activity);
+        if let Some(before) = log_title.strip_suffix(COPY_TIP) {
+            let tip = Rect { x: activity.x + 2 + before.width() as u16, width: COPY_TIP.width() as u16, height: 1, ..activity };
+            self.hit(tip.intersection(activity), Hit::Key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        }
+        self.boxed(f, activity, &log_title, lines);
 
-        f.render_widget(message, input);
+        self.boxed(f, input, &title, message);
         // The title starts after the corner and a space.
         let tip = Rect { x: input.x + 2 + before.width() as u16, width: run.width() as u16, height: 1, ..input };
         self.hit(tip.intersection(input), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL));
@@ -2278,7 +2454,7 @@ impl App {
     /// The log's rows on screen (see `LogView`): an entry is one line, except
     /// the open one, which is wrapped in full. The title says what is below.
     /// Each line comes with what a click on it does, if anything.
-    fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Line<'static>>, Vec<Option<Hit>>) {
+    fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Row>, Vec<Option<Hit>>) {
         let n = s.log().len();
         let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).map(|i| i as usize).filter(|&i| i < n);
         let tall = open.map_or(1, |o| entry_lines(&s.log()[o], true, width).len());
@@ -2314,13 +2490,17 @@ impl App {
         (v.reveal, v.rows, v.width) = (false, rows, width);
         self.log_view.set(v);
         let newer = (0..n).filter(|&i| line(i) >= end).count();
-        let title = if open.is_some_and(|o| line(o) < end && line(o) + tall > end) {
+        let mut title = if open.is_some_and(|o| line(o) < end && line(o) + tall > end) {
             "Activity · PgDn for the rest".into()
         } else if newer > 0 {
             format!("Activity · {newer} newer below")
         } else {
             "Activity".into()
         };
+        if open.is_some_and(|o| line(o) < end && line(o) + tall > top) {
+            title += " · ";
+            title += COPY_TIP;
+        }
         (title, lines, hits)
     }
 
@@ -2441,14 +2621,14 @@ impl App {
             return;
         }
         about.show(FIELDS[sel].2);
-        let text = wrap(FIELDS[sel].2, width).into_iter().map(|l| Line::styled(l, Style::new().dark_gray())).collect();
-        text_box(f, help, "About this setting", PAGE_KEYS, text, &mut about);
-        text_box(f, perms, "Setup", PAGE_KEYS, setup, &mut self.setup.borrow_mut());
+        let text = wrap_rows(FIELDS[sel].2, width).into_iter().map(|l| Row::from(l).style(Style::new().dark_gray())).collect();
+        self.text_box(f, help, "About this setting", PAGE_KEYS, text, &mut about);
+        self.text_box(f, perms, "Setup", PAGE_KEYS, setup, &mut self.setup.borrow_mut());
     }
 
     /// What Cube can reach, with how to fix it, wrapped. One line says so
     /// when there is nothing to fix.
-    fn setup_text(&self, width: usize) -> Vec<Line<'static>> {
+    fn setup_text(&self, width: usize) -> Vec<Row> {
         let mark = |ok: bool| {
             let (mark, style) = if ok { (cube_core::os::YES, Style::new().green()) } else { (cube_core::os::NO, Style::new().light_red()) };
             Span::styled(format!("{mark} "), style.bold())
@@ -2522,8 +2702,8 @@ impl App {
         let sends = Line::from(vec![Span::styled(format!("Sends ({shape}): "), dim), Span::raw(serde_json::Value::Object(sends).to_string())]);
         let sends = wrap_line(&sends, width);
         let most = tallest(OPTS.iter().map(|o| o.2), width) + 1 + sends.len();
-        let mut about: Vec<Line> = wrap(OPTS[p.sel].2, width).into_iter().map(|l| Line::styled(l, dim)).collect();
-        about.push(Line::default());
+        let mut about: Vec<Row> = wrap_rows(OPTS[p.sel].2, width).into_iter().map(|l| Row::from(l).style(dim)).collect();
+        about.push(Line::default().into());
         about.extend(sends);
         OptsText { rows, at, about, most }
     }
@@ -2540,7 +2720,7 @@ impl App {
             rows.push((i, Line::from(vec![Span::raw(label), Span::styled(value, Style::new().cyan())])));
         }
         let dim = Style::new().dark_gray();
-        let about = wrap(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Line::styled(l, dim)).collect();
+        let about = wrap_rows(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
         let most = tallest(cube_core::config::TOOLS.iter().map(|t| tool_help(t.0)), width);
         OptsText { rows, at: sel..sel + 1, about, most }
     }
@@ -2582,7 +2762,7 @@ impl App {
         let note = match p.edit.as_ref().map(|edit| edit.field) {
             Some(RuleField::Name) => "Leave blank to use the pattern as the name.",
             Some(RuleField::Until) => {
-                lines.extend(wrap("Leave empty to cover only the match.", width));
+                lines.extend(wrap_rows("Leave empty to cover only the match.", width));
                 UNTIL
             }
             None if let Some(r) = rules.get(p.sel) => {
@@ -2590,16 +2770,16 @@ impl App {
                 lines.extend(wrap_hard(&format!("Pattern: {}", r.pattern), width));
                 if !r.until.is_empty() {
                     lines.extend(wrap_hard(&format!("Until: {}", r.until), width));
-                    lines.extend(wrap(UNTIL, width));
+                    lines.extend(wrap_rows(UNTIL, width));
                 }
                 r.action.describe()
             }
             _ => PATTERNS,
         };
-        lines.extend(wrap(note, width));
-        pane.show(&lines.join("\n"));
+        lines.extend(wrap_rows(note, width));
+        pane.show(&lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
         let dim = Style::new().dark_gray();
-        let about: Vec<_> = lines.into_iter().map(|l| Line::styled(l, dim)).collect();
+        let about: Vec<_> = lines.into_iter().map(|l| Row::from(l).style(dim)).collect();
         let most = 2 + wrap(UNTIL, width).len() + tallest(Action::ALL.iter().map(|a| a.describe()), width);
         OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
     }
@@ -2625,9 +2805,10 @@ impl App {
         if about.max() > 0 {
             f.render_widget(Line::styled(format!("{}{PAGE_KEYS}", about.range()), Style::new().light_yellow()), between);
         }
-        f.render_widget(Paragraph::new(t.about.into_iter().skip(about.top).take(about.rows).collect::<Vec<_>>()), text);
+        let shown = t.about.into_iter().skip(about.top).take(about.rows).collect();
         let lines = if pane.max() > 0 { format!(" · {}", pane.range()) } else { String::new() };
         f.render_widget(panel(&title.replacen("{}", &lines, 1)), area);
+        self.text(f, text, shown);
     }
 
     /// The endpoint's models under the settings, filtered by what you type.
@@ -2637,10 +2818,11 @@ impl App {
         let dim = Style::new().dark_gray();
         let (title, lines) = match self.models() {
             Models::Loading => (format!("Models · loading from {}", self.cfg.endpoint()), vec![Line::from(Span::styled("Enter uses what you type.", dim))]),
-            Models::Failed(e) => (
-                "Models · couldn’t list them".to_string(),
-                vec![Line::from(e), Line::from(""), Line::from(Span::styled("Type a model ID and press Enter.", dim))],
-            ),
+            Models::Failed(e) => {
+                let lines = [Line::from(e), Line::from(""), Line::styled("Type a model ID and press Enter.", dim)];
+                let rows = lines.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
+                return self.boxed(f, area, "Models · couldn’t list them", rows);
+            }
             Models::Ready(all) => {
                 let matches = p.matches(&all);
                 let at = p.selected(&matches, &current);
@@ -2694,11 +2876,12 @@ impl App {
             h("Shortcuts"),
             Line::from("Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit."),
             Line::from("PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it."),
+            Line::from("Drag over text to copy it. Ctrl+O copies the open activity entry in full."),
             Line::from(cube_core::os::SELECT_TEXT),
         ];
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
         let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
-        text_box(f, area, "Using Cube", "", lines, &mut self.help.borrow_mut());
+        self.text_box(f, area, "Using Cube", "", lines, &mut self.help.borrow_mut());
     }
 
     fn draw_update(&self, f: &mut Frame, area: Rect) {
@@ -2724,9 +2907,12 @@ impl App {
             Install::Done(Ok(_)) => "installed",
             Install::Done(Err(_)) => "failed",
         });
-        text_box(f, area, "Update", "", lines, &mut pane);
+        self.text_box(f, area, "Update", "", lines, &mut pane);
     }
 }
+
+/// In the title of the activity log while an entry is open.
+const COPY_TIP: &str = "Ctrl+O to copy";
 
 /// The width of the labels in the Now panel.
 const NOW_LABEL: usize = 14;
@@ -2739,7 +2925,7 @@ struct OptsText {
     /// the cursor.
     at: Range<usize>,
     /// What the selected option does, and the fields sent.
-    about: Vec<Line<'static>>,
+    about: Vec<Row>,
     /// The rows `about` takes for the option with the longest text, so the
     /// boxes stay put from one to the next.
     most: usize,
@@ -2755,7 +2941,7 @@ impl OptsText {
 /// "Your messages" as drawn.
 struct Told {
     title: String,
-    rows: Vec<Line<'static>>,
+    rows: Vec<Row>,
     /// The newest message is longer than its usual rows: a click opens it.
     opens: bool,
 }
@@ -2769,30 +2955,33 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
     let said: Vec<_> = s.said.iter().chain(&s.sent).collect();
     if said.is_empty() {
         let start = "Send an instruction or a question about what’s on screen.";
-        return Told { title: "Your messages".into(), rows: vec![Line::styled(start, dim)], opens: false };
+        return Told { title: "Your messages".into(), rows: vec![Line::styled(start, dim).into()], opens: false };
     }
     // Newest first, whole messages, until the rows run out.
     let read = said.len().saturating_sub(s.unread + s.sent.len());
     let room = width.saturating_sub(9);
-    let mut rows: Vec<Line<'static>> = vec![];
+    let mut rows: Vec<Row> = vec![];
     let mut shown = 0;
     let mut opens = false;
     for (i, (at, text)) in said.iter().enumerate().rev() {
         let waits = if matches!(s.state, State::Unavailable(_)) { " · waits until Cube is ready" } else { " · queued for the next look" };
         let queued = if i + 1 == said.len() && i >= read { waits } else { "" };
         let style = if i >= read { Style::new().green() } else { Style::new() };
-        let mut wrapped = wrap(&format!("{text}{queued}"), room);
+        let mut wrapped = wrap_rows(&format!("{text}{queued}"), room);
         if shown > 0 && rows.len() + wrapped.len() > usual {
             break;
         }
         opens |= wrapped.len() > usual;
         if wrapped.len() > most {
-            wrapped = wrap(text, room);
-            let rest = wrapped.split_off(most - 1).join(" ");
-            wrapped.push(ellipsize(&rest, room.saturating_sub(queued.width())) + queued);
+            wrapped = wrap_rows(text, room);
+            // Without `queued` there may be fewer rows.
+            let rest = wrapped.split_off((most - 1).min(wrapped.len()));
+            let join = rest.first().map_or(Join::Space, |r| r.0);
+            let rest = rest.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join(" ");
+            wrapped.push((join, ellipsize(&rest, room.saturating_sub(queued.width())) + queued));
         }
         let clocks = std::iter::once(at.as_str()).chain(std::iter::repeat(""));
-        rows.splice(0..0, clocks.zip(wrapped).map(|(c, l)| Line::from(vec![Span::styled(format!("{c:<9}"), dim), Span::styled(l, style)])));
+        rows.splice(0..0, clocks.zip(wrapped).map(|(c, l)| Row::from(l).style(style).after(Span::styled(format!("{c:<9}"), dim))));
         shown += 1;
     }
     let earlier = said.len() - shown;
@@ -2802,7 +2991,7 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
 
 /// One activity entry: a line, or when `open`, its full text wrapped
 /// under the tag. A collapsed line that doesn't fit ends in "…".
-fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Line<'static>> {
+fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let step = format!("  {}", cube_core::os::STEP);
     let tag = match e.kind {
         Kind::Act => "actions",
@@ -2816,18 +3005,20 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Line<'static
     };
     let tag_style = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
     let room = entry_room(width);
-    let body: Vec<String> = if open {
-        e.text.lines().flat_map(|l| wrap(l, room)).collect()
+    let body: Vec<(Join, String)> = if open {
+        e.text.lines().flat_map(|l| wrap_rows(l, room)).collect()
     } else {
-        vec![ellipsize(&one_line(&e.text), room)]
+        vec![(Join::Break, ellipsize(&one_line(&e.text), room))]
     };
     let head = [Span::styled(format!("{} ", e.clock), Style::new().dark_gray()), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
     body.into_iter()
         .enumerate()
         .map(|(n, text)| {
-            let mut spans = if n == 0 { head.to_vec() } else { vec![Span::raw(" ".repeat(ENTRY_INDENT))] };
-            spans.push(Span::styled(text, text_style));
-            Line::from(spans)
+            let row = Row::from(text).style(text_style);
+            if n > 0 {
+                return row.after(Span::raw(" ".repeat(ENTRY_INDENT)));
+            }
+            head.iter().rev().fold(row, |row, span| Row { indent: 0, ..row.after(span.clone()) })
         })
         .collect()
 }
@@ -2853,10 +3044,15 @@ fn ellipsize(text: &str, width: usize) -> String {
 
 /// Word-wrap to `width` columns. A word longer than a line is split.
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_rows(text, width).into_iter().map(|(_, row)| row).collect()
+}
+
+/// The same, with how each row goes on from the one before.
+fn wrap_rows(text: &str, width: usize) -> Vec<(Join, String)> {
     let width = width.max(1);
-    let mut out = vec![String::new()];
+    let mut out = vec![(Join::Break, String::new())];
     for word in text.split_whitespace() {
-        let line = out.last_mut().expect("never empty");
+        let (_, line) = out.last_mut().expect("never empty");
         let len = line.width();
         if len > 0 && len + 1 + word.width() <= width {
             line.push(' ');
@@ -2864,22 +3060,22 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         if len > 0 {
-            out.push(String::new());
+            out.push((Join::Space, String::new()));
         }
         // Fill lines a character at a time until the word fits.
         for c in word.chars() {
-            let line = out.last_mut().expect("never empty");
+            let (_, line) = out.last_mut().expect("never empty");
             if line.width() + c.width().unwrap_or(0) > width && !line.is_empty() {
-                out.push(String::new());
+                out.push((Join::Split, String::new()));
             }
-            out.last_mut().expect("never empty").push(c);
+            out.last_mut().expect("never empty").1.push(c);
         }
     }
     out
 }
 
 /// `wrap` for a line with styles: each character keeps its own.
-fn wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
+fn wrap_line(line: &Line, width: usize) -> Vec<Row> {
     let mut styles = line.spans.iter().flat_map(|s| s.content.chars().filter(|c| !c.is_whitespace()).map(move |_| s.style));
     let mut style = Style::new();
     let mut styled = |row: String| {
@@ -2895,7 +3091,7 @@ fn wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
         }
         Line::from(spans)
     };
-    wrap(&line.to_string(), width).into_iter().map(&mut styled).collect()
+    wrap_rows(&line.to_string(), width).into_iter().map(|(join, row)| Row { join, ..styled(row).into() }).collect()
 }
 
 /// The rows the longest of `texts` takes in `width` columns.
@@ -3084,8 +3280,9 @@ mod tests {
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
         a.key(KeyEvent::from(KeyCode::Char('s')));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
-        assert!(wrap_hard("abcdef\n\nxy", 4) == ["abcd", "ef", "", "xy"]);
-        assert_eq!(wrap_hard("日  本語", 4), ["日  ", "本語"]);
+        let row = |join, text: &str| (join, text.to_string());
+        assert_eq!(wrap_hard("abcdef\n\nxy", 4), [row(Join::Break, "abcd"), row(Join::Split, "ef"), row(Join::Break, ""), row(Join::Break, "xy")]);
+        assert_eq!(wrap_hard("日  本語", 4), [row(Join::Break, "日  "), row(Join::Split, "本語")]);
         {
             let mut s = a.shared.lock();
             s.pending = None;
@@ -3321,7 +3518,102 @@ mod tests {
     }
 
     fn click(a: &mut App, (column, row): (u16, u16)) {
-        a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE });
+        drag(a, (column, row), (column, row));
+    }
+
+    /// Press at one place and let go at the other.
+    fn drag(a: &mut App, from: (u16, u16), to: (u16, u16)) {
+        point(a, MouseEventKind::Down(MouseButton::Left), from);
+        if to != from {
+            point(a, MouseEventKind::Drag(MouseButton::Left), to);
+        }
+        point(a, MouseEventKind::Up(MouseButton::Left), to);
+    }
+
+    fn point(a: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) {
+        a.mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    }
+
+    /// Dragging over an open reply copies it with its lines whole, and
+    /// neither closes it nor lets the log move meanwhile.
+    #[test]
+    fn dragging_copies_text() {
+        let mut a = app(Screen::Home);
+        let said = format!("First {}line.\nSecond line.", "quite long ".repeat(12));
+        a.shared.lock().push_log(ambient::Entry { clock: "15:00:00".into(), kind: Kind::Tell, text: said.clone() });
+        press(&mut a, KeyCode::Up);
+        let open = a.expanded;
+        let (from, end) = (spot(&a, "First quite"), spot(&a, "Second line."));
+        let to = (end.0 + 11, end.1);
+        point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
+        a.shared.lock().push_log(ambient::Entry { clock: "15:00:01".into(), kind: Kind::Info, text: "newer".into() });
+        assert!(!render(&a).contains("newer"), "the screen stays");
+        point(&mut a, MouseEventKind::Drag(MouseButton::Left), to);
+        let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        assert_eq!((t.backend().buffer()[from].bg, t.backend().buffer()[to].bg), (Color::Blue, Color::Blue));
+        point(&mut a, MouseEventKind::Up(MouseButton::Left), to);
+        assert_eq!(a.copy.take(), Some(said.clone()));
+        assert_eq!(a.expanded, open);
+        assert!(render(&a).contains("newer"));
+        // The whole entry, by key or its tip.
+        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(a.copy.take(), Some(said.clone()));
+        tap(&mut a, "Ctrl+O to copy");
+        assert_eq!(a.copy.take(), Some(said));
+        // A click still closes it, and copies nothing.
+        tap(&mut a, "First quite");
+        assert_eq!((a.expanded, a.copy.take()), (None, None));
+        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(a.copy.is_none() && a.flash.is_some());
+    }
+
+    /// What you type can be copied, spaces at a wrap included.
+    #[test]
+    fn dragging_copies_what_you_type() {
+        let mut a = app(Screen::Home);
+        let text = "one  two three ".repeat(12);
+        a.paste(&text);
+        let from = spot(&a, "one  two");
+        drag(&mut a, from, (109, 29));
+        assert_eq!(a.copy.take().as_deref(), Some(text.trim_end()));
+    }
+
+    /// A queued message in a window too narrow for its note.
+    #[test]
+    fn a_queued_message_fits_any_width() {
+        let a = app(Screen::Home);
+        let mut s = a.shared.lock();
+        s.said = vec![("14:01:50".into(), "hi".into())];
+        s.unread = 1;
+        for (width, most) in (1..60).flat_map(|w| (1..=TOLD_ROWS).map(move |m| (w, m))) {
+            told(&s, width, most);
+        }
+    }
+
+    /// A request that comes up while the button is down shows at once, and
+    /// letting go neither copies nor answers. Its own text can be copied.
+    #[test]
+    fn a_request_ends_the_selection() {
+        let (mut a, _rx) = app_with(Screen::Home);
+        let from = spot(&a, "The guard");
+        point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
+        let command = format!("Run: {}\nthen\tstop", "abcdefghij".repeat(12));
+        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: command.clone() });
+        a.tend_select();
+        assert!(render(&a).contains("Approval required"));
+        point(&mut a, MouseEventKind::Up(MouseButton::Left), (from.0 + 5, from.1));
+        assert!(a.copy.is_none() && a.shared.lock().pending.is_some());
+        // One that came up since the last frame, before the button went down.
+        a.shared.lock().pending = None;
+        render(&a);
+        a.shared.lock().pending = Some(Approval { id: 8, scope: ambient::ApprovalScope::ShellCommand, question: command.clone() });
+        point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
+        assert!(render(&a).contains("Approval required"));
+        point(&mut a, MouseEventKind::Up(MouseButton::Left), from);
+        let from = spot(&a, "Run: abc");
+        drag(&mut a, from, (109, 29));
+        assert_eq!(a.copy.take(), Some(command));
     }
 
     /// Click where `text` is drawn.
@@ -4048,8 +4340,8 @@ mod tests {
         let long = (1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
         let drawn = |a: &App| {
             let Told { title, rows, .. } = told(&a.shared.lock(), 106, TOLD_ROWS);
-            assert!(rows.len() <= 6 && rows.iter().all(|l| l.width() <= 106), "{rows:?}");
-            (title, rows.iter().map(|l| l.to_string()).collect::<Vec<_>>())
+            assert!(rows.len() <= 6 && rows.iter().all(|r| r.line.width() <= 106), "{rows:?}");
+            (title, rows.iter().map(|r| r.line.to_string()).collect::<Vec<_>>())
         };
         a.shared.lock().said.push(("14:03:00".into(), long));
         let (title, rows) = drawn(&a);

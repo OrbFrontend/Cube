@@ -28,8 +28,8 @@ mod imp {
     pub const CODE_HELP: &str = "Enable commands in zsh. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. Active window captures one app window.";
-    /// The TUI takes the mouse: how to select text anyway.
-    pub const SELECT_TEXT: &str = "To select text, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
+    /// The TUI takes the mouse: how to select past the edges of a box.
+    pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
     /// Marks: Cube itself, done or fine, not so, and a step of a plan.
     pub const LOGO: &str = "◆";
     pub const YES: &str = "✓";
@@ -59,8 +59,8 @@ mod imp {
     pub const CODE_HELP: &str = "Enable commands in Bash (or sh if Bash is unavailable) with bubblewrap. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. In Active window, some Wayland desktops supply the shared display.";
-    /// The TUI takes the mouse: how to select text anyway.
-    pub const SELECT_TEXT: &str = "To select text, hold Shift while dragging.";
+    /// The TUI takes the mouse: how to select past the edges of a box.
+    pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Shift while dragging.";
     /// Marks: Cube itself, done or fine, not so, and a step of a plan.
     pub const LOGO: &str = "◆";
     pub const YES: &str = "✓";
@@ -90,9 +90,9 @@ mod imp {
     pub const CODE_HELP: &str = "Enable commands in Windows PowerShell. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const SCREEN_HELP: &str = "Displays captures one display at a time, starting with the active window’s display. Active window captures one app window.";
-    /// The TUI takes the mouse: how to select text anyway. Shift works in
-    /// Windows Terminal only; the menu is the console window's own.
-    pub const SELECT_TEXT: &str = "Right-click pastes, like Ctrl+V. To copy text in a console window, click the icon in its title bar, choose Edit › Mark, select, and press Enter. In Windows Terminal, hold Shift while dragging.";
+    /// The TUI takes the mouse: how to select past the edges of a box. Shift works in
+    /// Windows Terminal only.
+    pub const SELECT_TEXT: &str = "Right-click pastes, like Ctrl+V. For the terminal’s own selection, hold Shift while dragging (Windows Terminal).";
     /// Marks: Cube itself, done or fine, not so, and a step of a plan. The
     /// console draws only what its own font has, and its default, Consolas,
     /// has no ◆ ✓ ✗ ↳.

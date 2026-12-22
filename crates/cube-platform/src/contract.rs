@@ -24,7 +24,7 @@
 
 use std::time::Duration;
 
-use crate::{ax, input, ocr, overlay, screen, session, watch};
+use crate::{ax, clipboard, input, ocr, overlay, screen, session, watch};
 
 fn contract() {
     // ---- startup -----------------------------------------------------------
@@ -177,13 +177,17 @@ fn contract() {
     // Cube is quitting: end every wait on a desktop dialog, now and later.
     let _: () = session::cancel_waits();
 
+    // ---- clipboard ----------------------------------------------------------
+    // Put text you selected in Cube's terminal on the clipboard; Err says why not.
+    let _: fn(&str) -> Result<(), String> = clipboard::set;
+
     let _ = (wins, Duration::ZERO);
 
     // ---- extras used on one OS only ----------------------------------------
     #[cfg(windows)]
     {
         use std::path::{Path, PathBuf};
-        use crate::{clipboard, shell};
+        use crate::shell;
 
         let _: fn(&str, &Path, Duration, &dyn Fn() -> bool) -> Result<shell::Output, String> = shell::run;
         let _: fn(&Path) -> PathBuf = shell::plain_path;

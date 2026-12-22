@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 pub mod ax;
+pub mod clipboard;
 pub mod input;
 pub use cube_ocr as ocr;
 pub mod overlay;
