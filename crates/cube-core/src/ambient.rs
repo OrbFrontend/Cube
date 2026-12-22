@@ -1130,6 +1130,8 @@ struct Engine<'a> {
     /// hold still (lab 52). Whether the steps changed it, and their last
     /// capture while it can still stand for the view.
     after_batch: Option<(bool, Option<BatchFrame>)>,
+    /// What held up the look at a batch's result, for its saved timing.
+    since_batch: Option<SinceBatch>,
     /// Calls in a row for the same tool that's off, and its name: at
     /// `REFUSALS` Cube holds until you write or change settings.
     refused: Option<(String, u32)>,
@@ -1257,6 +1259,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         last_look: None,
         follow_up: false,
         after_batch: None,
+        since_batch: None,
         refused: None,
         next_check: Instant::now(),
         every: CHECK_MIN,
@@ -1635,6 +1638,7 @@ impl Engine<'_> {
         let how = self.link.pause.how();
         if on {
             self.drop_batch_frame();
+            self.held_up("paused");
             self.ctx.release_cursor();
             self.link.set_state(State::Paused(how.clone()));
             self.link.log(Kind::Pause, format!("paused ({how})"));
@@ -1897,6 +1901,7 @@ impl Engine<'_> {
         }
         if let Err(e) = self.follow_front() {
             self.hold(Some(e.clone()));
+            self.held_up("on hold");
             let own = e == TERMINAL_IN_FRONT || e == APP_IN_FRONT;
             // A run: back to the app you were in, where the look comes at once.
             if own && let Some(Run::Switch(by)) = self.run {
@@ -1954,6 +1959,7 @@ impl Engine<'_> {
         // Too soon after a look, or you're busy and no look is due: no
         // capture could lead to a look, so don't capture.
         if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up || self.run.is_some()) {
+            self.held_up(if quiet || busy_ok || asked { "too soon after the last look" } else { "you were busy" });
             self.link.set_state(if quiet { State::Watching } else { State::Yielding });
             return Ok(());
         }
@@ -2090,11 +2096,20 @@ impl Engine<'_> {
         let BatchFrame { frame, at, view, since } = self.after_batch.as_mut()?.1.take()?;
         if view != seen_view(&self.ctx) || watch::user_input_since(since) {
             self.ctx.drop_settled();
+            self.held_up("its last capture was dropped: your input or another view");
             return None;
         }
         let here = self.ctx.display == self.here && !self.ctx.zoomed() && frame.zoom.is_none() && frame.bounds == self.ctx.bounds();
         let due = self.watches.get(&self.here_key()).is_none_or(|w| w.looked.is_none());
         (here && due && !self.ctx.switched && at.elapsed() < Duration::from_secs(1)).then_some(frame)
+    }
+
+    /// Note why the look at a batch's result didn't come yet.
+    fn held_up(&mut self, why: &'static str) {
+        if let Some(s) = &mut self.since_batch
+            && !s.why.contains(&why) {
+            s.why.push(why);
+        }
     }
 
     /// Cube held or paused: what the batch ended on is no longer the view.
@@ -2180,7 +2195,13 @@ impl Engine<'_> {
         let (result, context) = self.client.call_for_look(&messages, &tools(&on));
         drop(messages);
         let timing = match &shot {
-            Some(s) => agent::look_timing(started, t0, &s.seen),
+            Some(s) => {
+                let mut timing = agent::look_timing(started, t0, &s.seen);
+                if let Some(b) = self.since_batch.take() {
+                    timing["after_batch"] = json!({"ms": started.saturating_duration_since(b.at).as_millis(), "held_up": b.why});
+                }
+                timing
+            }
             None => json!({"model_ms": t0.elapsed().as_millis()}),
         };
         agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing);
@@ -2602,6 +2623,7 @@ impl Engine<'_> {
             BatchEnd::Finished(changed) => {
                 self.follow_up = changed;
                 self.after_batch = Some((changed, ended_on));
+                self.since_batch = Some(SinceBatch { at: Instant::now(), why: if changed { vec![] } else { vec!["the batch changed nothing"] } });
                 if changed {
                     self.next_check = Instant::now();
                 }
@@ -2633,6 +2655,12 @@ impl Engine<'_> {
             overlay::pump(0.1);
         }
     }
+}
+
+/// When a batch ended, and what kept the look at its result waiting since.
+struct SinceBatch {
+    at: Instant,
+    why: Vec<&'static str>,
 }
 
 /// The capture a batch ended on, of which app, window and display, and when.

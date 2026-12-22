@@ -52,7 +52,26 @@ That baseline is scaled by Cube, and the next check's small capture by macOS. `p
 - **A still window reads as changed when the two scalings meet**, on all five. The look after a batch has set such a baseline since lab 52, so on macOS the next check could bring a second look, and a model call, with nothing new to see. How often it did isn't known.
 - Now a change found against a scaled baseline is confirmed on the full capture, scaled the same way, before it counts. If nothing changed, the small capture becomes the baseline and later checks are as cheap as before.
 
+## The second live run
+
+8 looks, 5 batches, both requests finished, no failed steps. Medians: prep 454 ms, OCR 137 ms, the walk 299 ms, model 3,023 ms: no faster than the first run, on other pages.
+
+- The first look's OCR: 366 → 99 ms, loaded at the start.
+- Of 5 looks after a batch, 3 used the text read ahead and 1 the controls. Both text misses were real changes (2,501 px in 489×52, 10,766 px in 149×92).
+- In two looks the text was ready and the controls were walked again, 260–272 ms. Likely cause: one walk ran at a time and takes about as long as the hold, so a faint change after it started left no time for another. Two at once was tried in the third run.
+- One look came 2.5–3.5 s after its batch, the others in under 2. A look at a batch's result skips `min_look_secs` but still waits until you've been idle for `quiet_secs` (2 s in that setup), so input right after the batch holds it up. The logs don't show it, but the user did move the mouse and switch apps there.
+
+**Now recorded** in saved looks: `timing.miss` is a pair (text, controls), and `timing.after_batch` has the time from the batch to its look (`ms`) and what held it up (`held_up`: `you were busy`, `too soon after the last look`, `on hold`, `paused`…).
+
+## The third live run
+
+9 looks, 8 batches, hands off, with two walks allowed at once.
+
+- `held_up` was empty for all 8 looks after a batch: each started within 11 ms of it.
+- **Everything read ahead: prep 25–39 ms** (3 of 8). Nothing usable: 370–455 ms (5 of 8). All five misses were real changes near the end of the wait, 2,035–44,284 px, in a few places: page parts still loading or moving.
+- **Two walks at once made the misses worse**: the look's own walk took 358–441 ms, against 286–310 ms in the misses of the second run, probably because the outdated ones still ran in the same app. Back to one.
+- **The last model call never answered**: stopped by hand after 74 s, the others took 1.8–3.4 s. Cube would have waited 180 s, three times over. Now, once a model's pace is known (3 calls), a tool call is cut and sent again after 4 times its slowest recent one, at least 20 s; the second try gets twice that and the last the full 180 s. A call cut this way may still be billed.
+
 ## Left
 
-- Read `timing.miss` after a longer run.
-- A live run of the single capture, counting looks that follow a batch's own look with nothing changed: there should be fewer.
+- Text and controls are only reused for a picture that is the look's own, so pages that keep moving gain nothing. A walk that can be cancelled would let the next start at once, with no two in the app; it needs all three backends.

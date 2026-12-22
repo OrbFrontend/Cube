@@ -932,8 +932,8 @@ pub(crate) struct Observation {
     pub(crate) ax_ms: u128,
     /// The text, the controls: read while the screen settled (lab 57).
     pub(crate) ahead: (bool, bool),
-    /// Why the text wasn't. None too when nothing settled before this look.
-    pub(crate) miss: Option<String>,
+    /// Why each wasn't. None too when nothing settled before this look.
+    pub(crate) miss: [Option<String>; 2],
     /// What the security rules found (only with a guard). Marks it covers
     /// are left out of `marks` and the listing.
     pub(crate) verdict: crate::security::Verdict,
@@ -3494,7 +3494,7 @@ pub(crate) mod tests {
         use crate::security::{Action, Guard, Rule, Verdict};
         let frame = Frame::new(4, 4, vec![200; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
         let seen = |hits: Vec<(&str, Action)>, ocr_error: Option<&str>| Observation {
-            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false), miss: None,
+            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false), miss: [None, None],
             verdict: Verdict { boxes: vec![ax::Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }], hits: hits.into_iter().map(|(n, a)| (n.to_string(), a)).collect() },
             ocr_error: ocr_error.map(String::from),
         };

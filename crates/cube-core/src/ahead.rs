@@ -37,8 +37,8 @@ pub(crate) fn warm() {
 pub(crate) struct Early {
     pub(crate) text: Option<Text>,
     pub(crate) walk: Option<Walk>,
-    /// Why the text wasn't, for the timing in saved looks (`miss`).
-    pub(crate) miss: Option<String>,
+    /// Why the text and the controls weren't, for the timing in saved looks.
+    pub(crate) miss: [Option<String>; 2],
 }
 
 struct Job<T> {
@@ -72,7 +72,8 @@ impl Ahead {
 
     /// `frame` matches the capture before it: it may be the look. One read
     /// and one walk run at a time, so a wrong guess costs the look at most the
-    /// rest of one read (OCR takes one picture at a time).
+    /// rest of one read (OCR takes one picture at a time). A second walk
+    /// beside an outdated one slowed the look's own (lab 58).
     pub(crate) fn held(&mut self, frame: &Frame) {
         self.at = Instant::now();
         if !self.reads.iter().any(|r| r.of.same_picture(frame)) && self.reads.iter().all(|r| r.worker.is_finished()) {
@@ -96,29 +97,31 @@ impl Ahead {
     pub(crate) fn finish(self, pid: i32, screen: bool, frame: &Frame) -> (Option<Vec<u8>>, Early) {
         if (self.pid, self.screen) != (pid, screen) || self.at.elapsed() > FRESH {
             let why = if self.at.elapsed() > FRESH { "too old" } else { "another app or view" };
-            return (None, Early { miss: Some(why.into()), ..Default::default() });
+            return (None, Early { miss: [Some(why.into()), Some(why.into())], ..Default::default() });
         }
-        let miss = crate::agent::saving_looks().then(|| self.miss(frame)).flatten();
+        let miss = if crate::agent::saving_looks() { self.miss(frame) } else { [None, None] };
         let read = self.reads.into_iter().find(|r| r.of.same_picture(frame)).and_then(|r| r.worker.join().ok()?.ok());
         let walk = self.walk.filter(|w| walk_holds(&w.of, frame, self.strict)).and_then(|w| w.worker.join().ok());
         let (jpeg, text) = read.unzip();
         (jpeg, Early { text, walk, miss })
     }
 
-    /// Why no text read is of `frame`, in numbers only: how far the nearest
-    /// picture read is from it. None: one is.
-    fn miss(&self, frame: &Frame) -> Option<String> {
-        if self.reads.iter().any(|r| r.of.same_picture(frame)) {
-            return None;
-        }
-        if self.reads.is_empty() {
-            return Some("nothing held still".into());
-        }
-        let nearest = self.reads.iter().filter_map(|r| screen::differing(&r.of, frame)).min_by_key(|d| d.0);
-        Some(match nearest {
-            Some((n, [x, y, w, h])) => format!("{n} px differ in {w}x{h} at {x},{y}"),
-            None => "the view moved or changed size".into(),
-        })
+    /// Why no text read, and no walk, is of `frame`. None: one is.
+    fn miss(&self, frame: &Frame) -> [Option<String>; 2] {
+        let read = self.reads.iter().any(|r| r.of.same_picture(frame));
+        let walked = self.walk.iter().any(|w| walk_holds(&w.of, frame, self.strict));
+        [(!read).then(|| far(&self.reads, frame)), (!walked).then(|| far(self.walk.as_slice(), frame))]
+    }
+}
+
+/// How far the nearest picture worked on is from `frame`, in numbers only.
+fn far<T>(jobs: &[Job<T>], frame: &Frame) -> String {
+    if jobs.is_empty() {
+        return "nothing held still".into();
+    }
+    match jobs.iter().filter_map(|j| screen::differing(&j.of, frame)).min_by_key(|d| d.0) {
+        Some((n, [x, y, w, h])) => format!("{n} px differ in {w}x{h} at {x},{y}"),
+        None => "the view moved or changed size".into(),
     }
 }
 
@@ -196,9 +199,11 @@ mod tests {
         px[(3 * 64 + 5) * 4] = 9;
         let near = Frame::new(64, 64, px, frame(1).bounds);
         let made = ahead(vec![done(frame(1), "one"), done(frame(2), "two")], frame(1));
-        assert_eq!(made.miss(&near).as_deref(), Some("1 px differ in 1x1 at 5,3"));
-        assert_eq!(made.miss(&frame(2)), None);
-        assert_eq!(ahead(vec![], frame(1)).miss(&near).as_deref(), Some("nothing held still"));
+        assert_eq!(made.miss(&near)[0].as_deref(), Some("1 px differ in 1x1 at 5,3"));
+        assert_eq!(made.miss(&frame(1)), [None, None]);
+        let [text, walk] = made.miss(&frame(2));
+        assert_eq!((text, walk.as_deref()), (None, Some("4096 px differ in 64x64 at 0,0")));
+        assert_eq!(ahead(vec![], frame(1)).miss(&near)[0].as_deref(), Some("nothing held still"));
     }
 
     #[test]

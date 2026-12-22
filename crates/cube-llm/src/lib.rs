@@ -97,6 +97,21 @@ struct Facts {
     /// The model's context in tokens, once asked: None inside if the
     /// endpoint's model list doesn't say.
     context: Option<Option<u64>>,
+    /// How long its last tool calls took, latest last.
+    took: Vec<Duration>,
+}
+
+/// A call isn't given up sooner than this, however fast the model usually is.
+const PATIENCE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(20) };
+/// Calls remembered to tell a model's pace, and how many it takes.
+const PACE: std::ops::RangeInclusive<usize> = 3..=8;
+
+/// How long to wait for try number `attempt` before sending it again: a
+/// provider now and then never answers (lab 58). None: as long as the
+/// connection allows, for a model whose pace isn't known and for the last try.
+fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
+    let slowest = took.iter().max().filter(|_| took.len() >= *PACE.start())?;
+    (attempt < 3).then(|| (*slowest * 4).max(PATIENCE) * attempt)
 }
 
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
@@ -275,11 +290,13 @@ impl Client {
 
     /// Run one blocking HTTP exchange on its own thread, so a stop needn't
     /// wait for the provider. Stopped, nothing goes out; stopped meanwhile,
-    /// its connection is closed and an answer that came is not read.
-    fn exchange(&self, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
+    /// its connection is closed and an answer that came is not read. The same
+    /// after `limit`, which ends as a timeout.
+    fn exchange(&self, limit: Option<Duration>, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
         if let Some(why) = self.stopped() {
             return Err(why.into());
         }
+        let start = Instant::now();
         let (tx, rx) = mpsc::channel();
         let (generation, http) = self.http.lock().unwrap().clone();
         let used = http.clone();
@@ -294,6 +311,10 @@ impl Client {
             match rx.recv_timeout(SLICE) {
                 // Stopped as it came: the stop wins, and the connection is done with.
                 Ok(r) => return self.stopped().map_or(Ok(r), |why| Err(why.into())),
+                Err(mpsc::RecvTimeoutError::Timeout) if limit.is_some_and(|l| start.elapsed() >= l) => {
+                    self.cut(generation, http);
+                    return Ok(Err(ureq::Error::Timeout(ureq::Timeout::Global)));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Model request failed: the request thread stopped".into()),
             }
@@ -363,15 +384,18 @@ impl Client {
     }
 
     /// POST, retrying dropped connections. Any HTTP status comes back with
-    /// its body. `sent` counts the bytes of every attempt.
-    fn post(&self, r: &Route, auth: Auth, body: Vec<u8>, sent: &mut usize) -> Result<(u16, String), String> {
+    /// its body. `sent` counts the bytes of every attempt. A tool call that
+    /// takes far longer than the model's last ones is sent again.
+    fn post(&self, r: &Route, auth: Auth, body: Vec<u8>, sent: &mut usize, prose: bool) -> Result<(u16, String), String> {
         let body: Arc<[u8]> = body.into();
+        let took = if prose { vec![] } else { self.load(&self.model).took };
         let mut attempt = 0;
         loop {
             attempt += 1;
+            let start = Instant::now();
             *sent += body.len();
             let (url, headers, body) = (r.url.clone(), self.headers(r, auth), body.clone());
-            let res = self.exchange(move |http| {
+            let res = self.exchange(patience(&took, attempt), move |http| {
                 let mut req = http.post(&url).header("Content-Type", "application/json");
                 for (k, v) in headers {
                     req = req.header(k, v);
@@ -381,10 +405,18 @@ impl Client {
                 resp.body_mut().read_to_string().map(|t| (status, t))
             })?;
             match res {
-                Ok(x) => return Ok(x),
+                Ok(x) => {
+                    if !prose && x.0 < 400 {
+                        self.update(&self.model, |f| {
+                            f.took.push(start.elapsed());
+                            f.took.drain(..f.took.len().saturating_sub(*PACE.end()));
+                        });
+                    }
+                    return Ok(x);
+                }
                 Err(e) if attempt < 3 => {
                     eprintln!("Model request failed: {e}. Retrying model request.");
-                    self.pause(Duration::from_millis(800 * attempt))?;
+                    self.pause(Duration::from_millis(800 * attempt as u64))?;
                 }
                 Err(e) => return Err(format!("Model request failed: {e}")),
             }
@@ -414,7 +446,7 @@ impl Client {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
                 let body = self.body(r, messages, tools, markers, prose)?;
-                let (status, text) = self.post(r, auth, body, &mut sent)?;
+                let (status, text) = self.post(r, auth, body, &mut sent, prose)?;
                 let (status, text) = if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
                         return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
@@ -610,7 +642,7 @@ impl Client {
             };
             let (get, headers) = (url.clone(), self.headers(&r, r.auth));
             let (status, text) = self
-                .exchange(move |http| {
+                .exchange(None, move |http| {
                     let mut req = http.get(&get).config().timeout_global(Some(Duration::from_secs(20))).build();
                     for (k, v) in headers {
                         req = req.header(k, v);
@@ -875,6 +907,38 @@ mod tests {
             seen
         });
         (addr, server)
+    }
+
+    #[test]
+    fn patience_follows_the_models_pace() {
+        let s = Duration::from_secs;
+        assert_eq!(patience(&[s(3), s(2)], 1), None, "pace not known yet");
+        assert_eq!(patience(&[s(30), s(3), s(2)], 1), Some(s(120)));
+        assert_eq!(patience(&[s(30), s(3), s(2)], 2), Some(s(240)));
+        assert_eq!(patience(&[s(30), s(3), s(2)], 3), None);
+        assert_eq!(patience(&[Duration::ZERO; 3], 1), Some(PATIENCE));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_call_never_answered_is_sent_again() {
+        let quiet = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let c = test_client(format!("http://{}/v1", quiet.local_addr().unwrap()));
+        c.update("test", |f| f.took = vec![Duration::from_millis(10); 3]);
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (first, _) = quiet.accept().unwrap(); // Never answered.
+            let (mut second, _) = quiet.accept().unwrap();
+            let _ = second.read(&mut [0; 65536]).unwrap();
+            let body = tool("idle");
+            write!(second, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            drop(first);
+        });
+        let start = Instant::now();
+        assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([])).unwrap().name, "idle");
+        assert!(start.elapsed() < Duration::from_secs(3), "given up before the connection's own limit");
+        assert_eq!(c.load("test").took.len(), 4);
+        server.join().unwrap();
     }
 
     fn tool(name: &str) -> String {
@@ -1186,7 +1250,7 @@ mod tests {
         let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone());
         let sent = Arc::new(AtomicBool::new(false));
         let s = sent.clone();
-        assert_eq!(c.exchange(move |_| {
+        assert_eq!(c.exchange(None, move |_| {
             s.store(true, Ordering::SeqCst);
             Ok((200, String::new()))
         })
