@@ -1025,10 +1025,26 @@ struct Watch {
     seen: Option<Frame>,
     /// Small capture as of the last look (None: look at the next check).
     looked: Option<Frame>,
+    /// `looked` was scaled here from a full capture. macOS scales a small
+    /// capture its own way, so the two can differ with nothing changed.
+    scaled: bool,
     /// When Cube last looked at it.
     last_look: Option<Instant>,
     /// That look came because the view changed (not a forced look).
     by_change: bool,
+}
+
+impl Watch {
+    /// The baseline of a look at the full capture `frame`.
+    fn look_at(&mut self, frame: &Frame) {
+        let thumb = frame.scaled(THUMB_SIDE);
+        (self.seen, self.looked, self.scaled) = (Some(thumb.clone()), Some(thumb), true);
+    }
+
+    /// Whether the full capture `frame` shows a change, scaled as the baseline was.
+    fn confirms(&self, frame: &Frame) -> bool {
+        !self.scaled || self.looked.as_ref().is_none_or(|l| screen::changed_more_than(l, &frame.scaled(THUMB_SIDE), CHANGED))
+    }
 }
 
 /// Screen mode: a display you're not on is looked at no more often than
@@ -1965,8 +1981,7 @@ impl Engine<'_> {
         if let Some(frame) = self.batch_frame() {
             let key = self.here_key();
             let mut w = self.watches.remove(&key).unwrap_or_default();
-            let thumb = frame.scaled(THUMB_SIDE);
-            (w.seen, w.looked) = (Some(thumb.clone()), Some(thumb));
+            w.look_at(&frame);
             (w.last_look, w.by_change) = (Some(Instant::now()), false);
             self.watches.insert(key, w);
             found = Some((key, frame));
@@ -1984,22 +1999,42 @@ impl Engine<'_> {
             let mut this_moved = false;
             // With a baseline, a look comes only because the view changed.
             let by_change = w.looked.is_some();
-            let grabbed = self.ctx.grab_watch(view, THUMB_SIDE, |thumb| {
-                let change = watch_change(w.seen.as_ref(), w.looked.as_ref(), thumb);
-                this_moved = change.0;
-                change.1
-            });
+            // Without one a look comes for certain: no small capture first.
+            let certain = if by_change { Ok(None) } else { self.ctx.grab_look(&view) };
+            let mut refuted = false;
+            let grabbed = match certain {
+                Ok(Some(frame)) => {
+                    this_moved = watch_change(w.seen.as_ref(), None, &frame.scaled(THUMB_SIDE)).0;
+                    Ok((None, Some(frame)))
+                }
+                Ok(None) => self.ctx.grab_watch(view, THUMB_SIDE, |thumb| {
+                    let change = watch_change(w.seen.as_ref(), w.looked.as_ref(), thumb);
+                    this_moved = change.0;
+                    change.1
+                }, |frame| {
+                    refuted = !w.confirms(frame);
+                    !refuted
+                }).map(|(thumb, frame)| (Some(thumb), frame)),
+                Err(e) => Err(e),
+            };
             let (thumb, frame) = match grabbed {
                 Ok(r) => r,
                 // Your own view must work; another display can fail alone (unplugged meanwhile).
                 Err(e) if here => return Err(e),
                 Err(_) => continue,
             };
-            moved |= this_moved;
-            w.seen = Some(thumb.clone());
+            moved |= this_moved && !refuted;
+            if let Some(thumb) = thumb {
+                w.seen = Some(thumb.clone());
+                // Nothing changed: from now on compare small captures.
+                if frame.is_some() || refuted {
+                    (w.looked, w.scaled) = (Some(thumb), false);
+                }
+            } else if let Some(frame) = &frame {
+                w.look_at(frame);
+            }
             if frame.is_some() {
                 burst = in_burst(by_change, w.by_change, w.last_look);
-                w.looked = Some(thumb);
                 w.last_look = Some(Instant::now());
                 w.by_change = by_change;
             }
@@ -2032,8 +2067,7 @@ impl Engine<'_> {
                         && frame.zoom.is_none() {
                         let thumb = frame.scaled(THUMB_SIDE);
                         if w.looked.as_ref().is_some_and(|l| (l.width, l.height) == (thumb.width, thumb.height)) {
-                            w.seen = Some(thumb.clone());
-                            w.looked = Some(thumb);
+                            w.look_at(&frame);
                         }
                     }
                     (frame, settled)
@@ -2486,7 +2520,7 @@ impl Engine<'_> {
             if !zoomed {
                 return Ok((ctx.grab()?, None));
             }
-            let (thumb, frame) = ctx.grab_watch(display.clone(), THUMB_SIDE, |_| true)?;
+            let (thumb, frame) = ctx.grab_watch(display.clone(), THUMB_SIDE, |_| true, |_| true)?;
             Ok((frame.expect("requested a look"), Some(thumb)))
         };
         let change = |frame: &Frame, thumb: Option<&Frame>, moving| match (&baseline, thumb) {
@@ -2753,6 +2787,24 @@ mod tests {
 
     /// Without an engine (no API key), what you say waits for it: it was
     /// shown as sent, so it must reach the engine once settings fix it.
+    #[test]
+    fn scaling_alone_is_no_change() {
+        let bounds = ax::Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
+        let shot = |f: &dyn Fn(usize, usize) -> u8| Frame::new(1440, 900, (0..900).flat_map(|y| (0..1440).map(move |x| (x, y))).flat_map(|(x, y)| [f(x, y); 4]).collect(), bounds);
+        // Fine stripes: averaged here, picked every other pixel by the system.
+        let page = shot(&|x, _| if x % 2 == 0 { 255 } else { 0 });
+        let system = Frame::new(720, 450, vec![255; 720 * 450 * 4], bounds);
+        let mut w = Watch::default();
+        w.look_at(&page);
+        assert!(watch_change(w.seen.as_ref(), w.looked.as_ref(), &system).1, "it looks changed small");
+        assert!(!w.confirms(&page));
+        let dialog = shot(&|x, y| if (400..800).contains(&x) && (300..600).contains(&y) { 228 } else if x % 2 == 0 { 255 } else { 0 });
+        assert!(w.confirms(&dialog));
+        // A baseline captured small needs no second opinion.
+        (w.looked, w.scaled) = (Some(system), false);
+        assert!(w.confirms(&page));
+    }
+
     #[test]
     fn what_you_say_waits_for_an_engine() {
         let (h, rx) = channel();

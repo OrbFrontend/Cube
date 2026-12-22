@@ -676,9 +676,29 @@ impl Ctx {
         }
     }
 
+    /// A look that comes whatever the view shows: one capture, full size.
+    /// None during a zoom there, whose watch needs the whole view too.
+    pub(crate) fn grab_look(&mut self, view: &Option<screen::Display>) -> Result<Option<Frame>, String> {
+        let same = self.display == *view;
+        if same && self.zoomed() {
+            return Ok(None);
+        }
+        screen_visible()?;
+        let frame = match view {
+            Some(d) => screen::capture_display(d, &self.hidden, MAX_SIDE)?,
+            None => screen::capture(&self.win, MAX_SIDE)?,
+        };
+        if !same {
+            self.leave_zoom("the display changed");
+        }
+        self.display = view.clone();
+        Ok(Some(frame))
+    }
+
     /// Watch whole views, even during a zoom. Only a look changes the
     /// selected display. Checking another display must leave the zoom alone.
-    pub(crate) fn grab_watch(&mut self, view: Option<screen::Display>, side: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
+    /// `confirm` has the last word, on the full frame of a look `look` wants.
+    pub(crate) fn grab_watch(&mut self, view: Option<screen::Display>, side: usize, look: impl FnOnce(&Frame) -> bool, confirm: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
         screen_visible()?;
         let same = self.display == view;
         let full = if same && self.zoomed() { side } else { MAX_SIDE };
@@ -686,6 +706,9 @@ impl Ctx {
             Some(d) => screen::capture_display_watch(d, &self.hidden, side, full, look)?,
             None => screen::capture_watch(&self.win, side, full, look)?,
         };
+        if full != side && frame.as_ref().is_some_and(|f| !confirm(f)) {
+            return Ok((thumb, None));
+        }
         if frame.is_some() {
             if !same {
                 self.leave_zoom("the display changed");

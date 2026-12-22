@@ -34,7 +34,25 @@ Date: 2026-12-22. Goal: labs 51 and 57 left one idea open, keeping `SCShareableC
 - **OCR loads at the start** of a task or of always-on mode, on its own thread. Loading no longer hides stderr on Apple Silicon, where the linked runtime prints nothing: Cube's own first lines could have been lost.
 - **`timing.miss` in saved looks**: why the text read ahead wasn't used (`212 px differ in 14x14 at 803,640`, `nothing held still`, `too old`). Numbers and fixed phrases only.
 
+## One capture when a look is certain
+
+Always-on took a small capture and then a full one even when the look was certain (you wrote, a wake came due, Cube acted). Now it takes the full one and scales it down for the baseline. Checks that may find nothing stay small, and so does a zoom, whose watch needs the whole view.
+
+That baseline is scaled by Cube, and the next check's small capture by macOS. `probes/sck-split`'s `watch-scale`, 8 rounds on 5 windows with nothing changing, medians (up to 0.2% counts as still):
+
+| Window | Small against small | Small against full, scaled down | Small + full | Full only |
+|---|---|---|---|---|
+| 1004×701 | 0.000% | **1.723%** | 176.6 ms | 94.1 ms |
+| 1872×994 | 0.000% | **6.244%** | 165.8 ms | 91.2 ms |
+| 1433×805 | 0.000% | **8.962%** | 179.8 ms | 93.7 ms |
+| 1793×962 | 0.000% | **3.045%** | 170.9 ms | 91.9 ms |
+| 1217×805 | 0.000% | **5.265%** | 170.2 ms | 92.1 ms |
+
+- One capture saves 75–86 ms.
+- **A still window reads as changed when the two scalings meet**, on all five. The look after a batch has set such a baseline since lab 52, so on macOS the next check could bring a second look, and a model call, with nothing new to see. How often it did isn't known.
+- Now a change found against a scaled baseline is confirmed on the full capture, scaled the same way, before it counts. If nothing changed, the small capture becomes the baseline and later checks are as cheap as before.
+
 ## Left
 
 - Read `timing.miss` after a longer run.
-- Always-on takes a thumbnail and then a full capture even when a look is certain (you wrote, a wake came due, Cube just acted in another view). Taking the full one and scaling it down would save one capture, ~90 ms, on macOS. Checks that may find nothing should stay small.
+- A live run of the single capture, counting looks that follow a batch's own look with nothing changed: there should be fewer.
