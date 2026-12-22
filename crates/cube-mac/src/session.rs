@@ -90,6 +90,8 @@ pub fn terminal_pid() -> Option<i32> {
 /// Nothing on macOS waits on a dialog for long.
 pub fn cancel_waits() {}
 
+pub use crate::left::{leave as leave_running, running as left_running};
+
 /// Post a desktop notification. The title and text go in argv, never in the script.
 pub fn notify(title: &str, text: &str) {
     let text: String = text.chars().take(200).collect();

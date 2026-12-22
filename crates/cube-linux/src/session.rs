@@ -133,6 +133,13 @@ pub fn cancel_waits() {
     crate::portal::cancel_waits();
 }
 
+/// Nothing: a command's PID namespace ends with it, detached processes too.
+pub fn left_running() -> Vec<String> {
+    vec![]
+}
+
+pub fn leave_running() {}
+
 /// The terminal Cube runs in: the nearest ancestor process with a window.
 /// (macOS uses the app in front at start; on Linux the process tree knows.)
 /// Only which processes have windows matters, not where: on the generic

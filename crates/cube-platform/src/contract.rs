@@ -176,6 +176,10 @@ fn contract() {
     let _: () = session::notify("title", "text");
     // Cube is quitting: end every wait on a desktop dialog, now and later.
     let _: () = session::cancel_waits();
+    // Command lines of what shell commands left running after they ended.
+    // Stopped once Cube ends, however it ends, unless told to leave them.
+    let _: Vec<String> = session::left_running();
+    let _: () = session::leave_running();
 
     // ---- clipboard ----------------------------------------------------------
     // Put text you selected in Cube's terminal on the clipboard; Err says why not.
@@ -188,6 +192,12 @@ fn contract() {
     let _ = (wins, Duration::ZERO);
 
     // ---- extras used on one OS only ----------------------------------------
+    #[cfg(target_os = "macos")]
+    {
+        let _: fn() -> String = crate::left::rule;
+        let _: fn() -> Result<(), String> = crate::left::guard;
+        let _: fn(&str) = crate::left::stop;
+    }
     #[cfg(windows)]
     {
         use std::path::{Path, PathBuf};

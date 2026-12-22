@@ -30,7 +30,7 @@ The same commands before and after, on macOS, debug build.
 ## Looked at and left
 
 - Saving long output to a file (all three): a disk write, and unredacted. The cut tells the model to filter, or write a file itself.
-- Background processes that outlive the command (oppi's largest finding: 0–6% on service tasks for harnesses that kill them). Cube ends them on purpose, on every OS, so that stopping Cube stops everything it started. It does mean the model can't start a local server and then open it in the browser.
+- Background processes that outlive the command (oppi's largest finding: 0–6% on service tasks for harnesses that kill them). Cube ends them on purpose, on every OS, so that stopping Cube stops everything it started (on macOS that wasn't so until lab 63). It does mean the model can't start a local server and then open it in the browser.
 - Separate read, edit, grep and list tools (all three): schema tokens on every look, for a tool most looks don't use.
 - Live output while a command runs (goose, maki): the model can't use it; a person could.
 - Approval by command prefix, from a parsed command line (maki, tree-sitter): a C dependency per shell, and none for PowerShell.

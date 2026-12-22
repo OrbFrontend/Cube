@@ -82,6 +82,13 @@ pub fn can_listen_to_input() -> bool {
 /// Nothing on Windows waits on a dialog for long.
 pub fn cancel_waits() {}
 
+/// Nothing: a command's job ends with it, detached processes too.
+pub fn left_running() -> Vec<String> {
+    vec![]
+}
+
+pub fn leave_running() {}
+
 /// Post a desktop notification without waiting for it.
 pub fn notify(title: &str, text: &str) {
     let title = title.to_string();

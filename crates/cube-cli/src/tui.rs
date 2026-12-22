@@ -530,6 +530,8 @@ struct App {
     forget_armed: bool,
     /// Del was pressed once on an added endpoint or rule: again deletes it.
     delete_armed: bool,
+    /// Quitting waits for you to say what happens to what commands left running.
+    quitting: Option<Vec<String>>,
     /// An endpoint stepped to with ←→ is saved but reaches the engine only
     /// once you leave its row: passing a provider doesn't switch to it.
     unsent: bool,
@@ -1245,7 +1247,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, quitting: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1531,7 +1533,26 @@ impl App {
         let forget_armed = std::mem::take(&mut self.forget_armed);
         let delete_armed = std::mem::take(&mut self.delete_armed);
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            return false;
+            // Pressed again, it quits: they stop, as when Cube ends any other way.
+            let left = if self.quitting.is_none() { platform::session::left_running() } else { vec![] };
+            if left.is_empty() {
+                return false;
+            }
+            self.quitting = Some(left);
+            return true;
+        }
+        if self.quitting.is_some() {
+            let alone = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+            match k.code {
+                KeyCode::Char('s' | 'S') if alone => return false,
+                KeyCode::Char('l' | 'L') if alone => {
+                    platform::session::leave_running();
+                    return false;
+                }
+                KeyCode::Esc => self.quitting = None,
+                _ => {}
+            }
+            return true;
         }
         // Talk instead of typing: a message, or the answer to a question.
         // An approval takes only its keys.
@@ -2051,6 +2072,7 @@ impl App {
         const ANY: FootKey = ("any key", "back", Some((KeyCode::Esc, NONE)));
         let talk = if s.hearing == Hearing::Listening { "done talking" } else { "talk" };
         let keys: &[FootKey] = match &self.screen {
+            _ if self.quitting.is_some() => &[("s", "stop them and quit", None), ("l", "leave them running and quit", None), ("Esc", "don't quit", Some((KeyCode::Esc, NONE)))],
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
             Screen::Home => &[
@@ -2179,6 +2201,20 @@ impl App {
             self.text(f, at, vec![Line::styled(m.clone(), Style::new().fg(*color)).into()]);
         }
 
+        if let Some(left) = &self.quitting {
+            let width = body.width.saturating_sub(4) as usize;
+            let mut lines: Vec<Row> = wrap_rows("Commands Cube ran left these running:", width).into_iter().map(Row::from).collect();
+            // One row each; the last says how many don't fit.
+            let room = (body.height as usize).saturating_sub(2 + lines.len());
+            let fit = if left.len() > room { room.saturating_sub(1) } else { left.len() };
+            lines.extend(left[..fit].iter().map(|l| Row::from(Line::from(format!("  {}", ellipsize(l, width.saturating_sub(2)))))));
+            if fit < left.len() {
+                lines.push(Row::from(Line::from(format!("  and {} more", left.len() - fit))));
+            }
+            self.boxed(f, body, "Quit Cube?", lines);
+            self.draw_footer(f, foot, &keys, gap, &rows);
+            return;
+        }
         if let State::Question(q) = &s.state {
             let (height, title, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
             let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
@@ -3038,6 +3074,36 @@ mod tests {
 
     fn app(screen: Screen) -> App {
         app_with(screen).0
+    }
+
+    /// Quitting asks about what commands left running, over anything else
+    /// that waits for you, and Esc goes back to it.
+    #[test]
+    fn quitting_asks_about_what_is_left_running() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app(Screen::Home).key(ctrl_c), "nothing left: it quits at once");
+        let quitting = || {
+            let mut a = app(Screen::Home);
+            a.shared.lock().state = State::Question("Which one?".into());
+            a.quitting = Some((0..60).map(|i| format!("python3 -m http.server {}", 8000 + i)).collect());
+            a
+        };
+        let drawn = |a: &App| {
+            let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            t.backend().to_string()
+        };
+        let mut a = quitting();
+        let shown = drawn(&a);
+        for part in ["Quit Cube?", "http.server 8000", "more", "s stop them and quit", "l leave them running and quit"] {
+            assert!(shown.contains(part), "{part} in\n{shown}");
+        }
+        assert!(a.key(KeyEvent::from(KeyCode::Char('x'))) && a.quitting.is_some(), "any other key does nothing");
+        assert!(a.key(KeyEvent::from(KeyCode::Esc)) && a.quitting.is_none());
+        assert!(drawn(&a).contains("Which one?"));
+        for key in [KeyEvent::from(KeyCode::Char('s')), KeyEvent::from(KeyCode::Char('l')), ctrl_c] {
+            assert!(!quitting().key(key), "{key:?} quits");
+        }
     }
 
     /// An app, and what it sends Cube.

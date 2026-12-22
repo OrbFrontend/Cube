@@ -24,11 +24,18 @@
 //! cut; what is missing is said, and nothing is written to disk. A command has
 //! no terminal, so one that prompts (sudo, ssh) fails at once instead of
 //! waiting for its timeout (lab 62).
+//!
+//! What a command starts ends with Cube, however Cube ends, SIGKILL included:
+//! the job on Windows, a lifeline in the namespace on Linux, `platform::left`
+//! on macOS, where a process that detaches itself also outlives its command
+//! and quitting asks whether to stop it (lab 63).
 
 #[cfg(unix)]
-use std::io::{PipeReader, Read};
+use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 #[cfg(all(test, target_os = "linux"))]
@@ -212,11 +219,12 @@ impl Tools {
         (summary, Some(r))
     }
 
-    /// Everything but the network, unless allowed.
+    /// Everything but the network, unless allowed. And the mark that says whose
+    /// command this is.
     #[cfg(target_os = "macos")]
     fn profile(&self) -> String {
         let net = if self.allow_net { "" } else { "(deny network*)\n(allow network* (local unix))\n" };
-        format!("(version 1)\n(allow default)\n{net}")
+        format!("(version 1)\n(allow default)\n{net}{}", platform::left::rule())
     }
 
     #[cfg(unix)]
@@ -271,11 +279,17 @@ impl Tools {
         // timeout we kill it directly: --die-with-parent is only a backstop,
         // since AppArmor's bwrap profile (Ubuntu) clears it at exec.
         // kill -0 -1 checks for anyone else before the namespace goes away.
-        // Signal leftovers on fd 0. The command itself gets /dev/null.
+        // Signal leftovers on fd 0, a socket whose other end is Cube's. The
+        // command itself gets /dev/null. The lifeline reads that socket too:
+        // it ends when Cube does, however it does, and then so does everyone.
         let init = r#"
-            "$0" "$@" </dev/null
+            exec 3<&0
+            { read x <&3; kill -9 -1; } >/dev/null 2>&1 &
+            lifeline=$!
+            "$0" "$@" </dev/null 3<&-
             status=$?
-            kill -0 -1 2>/dev/null && printf x >&0
+            { kill -9 $lifeline; wait $lifeline; } 2>/dev/null
+            kill -0 -1 2>/dev/null && printf x >&3
             exit "$status"
         "#;
         c.args(self.sandbox_args()).arg("--").arg(&sh.path).args(sh.args).arg(init).arg(&sh.path).args(sh.args).arg(cmd);
@@ -308,9 +322,9 @@ fn drain(pipe: &mut impl Read, fd: &mut libc::pollfd, output: &mut Output) {
 #[cfg(unix)]
 fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     #[cfg(target_os = "linux")]
-    let (leftovers, stdin) = match std::io::pipe() {
-        Ok((reader, writer)) => (Some(reader), Stdio::from(writer)),
-        Err(e) => return Ran::said(format!("Could not create the shell status pipe: {e}")),
+    let (leftovers, stdin) = match UnixStream::pair() {
+        Ok((ours, its)) => (Some(ours), Stdio::from(std::os::fd::OwnedFd::from(its))),
+        Err(e) => return Ran::said(format!("Could not create the shell status socket: {e}")),
     };
     #[cfg(target_os = "macos")]
     let (leftovers, stdin) = (None, Stdio::null());
@@ -319,6 +333,10 @@ fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     // over Cube's screen and waiting. On Linux bwrap's --new-session does that.
     #[cfg(target_os = "linux")]
     cmd.process_group(0);
+    #[cfg(target_os = "macos")]
+    if let Err(e) = platform::left::guard() {
+        eprintln!("If Cube is killed, what this command started keeps running: {e}");
+    }
     #[cfg(target_os = "macos")]
     unsafe {
         // Only setsid runs between fork and exec: it is async-signal-safe.
@@ -331,7 +349,7 @@ fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
 }
 
 #[cfg(unix)]
-fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<PipeReader>) -> Ran {
+fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<UnixStream>) -> Ran {
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut fds = [poll_fd(&stdout), poll_fd(&stderr)];
@@ -390,7 +408,7 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
 }
 
 #[cfg(unix)]
-fn stop(child: &mut Child, timed_out: bool, leftovers: Option<PipeReader>) -> bool {
+fn stop(child: &mut Child, timed_out: bool, leftovers: Option<UnixStream>) -> bool {
     // After a normal exit the shell is reaped, so a successful kill
     // means there were other processes in its group.
     let pgid = child.id() as libc::pid_t;
@@ -405,10 +423,7 @@ fn stop(child: &mut Child, timed_out: bool, leftovers: Option<PipeReader>) -> bo
         return stopped;
     }
     // Linux PID 1 writes a byte if the namespace still had members.
-    killed || leftovers.is_some_and(|pipe| {
-        let mut fd = poll_fd(&pipe);
-        unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLIN != 0 }
-    })
+    killed || leftovers.is_some_and(|mut s| s.set_nonblocking(true).is_ok() && matches!(s.read(&mut [0]), Ok(1)))
 }
 
 /// Kill bwrap's child, the sandbox's PID 1, which takes every process in
@@ -520,6 +535,80 @@ mod process_tests {
         let out = collect(child, 10.0, &|| false, None).text();
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
+    }
+
+    fn sleeping(duration: &str) -> bool {
+        let pattern = format!(r"(^|/)sleep {}$", duration.replace('.', "[.]"));
+        Command::new("pgrep").args(["-f", &pattern]).output().unwrap().status.success()
+    }
+
+    /// What Cube's commands started ends with Cube, killed outright or not,
+    /// unless you said to leave it. This test binary plays every part: the
+    /// test starts it as Cube (`CUBE_TEST_ENDS`), whose watcher starts it as
+    /// `cube stop_left TOKEN`, which to a test binary is this test's name.
+    #[test]
+    fn stop_left() {
+        #[cfg(target_os = "macos")]
+        if let Some(token) = std::env::args().skip_while(|a| a != platform::left::STOP).nth(1).filter(|t| t.starts_with(|c: char| c.is_ascii_digit())) {
+            return platform::left::stop(&token);
+        }
+        // A group of its own, and deaf to SIGTERM: out of reach of `stop`. The
+        // command ends once it is: W closes when `sleep` starts.
+        let detach = |s: &str| format!("perl -e 'pipe R, W; if (!fork) {{ setpgrp; $SIG{{TERM}} = \"IGNORE\"; exec \"sleep\", \"{s}\" }} close W; <R>' >/dev/null 2>&1");
+        if let Ok(ends) = std::env::var("CUBE_TEST_ENDS") {
+            let t = Tools::new(std::env::temp_dir().join(format!("cube-ends-{}", std::process::id())), false, false).unwrap();
+            let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
+            t.run_shell(&detach(&left), 10.0, &|| false);
+            println!("left {:?}", platform::session::left_running());
+            if ends.starts_with('3') {
+                platform::session::leave_running();
+                std::process::exit(0);
+            }
+            t.run_shell(&format!("sleep {running}"), 40.0, &|| false);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if find("bwrap").is_none() {
+            return;
+        }
+        std::thread::scope(|s| {
+            for (way, signal) in [(1, libc::SIGKILL), (2, libc::SIGTERM), (3, 0)] {
+                s.spawn(move || {
+                    // This run's own, so two at once don't mistake each other's.
+                    let ends = &format!("{way}{}", std::process::id());
+                    let mut cube = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "tools::process_tests::stop_left", "--nocapture"])
+                        .env("CUBE_TEST_ENDS", ends)
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
+                    let within = |secs: u64, done: &dyn Fn() -> bool| {
+                        let end = Instant::now() + Duration::from_secs(secs);
+                        while !done() && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        done()
+                    };
+                    if signal != 0 {
+                        assert!(within(10, &|| sleeping(&running)), "{ends}: the command runs");
+                        unsafe { libc::kill(cube.id() as i32, signal) };
+                    }
+                    cube.wait().unwrap();
+                    let mut said = String::new();
+                    cube.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+                    let outlives = cfg!(target_os = "macos");
+                    assert_eq!(said.contains(&format!("left [\"sleep {left}\"]")), outlives, "{ends}: {said}");
+                    if signal != 0 {
+                        assert!(within(6, &|| !sleeping(&running) && !sleeping(&left)), "{ends}: all stopped");
+                    } else {
+                        std::thread::sleep(Duration::from_secs(3));
+                        assert_eq!(sleeping(&left), outlives, "left as told");
+                        let _ = Command::new("pkill").args(["-9", "-f", &format!("^sleep {left}$")]).status();
+                    }
+                });
+            }
+        });
     }
 
     pub(super) fn background() {

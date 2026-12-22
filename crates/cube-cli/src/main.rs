@@ -238,6 +238,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     match sub.as_str() {
+        // Run by the watcher once a Cube has ended (`platform::left`).
+        #[cfg(target_os = "macos")]
+        platform::left::STOP if a.rest.len() == 1 => {
+            platform::left::stop(&a.rest[0]);
+            Ok(())
+        }
         "ambient" => ambient_cmd(a),
         "agent" => agent_cmd(a),
         "click" => click(a),
@@ -433,7 +439,17 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     }
     let opts = agent::Options { allow_cursor, approval_policy, code, screen, guard: std::sync::Arc::new(guard) };
     let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
-    agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console)
+    let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
+    let left = platform::session::left_running();
+    if !left.is_empty() {
+        use agent::Console;
+        let q = format!("Commands left these running:\n  {}\nStop them?", left.join("\n  "));
+        // No answer stops them, as does ending any other way.
+        if console.choose(&q, &[('s', "Stop them"), ('l', "Leave them running")]) == 'l' {
+            platform::session::leave_running();
+        }
+    }
+    ended
 }
 
 /// Avoid reopening a failed input portal just to restore an unmoved cursor.
