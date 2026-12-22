@@ -391,7 +391,7 @@ pub fn user_idle_secs() -> f64 {
 
 /// Wait until the user has been idle for `quiet` seconds, at most `max` seconds.
 pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
-    crate::wait_until(Duration::from_secs_f64(max), Duration::from_millis(100), || {
+    cube_frame::wait_until(Duration::from_secs_f64(max), Duration::from_millis(100), || {
         user_idle_secs() >= quiet && !(0..=2).any(|b| unsafe { CGEventSourceButtonState(0 /* combined session */, b) })
     })
 }

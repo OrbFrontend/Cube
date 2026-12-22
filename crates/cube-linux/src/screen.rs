@@ -122,14 +122,12 @@ pub fn capture(win: &WindowInfo, max_side: usize) -> Result<Frame, String> {
 /// Linux backends already return the full image. A changed window needs
 /// only one grab, including when the backend is a spectacle process.
 pub fn capture_watch(win: &WindowInfo, side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    Ok(thumb_and_full(capture_source(win)?, side, full, look))
+    watch_with(capture_source(win)?, side, full, look)
 }
 
 /// One grab, scaled twice: the thumbnail, and the full frame when `look` wants it.
-fn thumb_and_full(source: Frame, side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> (Frame, Option<Frame>) {
-    let thumb = source.scaled(side);
-    let frame = look(&thumb).then(|| source.scaled(full));
-    (thumb, frame)
+fn watch_with(raw: Frame, side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
+    cube_frame::capture_watch(raw.bounds, |s| Ok(raw.scaled(s)), side, full, look)
 }
 
 /// A monitor stream can't leave windows out: screen mode on Linux shows
@@ -166,7 +164,7 @@ pub fn capture_display(d: &Display, _hide: &[i32], max_side: usize) -> Result<Fr
 
 /// `capture_watch` for a whole display: one grab, scaled twice.
 pub fn capture_display_watch(d: &Display, _hide: &[i32], side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    Ok(thumb_and_full(display_source(d, _hide)?, side, full, look))
+    watch_with(display_source(d, _hide)?, side, full, look)
 }
 
 pub fn display_source(d: &Display, _hide: &[i32]) -> Result<Frame, String> {
@@ -394,23 +392,11 @@ pub fn pick_window(pid: i32, want: Option<&str>, main_frame: Option<Rect>) -> Op
     if is_protected(pid) {
         return None;
     }
-    let mine: Vec<&Win> = d.windows.iter().filter(|w| w.pid == pid).collect();
-    if let Some(want) = want {
-        if let Ok(id) = want.parse::<u32>() {
-            return mine.into_iter().map(info).find(|w| w.id == id);
-        }
-        let want = want.to_lowercase();
-        return mine.into_iter().find(|w| w.caption.to_lowercase().contains(&want)).map(info);
-    }
-    if let Some(w) = mine.iter().find(|w| w.active) {
+    let mine = d.windows.iter().filter(|w| w.pid == pid);
+    if want.is_none() && let Some(w) = mine.clone().find(|w| w.active) {
         return Some(info(w));
     }
-    if let Some(f) = main_frame
-        && let Some(w) = mine.iter().find(|w| w.rect().approx_eq(&f, 2.0))
-    {
-        return Some(info(w));
-    }
-    mine.first().map(|w| info(w))
+    cube_frame::pick_window(mine.map(info).collect(), want, main_frame)
 }
 
 #[cfg(test)]

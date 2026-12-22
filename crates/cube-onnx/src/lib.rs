@@ -232,41 +232,21 @@ impl Pinned {
         self.get(dir, false)
     }
 
-    fn get(&self, dir: &Path, download: bool) -> Result<(), String> {
+    fn get(&self, dir: &Path, may_download: bool) -> Result<(), String> {
         for &(file, want) in self.files {
             let path = Self::path(dir, file);
             if sha256_of(&path).is_ok_and(|h| h == want) {
                 continue;
             }
-            if !download {
+            if !may_download {
                 return Err(format!("{}'s {file} is missing or damaged in {}", self.what, dir.display()));
             }
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let url = format!("https://huggingface.co/{}/resolve/{}/{file}", self.repo, self.revision);
-            let failed = |e: &dyn std::fmt::Display| format!("downloading {}'s {file}: {e}", self.what);
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(30)))
-                .timeout_recv_response(Some(Duration::from_secs(60)))
-                .timeout_per_read(Some(Duration::from_secs(60)))
-                .build()
-                .into();
-            let mut body = agent.get(&url).call().map_err(|e| failed(&e))?;
             let tmp = part_path(&path);
-            let mut out = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
             let save = || {
-                let mut hash = Sha256::new();
-                let mut reader = body.body_mut().with_config().limit(1 << 30).reader();
-                let mut buf = vec![0u8; 1 << 16];
-                loop {
-                    let n = reader.read(&mut buf).map_err(|e| failed(&e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    hash.update(&buf[..n]);
-                    out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
-                }
-                drop(out);
-                let got = hex(&hash.finalize());
+                let out = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                let got = download(&agent(None), &url, &format!("{}'s {file}", self.what), &tmp, out)?;
                 if got != want {
                     return Err(format!("{}'s {file} from {url} has SHA-256 {got}, expected {want}", self.what));
                 }
@@ -283,6 +263,35 @@ impl Pinned {
 /// Each Cube process writes its own copy until the hash checks out.
 fn part_path(path: &Path) -> PathBuf {
     path.with_added_extension(format!("{}.part", std::process::id()))
+}
+
+/// For downloads. `total` ends a request however slowly its answer trickles in.
+pub fn agent(total: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_global(total)
+        .build()
+        .into()
+}
+
+/// Stream `url` (`what`, for messages) into `out`, the file at `path`,
+/// returning its SHA-256.
+pub fn download(http: &ureq::Agent, url: &str, what: &str, path: &Path, mut out: std::fs::File) -> Result<String, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("downloading {what}: {e}");
+    let mut resp = http.get(url).call().map_err(|e| failed(&e))?;
+    let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| failed(&e))?;
+        if n == 0 {
+            return Ok(hex(&hash.finalize()));
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

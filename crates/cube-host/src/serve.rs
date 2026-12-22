@@ -158,11 +158,7 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
             let id = v["id"].as_u64().ok_or("needs the approval's \"id\"")?;
             // One character, a key the approval offers; anything else is
             // turned down by `Handle::answer`, which names the keys.
-            let mut chars = v["choice"].as_str().unwrap_or("").trim().chars();
-            let choice = match (chars.next(), chars.next()) {
-                (Some(c), None) => c,
-                _ => '\0',
-            };
+            let choice = v["choice"].as_str().unwrap_or("").trim().parse().unwrap_or('\0');
             cube.answer(id, choice)?;
         }
         "pause" => _ = cube.pause.set(true, &peer.name),
@@ -204,7 +200,7 @@ impl Drop for Serving {
         self.stop.store(true, Ordering::SeqCst);
         // Under the lock `accept` registers with: no client slips in after.
         for c in self.clients.lock().unwrap().drain(..) {
-            c.stream.close();
+            sock::close(&c.stream);
         }
     }
 }
@@ -227,7 +223,7 @@ impl Client {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 // Its reader ends too, and the app is no longer connected.
-                self.stream.close();
+                sock::close(&self.stream);
                 false
             }
         }
@@ -275,10 +271,10 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
         };
         failing.clear();
         let id = next.fetch_add(1, Ordering::SeqCst);
-        let (Ok(writer), Ok(handle)) = (stream.another(), stream.another()) else { continue };
+        let (Ok(writer), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else { continue };
         let (out, queued) = sync_channel::<String>(QUEUED);
         std::thread::spawn(move || write(writer, queued));
-        let pid = stream.peer_pid();
+        let pid = sock::peer_pid(&stream);
         {
             // The status and the backlog first, before anything the
             // client's own lines bring back; `send_news` goes on from here.
@@ -305,7 +301,7 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
 fn write(mut stream: Stream, queued: std::sync::mpsc::Receiver<String>) {
     for text in queued {
         if stream.write_all(text.as_bytes()).is_err() {
-            stream.close();
+            sock::close(&stream);
             return;
         }
     }
@@ -441,7 +437,7 @@ mod tests {
 
     #[test]
     fn status_carries_the_open_approval() {
-        let mut s = Shared::new();
+        let mut s = Shared::default();
         s.state = State::Approval;
         s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Run ls?".into() });
         let v = status(&s);
@@ -452,7 +448,7 @@ mod tests {
     }
     #[test]
     fn an_ended_conversation_is_not_a_hold() {
-        let mut s = Shared::new();
+        let mut s = Shared::default();
         s.state = State::Ended("Reported the thread.".into());
         let v = status(&s);
         assert_eq!((v["state"].as_str(), v["detail"].as_str()), (Some("ended"), Some("Reported the thread.")));
@@ -480,7 +476,7 @@ mod tests {
     /// hang: an error after five seconds of nothing, or at the end.
     fn lines(c: &Stream) -> impl FnMut() -> Result<Value, std::sync::mpsc::RecvTimeoutError> + use<> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let c = BufReader::new(c.another().unwrap());
+        let c = BufReader::new(c.try_clone().unwrap());
         std::thread::spawn(move || c.lines().map_while(Result::ok).try_for_each(|l| tx.send(serde_json::from_str(&l).unwrap())));
         move || rx.recv_timeout(Duration::from_secs(5))
     }
@@ -527,7 +523,7 @@ mod tests {
         }
         assert_eq!(r.cube.frontends.lock().unwrap().len(), 4);
         // Their reading threads still hold the connections: end those.
-        apps.iter().for_each(|(_, c)| c.close());
+        apps.iter().for_each(|(_, c)| sock::close(c));
         drop(apps);
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
@@ -543,7 +539,7 @@ mod tests {
         let (mut listener, _bound) = sock::bind(&path).unwrap_or_else(|_| panic!("nobody has it"));
         let _peer = sock::connect(&path).unwrap();
         let stuck = (0..100).find_map(|_| listener.accept().unwrap()).unwrap();
-        let mut writer = stuck.another().unwrap();
+        let mut writer = stuck.try_clone().unwrap();
         let (out, _queued) = sync_channel::<String>(1);
         let c = Client { id: 1, stream: stuck, out, seen: 0, status: String::new() };
         assert!(c.send("one\n".into()));

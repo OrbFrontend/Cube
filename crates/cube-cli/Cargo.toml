@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 cube-core = { path = "../cube-core" }
 cube-voice = { path = "../cube-voice" }
+cube-onnx = { path = "../cube-onnx" }
 cube-host = { path = "../cube-host" }
 platform = { package = "cube-platform", path = "../cube-platform" }
 cube-llm = { path = "../cube-llm" }
@@ -19,7 +20,6 @@ cube-dirs = { path = "../cube-dirs" }
 serde_json.workspace = true
 # Updates from GitHub releases (src/update.rs).
 ureq.workspace = true
-sha2 = "0.11"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 # ratatui's crossterm, with copying through the terminal (over SSH).
 crossterm = { version = "0.29", default-features = false, features = ["osc52"] }

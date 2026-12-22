@@ -554,10 +554,6 @@ impl Transcript {
         self.turns.iter().map(|t| &t.look)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.turns.is_empty()
-    }
-
     /// Start over, keeping the head.
     pub fn clear(&mut self) {
         self.earlier = Earlier::default();

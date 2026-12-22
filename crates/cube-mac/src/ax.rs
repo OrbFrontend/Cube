@@ -71,8 +71,8 @@ pub use cube_frame::Rect;
 /// The platform contract's element handle.
 pub type Element = CFRetained<AXUIElement>;
 pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
-use cube_frame::ax::{Want, climb};
-use cube_frame::WindowInfo;
+use cube_frame::ax::{Want, climb, is_chrome};
+use cube_frame::{WindowInfo, wait_until};
 
 // ---- small CF helpers -------------------------------------------------------
 
@@ -534,14 +534,6 @@ pub fn main_window_frame(pid: i32) -> Option<Rect> {
     None
 }
 
-/// Roles whose subtree is application *chrome* (tabs, toolbars, title bar),
-/// as opposed to the content the user is working with.
-const CHROME_ROLES: [&str; 3] = ["AXToolbar", "AXTabGroup", "AXMenuBar"];
-
-fn is_chrome(role: &str, subrole: Option<&str>) -> bool {
-    CHROME_ROLES.contains(&role) || subrole == Some("AXTabButton")
-}
-
 /// Per-observation hit testing. Many text marks share a toolbar or a web
 /// area. Keep decisions for those ancestors only until this frame is done.
 pub struct ChromeMap {
@@ -588,9 +580,7 @@ impl ChromeMap {
 /// points), in tree order, at most `max`. Text inputs are kept even without
 /// a label; other controls need one. Budget: one walk with short timeouts.
 pub fn controls_in(pid: i32, bounds: Rect, max: usize) -> Controls {
-    let opts = WalkOptions { max_depth: 40, max_nodes: 2500, include_menus: false, timeout: Duration::from_millis(250) };
-    let Ok(snap) = snapshot(pid, &opts) else { return Controls::default() };
-    snap.for_look(bounds, max, |n| is_chrome(&n.role, n.subrole.as_deref()))
+    snapshot(pid, &WalkOptions::LOOK).map_or_else(|_| Controls::default(), |s| s.for_look(bounds, max))
 }
 
 /// Tier 1 for clicks into text: the text input under the global point (x, y)
@@ -682,22 +672,14 @@ impl MenuItem {
     /// Does this item's key equivalent equal the combo (`key` lowercase,
     /// `shift`/`option`/`control` flags; command is implied)?
     pub fn has_shortcut(&self, key: &str, shift: bool, option: bool, control: bool) -> bool {
-        let Some(c) = self.cmd_char.as_deref() else { return false };
-        let m = self.cmd_mods;
-        m & 8 == 0 && c.to_lowercase() == key && (m & 1 != 0) == shift && (m & 2 != 0) == option && (m & 4 != 0) == control
+        cube_frame::ax::is_shortcut(self.cmd_char.as_deref(), self.cmd_mods, key, shift, option, control)
     }
 }
 
 /// Find a menu command by path ("Edit > Select All"), case- and
 /// spacing-insensitive; a unique match on the last part alone also works.
 pub fn find_menu<'a>(items: &'a [MenuItem], want: &str) -> Option<&'a MenuItem> {
-    let norm = |s: &str| s.split('>').map(|p| p.trim().trim_end_matches('…').trim_end_matches("...").to_lowercase()).collect::<Vec<_>>();
-    let w = norm(want);
-    if let Some(i) = items.iter().find(|i| norm(&i.path) == w) {
-        return Some(i);
-    }
-    let last: Vec<&MenuItem> = items.iter().filter(|i| norm(&i.path).last() == w.last()).collect();
-    (last.len() == 1).then(|| last[0])
+    cube_frame::ax::find_menu(items, |i| &i.path, want)
 }
 
 /// Activate `pid` the way AppleScript `activate` does: an Apple Event asks
@@ -728,7 +710,7 @@ fn request_front(pid: i32, timeout: Duration) -> bool {
     if !activate(pid) {
         let _ = set_frontmost(pid, true);
     }
-    crate::wait_until(timeout, Duration::from_millis(20), || frontmost_pid().ok() == Some(pid))
+    wait_until(timeout, Duration::from_millis(20), || frontmost_pid().ok() == Some(pid))
 }
 
 /// Run `f` with `pid` made the active app (focus only, never the cursor),
@@ -742,7 +724,7 @@ fn with_focus<T>(pid: i32, f: impl FnOnce() -> T) -> T {
     }
     if request_front(pid, Duration::from_millis(800)) {
         let app = app_element(pid);
-        crate::wait_until(Duration::from_millis(400), Duration::from_millis(20), || copy_attr(&app, "AXFocusedWindow").is_ok());
+        wait_until(Duration::from_millis(400), Duration::from_millis(20), || copy_attr(&app, "AXFocusedWindow").is_ok());
         std::thread::sleep(Duration::from_millis(60));
     }
     let out = f();
@@ -789,7 +771,7 @@ impl MenuItem {
     fn press_when_ready(&self) -> Result<(String, u128), String> {
         let t = Instant::now();
         // AXEnabled read now: the walk's copy goes stale while the app is inactive.
-        crate::wait_until(Duration::from_millis(1200), Duration::from_millis(40), || attr_bool(&self.el, "AXEnabled") == Some(true));
+        wait_until(Duration::from_millis(1200), Duration::from_millis(40), || attr_bool(&self.el, "AXEnabled") == Some(true));
         let waited = t.elapsed().as_millis();
         match self.press() {
             // The command was sent; a slow one (a dialog opening) doesn't

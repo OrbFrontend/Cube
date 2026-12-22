@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 pub use cube_frame::Rect;
 pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
-use cube_frame::ax::{PRESS_ROLES, Want, climb};
+use cube_frame::ax::{PRESS_ROLES, Want, climb, is_chrome, menu_path, shortcut_bits};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIRangeValuePattern, UISelectionItemPattern, UITogglePattern,
 };
@@ -699,12 +699,6 @@ pub fn app_at(x: f64, y: f64) -> Option<i32> {
 
 // ---- chrome vs content --------------------------------------------------------------
 
-const CHROME_ROLES: [&str; 3] = ["AXToolbar", "AXTabGroup", "AXMenuBar"];
-
-fn is_chrome(role: &str, sub: Option<&str>) -> bool {
-    CHROME_ROLES.contains(&role) || matches!(sub, Some("AXTabButton" | "AXTitleBar"))
-}
-
 /// Is a point app chrome (toolbar, tab strip, menu bar, title bar) or
 /// content? Classifications are remembered per element for one observation.
 pub struct ChromeMap {
@@ -768,9 +762,7 @@ impl ChromeMap {
 /// Visible, enabled, labelled controls inside `bounds` (global), in tree
 /// order, at most `max`. Text inputs are kept even without a label.
 pub fn controls_in(pid: i32, bounds: Rect, max: usize) -> Controls {
-    let opts = WalkOptions { max_depth: 40, max_nodes: 2500, include_menus: false, timeout: Duration::from_millis(250) };
-    let Ok(snap) = snapshot(pid, &opts) else { return Controls::default() };
-    snap.for_look(bounds, max, |n| is_chrome(&n.role, n.subrole.as_deref()))
+    snapshot(pid, &WalkOptions::LOOK).map_or_else(|_| Controls::default(), |s| s.for_look(bounds, max))
 }
 
 // ---- menus --------------------------------------------------------------------------
@@ -806,27 +798,13 @@ fn parse_binding(b: &str) -> Option<(String, i64)> {
     // "Ctrl++" splits into ["ctrl", "", ""]
     let key = if last.is_empty() { "+".to_string() } else { last.to_string() };
     let mods: Vec<&str> = rest.iter().copied().filter(|p| !p.is_empty()).collect();
-    let has = |names: &[&str]| mods.iter().any(|m| names.contains(m));
-    let mut bits = 0;
-    if has(&["shift"]) {
-        bits |= 1;
-    }
-    if has(&["alt"]) {
-        bits |= 2;
-    }
-    if has(&["win", "windows", "meta"]) {
-        bits |= 4;
-    }
-    if !has(&["ctrl", "control", "strg"]) {
-        bits |= 8;
-    }
     let key = match key.as_str() {
         "del" => "delete".to_string(),
         "ins" => "insert".to_string(),
         "esc" => "escape".to_string(),
         _ => key,
     };
-    Some((key, bits))
+    Some((key, shortcut_bits(&mods)))
 }
 
 /// "&Save\tCtrl+S" → ("Save", Some("Ctrl+S")); "&&" is a literal ampersand.
@@ -994,25 +972,14 @@ impl MenuItem {
     /// Does this command's shortcut equal Ctrl+`key` with these extra
     /// modifiers (`option` = Alt, `control` = the Windows key)?
     pub fn has_shortcut(&self, key: &str, shift: bool, option: bool, control: bool) -> bool {
-        let Some(c) = self.cmd_char.as_deref() else { return false };
-        let m = self.cmd_mods;
-        m & 8 == 0 && c == key && (m & 1 != 0) == shift && (m & 2 != 0) == option && (m & 4 != 0) == control
+        cube_frame::ax::is_shortcut(self.cmd_char.as_deref(), self.cmd_mods, key, shift, option, control)
     }
-}
-
-fn norm_path(s: &str) -> Vec<String> {
-    s.split('>').map(|p| p.trim().trim_end_matches('…').trim_end_matches("...").replace('&', "").to_lowercase()).collect()
 }
 
 /// Find a menu command by "Menu > Item" path (case-insensitive, trailing
 /// "…" ignored), or by its last part alone when that is unique.
 pub fn find_menu<'a>(items: &'a [MenuItem], want: &str) -> Option<&'a MenuItem> {
-    let w = norm_path(want);
-    if let Some(i) = items.iter().find(|i| norm_path(&i.path) == w) {
-        return Some(i);
-    }
-    let last: Vec<&MenuItem> = items.iter().filter(|i| norm_path(&i.path).last() == w.last()).collect();
-    (last.len() == 1).then(|| last[0])
+    cube_frame::ax::find_menu(items, |i| &i.path, want)
 }
 
 /// Press a menu command. Win32 menus are pressed without opening; a UI
@@ -1031,12 +998,12 @@ pub fn press_menu_active(pid: i32, path: &str) -> Result<(String, u128), String>
 /// Expand each menu on the way to the command, then press it. Submenus show
 /// up under the item, or as a popup menu of the app elsewhere in the tree.
 fn open_uia_path(pid: i32, path: &str) -> Result<String, String> {
-    let want = norm_path(path);
+    let want = menu_path(path);
     let h = win::front_of(pid).ok_or("the app has no window")?;
     let u = uia().map_err(|e| e.to_string())?;
     let el = u.auto.element_from_handle_build_cache(Handle::from(h), &u.kids).map_err(|e| e.to_string())?;
     let bar = uia_menu_bar(&u, &el).ok_or_else(|| format!("no menu command {path:?}"))?;
-    let named = |list: Vec<UIElement>, part: &str| list.into_iter().find(|c| norm_path(&read(c).name).first().is_some_and(|n| n == part));
+    let named = |list: Vec<UIElement>, part: &str| list.into_iter().find(|c| menu_path(&read(c).name).first().is_some_and(|n| n == part));
     let mut scope = kids(&u, &bar);
     let mut done = vec![];
     let mut opened: Vec<UIElement> = vec![];
@@ -1140,15 +1107,11 @@ pub fn bring_to_front(pid: i32) -> bool {
         return true;
     }
     activate(pid);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
-        if frontmost_pid().ok() == Some(pid) {
-            std::thread::sleep(Duration::from_millis(100));
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let ok = cube_frame::wait_until(Duration::from_millis(1500), Duration::from_millis(20), || frontmost_pid().ok() == Some(pid));
+    if ok {
+        std::thread::sleep(Duration::from_millis(100));
     }
-    false
+    ok
 }
 
 /// A running app with a window, by display name or executable name
@@ -1281,7 +1244,7 @@ mod tests {
         assert_eq!(parse_path(""), Some(vec![]));
         assert_eq!(parse_path("0.3.1"), Some(vec![0, 3, 1]));
         assert_eq!(parse_path("0.x"), None);
-        assert_eq!(norm_path("File > Save As…"), ["file", "save as"]);
+        assert_eq!(menu_path("File > Save As…"), ["file", "save as"]);
     }
 
     /// A menu command sent right after typing lands after the text, however

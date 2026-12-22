@@ -133,21 +133,12 @@ impl Editor {
             KeyCode::Char('e') if ctrl && !alt => self.at = end,
             KeyCode::Char('b') if ctrl && !alt => self.at = self.at.saturating_sub(1),
             KeyCode::Char('f') if ctrl && !alt => self.at = (self.at + 1).min(end),
-            KeyCode::Char('b') if alt && !ctrl => self.at = self.word_back(),
+            KeyCode::Char('b') if alt && !ctrl => self.at = self.word_back(char::is_alphanumeric),
             KeyCode::Char('f') if alt && !ctrl => self.at = self.word_forward(),
             KeyCode::Char('d') if ctrl && !alt => self.cut_quietly(self.at, (self.at + 1).min(end)),
             KeyCode::Char('d') if alt && !ctrl => self.cut(self.at, self.word_forward()),
-            KeyCode::Char('h') if ctrl => self.cut(self.word_back(), self.at),
-            KeyCode::Char('w') if ctrl && !alt => {
-                let mut i = self.at;
-                while i > 0 && self.text[i - 1].is_whitespace() {
-                    i -= 1;
-                }
-                while i > 0 && !self.text[i - 1].is_whitespace() {
-                    i -= 1;
-                }
-                self.cut(i, self.at);
-            }
+            KeyCode::Char('h') if ctrl => self.cut(self.word_back(char::is_alphanumeric), self.at),
+            KeyCode::Char('w') if ctrl && !alt => self.cut(self.word_back(|c| !c.is_whitespace()), self.at),
             KeyCode::Char('u') if ctrl && !alt => self.cut(0, self.at),
             KeyCode::Char('k') if ctrl && !alt => self.cut(self.at, end),
             KeyCode::Char('y') if ctrl && !alt => {
@@ -160,11 +151,11 @@ impl Editor {
                 self.put(&[c]);
                 self.typing = true;
             }
-            KeyCode::Backspace if word => self.cut(self.word_back(), self.at),
+            KeyCode::Backspace if word => self.cut(self.word_back(char::is_alphanumeric), self.at),
             KeyCode::Backspace => self.cut_quietly(self.at.saturating_sub(1), self.at),
             KeyCode::Delete if word => self.cut(self.at, self.word_forward()),
             KeyCode::Delete => self.cut_quietly(self.at, (self.at + 1).min(end)),
-            KeyCode::Left if word => self.at = self.word_back(),
+            KeyCode::Left if word => self.at = self.word_back(char::is_alphanumeric),
             KeyCode::Right if word => self.at = self.word_forward(),
             KeyCode::Left => self.at = self.at.saturating_sub(1),
             KeyCode::Right => self.at = (self.at + 1).min(end),
@@ -206,13 +197,13 @@ impl Editor {
         self.at = from;
     }
     /// Where the word before the cursor starts, as readline sees words:
-    /// runs of letters and digits.
-    fn word_back(&self) -> usize {
+    /// runs of letters and digits (`in_word`; Ctrl+W: of anything but spaces).
+    fn word_back(&self, in_word: fn(char) -> bool) -> usize {
         let mut i = self.at;
-        while i > 0 && !self.text[i - 1].is_alphanumeric() {
+        while i > 0 && !in_word(self.text[i - 1]) {
             i -= 1;
         }
-        while i > 0 && self.text[i - 1].is_alphanumeric() {
+        while i > 0 && in_word(self.text[i - 1]) {
             i -= 1;
         }
         i
@@ -350,20 +341,9 @@ const RIGHT: u16 = 56;
 const LEFT: u16 = 60;
 
 impl Field {
-    fn is_text(self) -> bool {
-        matches!(self, Field::Endpoint | Field::ApiKey | Field::Model)
-    }
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
-        (!self.is_text() && !matches!(self, Field::Options | Field::Tools | Field::Security)) || self == Field::Endpoint
-    }
-    /// What an edit starts from: a key is typed afresh.
-    fn edit_value(self, c: &Config) -> String {
-        match self {
-            Field::Endpoint => c.endpoint(),
-            Field::ApiKey => String::new(),
-            _ => self.value(c),
-        }
+        !matches!(self, Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Security)
     }
     fn value(self, c: &Config) -> String {
         let onoff = |b: bool| if b { "On" } else { "Off" }.to_string();
@@ -450,14 +430,6 @@ impl Field {
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
             Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Security => {}
-        }
-    }
-    fn set_text(self, c: &mut Config, v: &str) {
-        match self {
-            Field::Endpoint => c.set_endpoint(v),
-            Field::ApiKey => c.set_api_key(v),
-            Field::Model => c.set_model(v),
-            _ => {}
         }
     }
 }
@@ -913,19 +885,6 @@ impl Opt {
             Opt::Extra => {}
         }
     }
-    fn reset(self, o: &mut Options) {
-        let d = Options::default();
-        match self {
-            Opt::Temperature => o.temperature = d.temperature,
-            Opt::TopP => o.top_p = d.top_p,
-            Opt::MaxTokens => o.max_tokens = d.max_tokens,
-            Opt::Context => o.context = d.context,
-            Opt::Reasoning => o.reasoning = d.reasoning,
-            Opt::ToolChoice => o.tool_choice = d.tool_choice,
-            Opt::KeepReasoning => o.drop_reasoning = d.drop_reasoning,
-            Opt::Extra => o.extra = d.extra,
-        }
-    }
     /// Read what was typed; empty goes back to Cube's.
     fn set_text(self, o: &mut Options, v: &str) -> Result<(), String> {
         let v = v.trim();
@@ -943,7 +902,9 @@ impl Opt {
                 o.context = (size != CONTEXT).then_some(size);
             }
             Opt::Reasoning => o.reasoning = Some(v.to_string()).filter(|v| !v.is_empty()),
-            Opt::ToolChoice | Opt::KeepReasoning => {}
+            // Never typed: only reset.
+            Opt::ToolChoice => o.tool_choice = ToolChoice::default(),
+            Opt::KeepReasoning => o.drop_reasoning = false,
             Opt::Extra => {
                 o.extra = match v {
                     "" => Default::default(),
@@ -1162,42 +1123,24 @@ fn redraw_tails(buf: &mut Buffer, wide: &mut Vec<Position>) {
     wide.extend(buf.area.positions().filter(|&p| is_wide(buf, p)));
 }
 
-fn state_style(st: &State) -> (&'static str, Color) {
+/// A state's badge, its colour, and what it means.
+fn state_shown(st: &State) -> (&'static str, Color, String) {
     match st {
-        State::Starting => ("STARTING", Color::Blue),
-        State::Unavailable(_) => ("NOT READY", Color::Yellow),
-        State::WaitingForApp(_) => ("WAITING FOR APP", Color::Blue),
-        State::Paused(_) => ("PAUSED", Color::Yellow),
-        State::Pausing => ("PAUSING", Color::Yellow),
-        State::Resuming => ("RESUMING", Color::Green),
-        State::Held(_) => ("ON HOLD", Color::Blue),
-        State::Ended(_) => ("ENDED", Color::Blue),
-        State::Watching => ("WATCHING", Color::Green),
-        State::Yielding => ("WAITING FOR IDLE", Color::Cyan),
-        State::Looking(_) => ("LOOKING", Color::Magenta),
-        State::Replying => ("REPLYING", Color::Magenta),
-        State::Question(_) => ("QUESTION", Color::LightYellow),
-        State::Approval => ("APPROVAL", Color::LightYellow),
-        State::Acting => ("ACTING", Color::LightRed),
-    }
-}
-
-fn state_line(st: &State) -> String {
-    match st {
-        State::Starting => "Starting Cube.".into(),
-        State::Unavailable(why) | State::Held(why) => why.clone(),
-        State::Ended(why) => format!("{why} Write to go on."),
-        State::WaitingForApp(app) => format!("Switch back to {app} to continue the plan."),
-        State::Paused(how) => format!("Paused ({how}). Resume with Esc or {}.", cube_core::os::PAUSE_SHORT),
-        State::Pausing => "Pausing.".into(),
-        State::Resuming => "Resuming.".into(),
-        State::Watching => "Watching for screen changes.".into(),
-        State::Yielding => "Waiting for you to finish typing or using the mouse.".into(),
-        State::Looking(view) => format!("Looking at {view}."),
-        State::Replying => "Replying without a screenshot.".into(),
-        State::Question(_) => "Waiting for your answer.".into(),
-        State::Approval => "Answer the request below.".into(),
-        State::Acting => cube_core::os::ACTING_NOTE.into(),
+        State::Starting => ("STARTING", Color::Blue, "Starting Cube.".into()),
+        State::Unavailable(why) => ("NOT READY", Color::Yellow, why.clone()),
+        State::Held(why) => ("ON HOLD", Color::Blue, why.clone()),
+        State::Ended(why) => ("ENDED", Color::Blue, format!("{why} Write to go on.")),
+        State::WaitingForApp(app) => ("WAITING FOR APP", Color::Blue, format!("Switch back to {app} to continue the plan.")),
+        State::Paused(how) => ("PAUSED", Color::Yellow, format!("Paused ({how}). Resume with Esc or {}.", cube_core::os::PAUSE_SHORT)),
+        State::Pausing => ("PAUSING", Color::Yellow, "Pausing.".into()),
+        State::Resuming => ("RESUMING", Color::Green, "Resuming.".into()),
+        State::Watching => ("WATCHING", Color::Green, "Watching for screen changes.".into()),
+        State::Yielding => ("WAITING FOR IDLE", Color::Cyan, "Waiting for you to finish typing or using the mouse.".into()),
+        State::Looking(view) => ("LOOKING", Color::Magenta, format!("Looking at {view}.")),
+        State::Replying => ("REPLYING", Color::Magenta, "Replying without a screenshot.".into()),
+        State::Question(_) => ("QUESTION", Color::LightYellow, "Waiting for your answer.".into()),
+        State::Approval => ("APPROVAL", Color::LightYellow, "Answer the request below.".into()),
+        State::Acting => ("ACTING", Color::LightRed, cube_core::os::ACTING_NOTE.into()),
     }
 }
 
@@ -1252,7 +1195,6 @@ fn share<const N: usize>(mut room: u16, steps: &[(usize, u16)]) -> [u16; N] {
 /// The most rows "Your messages" takes, unless you open a longer message.
 const TOLD_ROWS: usize = 6;
 
-/// The last thing you said, read or not.
 /// A footer key: what to press, what it does, and the key a click presses.
 type FootKey = (&'static str, &'static str, Option<(KeyCode, KeyModifiers)>);
 
@@ -1279,6 +1221,7 @@ fn pack_keys(keys: &[FootKey], width: u16) -> (u16, Vec<Vec<(u16, usize)>>) {
     (gap, rows)
 }
 
+/// The last thing you said, read or not.
 fn newest_told(s: &Shared) -> Option<&String> {
     s.sent.last().or(s.said.last()).map(|(_, text)| text)
 }
@@ -1395,7 +1338,7 @@ impl App {
                 KeyCode::Enter => match row.set_text(&mut o, &ed.value()) {
                     Ok(()) => {
                         p.edit = None;
-                        self.save_options(o);
+                        return self.set_options(o);
                     }
                     Err(e) => self.flash = Some((e, Color::LightRed)),
                 },
@@ -1404,28 +1347,17 @@ impl App {
             return;
         }
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.opts = None,
-            KeyCode::Up | KeyCode::Char('k') => p.sel = (p.sel + OPTS.len() - 1) % OPTS.len(),
-            KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1) % OPTS.len(),
-            KeyCode::Left | KeyCode::Char('h') if row.steps() => {
-                row.adjust(&mut o, -1);
-                self.save_options(o);
-            }
-            KeyCode::Right | KeyCode::Char('l') if row.steps() => {
-                row.adjust(&mut o, 1);
-                self.save_options(o);
-            }
-            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => {
-                row.adjust(&mut o, 1);
-                self.save_options(o);
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => p.edit = Some(Editor::new(&row.edit_value(&o))),
-            KeyCode::Delete | KeyCode::Backspace => {
-                row.reset(&mut o);
-                self.save_options(o);
-            }
-            _ => {}
+            KeyCode::Esc | KeyCode::Char('q') => return self.opts = None,
+            KeyCode::Up | KeyCode::Char('k') => return p.sel = (p.sel + OPTS.len() - 1) % OPTS.len(),
+            KeyCode::Down | KeyCode::Char('j') => return p.sel = (p.sel + 1) % OPTS.len(),
+            KeyCode::Left | KeyCode::Char('h') if row.steps() => row.adjust(&mut o, -1),
+            KeyCode::Right | KeyCode::Char('l') if row.steps() => row.adjust(&mut o, 1),
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => row.adjust(&mut o, 1),
+            KeyCode::Enter | KeyCode::Char(' ') => return p.edit = Some(Editor::new(&row.edit_value(&o))),
+            KeyCode::Delete | KeyCode::Backspace => _ = row.set_text(&mut o, ""),
+            _ => return,
         }
+        self.set_options(o);
     }
 
     fn tools_key(&mut self, k: KeyEvent) {
@@ -1510,7 +1442,7 @@ impl App {
         self.commit(cfg);
     }
 
-    fn save_options(&mut self, o: Options) {
+    fn set_options(&mut self, o: Options) {
         let mut cfg = self.cfg.clone();
         cfg.set_options(o);
         self.commit(cfg);
@@ -1644,28 +1576,13 @@ impl App {
             }
             return true;
         }
-        if self.picker.is_some() && matches!(self.screen, Screen::Settings { .. }) {
-            self.picker_key(k);
-            return true;
-        }
-        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) && matches!(self.screen, Screen::Settings { .. }) {
-            self.page_texts(k.code);
-            return true;
-        }
-        if self.opts.is_some() && matches!(self.screen, Screen::Settings { .. }) {
-            self.opts_key(k);
-            return true;
-        }
-        if self.tool_sel.is_some() && matches!(self.screen, Screen::Settings { .. }) {
-            self.tools_key(k);
-            return true;
-        }
-        if self.security.is_some() && matches!(self.screen, Screen::Settings { .. }) {
-            self.security_key(k, delete_armed);
-            return true;
-        }
         match self.screen {
             Screen::Home => self.home_key(k, forget_armed),
+            Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
+            Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
+            Screen::Settings { .. } if self.opts.is_some() => self.opts_key(k),
+            Screen::Settings { .. } if self.tool_sel.is_some() => self.tools_key(k),
+            Screen::Settings { .. } if self.security.is_some() => self.security_key(k, delete_armed),
             Screen::Settings { .. } => self.settings_key(k, delete_armed),
             Screen::Help => {
                 let help = self.help.get_mut();
@@ -1842,7 +1759,10 @@ impl App {
                 KeyCode::Esc => *edit = None,
                 KeyCode::Enter => {
                     let mut cfg = self.cfg.clone();
-                    field.set_text(&mut cfg, &ed.value());
+                    match field {
+                        Field::Endpoint => cfg.set_endpoint(&ed.value()),
+                        _ => cfg.set_api_key(&ed.value()),
+                    }
                     *edit = None;
                     self.commit(cfg);
                 }
@@ -1865,7 +1785,9 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Options => return self.opts = Some(OptsPanel { sel: 0, edit: None }),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Security => return self.security = Some(SecurityPanel::default()),
-            KeyCode::Enter | KeyCode::Char(' ') if field.is_text() => return *edit = Some(Editor::new(&field.edit_value(&self.cfg))),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Endpoint => return *edit = Some(Editor::new(&self.cfg.endpoint())),
+            // A key is typed afresh.
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::ApiKey => return *edit = Some(Editor::default()),
             KeyCode::Enter | KeyCode::Char(' ') => 0,
             KeyCode::Left | KeyCode::Char('h') => -1,
             KeyCode::Right | KeyCode::Char('l') => 1,
@@ -2116,85 +2038,69 @@ impl App {
     /// where a click has no single meaning (↑↓) or would be costly (quit).
     fn footer_keys(&self, s: &Shared) -> Vec<FootKey> {
         const NONE: KeyModifiers = KeyModifiers::NONE;
+        const CHOOSE: FootKey = ("↑↓", "choose", None);
+        const SCROLL: FootKey = ("↑↓", "scroll", None);
+        const QUIT: FootKey = ("Ctrl+C", "quit", None);
+        const CHANGE: FootKey = ("←→ Enter", "change", None);
+        const RESET: FootKey = ("Del", "reset", Some((KeyCode::Delete, NONE)));
+        const RECHECK: FootKey = ("r", "recheck setup", Some((KeyCode::Char('r'), NONE)));
+        const HELP: FootKey = ("Tab", "help", Some((KeyCode::Tab, NONE)));
+        const BACK: FootKey = ("Esc", "back", Some((KeyCode::Esc, NONE)));
+        const CANCEL: FootKey = ("Esc", "cancel", Some((KeyCode::Esc, NONE)));
+        const SAVE: FootKey = ("Enter", "save", Some((KeyCode::Enter, NONE)));
+        const ANY: FootKey = ("any key", "back", Some((KeyCode::Esc, NONE)));
         let talk = if s.hearing == Hearing::Listening { "done talking" } else { "talk" };
         let keys: &[FootKey] = match &self.screen {
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
-            _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
+            _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
                 ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
-                ("Ctrl+C", "quit", None),
+                QUIT,
             ],
             Screen::Settings { .. } if self.picker.is_some() => &[
                 ("Enter", "choose", Some((KeyCode::Enter, NONE))),
                 ("↑↓", "move", None),
                 ("type", "filter", None),
-                ("Esc", "cancel", Some((KeyCode::Esc, NONE))),
+                CANCEL,
             ],
-            Screen::Settings { edit: Some(_), .. } => &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))],
+            Screen::Settings { edit: Some(_), .. } => &[SAVE, CANCEL],
             Screen::Settings { .. } if self.opts.as_ref().is_some_and(|p| p.edit.is_some()) => {
-                &[("Enter", "save", Some((KeyCode::Enter, NONE))), ("Blank", "use default", None), ("Esc", "cancel", Some((KeyCode::Esc, NONE)))]
+                &[SAVE, ("Blank", "use default", None), CANCEL]
             }
-            Screen::Settings { .. } if self.tool_sel.is_some() => &[
-                ("↑↓", "choose", None),
-                ("←→ Enter", "on/off", None),
-                ("Esc", "back", Some((KeyCode::Esc, NONE))),
-            ],
+            Screen::Settings { .. } if self.tool_sel.is_some() => &[CHOOSE, ("←→ Enter", "on/off", None), BACK],
             Screen::Settings { .. } if let Some(p) = &self.security => match &p.edit {
-                Some(edit) => &[
-                    ("Enter", if edit.field == RuleField::Until { "save" } else { "next" }, Some((KeyCode::Enter, NONE))),
-                    ("Esc", "cancel", Some((KeyCode::Esc, NONE))),
-                ],
-                None if p.sel < BUILTIN.len() => &[
-                    ("↑↓", "choose", None),
-                    ("←→ Enter", "change", None),
-                    ("Del", "reset", Some((KeyCode::Delete, NONE))),
-                    ("Esc", "back", Some((KeyCode::Esc, NONE))),
-                ],
-                None if p.sel == BUILTIN.len() + self.cfg.security_rules.len() => &[
-                    ("↑↓", "choose", None),
-                    ("Enter", "add", Some((KeyCode::Enter, NONE))),
-                    ("Esc", "back", Some((KeyCode::Esc, NONE))),
-                ],
+                Some(edit) => &[("Enter", if edit.field == RuleField::Until { "save" } else { "next" }, Some((KeyCode::Enter, NONE))), CANCEL],
+                None if p.sel < BUILTIN.len() => &[CHOOSE, CHANGE, RESET, BACK],
+                None if p.sel == BUILTIN.len() + self.cfg.security_rules.len() => &[CHOOSE, ("Enter", "add", Some((KeyCode::Enter, NONE))), BACK],
                 None => &[
-                    ("↑↓", "choose", None),
+                    CHOOSE,
                     ("←→", "change", None),
                     ("Enter", "edit", Some((KeyCode::Enter, NONE))),
                     ("Del twice", "delete", Some((KeyCode::Delete, NONE))),
-                    ("Esc", "back", Some((KeyCode::Esc, NONE))),
+                    BACK,
                 ],
             },
-            Screen::Settings { .. } if self.opts.is_some() => &[
-                ("↑↓", "choose", None),
-                ("←→ Enter", "change", None),
-                ("Del", "reset", Some((KeyCode::Delete, NONE))),
-                ("Esc", "back", Some((KeyCode::Esc, NONE))),
-            ],
+            Screen::Settings { .. } if self.opts.is_some() => &[CHOOSE, CHANGE, RESET, BACK],
             Screen::Settings { sel, .. } if FIELDS[*sel].0 == Field::Endpoint => &[
-                ("↑↓", "choose", None),
-                ("←→ Enter", "change", None),
+                CHOOSE,
+                CHANGE,
                 ("Del", "delete", Some((KeyCode::Delete, NONE))),
-                ("r", "recheck setup", Some((KeyCode::Char('r'), NONE))),
-                ("Tab", "help", Some((KeyCode::Tab, NONE))),
-                ("Esc", "back", Some((KeyCode::Esc, NONE))),
+                RECHECK,
+                HELP,
+                BACK,
             ],
-            Screen::Settings { .. } => &[
-                ("↑↓", "choose", None),
-                ("←→ Enter", "change", None),
-                ("r", "recheck setup", Some((KeyCode::Char('r'), NONE))),
-                ("Tab", "help", Some((KeyCode::Tab, NONE))),
-                ("Esc", "back", Some((KeyCode::Esc, NONE))),
-            ],
-            Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
-            Screen::Help => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
+            Screen::Settings { .. } => &[CHOOSE, CHANGE, RECHECK, HELP, BACK],
+            Screen::Help if self.help.borrow().max() > 0 => &[SCROLL, ("any other key", "back", Some((KeyCode::Esc, NONE)))],
+            Screen::Help => &[ANY],
             Screen::Update => match self.offer.as_ref().map(|o| &o.state) {
-                Some(Install::Asked) => &[("Enter", "install", Some((KeyCode::Enter, NONE))), ("Esc", "not now", Some((KeyCode::Esc, NONE))), ("↑↓", "scroll", None), ("Ctrl+C", "quit", None)],
-                Some(Install::Running(_)) => &[("Ctrl+C", "quit", None)],
-                Some(Install::Done(Err(_))) => &[("Enter", "try again", Some((KeyCode::Enter, NONE))), ("Esc", "back", Some((KeyCode::Esc, NONE)))],
-                _ => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
+                Some(Install::Asked) => &[("Enter", "install", Some((KeyCode::Enter, NONE))), ("Esc", "not now", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
+                Some(Install::Running(_)) => &[QUIT],
+                Some(Install::Done(Err(_))) => &[("Enter", "try again", Some((KeyCode::Enter, NONE))), BACK],
+                _ => &[ANY],
             },
         };
         keys.to_vec()
@@ -2244,7 +2150,7 @@ impl App {
             Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(rows.len() as u16)]).areas(area);
 
         // Header: name, state badge, model and spend.
-        let (badge, color) = state_style(&s.shown_state());
+        let (badge, color, _) = state_shown(&s.shown_state());
         let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
         let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
         let right = if s.cost_unknown { format!("{model} · spend unknown ") } else { format!("{model} · ${:.3}{budget} past hour ", s.spent_hour) };
@@ -2425,15 +2331,14 @@ impl App {
 
     /// What the Now panel says: label, value and its style.
     fn now(&self, s: &Shared) -> Vec<(&'static str, String, Style)> {
-        let shown = s.shown_state();
-        let (_, color) = state_style(&shown);
+        let (_, color, state) = state_shown(&s.shown_state());
         let last = match s.last_look {
             Some(t) if s.note.trim().is_empty() => ambient::ago(t),
             Some(t) => format!("{} · {}", ambient::ago(t), s.note),
             None => "—".into(),
         };
         let mut items = vec![
-            ("State", state_line(&shown), Style::new().fg(color)),
+            ("State", state, Style::new().fg(color)),
             ("Last target", if s.front.is_empty() { "—".to_string() } else { s.front.clone() }, Style::new()),
             ("Last look", last, Style::new()),
         ];
@@ -3173,10 +3078,16 @@ mod tests {
         (a, rx)
     }
 
+    fn settings(field: Field) -> Screen {
+        Screen::Settings { sel: FIELDS.iter().position(|f| f.0 == field).unwrap(), edit: None }
+    }
+
+    fn press_keys(a: &mut App, codes: impl IntoIterator<Item = KeyCode>) {
+        codes.into_iter().for_each(|c| press(a, c));
+    }
+
     fn render(a: &App) -> String {
-        let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
-        t.draw(|f| a.draw(f)).unwrap();
-        format!("{}", t.backend())
+        sized(a, 110, 30)
     }
 
     #[test]
@@ -3212,8 +3123,9 @@ mod tests {
 
     #[test]
     fn approval_setting_fits_a_narrow_terminal() {
-        let sel = FIELDS.iter().position(|&(field, _, _)| field == Field::Approval).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
+        let screen = settings(Field::Approval);
+        let Screen::Settings { sel, .. } = screen else { unreachable!() };
+        let mut a = app(screen);
         let mut terminal = Terminal::new(TestBackend::new(60, 28)).unwrap();
 
         for label in ["Changes only", "Always", "Off"] {
@@ -3231,8 +3143,7 @@ mod tests {
     fn screens_render() {
         let home = render(&app(Screen::Home));
         assert!(home.contains("WAITING FOR IDLE") && home.contains("kindest option") && home.contains("Stopped desktop actions"));
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Quiet).unwrap();
-        let (mut a, rx) = app_with(Screen::Settings { sel, edit: None });
+        let (mut a, rx) = app_with(settings(Field::Quiet));
         let quiet = render(&a);
         assert!(quiet.contains("‹ 1.5 s ›"));
         // A message has its own row: the keys stay, nothing else moves.
@@ -3269,13 +3180,9 @@ mod tests {
         let shown = render(&a);
         assert!(shown.contains("lines 1–") && shown.contains("this session") && !shown.contains("line 80"), "{shown}");
         a.key(KeyEvent::from(KeyCode::PageDown));
-        for _ in 0..20 {
-            a.key(KeyEvent::from(KeyCode::PageDown));
-        }
+        press_keys(&mut a, [KeyCode::PageDown; 20]);
         let end = render(&a);
-        let mut narrow = Terminal::new(TestBackend::new(60, 24)).unwrap();
-        narrow.draw(|f| a.draw(f)).unwrap();
-        let narrow = format!("{}", narrow.backend());
+        let narrow = sized(&a, 60, 24);
         assert!(narrow.contains("Allow shell for this session") && narrow.contains("Decline"), "{narrow}");
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
         a.key(KeyEvent::from(KeyCode::Char('s')));
@@ -3340,9 +3247,7 @@ mod tests {
         let (mut a, rx) = app_with(Screen::Help);
         a.shared.lock().state = State::Question("Which file?".into());
         assert!(render(&a).contains("Which file?"));
-        for c in "Notes 2".chars() {
-            a.key(KeyEvent::from(KeyCode::Char(c)));
-        }
+        type_text(&mut a, "Notes 2");
         a.key(KeyEvent::from(KeyCode::Enter));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes 2"));
         for key in [KeyCode::Esc, KeyCode::Enter] {
@@ -3357,15 +3262,12 @@ mod tests {
     fn a_draft_answer_goes_with_its_question() {
         let (mut a, rx) = app_with(Screen::Home);
         a.shared.lock().state = State::Question("Which file?".into());
-        for c in "Not".chars() {
-            a.key(KeyEvent::from(KeyCode::Char(c)));
-        }
+        type_text(&mut a, "Not");
         // Answered by an app; then Cube asks something else.
         a.shared.lock().state = State::Watching;
         a.forget_stale_reply();
         a.shared.lock().state = State::Question("Which app?".into());
-        a.key(KeyEvent::from(KeyCode::Char('M')));
-        a.key(KeyEvent::from(KeyCode::Enter));
+        press_keys(&mut a, [KeyCode::Char('M'), KeyCode::Enter]);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "M"));
     }
 
@@ -3385,9 +3287,7 @@ mod tests {
         assert_eq!(a.input.value(), "");
         a.shared.lock().target = "Safari".into();
         assert!(render(&a).contains("Message Cube · Ctrl+R to execute immediately in Safari"), "the box says where a run goes");
-        for c in "go".chars() {
-            a.key(k(KeyCode::Char(c), KeyModifiers::NONE));
-        }
+        type_text(&mut a, "go");
         a.key(k(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), _)) if t == "go"));
         assert_eq!(a.input.value(), "", "sent, as with Enter");
@@ -3434,8 +3334,7 @@ mod tests {
         assert_eq!(a.expanded, Some(1 + 4), "the step's line is cut");
         a.key(KeyEvent::from(KeyCode::Up));
         assert_eq!(a.expanded, Some(1 + 2));
-        a.key(KeyEvent::from(KeyCode::Up));
-        a.key(KeyEvent::from(KeyCode::Up));
+        press_keys(&mut a, [KeyCode::Up, KeyCode::Up]);
         assert_eq!(a.expanded, Some(1 + 1), "stays on the oldest");
         if std::env::var("SHOW").is_ok() {
             a.expanded = Some(10);
@@ -3443,13 +3342,9 @@ mod tests {
             a.expanded = Some(2);
         }
         // A short panel keeps the open entry in view and counts what's below.
-        let mut t = Terminal::new(TestBackend::new(110, 22)).unwrap();
-        t.draw(|f| a.draw(f)).unwrap();
-        let short = format!("{}", t.backend());
+        let short = sized(&a, 110, 22);
         assert!(short.contains("A dialogue with three replies") && short.contains("newer below"), "{short}");
-        for _ in 0..6 {
-            a.key(KeyEvent::from(KeyCode::Down));
-        }
+        press_keys(&mut a, [KeyCode::Down; 6]);
         assert_eq!(a.expanded, None);
         assert_eq!(render(&a), closed);
     }
@@ -3493,8 +3388,7 @@ mod tests {
             assert_eq!(a.expanded, None, "nothing is cut");
         }
         render(&a);
-        press(&mut a, KeyCode::Up);
-        press(&mut a, KeyCode::Up);
+        press_keys(&mut a, [KeyCode::Up, KeyCode::Up]);
         assert_eq!(a.expanded, Some(first + 5));
     }
 
@@ -3705,11 +3599,7 @@ mod tests {
     #[test]
     fn help_scrolls() {
         let mut a = app(Screen::Settings { sel: 0, edit: None });
-        let at = |a: &App, height| {
-            let mut t = Terminal::new(TestBackend::new(110, height)).unwrap();
-            t.draw(|f| a.draw(f)).unwrap();
-            format!("{}", t.backend())
-        };
+        let at = |a: &App, height| sized(a, 110, height);
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
         let start = at(&a, 20);
@@ -3722,9 +3612,7 @@ mod tests {
         let wheel = |a: &mut App, kind| a.mouse(MouseEvent { kind, column: 5, row: 5, modifiers: KeyModifiers::NONE });
         wheel(&mut a, MouseEventKind::ScrollDown);
         assert!(at(&a, 20).contains("lines 3–17 of "));
-        for _ in 0..10 {
-            press(&mut a, KeyCode::PageDown);
-        }
+        press_keys(&mut a, [KeyCode::PageDown; 10]);
         let end = at(&a, 20);
         assert!(end.contains("Click a message") && end.contains(last) && !end.contains("What the model sees"), "{end}");
         press(&mut a, KeyCode::Up);
@@ -3782,14 +3670,10 @@ mod tests {
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
-        for _ in 0..4 {
-            press(&mut a, KeyCode::PageDown);
-        }
+        press_keys(&mut a, [KeyCode::PageDown; 4]);
         let out = sized(&a, w, h);
         assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Speak replies"), "{out}");
-        for _ in 0..4 {
-            press(&mut a, KeyCode::PageUp);
-        }
+        press_keys(&mut a, [KeyCode::PageUp; 4]);
         assert!(sized(&a, w, h).contains("Setup · lines 1–4 of "));
 
         // A text longer than its box comes first; another setting's starts at its top.
@@ -3883,8 +3767,7 @@ mod tests {
     /// Request options take rows from the list, then scroll like it.
     #[test]
     fn request_options_scroll_in_a_short_window() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Options).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
+        let mut a = app(settings(Field::Options));
         let list = sized(&a, 116, 23);
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 23);
@@ -3898,14 +3781,11 @@ mod tests {
             press(&mut a, KeyCode::Down);
         }
         assert!(!sized(&a, 60, 16).contains(":0.2}"));
-        for _ in 0..10 {
-            press(&mut a, KeyCode::PageDown);
-        }
+        press_keys(&mut a, [KeyCode::PageDown; 10]);
         let end = sized(&a, 60, 16);
         assert!(end.contains(":0.2}") && end.contains("▸ Temperature"), "{end}");
         // A long value wraps, and the row with the cursor stays on screen.
-        press(&mut a, KeyCode::Up);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Up, KeyCode::Enter]);
         type_text(&mut a, &format!("{{\"note\":\"{}the end", "word ".repeat(60)));
         assert!(sized(&a, 60, 16).contains("the end"));
         press(&mut a, KeyCode::Home);
@@ -3913,14 +3793,9 @@ mod tests {
         assert!(start.contains("{\"note\"") && !start.contains("the end"), "{start}");
     }
 
-    fn security_settings() -> Screen {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Security).unwrap();
-        Screen::Settings { sel, edit: None }
-    }
-
     #[test]
     fn security_panel_lists_rules_and_saves_only_changed_actions() {
-        let (mut a, rx) = app_with(security_settings());
+        let (mut a, rx) = app_with(settings(Field::Security));
         assert!(render(&a).contains(&format!("{} rules · all Redact", BUILTIN.len())));
         press(&mut a, KeyCode::Enter);
         let open = render(&a);
@@ -3957,9 +3832,8 @@ mod tests {
 
     #[test]
     fn security_add_and_edit_commit_only_after_until() {
-        let (mut a, rx) = app_with(security_settings());
-        press(&mut a, KeyCode::Char(' '));
-        press(&mut a, KeyCode::Up);
+        let (mut a, rx) = app_with(settings(Field::Security));
+        press_keys(&mut a, [KeyCode::Char(' '), KeyCode::Up]);
         wheel_over(&mut a, "▸ + Add a rule", (60, 16), MouseEventKind::ScrollDown);
         assert!(sized(&a, 60, 16).contains("▸ + Add a rule"));
         assert!(render(&a).contains("Rust regular expression"));
@@ -3982,14 +3856,11 @@ mod tests {
         type_text(&mut a, " draft");
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, " draft");
-        press(&mut a, KeyCode::Enter);
-        press(&mut a, KeyCode::Esc);
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
         assert!(a.cfg == saved);
         tap(&mut a, "▸ Notes");
         type_text(&mut a, " revised");
-        for _ in 0..3 {
-            press(&mut a, KeyCode::Enter);
-        }
+        press_keys(&mut a, [KeyCode::Enter; 3]);
         assert_eq!(a.cfg.security_rules.len(), 1);
         assert_eq!(a.cfg.security_rules[0].name, "Notes revised");
         assert_eq!(a.cfg.security_rules[0].action, Action::Hold);
@@ -3997,7 +3868,7 @@ mod tests {
 
     #[test]
     fn security_refuses_bad_patterns_and_accepts_an_empty_name_and_until() {
-        let mut a = app(security_settings());
+        let mut a = app(settings(Field::Security));
         for key in [KeyCode::Enter, KeyCode::Up, KeyCode::Enter, KeyCode::Enter] {
             press(&mut a, key);
         }
@@ -4019,7 +3890,7 @@ mod tests {
 
     #[test]
     fn security_delete_needs_two_presses_on_the_same_rule() {
-        let mut a = app(security_settings());
+        let mut a = app(settings(Field::Security));
         for name in ["One", "Two"] {
             a.cfg.security_rules.push(Rule { name: name.into(), pattern: name.into(), ..Rule::default() });
         }
@@ -4039,8 +3910,7 @@ mod tests {
     /// Tools open from their row; each turns on and off, the last one stays.
     #[test]
     fn tools_panel_turns_each_tool_on_and_off() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Tools).unwrap();
-        let (mut a, rx) = app_with(Screen::Settings { sel, edit: None });
+        let (mut a, rx) = app_with(settings(Field::Tools));
         let list = sized(&a, 116, 30);
         assert!(list.contains("computer, ask, idle, tell, end") && !list.contains("Shell commands"), "{list}");
         press(&mut a, KeyCode::Enter);
@@ -4048,8 +3918,7 @@ mod tests {
         assert!(open.contains("Tools · always on") && open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
         assert!(open.contains("Control apps with clicks"), "{open}");
         // Shell, the last row: on.
-        press(&mut a, KeyCode::Up);
-        press(&mut a, KeyCode::Right);
+        press_keys(&mut a, [KeyCode::Up, KeyCode::Right]);
         assert!(a.cfg.tool_on(cube_core::tools::NAME));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::tools::NAME)));
         assert!(sized(&a, 116, 30).contains("▸ shell      ‹ On ›"));
@@ -4064,8 +3933,7 @@ mod tests {
             press(&mut a, KeyCode::Enter);
         }
         assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME]);
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME], "the last tool stays on");
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least one tool")));
         press(&mut a, KeyCode::Esc);
@@ -4138,9 +4006,7 @@ mod tests {
         a.shared.lock().state = q(40);
         let start = sized(&a, 80, 16);
         assert!(start.contains("Cube asks · lines 1–") && start.contains("Line 1.") && !start.contains("Line 40."), "{start}");
-        for _ in 0..10 {
-            press(&mut a, KeyCode::PageDown);
-        }
+        press_keys(&mut a, [KeyCode::PageDown; 10]);
         type_text(&mut a, "yes");
         let end = sized(&a, 80, 16);
         assert!(end.contains("Line 40.") && end.contains("yes"), "{end}");
@@ -4247,11 +4113,7 @@ mod tests {
     #[test]
     fn a_long_message_shows_while_you_type_it() {
         let mut a = app(Screen::Home);
-        let at = |a: &App, height| {
-            let mut t = Terminal::new(TestBackend::new(110, height)).unwrap();
-            t.draw(|f| a.draw(f)).unwrap();
-            format!("{}", t.backend())
-        };
+        let at = |a: &App, height| sized(a, 110, height);
         let short = at(&a, 30);
         type_text(&mut a, &format!("The brown fox jumps{}The end", " over the lazy dog".repeat(8)));
         let out = at(&a, 30);
@@ -4377,9 +4239,7 @@ mod tests {
         // What you type keeps its rows; the open message gives way.
         a.input = Editor::new(&"typing ".repeat(80));
         for height in [30, 24, 20] {
-            let mut t = Terminal::new(TestBackend::new(110, height)).unwrap();
-            t.draw(|f| a.draw(f)).unwrap();
-            let out = format!("{}", t.backend());
+            let out = sized(&a, 110, height);
             assert!(out.contains("word1 ") && out.contains("typing") && out.contains("The guard accepted your offer."), "{out}");
         }
         a.input = Editor::default();
@@ -4516,8 +4376,7 @@ mod tests {
     /// one chosen once you leave the row, and never of those passed on the way.
     #[test]
     fn passing_a_provider_does_not_switch_to_it() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Endpoint).unwrap();
-        let (mut a, rx) = app_with(Screen::Settings { sel, edit: None });
+        let (mut a, rx) = app_with(settings(Field::Endpoint));
         a.cfg.endpoint = PRESETS[0].url.into();
         for _ in 0..3 {
             press(&mut a, KeyCode::Right);
@@ -4530,17 +4389,14 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[3].url));
         assert!(rx.try_recv().is_err(), "once");
         // Leaving settings from the row sends it too.
-        press(&mut a, KeyCode::Up);
-        press(&mut a, KeyCode::Left);
-        press(&mut a, KeyCode::Esc);
+        press_keys(&mut a, [KeyCode::Up, KeyCode::Left, KeyCode::Esc]);
         a.settle();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[2].url));
     }
 
     #[test]
     fn endpoint_steps_through_presets_and_takes_any_url() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Endpoint).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
+        let mut a = app(settings(Field::Endpoint));
         a.cfg.endpoint = PRESETS[0].url.into();
         assert!(render(&a).contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"));
         press(&mut a, KeyCode::Right);
@@ -4550,12 +4406,9 @@ mod tests {
         if std::env::var_os("CUBE_MODEL").is_none() {
             assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")), "OpenAI has no usual model");
         }
-        press(&mut a, KeyCode::Left);
-        press(&mut a, KeyCode::Left);
-        press(&mut a, KeyCode::Left);
+        press_keys(&mut a, [KeyCode::Left, KeyCode::Left, KeyCode::Left]);
         assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].url);
-        press(&mut a, KeyCode::Enter);
-        press(&mut a, KeyCode::Char('u'));
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Char('u')]);
         a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_text(&mut a, "http://gpu-box:9000/v1/");
         press(&mut a, KeyCode::Enter);
@@ -4569,8 +4422,7 @@ mod tests {
         press(&mut a, KeyCode::Left);
         assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].url);
         // Del on a provider does nothing.
-        press(&mut a, KeyCode::Delete);
-        press(&mut a, KeyCode::Delete);
+        press_keys(&mut a, [KeyCode::Delete, KeyCode::Delete]);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("can’t be deleted")));
         assert_eq!((a.cfg.endpoint.as_str(), a.cfg.added_endpoints.len()), (PRESETS[PRESETS.len() - 1].url, 1));
         // Del twice forgets only the selected URL you added.
@@ -4580,9 +4432,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/", "http://other:8000/v1"]);
         // Anything else in between disarms it.
-        press(&mut a, KeyCode::Delete);
-        press(&mut a, KeyCode::Char('r'));
-        press(&mut a, KeyCode::Delete);
+        press_keys(&mut a, [KeyCode::Delete, KeyCode::Char('r'), KeyCode::Delete]);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Press Del again to forget http://other:8000/v1")));
         assert_eq!(a.cfg.added_endpoints.len(), 2);
         press(&mut a, KeyCode::Delete);
@@ -4592,8 +4442,7 @@ mod tests {
 
     #[test]
     fn api_key_is_typed_hidden_and_shown_by_its_end() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::ApiKey).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
+        let mut a = app(settings(Field::ApiKey));
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, "sk-secret-1234");
         let typing = render(&a);
@@ -4610,8 +4459,7 @@ mod tests {
 
     #[test]
     fn model_picker_filters_the_endpoints_list() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Model).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
+        let mut a = app(settings(Field::Model));
         let models: Vec<String> = ["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5", "google/gemini-3-flash", "openai/gpt-5.2"].map(String::from).to_vec();
         *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(models) };
         press(&mut a, KeyCode::Enter);
@@ -4628,9 +4476,7 @@ mod tests {
         assert!(render(&a).contains("No match. Enter uses “my/finetune”"));
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.model(), "my/finetune");
-        press(&mut a, KeyCode::Enter);
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Esc);
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Down, KeyCode::Esc]);
         assert_eq!(a.cfg.model(), "my/finetune");
         // A click on a model chooses it.
         press(&mut a, KeyCode::Enter);
@@ -4645,13 +4491,8 @@ mod tests {
 
     #[test]
     fn request_options_open_under_the_model() {
-        let sel = FIELDS.iter().position(|&(f, _, _)| f == Field::Options).unwrap();
-        let mut a = app(Screen::Settings { sel, edit: None });
-        let tall = |a: &App| {
-            let mut t = Terminal::new(TestBackend::new(110, 44)).unwrap();
-            t.draw(|f| a.draw(f)).unwrap();
-            format!("{}", t.backend())
-        };
+        let mut a = app(settings(Field::Options));
+        let tall = |a: &App| sized(a, 110, 44);
         assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Defaults")), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
         let open = tall(&a);
@@ -4661,8 +4502,7 @@ mod tests {
         press(&mut a, KeyCode::Right);
         assert_eq!(a.cfg.options().temperature, Param::Off);
         // Typed values, and a bad one is said and kept for fixing.
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         type_text(&mut a, "x");
         press(&mut a, KeyCode::Enter);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("isn’t a number")) && a.opts.as_ref().unwrap().edit.is_some());
@@ -4671,8 +4511,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.options().top_p, Some(0.9));
         assert!(open.contains("Soft context limit"), "{open}");
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Down);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Down]);
         assert!(tall(&a).contains("‹ 32k tokens ›"));
         press(&mut a, KeyCode::Right);
         assert!(tall(&a).contains("‹ 64k tokens ›"));
@@ -4680,46 +4519,36 @@ mod tests {
         assert_eq!(a.cfg.options().context, None);
         press(&mut a, KeyCode::Left);
         assert!(tall(&a).contains("‹ 16k tokens ›"));
-        press(&mut a, KeyCode::Delete);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Delete, KeyCode::Enter]);
         type_text(&mut a, "4000");
         press(&mut a, KeyCode::Enter);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least 8,000 tokens")) && a.opts.as_ref().unwrap().edit.is_some());
-        for _ in 0..4 {
-            press(&mut a, KeyCode::Backspace);
-        }
+        press_keys(&mut a, [KeyCode::Backspace; 4]);
         type_text(&mut a, "64k");
-        press(&mut a, KeyCode::Enter);
-        press(&mut a, KeyCode::Right);
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Right]);
         assert_eq!(a.cfg.options().context, Some(128_000));
         // Tool choice: Enter steps too.
         assert!(open.lines().any(|line| line.contains("Tool choice") && line.contains("Auto")), "{open}");
-        for _ in 0..2 {
-            press(&mut a, KeyCode::Down);
-        }
+        press_keys(&mut a, [KeyCode::Down; 2]);
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.options().tool_choice, ToolChoice::Forced);
         // Keep reasoning: Enter switches it off and back on.
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         assert!(a.cfg.options().drop_reasoning && tall(&a).contains("‹ Off ›"));
         press(&mut a, KeyCode::Enter);
         assert!(!a.cfg.options().drop_reasoning);
         // Extra fields: a JSON object, and never the conversation's own.
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         type_text(&mut a, r#"{"model":"x"}"#);
         press(&mut a, KeyCode::Enter);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("“model”")));
-        press(&mut a, KeyCode::Esc);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Esc, KeyCode::Enter]);
         type_text(&mut a, r#"{"parallel_tool_calls":null}"#);
         press(&mut a, KeyCode::Enter);
         let shown = tall(&a);
         assert!(shown.contains(r#"Sends (chat/completions): {"tool_choice":"required","top_p":0.9}"#), "{shown}");
         // Del goes back to Cube's; the row sums up what differs.
-        press(&mut a, KeyCode::Delete);
-        press(&mut a, KeyCode::Esc);
+        press_keys(&mut a, [KeyCode::Delete, KeyCode::Esc]);
         assert!(a.opts.is_none());
         assert!(render(&a).contains("temperature provider default · Top P 0.9 · tool choice required"), "{}", render(&a));
         // Another model has its own.

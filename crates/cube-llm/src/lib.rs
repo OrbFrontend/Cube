@@ -23,6 +23,7 @@ pub mod options;
 pub mod route;
 pub mod transcript;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -369,14 +370,8 @@ impl Client {
         let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
         match r.protocol {
             Protocol::OpenAi => {
-                let cleaned;
                 let foreign = messages.iter().any(|m| m.get(ANTHROPIC_THINKING).is_some());
-                let messages = if markers && !foreign {
-                    messages
-                } else {
-                    cleaned = for_chat(messages, markers);
-                    &cleaned
-                };
+                let messages = &if markers && !foreign { Cow::Borrowed(messages) } else { Cow::Owned(for_chat(messages, markers)) };
                 serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, fields }).map_err(encode)
             }
             Protocol::Anthropic => serde_json::to_vec(&anthropic::body(&self.model, messages, tools, fields, markers)?).map_err(encode),
@@ -745,18 +740,16 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
         return Err(format!("Could not read the model response: {}", v.to_string().chars().take(300).collect::<String>()));
     }
     let f = &msg["tool_calls"][0]["function"];
-    let call = match f["name"].as_str() {
-        Some(name) => {
-            let args = match &f["arguments"] {
-                Value::String(s) if s.trim().is_empty() => json!({}),
-                Value::String(s) => serde_json::from_str(s).map_err(|e| format!("bad tool arguments: {e}"))?,
-                Value::Null => json!({}),
-                other => other.clone(),
-            };
-            Some((name.to_string(), args))
-        }
-        None => None,
-    };
+    let call = f["name"].as_str().map(|name| {
+        let args = match &f["arguments"] {
+            Value::Null => json!({}),
+            Value::String(s) if s.trim().is_empty() => json!({}),
+            Value::String(s) => serde_json::from_str(s).map_err(|e| format!("bad tool arguments: {e}"))?,
+            other => other.clone(),
+        };
+        Ok::<_, String>((name.to_string(), args))
+    });
+    let call = call.transpose()?;
     let usage = &v["usage"];
     let text = msg["content"].as_str().unwrap_or("").to_string();
     // The message as it would be replayed: only the call Cube runs, its
@@ -774,10 +767,9 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
             message[k] = msg[k].clone();
         }
     }
-    if let Some(first) = msg["tool_calls"].as_array().and_then(|a| a.first()).filter(|_| call.is_some()) {
-        let mut first = first.clone();
+    if let Some((_, args)) = &call {
+        let mut first = msg["tool_calls"][0].clone();
         first["type"] = "function".into();
-        let args = &call.as_ref().expect("filtered").1;
         if first["function"]["arguments"].as_str().is_none_or(|a| a.trim().is_empty()) {
             first["function"]["arguments"] = args.to_string().into();
         }
@@ -828,9 +820,8 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn two_turns_share_one_connection() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        use std::io::{BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
         let server = std::thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
@@ -838,21 +829,14 @@ mod tests {
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut reader = BufReader::new(socket);
             for turn in 1..=2 {
-                let mut headers = String::new();
-                while !headers.ends_with("\r\n\r\n") {
-                    assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
-                }
-                let headers = headers.to_ascii_lowercase();
+                let (_, headers, body) = read_request(&mut reader);
                 assert!(headers.starts_with("post /v1/chat/completions http/1.1"));
                 assert!(headers.contains("content-type: application/json"));
                 assert!(headers.contains("authorization: bearer local-test"));
                 // OpenRouter's headers go to OpenRouter only.
                 assert!(!headers.contains("x-session-id"));
-                let len = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse().unwrap();
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).unwrap();
                 assert_eq!(
-                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    body,
                     json!({
                         "model": "test", "messages": [{"role":"user","content":turn.to_string()}], "tools": [],
                         "tool_choice": "auto", "parallel_tool_calls": false, "temperature": 0.2,
@@ -881,8 +865,21 @@ mod tests {
     /// asked: request line, lowercased headers, JSON body (Null if none).
     type Seen = Vec<(String, String, Value)>;
 
+    fn read_request(reader: &mut impl std::io::BufRead) -> (String, String, Value) {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+        }
+        let line = head.lines().next().unwrap().to_string();
+        let headers = head.to_ascii_lowercase();
+        let len = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        (line, headers, if len == 0 { Value::Null } else { serde_json::from_slice(&body).unwrap() })
+    }
+
     fn serve(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Seen>) {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufReader, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -891,18 +888,8 @@ mod tests {
                 let (socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut reader = BufReader::new(socket);
-                let mut head = String::new();
-                while !head.ends_with("\r\n\r\n") {
-                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
-                }
-                let line = head.lines().next().unwrap().to_string();
-                let headers = head.to_ascii_lowercase();
-                let len = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
-                let mut req = vec![0; len];
-                reader.read_exact(&mut req).unwrap();
-                let req = if len == 0 { Value::Null } else { serde_json::from_slice(&req).unwrap() };
+                seen.push(read_request(&mut reader));
                 write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-                seen.push((line, headers, req));
             }
             seen
         });

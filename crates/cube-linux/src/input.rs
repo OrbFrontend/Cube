@@ -698,16 +698,9 @@ pub fn user_idle_secs() -> f64 {
 
 /// Wait until the user has been idle for `quiet` seconds, at most `max` seconds.
 pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
-    let start = std::time::Instant::now();
-    loop {
-        if user_idle_secs() >= quiet && (desk::route() != DeskRoute::X11 || crate::x11::buttons_up()) {
-            return true;
-        }
-        if start.elapsed().as_secs_f64() > max {
-            return false;
-        }
-        sleep(Duration::from_millis(100));
-    }
+    cube_frame::wait_until(Duration::from_secs_f64(max), Duration::from_millis(100), || {
+        user_idle_secs() >= quiet && (desk::route() != DeskRoute::X11 || crate::x11::buttons_up())
+    })
 }
 
 #[cfg(test)]

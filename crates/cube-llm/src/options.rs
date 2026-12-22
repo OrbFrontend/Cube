@@ -4,13 +4,14 @@
 //! guessed from a provider's error text: a refusal shows the provider's words,
 //! and you change the field here.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::route::{Dialect, Protocol};
 
 /// A field Cube sends a value for unless told otherwise.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum Param<T> {
     /// Cube's value. Absent in config.json.
     #[default]
@@ -24,15 +25,6 @@ pub enum Param<T> {
 impl<T> Param<T> {
     pub fn is_cube(&self) -> bool {
         matches!(self, Param::Cube)
-    }
-}
-
-impl<T: Serialize> Serialize for Param<T> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Param::Set(v) => v.serialize(s),
-            _ => s.serialize_none(),
-        }
     }
 }
 

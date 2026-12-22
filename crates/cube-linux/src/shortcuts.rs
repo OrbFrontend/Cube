@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::{bus, portal, watch};
+use crate::{bus, portal};
 
 const SUGGESTED: &str = "LOGO+SHIFT+p";
 const ID: &str = "pause";
@@ -94,7 +94,7 @@ fn run() -> Result<(), String> {
         let Ok(msg) = msg else { continue };
         let Ok((from, id, _ts, _opts)) = msg.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>() else { continue };
         if from == session && id == ID {
-            watch::pause_pressed();
+            cube_frame::watch::saw_pause_shortcut();
         }
     }
     Ok(())
@@ -187,7 +187,7 @@ fn runs_cube_pause(line: &str) -> bool {
 
 extern "C" fn on_pause_signal(_: libc::c_int) {
     // Only atomics: safe in a signal handler.
-    watch::pause_pressed();
+    cube_frame::watch::saw_pause_shortcut();
 }
 
 /// Take `cube pause`'s signal from now on.

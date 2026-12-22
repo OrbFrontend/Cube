@@ -2135,6 +2135,12 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     result
 }
 
+/// What the model hears once a security rule's hold is over.
+pub(crate) fn held_note(why: &str, since: Instant) -> String {
+    let mins = since.elapsed().as_secs().div_ceil(60);
+    format!("Cube held for about {mins} min, showing you nothing, while text matching a security rule was on screen ({why}). It is gone now.")
+}
+
 impl Task<'_> {
     /// Look at `self.frame` through the security rules: the picture to
     /// send, what was read, and what to tell the model about what they
@@ -2150,8 +2156,7 @@ impl Task<'_> {
                 Gate::Send(shown, hidden) => {
                     if let Some((why, since)) = held {
                         say!(self.ctx.console, "Security hold cleared · resuming");
-                        let mins = since.elapsed().as_secs().div_ceil(60);
-                        self.transcript.note_next(format!("Cube held for about {mins} min, showing you nothing, while text matching a security rule was on screen ({why}). It is gone now."));
+                        self.transcript.note_next(held_note(&why, since));
                     }
                     let jpeg = if hidden.is_empty() { jpeg } else { screen::jpeg(&shown)? };
                     return Ok(Some((jpeg, seen, hidden)));
@@ -2626,8 +2631,6 @@ fn approval_effects(effects: &[String]) -> String {
     format!("\nPotential effects · {}", labels.join(" · "))
 }
 
-/// One step, short, for approvals: ids come with the text they stand for,
-/// so the user can tell what "click a3" would press.
 /// How long a `wait` step waits.
 fn wait_time(st: &Value) -> Duration {
     Duration::from_secs_f64(st["seconds"].as_f64().unwrap_or(1.0).clamp(0.2, 5.0))
@@ -2647,6 +2650,8 @@ fn key_summary(st: &Value) -> String {
     }
 }
 
+/// One step, short, for approvals: ids come with the text they stand for,
+/// so the user can tell what "click a3" would press.
 fn step_summary(st: &Value, marks: &[Mark]) -> String {
     let a = st["action"].as_str().unwrap_or("?");
     let text = st["text"].as_str().unwrap_or("");

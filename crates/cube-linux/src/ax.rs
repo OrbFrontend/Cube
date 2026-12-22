@@ -74,7 +74,7 @@ fn fail(op: &'static str) -> impl Fn(String) -> Error {
 
 pub use cube_frame::Rect;
 pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, INTERACTIVE_ACTIONS, INTERACTIVE_ROLES, Node, PRESS_ROLES, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
-use cube_frame::ax::{Want, climb};
+use cube_frame::ax::{Want, climb, is_chrome, shortcut_bits};
 
 // ---- the accessibility bus --------------------------------------------------
 
@@ -1088,8 +1088,6 @@ pub fn press_element(el: &Element) -> Result<(), Error> {
     do_action(el, "AXPress")
 }
 
-const CHROME_ROLES: [&str; 3] = ["AXToolbar", "AXTabGroup", "AXMenuBar"];
-
 /// Resolve the application's windows and common ancestors once per
 /// observation. Actual clicks still use fresh, independent hit tests.
 pub struct ChromeMap {
@@ -1133,7 +1131,7 @@ impl ChromeMap {
         let (role, sub) = ax_role(&el.role_name(), 0, "");
         let chrome = match role.as_str() {
             "AXWebArea" | "AXWindow" | "AXApplication" => false,
-            r if CHROME_ROLES.contains(&r) || sub.as_deref() == Some("AXTabButton") => true,
+            r if is_chrome(r, sub.as_deref()) => true,
             _ => self.classify(el.parent()?, remaining - 1)?,
         };
         self.known.insert(el, chrome);
@@ -1144,9 +1142,7 @@ impl ChromeMap {
 /// Visible, enabled, labelled controls inside `bounds` (global), in tree
 /// order, at most `max`. Text inputs are kept even without a label.
 pub fn controls_in(pid: i32, bounds: Rect, max: usize) -> Controls {
-    let opts = WalkOptions { max_depth: 40, max_nodes: 2500, include_menus: false, timeout: Duration::from_millis(250) };
-    let Ok(snap) = snapshot(pid, &opts) else { return Controls::default() };
-    snap.for_look(bounds, max, |n| CHROME_ROLES.contains(&n.role.as_str()) || n.subrole.as_deref() == Some("AXTabButton"))
+    snapshot(pid, &WalkOptions::LOOK).map_or_else(|_| Controls::default(), |s| s.for_look(bounds, max))
 }
 
 /// The text input under global point (x, y), if any.
@@ -1188,31 +1184,15 @@ fn parse_binding(b: &str) -> Option<(String, i64)> {
         return None;
     }
     let lower = b.to_lowercase();
-    let (mods, key): (Vec<String>, String) = if lower.starts_with('<') {
-        let key = lower.rsplit('>').next().unwrap_or("").to_string();
-        (lower.split('>').filter_map(|p| p.strip_prefix('<').map(str::to_string)).collect(), key)
+    let (mods, key): (Vec<&str>, &str) = if lower.starts_with('<') {
+        (lower.split('>').filter_map(|p| p.strip_prefix('<')).collect(), lower.rsplit('>').next().unwrap_or(""))
     } else {
         let parts: Vec<&str> = lower.split('+').collect();
         let (last, rest) = parts.split_last()?;
         // "Ctrl++" splits into ["ctrl", "", ""]
-        let key = if last.is_empty() { "+".to_string() } else { last.to_string() };
-        (rest.iter().filter(|p| !p.is_empty()).map(|p| p.to_string()).collect(), key)
+        (rest.iter().copied().filter(|p| !p.is_empty()).collect(), if last.is_empty() { "+" } else { last })
     };
-    let has = |names: &[&str]| mods.iter().any(|m| names.contains(&m.as_str()));
-    let mut bits = 0;
-    if has(&["shift"]) {
-        bits |= 1;
-    }
-    if has(&["alt", "mod1"]) {
-        bits |= 2;
-    }
-    if has(&["meta", "super", "mod4"]) {
-        bits |= 4;
-    }
-    if !has(&["ctrl", "control", "primary"]) {
-        bits |= 8;
-    }
-    (!key.is_empty()).then_some((key, bits))
+    (!key.is_empty()).then(|| (key.to_string(), shortcut_bits(&mods)))
 }
 
 pub fn menu_items(pid: i32) -> Vec<MenuItem> {
@@ -1277,22 +1257,14 @@ impl MenuItem {
     /// Does this command's shortcut equal Ctrl+`key` with these extra
     /// modifiers (`option` = Alt, `control` = Super)?
     pub fn has_shortcut(&self, key: &str, shift: bool, option: bool, control: bool) -> bool {
-        let Some(c) = self.cmd_char.as_deref() else { return false };
-        let m = self.cmd_mods;
-        m & 8 == 0 && c == key && (m & 1 != 0) == shift && (m & 2 != 0) == option && (m & 4 != 0) == control
+        cube_frame::ax::is_shortcut(self.cmd_char.as_deref(), self.cmd_mods, key, shift, option, control)
     }
 }
 
 /// Find a menu command by "Menu > Item" path (case-insensitive, trailing
 /// "…" ignored), or by its last part alone when that is unique.
 pub fn find_menu<'a>(items: &'a [MenuItem], want: &str) -> Option<&'a MenuItem> {
-    let norm = |s: &str| s.split('>').map(|p| p.trim().trim_end_matches('…').trim_end_matches("...").replace('&', "").to_lowercase()).collect::<Vec<_>>();
-    let w = norm(want);
-    if let Some(i) = items.iter().find(|i| norm(&i.path) == w) {
-        return Some(i);
-    }
-    let last: Vec<&MenuItem> = items.iter().filter(|i| norm(&i.path).last() == w.last()).collect();
-    (last.len() == 1).then(|| last[0])
+    cube_frame::ax::find_menu(items, |i| &i.path, want)
 }
 
 /// Press a menu command. AT-SPI actions reach Qt/GTK menus in the background,
@@ -1323,20 +1295,6 @@ pub fn activate(pid: i32) -> bool {
 
 pub fn set_frontmost(pid: i32, front: bool) -> Result<(), Error> {
     if !front || activate(pid) { Ok(()) } else { Err(Error::Ax { op: "activate window", code: -25200 }) }
-}
-
-fn wait_frontmost(pid: i32, timeout: Duration) -> bool {
-    let start = Instant::now();
-    loop {
-        screen::invalidate();
-        if frontmost_pid().ok() == Some(pid) {
-            return true;
-        }
-        if start.elapsed() > timeout {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// Run `f`, then give focus back to whoever had it before.
@@ -1372,7 +1330,10 @@ pub fn bring_to_front(pid: i32) -> bool {
         return true;
     }
     activate(pid);
-    let ok = wait_frontmost(pid, Duration::from_millis(1500));
+    let ok = cube_frame::wait_until(Duration::from_millis(1500), Duration::from_millis(20), || {
+        screen::invalidate();
+        frontmost_pid().ok() == Some(pid)
+    });
     if ok {
         std::thread::sleep(Duration::from_millis(300));
     }

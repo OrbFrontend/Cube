@@ -16,30 +16,15 @@ pub fn sentence(text: &str) -> String {
 fn sentence_at(text: &str, depth: u8) -> String {
     let text = text.trim();
     let Ok(v) = serde_json::from_str::<Value>(text) else { return squash(text) };
-    let mut found = String::new();
     let error = &v["error"];
-    if error.is_object() {
-        if depth < 3
-            && let Some(raw) = first_string(&error["metadata"]["raw"])
-        {
-            found = sentence_at(&raw, depth + 1);
-        }
-        for key in ["message", "detail", "code", "type"] {
-            if found.is_empty() {
-                found = first_string(&error[key]).unwrap_or_default();
-            }
-        }
-    } else if let Some(s) = error.as_str() {
-        found = s.into();
-    }
-    for key in ["message", "detail"] {
-        if found.is_empty() {
-            found = first_string(&v[key]).unwrap_or_default();
-        }
-    }
-    if found.is_empty() {
-        found = walk_strings(&v);
-    }
+    let upstream = || first_string(&error["metadata"]["raw"]).filter(|_| depth < 3).map(|raw| sentence_at(&raw, depth + 1));
+    let any = |v: &Value, keys: &[&str]| keys.iter().find_map(|k| first_string(&v[k]));
+    let found = upstream()
+        .filter(|s| !s.is_empty())
+        .or_else(|| any(error, &["message", "detail", "code", "type"]))
+        .or_else(|| error.as_str().filter(|s| !s.is_empty()).map(String::from))
+        .or_else(|| any(&v, &["message", "detail"]))
+        .unwrap_or_else(|| walk_strings(&v));
     squash(&found)
 }
 

@@ -45,6 +45,11 @@ pub struct WalkOptions {
     pub timeout: Duration,
 }
 
+impl WalkOptions {
+    /// One look's walk: a tight budget.
+    pub const LOOK: Self = Self { max_depth: 40, max_nodes: 2500, include_menus: false, timeout: Duration::from_millis(250) };
+}
+
 impl Default for WalkOptions {
     fn default() -> Self {
         Self { max_depth: 60, max_nodes: 5000, include_menus: false, timeout: Duration::from_secs(1) }
@@ -134,6 +139,41 @@ pub const PRESS_ROLES: [&str; 9] = [
     "AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXLink", "AXPopUpButton",
     "AXMenuButton", "AXDisclosureTriangle",
 ];
+
+/// Whether the subtree under such a node is application *chrome* (tabs,
+/// toolbars, title bar), as opposed to the content the user is working with.
+pub fn is_chrome(role: &str, subrole: Option<&str>) -> bool {
+    matches!(role, "AXToolbar" | "AXTabGroup" | "AXMenuBar") || matches!(subrole, Some("AXTabButton" | "AXTitleBar"))
+}
+
+/// A shortcut's modifiers in macOS's AXMenuItemCmdModifiers bits, with Ctrl as
+/// the primary modifier: 1 shift, 2 alt, 4 the logo key, 8 no Ctrl.
+pub fn shortcut_bits(mods: &[&str]) -> i64 {
+    let has = |names: &[&str]| i64::from(mods.iter().any(|m| names.contains(m)));
+    has(&["shift"]) | has(&["alt", "mod1"]) << 1 | has(&["meta", "super", "mod4", "win", "windows"]) << 2
+        | (1 - has(&["ctrl", "control", "primary", "strg"])) << 3
+}
+
+/// Does a menu item's shortcut (its key, and `shortcut_bits`) equal the primary
+/// modifier with `key` (lowercase) and these extra ones?
+pub fn is_shortcut(cmd_char: Option<&str>, cmd_mods: i64, key: &str, shift: bool, option: bool, control: bool) -> bool {
+    cmd_char.is_some_and(|c| c.to_lowercase() == key) && cmd_mods & 15 == i64::from(shift) | i64::from(option) << 1 | i64::from(control) << 2
+}
+
+/// "Edit > Find…" as its parts, without case, spacing, "…" and mnemonics.
+pub fn menu_path(s: &str) -> Vec<String> {
+    s.split('>').map(|p| p.trim().trim_end_matches('…').trim_end_matches("...").replace('&', "").to_lowercase()).collect()
+}
+
+/// Find a menu command by "Menu > Item" path (`menu_path`), or by its last
+/// part alone when that is unique.
+pub fn find_menu<'a, T>(items: &'a [T], path: impl Fn(&T) -> &str, want: &str) -> Option<&'a T> {
+    let w = menu_path(want);
+    items.iter().find(|i| menu_path(path(i)) == w).or_else(|| {
+        let mut last = items.iter().filter(|i| menu_path(path(i)).last() == w.last());
+        last.next().filter(|_| last.next().is_none())
+    })
+}
 
 /// What a hit test climbs from the element at a point for.
 #[derive(Clone, Copy)]
@@ -242,33 +282,33 @@ impl Node {
 impl Snapshot {
     /// The controls inside `bounds` (`controls_in`) and where the app's
     /// toolbars, tab strips and menu bars are (`Controls::chrome`).
-    pub fn for_look(&self, bounds: Rect, max: usize, is_chrome: fn(&Node) -> bool) -> Controls {
-        let list = self.controls_in(bounds, max, is_chrome);
+    pub fn for_look(&self, bounds: Rect, max: usize) -> Controls {
+        let list = self.controls_in(bounds, max);
         if self.truncated {
             return Controls { list, chrome: None };
         }
-        fn go(n: &Node, inside: bool, is_chrome: fn(&Node) -> bool, out: &mut Vec<Rect>) {
-            let inside = inside || is_chrome(n);
+        fn go(n: &Node, inside: bool, out: &mut Vec<Rect>) {
+            let inside = inside || is_chrome(&n.role, n.subrole.as_deref());
             if inside && let Some(f) = n.frame {
                 out.push(f);
             }
-            n.children.iter().for_each(|c| go(c, inside, is_chrome, out));
+            n.children.iter().for_each(|c| go(c, inside, out));
         }
         let mut chrome = vec![];
-        go(&self.root, false, is_chrome, &mut chrome);
+        go(&self.root, false, &mut chrome);
         Controls { list, chrome: Some(chrome) }
     }
 
     /// Carry the nearest title down the captured tree. Looking up parents
     /// through the OS would cost a round trip per level per control.
-    pub fn controls_in(&self, bounds: Rect, max: usize, is_chrome: fn(&Node) -> bool) -> Vec<Control> {
+    pub fn controls_in(&self, bounds: Rect, max: usize) -> Vec<Control> {
         let root = self.root.children.iter().find(|n| n.role == "AXWindow" && n.frame.is_some_and(|f| f.approx_eq(&bounds, 2.0))).unwrap_or(&self.root);
         let mut out = vec![];
-        fn go(n: &Node, chrome: bool, parent: Option<(&str, usize)>, bounds: Rect, max: usize, is_chrome: fn(&Node) -> bool, out: &mut Vec<Control>) {
+        fn go(n: &Node, chrome: bool, parent: Option<(&str, usize)>, bounds: Rect, max: usize, out: &mut Vec<Control>) {
             if out.len() >= max {
                 return;
             }
-            let chrome = chrome || is_chrome(n);
+            let chrome = chrome || is_chrome(&n.role, n.subrole.as_deref());
             let inside = |f: &Rect| f.w >= 3.0 && f.h >= 3.0 && bounds.contains(f.x + f.w / 2.0, f.y + f.h / 2.0);
             if (n.state.is_some() || n.is_interactive() && n.role != "AXRow") && n.enabled != Some(false)
                 && let Some(frame) = n.frame.filter(inside)
@@ -295,10 +335,10 @@ impl Snapshot {
                 _ => None,
             };
             for child in &n.children {
-                go(child, chrome, parent, bounds, max, is_chrome, out);
+                go(child, chrome, parent, bounds, max, out);
             }
         }
-        go(root, false, None, bounds, max, is_chrome, &mut out);
+        go(root, false, None, bounds, max, &mut out);
         out
     }
 }
@@ -319,17 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn menus_match_by_path_or_unique_last_part_and_by_shortcut() {
+        let items = ["File > Save As…", "File > Export > PDF", "Edit > Export > PDF", "Edit > Find && Replace"];
+        let find = |want| find_menu(&items, |i| i, want).copied();
+        assert_eq!(find("file>save as"), Some(items[0]));
+        assert_eq!(find("Save As..."), Some(items[0]));
+        assert_eq!((find("PDF"), find("Edit > Export > PDF")), (None, Some(items[2])));
+        assert_eq!((shortcut_bits(&["ctrl", "shift"]), shortcut_bits(&["alt", "win"])), (1, 14));
+        assert!(is_shortcut(Some("S"), 1, "s", true, false, false) && !is_shortcut(Some("S"), 1, "s", false, false, false));
+        assert!(!is_shortcut(Some("s"), 8, "s", false, false, false), "no primary modifier");
+    }
+
+    #[test]
     fn chrome_areas_cover_whole_subtrees() {
         let toolbar = n("AXToolbar", None, vec![n("AXButton", Some(r(0.0, 0.0, 30.0, 20.0)), vec![]), n("AXGroup", Some(r(900.0, 0.0, 200.0, 20.0)), vec![])]);
         let page = n("AXWebArea", Some(r(0.0, 20.0, 1000.0, 980.0)), vec![n("AXButton", Some(r(10.0, 30.0, 50.0, 20.0)), vec![])]);
         let window = n("AXWindow", Some(r(0.0, 0.0, 1000.0, 1000.0)), vec![toolbar, page]);
-        let is_chrome: fn(&Node) -> bool = |n| n.role == "AXToolbar";
         let mut snap = Snapshot { pid: 1, nodes_visited: 5, truncated: false, elapsed_ms: 0, root: n("AXApplication", None, vec![window]) };
         // The toolbar has no frame of its own; a child reaching past the window still counts.
-        let areas = snap.for_look(r(0.0, 0.0, 1000.0, 1000.0), 10, is_chrome).chrome.unwrap();
+        let areas = snap.for_look(r(0.0, 0.0, 1000.0, 1000.0), 10).chrome.unwrap();
         assert_eq!(areas, [r(0.0, 0.0, 30.0, 20.0), r(900.0, 0.0, 200.0, 20.0)]);
         snap.truncated = true;
-        assert!(snap.for_look(r(0.0, 0.0, 1000.0, 1000.0), 10, is_chrome).chrome.is_none(), "a cut walk knows nothing to be content");
+        assert!(snap.for_look(r(0.0, 0.0, 1000.0, 1000.0), 10).chrome.is_none(), "a cut walk knows nothing to be content");
     }
 
     #[test]
@@ -382,7 +433,7 @@ mod tests {
             unnamed("AXTextField", ControlState::Expanded),
         ]);
         let snap = Snapshot { root, pid: 1, nodes_visited: 10, truncated: false, elapsed_ms: 0 };
-        let controls = snap.controls_in(bounds, 10, |_| false);
+        let controls = snap.controls_in(bounds, 10);
         assert_eq!(controls.iter().map(|c| c.role.as_str()).collect::<Vec<_>>(), ["row", "switch", "textfield"]);
         assert_eq!(controls[0].label, "Inbox");
         assert_eq!(controls[0].state, Some(ControlState::Selected));
@@ -404,7 +455,7 @@ mod tests {
         let row = node("AXRow", "Project", vec![field.clone(), deep]);
         let root = node("AXWindow", "Settings", vec![row, field]);
         let snap = Snapshot { root, pid: 1, nodes_visited: 11, truncated: false, elapsed_ms: 0 };
-        let controls = snap.controls_in(bounds, 10, |_| false);
+        let controls = snap.controls_in(bounds, 10);
         assert_eq!(controls[0].parent.as_deref(), Some("Project"));
         assert_eq!(controls[1].parent, None);
         assert_eq!(controls[2].parent.as_deref(), Some("Settings"));

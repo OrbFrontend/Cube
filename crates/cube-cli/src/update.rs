@@ -9,12 +9,11 @@
 //! version it started with; the next start runs the new one. Builds from
 //! source have no release version and never update.
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use cube_onnx::{agent, download};
 
 /// The repository releases come from: the one the release was built in.
 const REPO: &str = match option_env!("CUBE_REPO") {
@@ -77,17 +76,6 @@ pub struct Release {
     sums_url: String,
 }
 
-/// Requests that give up after `total`, however slowly an answer trickles in.
-fn agent(total: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .timeout_global(Some(total))
-        .build()
-        .into()
-}
-
 /// For asking GitHub, and for a download (archives are tens of MB).
 const ASK: Duration = Duration::from_secs(60);
 const DOWNLOAD: Duration = Duration::from_secs(30 * 60);
@@ -128,28 +116,6 @@ fn checksum_for(sums: &str, name: &str) -> Option<String> {
         let (hash, file) = l.split_once(char::is_whitespace)?;
         (file.trim_start().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
     })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Stream `url` into `path`, returning its SHA-256.
-fn download(http: &ureq::Agent, url: &str, path: &Path) -> Result<String, String> {
-    let failed = |e: &dyn std::fmt::Display| format!("downloading {url}: {e}");
-    let mut resp = http.get(url).call().map_err(|e| failed(&e))?;
-    let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
-    let mut out = std::fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| failed(&e))?;
-        if n == 0 {
-            return Ok(hex(&hash.finalize()));
-        }
-        hash.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
 }
 
 /// Unpack with the system's tar: bsdtar on macOS and Windows (which reads
@@ -276,23 +242,11 @@ fn keep(target: &Path) -> Result<Option<PathBuf>, String> {
 /// Put every staged file in place, or, if one can't be, put back the ones before it.
 fn commit(staged: Vec<Staged>) -> Result<(), String> {
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = vec![];
-    let mut failed = None;
-    for s in &staged {
-        let kept = match keep(&s.target) {
-            Ok(k) => k,
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
-        };
-        if let Err(e) = std::fs::rename(&s.part, &s.target) {
-            done.push((s.target.clone(), kept));
-            failed = Some(format!("{}: {e}", s.target.display()));
-            break;
-        }
-        done.push((s.target.clone(), kept));
-    }
-    if let Some(e) = failed {
+    let placed = staged.iter().try_for_each(|s| {
+        done.push((s.target.clone(), keep(&s.target)?));
+        std::fs::rename(&s.part, &s.target).map_err(|e| format!("{}: {e}", s.target.display()))
+    });
+    if let Err(e) = placed {
         for (target, kept) in done.into_iter().rev() {
             if let Some(old) = kept {
                 let _ = std::fs::rename(&old, &target);
@@ -342,7 +296,7 @@ impl Release {
     /// Download, check and install it, in place of the cube that's running:
     /// where that is.
     pub fn install(&self) -> Result<PathBuf, String> {
-        install(&agent(DOWNLOAD), self)
+        install(&agent(Some(DOWNLOAD)), self)
     }
 
     /// One to show, that goes nowhere.
@@ -364,7 +318,8 @@ fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
         .map_err(|e| format!("downloading {}: {e}", r.sums_url))?;
     let want = checksum_for(&sums, &r.archive).ok_or_else(|| format!("the release's SHA256SUMS doesn't list {}", r.archive))?;
     let archive = lock.scratch.join(&r.archive);
-    let got = download(http, &r.archive_url, &archive)?;
+    let file = std::fs::File::create_new(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let got = download(http, &r.archive_url, &r.archive_url, &archive, file)?;
     if got != want {
         return Err(format!("{} has SHA-256 {got}, but the release lists {want}", r.archive));
     }
@@ -408,7 +363,7 @@ pub fn command(check_only: bool) -> Result<(), String> {
         return Err(format!("This cube was built from source ({current}), not downloaded from a release: update it with git pull and cargo install --path crates/cube-cli."));
     }
     tidy();
-    let (tag, ready) = latest(&agent(ASK))?;
+    let (tag, ready) = latest(&agent(Some(ASK)))?;
     if numbers(&tag).is_none() {
         return Err(format!("The latest release is {tag}, which isn't a version this cube ({current}) can compare with its own."));
     }
@@ -425,7 +380,7 @@ pub fn command(check_only: bool) -> Result<(), String> {
         return Ok(());
     }
     println!("Downloading cube {} ({})…", r.tag, r.archive);
-    let path = install(&agent(DOWNLOAD), &r)?;
+    let path = install(&agent(Some(DOWNLOAD)), &r)?;
     println!("Installed cube {} as {}. A Cube that's running keeps {current} until you restart it.", r.tag, path.display());
     Ok(())
 }
@@ -440,7 +395,7 @@ pub fn check() -> mpsc::Receiver<Release> {
     }
     std::thread::spawn(move || {
         tidy();
-        match latest(&agent(ASK)) {
+        match latest(&agent(Some(ASK))) {
             Ok((_, Some(r))) if newer(&r.tag, version()) => _ = tx.send(r),
             Ok(_) => {}
             Err(e) => eprintln!("update check: {e}"),

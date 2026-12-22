@@ -117,8 +117,9 @@ pub struct Entry {
     pub text: String,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub enum State {
+    #[default]
     Starting,
     Unavailable(String),
     WaitingForApp(String),
@@ -149,6 +150,7 @@ pub enum State {
 
 /// What Cube shows: the engine writes it, and the TUI, `cube ambient`'s
 /// printer, the voice and the app socket read it, through `Board`.
+#[derive(Default)]
 pub struct Shared {
     pub state: State,
     pub front: String,
@@ -213,40 +215,7 @@ impl Hearing {
     }
 }
 
-impl Default for Shared {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Shared {
-    pub fn new() -> Self {
-        Self {
-            state: State::Starting,
-            front: String::new(),
-            target: String::new(),
-            note: String::new(),
-            log: VecDeque::new(),
-            log_dropped: 0,
-            spent_hour: 0.0,
-            spent_total: 0.0,
-            cost_unknown: false,
-            looks: 0,
-            action_batches: 0,
-            last_look: None,
-            pending: None,
-            input_closed: false,
-            said: vec![],
-            unread: 0,
-            sent: vec![],
-            model: String::new(),
-            wake: None,
-            pause: Arc::new(Pause::default()),
-            hearing: Hearing::Off,
-            speaking: false,
-        }
-    }
-
     /// Add to the activity log, keeping the newest `LOG_KEPT` entries.
     pub fn push_log(&mut self, e: Entry) {
         self.log.push_back(e);
@@ -314,7 +283,7 @@ pub struct Board {
 
 impl Default for Board {
     fn default() -> Self {
-        Self::new(Shared::new())
+        Self::new(Shared::default())
     }
 }
 
@@ -1447,21 +1416,20 @@ impl Engine<'_> {
             }
         }
         self.save_said();
-        self.relook();
-        self.next_check = Instant::now();
+        self.look_now(self.here_key());
     }
 
     /// Stopping for settings it can't run with: what you said that no look
     /// has read goes back to being sent, so the next start takes it in again
     /// (else it would come back as already read).
     fn hand_back_unread(&mut self) {
+        let shown = self.unread();
         let inbox = std::mem::take(&mut self.inbox);
         if inbox.is_empty() {
             return;
         }
         self.save_said();
         self.publish_said();
-        let shown: Vec<_> = inbox.iter().map(|(t, m)| (clock_at(*t), m.clone())).collect();
         self.link.shared.lock().sent.splice(0..0, shown);
         self.link.deferred.lock().unwrap().splice(0..0, inbox.into_iter().map(|(t, m)| Cmd::Say(m, t)));
     }
@@ -1474,8 +1442,7 @@ impl Engine<'_> {
             None => {
                 self.refused = None;
                 self.reopen();
-                self.relook();
-                self.next_check = Instant::now();
+                self.look_now(self.here_key());
             }
         }
         self.run = Some(Run::Switch(at + SWITCH_WITHIN));
@@ -1496,6 +1463,33 @@ impl Engine<'_> {
         if let Some(w) = self.watches.get_mut(&key) {
             w.looked = None;
         }
+    }
+
+    /// The same, without waiting for the check to come due.
+    fn look_now(&mut self, key: u32) {
+        self.relook_view(key);
+        self.next_check = Instant::now();
+    }
+
+    /// The model's call can't run: it hears `why` at once, in a new look, sooner
+    /// than the time between looks allows. The same failure again and again
+    /// (`what`) stops until you step in.
+    fn refuse(&mut self, what: &str, why: &str, view: u32) {
+        if count_refusal(&mut self.refused, what) >= REFUSALS {
+            self.ctx.release_cursor();
+            self.transcript.note(format!("{why} Cube now waits for the user."));
+            return;
+        }
+        self.transcript.note(why);
+        self.follow_up = true;
+        self.look_now(view);
+    }
+
+    /// A planned batch doesn't run: say so, and tell the model why.
+    fn skip(&mut self, shown: impl Into<String>, why: impl Into<String>) -> Result<(), String> {
+        self.link.log(Kind::Yield, shown);
+        self.transcript.note(why);
+        Ok(())
     }
 
     /// Start over: nothing said, nothing happened. Cube holds until you speak.
@@ -1556,7 +1550,7 @@ impl Engine<'_> {
     fn said(&self) -> crate::config::Said {
         let heard = self.heard.iter().map(|(_, at, m)| (at.clone(), m.clone()));
         let read = self.earlier.iter().cloned().chain(heard);
-        read.chain(self.inbox.iter().map(|(t, m)| (clock_at(*t), m.clone()))).collect()
+        read.chain(self.unread()).collect()
     }
 
     /// What the user said since the last look, with its clock time.
@@ -1657,15 +1651,13 @@ impl Engine<'_> {
                 });
             }
             self.held = None;
-            self.relook();
-            self.next_check = Instant::now();
+            self.look_now(self.here_key());
             self.link.set_state(State::Watching);
             self.link.log(Kind::Pause, format!("resumed ({how})"));
         }
         on
     }
 
-    /// Log only transitions, so a long hold is one line.
     /// The tools the model has: those on in settings, the shell only once
     /// it could start.
     fn tools_on(&self) -> Vec<&'static str> {
@@ -1676,6 +1668,7 @@ impl Engine<'_> {
         on
     }
 
+    /// Log only transitions, so a long hold is one line.
     fn hold(&mut self, why: Option<String>) {
         if why == self.held {
             return;
@@ -2148,8 +2141,7 @@ impl Engine<'_> {
         if let Some((why, since)) = self.secured.take() {
             self.held = None;
             self.link.log(Kind::Hold, "Security hold cleared");
-            let mins = since.elapsed().as_secs().div_ceil(60);
-            self.transcript.note_next(format!("Cube held for about {mins} min, showing you nothing, while text matching a security rule was on screen ({why}). It is gone now."));
+            self.transcript.note_next(agent::held_note(&why, since));
         }
         let listing = guard.scrub(&std::mem::take(&mut seen.listing)).0;
         let window = guard.scrub(&self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false)).0;
@@ -2258,10 +2250,10 @@ impl Engine<'_> {
             s.last_look = self.last_look;
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
+        let acts = matches!(call.name.as_str(), "computer" | "ask") || call.name == crate::tools::NAME;
         // What the model wrote outside its tools was said to you too.
         if let Some(text) = prose_to_show(&call) {
             self.link.log(Kind::Tell, text);
-            let acts = matches!(call.name.as_str(), "computer" | "ask") || call.name == crate::tools::NAME;
             if !acts && self.notify(Notice::Reply) {
                 session::notify("Cube", text);
             }
@@ -2276,20 +2268,8 @@ impl Engine<'_> {
             } else {
                 format!("unknown tool {}", call.name)
             };
-            let n = count_refusal(&mut self.refused, &call.name);
             self.link.log(Kind::Error, format!("model called {} · {why}", call.name));
-            if n >= REFUSALS {
-                // The same failure again and again: stop until you step in.
-                self.ctx.release_cursor();
-                self.transcript.note(format!("{why} Cube now waits for the user."));
-                return Ok(());
-            }
-            // It hears at once, in a new look, sooner than the time between
-            // looks allows.
-            self.transcript.note(why);
-            self.follow_up = true;
-            self.relook_view(view);
-            self.next_check = Instant::now();
+            self.refuse(&call.name, &why, view);
             return Ok(());
         }
         // A malformed batch counts until one runs (`act`).
@@ -2300,7 +2280,6 @@ impl Engine<'_> {
             self.set_wake(&call.args["wake"]);
         }
         // Paused as the answer came: what would act or ask waits for you.
-        let acts = matches!(call.name.as_str(), "computer" | "ask") || call.name == crate::tools::NAME;
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {} call", call.name));
             self.transcript.note(PAUSED_BEFORE);
@@ -2372,8 +2351,7 @@ impl Engine<'_> {
                     let ran = result.is_some();
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result);
                     if ran {
-                        self.relook_view(view);
-                        self.next_check = Instant::now();
+                        self.look_now(view);
                     }
                 }
             }
@@ -2427,8 +2405,7 @@ impl Engine<'_> {
                 self.dead.clear();
             }
         }
-        self.relook_view(view);
-        self.next_check = Instant::now();
+        self.look_now(view);
     }
 
     /// Cube's terminal has focus: what Cube shows there is in view. (A
@@ -2467,16 +2444,7 @@ impl Engine<'_> {
         if let Some(why) = &plan.invalid {
             agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
             self.link.log(Kind::Error, format!("model's steps were malformed · {why}"));
-            if count_refusal(&mut self.refused, MALFORMED) >= REFUSALS {
-                self.ctx.release_cursor();
-                self.transcript.note(format!("{why} Cube now waits for the user."));
-                return Ok(());
-            }
-            // The screen may not change: it hears at once, in a new look.
-            self.transcript.note(why.clone());
-            self.follow_up = true;
-            self.relook_view(view);
-            self.next_check = Instant::now();
+            self.refuse(MALFORMED, why, view);
             return Ok(());
         }
         self.refused = None;
@@ -2507,31 +2475,22 @@ impl Engine<'_> {
                 self.transcript.note(PAUSED_BEFORE);
                 return Ok(());
             }
-            Err(Some(why)) => {
-                self.link.log(Kind::Yield, format!("Skipped {steps} ({why})"));
-                self.transcript.note(format!("Not done: {why}. Look again."));
-                return Ok(());
-            }
+            Err(Some(why)) => return self.skip(format!("Skipped {steps} ({why})"), format!("Not done: {why}. Look again.")),
         }
         // The settings may have changed while Cube waited: a batch they now
         // want approved, and nobody approved, doesn't run.
         if !plan.needs_ok && plan.needs_ok_under(self.cfg.approval_policy) {
-            self.link.log(Kind::Yield, format!("Skipped {steps} (the approval setting changed)"));
-            self.transcript.note("Not done: the user changed when desktop actions need approval. Look again.");
-            return Ok(());
+            return self.skip(format!("Skipped {steps} (the approval setting changed)"), "Not done: the user changed when desktop actions need approval. Look again.");
         }
         // Re-check holds and the window before spending another capture.
-        let view = |c: &agent::Ctx| (c.pid, c.win.id, c.display.as_ref().map(|d| d.id));
-        let planned_view = view(&self.ctx);
+        let planned_view = seen_view(&self.ctx);
         if let Err(why) = self.follow_front() {
             self.transcript.note(format!("Not done: {why}."));
             self.hold(Some(why));
             return Ok(());
         }
-        if view(&self.ctx) != planned_view || planned.zoom.is_some() != self.ctx.zoomed() {
-            self.link.log(Kind::Yield, "Skipped the plan after the capture target changed");
-            self.transcript.note("Not done: the view changed before acting. Look again.");
-            return Ok(());
+        if seen_view(&self.ctx) != planned_view || planned.zoom.is_some() != self.ctx.zoomed() {
+            return self.skip("Skipped the plan after the capture target changed", "Not done: the view changed before acting. Look again.");
         }
         // While zoomed, check both the whole view and the picture used to aim.
         let zoomed = self.ctx.zoomed();
@@ -2568,9 +2527,7 @@ impl Engine<'_> {
             frame = later;
         }
         if moved > STALE {
-            self.link.log(Kind::Yield, format!("Skipped the plan after {:.0}% of the captured view changed", moved * 100.0));
-            self.transcript.note("Not done: the screen changed before acting. Look again.");
-            return Ok(());
+            return self.skip(format!("Skipped the plan after {:.0}% of the captured view changed", moved * 100.0), "Not done: the screen changed before acting. Look again.");
         }
         self.link.set_state(State::Acting);
         self.link.shared.lock().action_batches += 1;
@@ -2880,7 +2837,7 @@ mod tests {
     /// The log keeps the newest entries; their numbers stay.
     #[test]
     fn the_log_numbers_its_entries() {
-        let mut s = Shared::new();
+        let mut s = Shared::default();
         for i in 0..LOG_KEPT + 3 {
             s.push_log(Entry { clock: clock(), kind: Kind::Info, text: i.to_string() });
         }
@@ -2915,8 +2872,7 @@ mod tests {
     /// The header shows a pause or resume the moment you ask for it.
     #[test]
     fn shown_state_runs_ahead_of_the_engine() {
-        let mut s = Shared::new();
-        s.state = State::Looking("the window");
+        let mut s = Shared { state: State::Looking("the window"), ..Default::default() };
         assert_eq!(s.shown_state(), State::Looking("the window"));
         s.pause.toggle("Esc in Cube");
         assert_eq!(s.shown_state(), State::Pausing);

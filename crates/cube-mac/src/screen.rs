@@ -253,30 +253,12 @@ fn capture_shot(shot: Shot, bounds: Rect, max_side: Option<usize>) -> Result<Fra
 /// Let ScreenCaptureKit produce the small watch frame directly. A small
 /// window is already at model resolution, so don't grab it twice.
 pub fn capture_watch(win: &WindowInfo, side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    watch_with(win.bounds, |s| capture(win, s), side, full, look)
+    cube_frame::capture_watch(win.bounds, |s| capture(win, s), side, full, look)
 }
 
 /// `capture_watch` for a whole display.
 pub fn capture_display_watch(d: &Display, hide: &[i32], side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    watch_with(d.bounds, |s| capture_display(d, hide, s), side, full, look)
-}
-
-fn watch_with(
-    bounds: Rect,
-    grab: impl Fn(usize) -> Result<Frame, String>,
-    side: usize,
-    full: usize,
-    look: impl FnOnce(&Frame) -> bool,
-) -> Result<(Frame, Option<Frame>), String> {
-    let thumb = grab(side)?;
-    let frame = if !look(&thumb) {
-        None
-    } else if target_size(bounds, full) == (thumb.width, thumb.height) {
-        Some(thumb.clone())
-    } else {
-        Some(grab(full)?)
-    };
-    Ok((thumb, frame))
+    cube_frame::capture_watch(d.bounds, |s| capture_display(d, hide, s), side, full, look)
 }
 
 fn capture_sck(shot: Shot, bounds: Rect, max_side: Option<usize>) -> Result<Frame, String> {
@@ -460,16 +442,8 @@ pub fn topmost_at(x: f64, y: f64) -> Option<WindowInfo> {
 /// Pick a window of `pid`: by id or title substring when given, else the
 /// app's AX main window (matched by frame), else its front-most window.
 pub fn pick_window(pid: i32, want: Option<&str>, main_frame: Option<Rect>) -> Option<WindowInfo> {
-    let mine: Vec<WindowInfo> = windows().into_iter().filter(|w| w.pid == pid).collect();
-    if let Some(want) = want {
-        if let Ok(id) = want.parse::<u32>() {
-            return mine.into_iter().find(|w| w.id == id);
-        }
-        let want = want.to_lowercase();
-        return mine.into_iter().find(|w| w.title.as_deref().is_some_and(|t| t.to_lowercase().contains(&want)));
-    }
-    let main = main_frame.and_then(|f| mine.iter().position(|w| w.bounds.approx_eq(&f, 2.0)));
-    mine.into_iter().nth(main.unwrap_or(0))
+    let mine = windows().into_iter().filter(|w| w.pid == pid).collect();
+    cube_frame::pick_window(mine, want, main_frame)
 }
 
 #[cfg(test)]

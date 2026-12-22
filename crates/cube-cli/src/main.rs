@@ -356,11 +356,9 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
 /// (an empty line declines). Anything longer is no key at all, so "stop"
 /// can't pass for `s`, allowing shell commands for the session.
 fn approval_key(line: &str) -> char {
-    let mut chars = line.trim().chars();
-    match (chars.next(), chars.next()) {
-        (None, _) => 'n',
-        (Some(c), None) => c,
-        _ => '\0',
+    match line.trim() {
+        "" => 'n',
+        key => key.parse().unwrap_or('\0'),
     }
 }
 
@@ -819,7 +817,7 @@ mod tests {
     fn headless_prints_each_thing_once() {
         use ambient::{Approval, ApprovalScope, Entry, Kind, Shared, State};
         let entry = |text: &str| Entry { clock: "14:00:00".into(), kind: Kind::Tell, text: text.into() };
-        let mut s = Shared::new();
+        let mut s = Shared::default();
         let mut echo = Echo::default();
         s.push_log(entry("one"));
         assert_eq!(echo.news(&s), "14:00:00 reply   one\n");

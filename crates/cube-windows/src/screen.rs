@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 
-use cube_frame::{Rect, target_size};
+use cube_frame::Rect;
 pub use cube_frame::{Change, Display, Frame, WindowInfo, Zoom, Moving, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, scroll_shift, to_global, to_grid};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -93,16 +93,8 @@ pub fn topmost_at(x: f64, y: f64) -> Option<WindowInfo> {
 /// Pick a window of `pid`: by id or title substring when given, else the
 /// one matching the accessibility main window's frame, else the front-most.
 pub fn pick_window(pid: i32, want: Option<&str>, main_frame: Option<Rect>) -> Option<WindowInfo> {
-    let mine: Vec<WindowInfo> = windows().into_iter().filter(|w| w.pid == pid).collect();
-    if let Some(want) = want {
-        if let Ok(id) = want.parse::<u32>() {
-            return mine.into_iter().find(|w| w.id == id);
-        }
-        let want = want.to_lowercase();
-        return mine.into_iter().find(|w| w.title.as_deref().is_some_and(|t| t.to_lowercase().contains(&want)));
-    }
-    let main = main_frame.and_then(|f| mine.iter().position(|w| w.bounds.approx_eq(&f, 2.0)));
-    mine.into_iter().nth(main.unwrap_or(0))
+    let mine = windows().into_iter().filter(|w| w.pid == pid).collect();
+    cube_frame::pick_window(mine, want, main_frame)
 }
 
 // ---- capture ------------------------------------------------------------------
@@ -132,15 +124,7 @@ pub fn capture_display_watch(d: &Display, _hide: &[i32], side: usize, full: usiz
 }
 
 fn watch_with(raw: Frame, side: usize, full: usize, look: impl FnOnce(&Frame) -> bool) -> Result<(Frame, Option<Frame>), String> {
-    let thumb = raw.scaled(side);
-    let frame = if !look(&thumb) {
-        None
-    } else if target_size(raw.bounds, full) == (thumb.width, thumb.height) {
-        Some(thumb.clone())
-    } else {
-        Some(raw.scaled(full))
-    };
-    Ok((thumb, frame))
+    cube_frame::capture_watch(raw.bounds, |s| Ok(raw.scaled(s)), side, full, look)
 }
 
 /// The window as it is on screen when nothing covers it, or when it's in front

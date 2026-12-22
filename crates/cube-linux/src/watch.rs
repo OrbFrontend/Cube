@@ -20,8 +20,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use cube_frame::watch::{self as seen, saw_input};
+pub use cube_frame::watch::{cancelled, now, pause_taps};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
@@ -32,7 +33,6 @@ const IDLE_MS: u32 = 150;
 /// Activity this soon after Cube's own input is Cube's.
 const OWN_SLACK_MS: u64 = 250;
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
 static BORROWING: AtomicBool = AtomicBool::new(false);
 /// Our injected input ends at (unix ms); activity before OWN_UNTIL + slack is ours.
 static OWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -42,18 +42,6 @@ static INPUT_NOW: AtomicU8 = AtomicU8::new(NOBODY);
 const NOBODY: u8 = 0;
 const USER: u8 = 1;
 const CUBE: u8 = 2;
-/// Unix ms of the user's last input known to have ended.
-static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
-static PAUSE_TAPS: AtomicU64 = AtomicU64::new(0);
-/// X11 only: unix ms of the user's last key, last Esc, and last click (with where).
-static LAST_KEY_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_CLICK: std::sync::Mutex<Option<(u64, f64, f64)>> = std::sync::Mutex::new(None);
-
-/// Unix time in ms.
-pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
 
 struct State;
 
@@ -78,14 +66,14 @@ fn resumed() {
     let ours = BORROWING.load(Ordering::Relaxed) || t <= OWN_UNTIL_MS.load(Ordering::Relaxed) + OWN_SLACK_MS;
     INPUT_NOW.store(if ours { CUBE } else { USER }, Ordering::Relaxed);
     if !ours {
-        LAST_INPUT_MS.store(t, Ordering::Relaxed);
+        saw_input(t);
     }
 }
 
 /// No input for `IDLE_MS`.
 fn idled() {
     if INPUT_NOW.swap(NOBODY, Ordering::Relaxed) == USER {
-        LAST_INPUT_MS.store(now().saturating_sub(IDLE_MS as u64), Ordering::Relaxed);
+        saw_input(now().saturating_sub(IDLE_MS as u64));
     }
 }
 
@@ -104,7 +92,7 @@ fn start_mutter() -> Result<(), String> {
             match idle() {
                 Ok(ms) if ms < IDLE_MS as u64 => match INPUT_NOW.load(Ordering::Relaxed) {
                     NOBODY => resumed(),
-                    USER => LAST_INPUT_MS.store(now(), Ordering::Relaxed),
+                    USER => saw_input(now()),
                     _ => {}
                 },
                 Ok(_) => idled(),
@@ -173,11 +161,6 @@ pub(crate) fn watching() -> bool {
     STARTED.get().copied().unwrap_or(false)
 }
 
-/// The pause shortcut was pressed since the run started (task mode: stop).
-pub fn cancelled() -> bool {
-    CANCELLED.load(Ordering::Relaxed)
-}
-
 /// Bracket Cube's own injected input so it doesn't count as the user's.
 pub fn set_borrowing(on: bool) {
     BORROWING.store(on, Ordering::Relaxed);
@@ -189,7 +172,7 @@ pub fn set_borrowing(on: bool) {
 
 /// The user's last input as unix ms: now while they are active.
 fn last_input_ms() -> u64 {
-    if INPUT_NOW.load(Ordering::Relaxed) == USER { now() } else { LAST_INPUT_MS.load(Ordering::Relaxed) }
+    if INPUT_NOW.load(Ordering::Relaxed) == USER { now() } else { seen::last_input_ms() }
 }
 
 /// Seconds since the user last used the mouse or keyboard.
@@ -211,56 +194,21 @@ fn x11() -> bool {
 /// is unknown: any input counts as a click, at an unknown point (NaN).
 pub fn user_click_since(since_ms: u64) -> Option<(f64, f64)> {
     if x11() {
-        return LAST_CLICK.lock().unwrap().filter(|(t, _, _)| *t > since_ms).map(|(_, x, y)| (x, y));
+        return seen::user_click_since(since_ms);
     }
     user_input_since(since_ms).then_some((f64::NAN, f64::NAN))
 }
 
 /// A key from the user after `since_ms` (X11 only; Wayland can't tell keys from clicks).
 pub fn user_key_since(since_ms: u64) -> bool {
-    x11() && LAST_KEY_MS.load(Ordering::Relaxed) > since_ms
+    x11() && seen::user_key_since(since_ms)
 }
 
 /// Esc after `since_ms` (X11 only: Wayland doesn't show keys). The pause
 /// shortcut is reported through `pause_taps` only: reporting it here too
 /// would pause and then, through the pause toggle, resume at once.
 pub fn esc_since(since_ms: u64) -> bool {
-    x11() && LAST_ESC_MS.load(Ordering::Relaxed) > since_ms
-}
-
-/// X11: the user moved the pointer or turned the wheel.
-pub(crate) fn user_moved() {
-    LAST_INPUT_MS.store(now(), Ordering::Relaxed);
-}
-
-/// X11: the user pressed a key.
-pub(crate) fn user_key(esc: bool) {
-    let t = now();
-    LAST_INPUT_MS.store(t, Ordering::Relaxed);
-    LAST_KEY_MS.store(t, Ordering::Relaxed);
-    if esc {
-        LAST_ESC_MS.store(t, Ordering::Relaxed);
-        CANCELLED.store(true, Ordering::Relaxed);
-    }
-}
-
-/// X11: the user clicked (at the pointer, if known).
-pub(crate) fn user_click(at: Option<(f64, f64)>) {
-    let t = now();
-    LAST_INPUT_MS.store(t, Ordering::Relaxed);
-    let (x, y) = at.unwrap_or((f64::NAN, f64::NAN));
-    *LAST_CLICK.lock().unwrap() = Some((t, x, y));
-}
-
-/// How many times the pause shortcut has been pressed.
-pub fn pause_taps() -> u64 {
-    PAUSE_TAPS.load(Ordering::Relaxed)
-}
-
-/// The pause shortcut fired.
-pub(crate) fn pause_pressed() {
-    PAUSE_TAPS.fetch_add(1, Ordering::Relaxed);
-    CANCELLED.store(true, Ordering::Relaxed);
+    x11() && seen::esc_since(since_ms)
 }
 
 #[cfg(test)]
@@ -271,10 +219,10 @@ mod tests {
     fn own_input_and_user_input() {
         // The bookkeeping the idle events drive (events need a live compositor).
         INPUT_NOW.store(NOBODY, Ordering::Relaxed);
-        LAST_INPUT_MS.store(0, Ordering::Relaxed);
+        saw_input(0);
         assert_eq!(idle_secs(), f64::INFINITY);
         let t0 = now();
-        LAST_INPUT_MS.store(t0 - 2000, Ordering::Relaxed);
+        saw_input(t0 - 2000);
         assert!(idle_secs() >= 2.0);
         assert!(!user_input_since(t0 - 1000) && user_input_since(t0 - 3000));
         INPUT_NOW.store(CUBE, Ordering::Relaxed);

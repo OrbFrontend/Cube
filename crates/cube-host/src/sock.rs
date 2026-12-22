@@ -12,7 +12,7 @@ const ACCEPT_WAIT: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 pub use imp::connect;
-pub use imp::{Bound, Listener, Stream, bind};
+pub use imp::{Bound, Listener, Stream, bind, close, peer_pid};
 
 /// Why `bind` failed.
 pub enum BindError {
@@ -29,7 +29,7 @@ impl From<std::io::Error> for BindError {
 
 #[cfg(unix)]
 mod imp {
-    use std::io::{self, Read, Write};
+    use std::io;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -83,7 +83,7 @@ mod imp {
                     if s.set_nonblocking(false).and_then(|()| s.set_write_timeout(Some(WRITE_TIMEOUT))).is_err() {
                         return Ok(None);
                     }
-                    Ok(Some(Stream(s)))
+                    Ok(Some(s))
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_WAIT);
@@ -94,57 +94,35 @@ mod imp {
         }
     }
 
-    pub struct Stream(UnixStream);
+    pub type Stream = UnixStream;
 
-    impl Stream {
-        /// The same connection, for another thread.
-        pub fn another(&self) -> io::Result<Self> {
-            self.0.try_clone().map(Self)
-        }
-
-        /// End the connection, whoever is reading or writing.
-        pub fn close(&self) {
-            let _ = self.0.shutdown(std::net::Shutdown::Both);
-        }
-
-        /// The process at the other end.
-        pub fn peer_pid(&self) -> Option<i32> {
-            use std::os::fd::AsRawFd;
-            #[cfg(target_os = "macos")]
-            {
-                let mut pid: libc::pid_t = 0;
-                let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
-                let r = unsafe { libc::getsockopt(self.0.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
-                (r == 0 && pid > 0).then_some(pid)
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-                let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-                let r = unsafe { libc::getsockopt(self.0.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
-                (r == 0 && cred.pid > 0).then_some(cred.pid)
-            }
-        }
+    /// End the connection, whoever is reading or writing.
+    pub fn close(s: &Stream) {
+        let _ = s.shutdown(std::net::Shutdown::Both);
     }
 
-    impl Read for Stream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
+    /// The process at the other end.
+    pub fn peer_pid(s: &Stream) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_os = "macos")]
+        {
+            let mut pid: libc::pid_t = 0;
+            let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+            (r == 0 && pid > 0).then_some(pid)
         }
-    }
-
-    impl Write for Stream {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.write(buf)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+            let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+            (r == 0 && cred.pid > 0).then_some(cred.pid)
         }
     }
 
     #[cfg(test)]
     pub fn connect(path: &Path) -> io::Result<Stream> {
-        UnixStream::connect(path).map(Stream)
+        UnixStream::connect(path)
     }
 }
 
@@ -366,24 +344,24 @@ mod imp {
 
     impl Stream {
         /// The same connection, for another thread.
-        pub fn another(&self) -> io::Result<Self> {
+        pub fn try_clone(&self) -> io::Result<Self> {
             Ok(Self { pipe: self.pipe.clone() })
         }
+    }
 
-        /// End the connection, whoever is reading or writing.
-        pub fn close(&self) {
-            unsafe {
-                let _ = DisconnectNamedPipe(raw(&self.pipe));
-                let _ = CancelIoEx(raw(&self.pipe), None);
-            }
+    /// End the connection, whoever is reading or writing.
+    pub fn close(s: &Stream) {
+        unsafe {
+            let _ = DisconnectNamedPipe(raw(&s.pipe));
+            let _ = CancelIoEx(raw(&s.pipe), None);
         }
+    }
 
-        /// The process at the other end.
-        pub fn peer_pid(&self) -> Option<i32> {
-            let mut pid = 0;
-            unsafe { GetNamedPipeClientProcessId(raw(&self.pipe), &mut pid) }.ok()?;
-            i32::try_from(pid).ok().filter(|p| *p > 0)
-        }
+    /// The process at the other end.
+    pub fn peer_pid(s: &Stream) -> Option<i32> {
+        let mut pid = 0;
+        unsafe { GetNamedPipeClientProcessId(raw(&s.pipe), &mut pid) }.ok()?;
+        i32::try_from(pid).ok().filter(|p| *p > 0)
     }
 
     impl Read for Stream {

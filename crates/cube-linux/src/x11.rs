@@ -422,6 +422,7 @@ const XK_P: u32 = 0x70;
 
 /// Watch the user's input on a thread of its own. Ok once it listens.
 pub(crate) fn watch() -> Result<(), String> {
+    use cube_frame::watch as seen;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let run = |tx: &std::sync::mpsc::Sender<Result<(), String>>| -> Result<(), String> {
@@ -447,17 +448,18 @@ pub(crate) fn watch() -> Result<(), String> {
             let _ = tx.send(Ok(()));
             loop {
                 match c.wait_for_event().map_err(err)? {
-                    Event::XinputRawKeyPress(e) if !ours.contains(&e.sourceid) => crate::watch::user_key(e.detail as u8 == esc),
+                    Event::XinputRawKeyPress(e) if !ours.contains(&e.sourceid) => seen::saw_key(e.detail as u8 == esc),
                     Event::XinputRawButtonPress(e) if !ours.contains(&e.sourceid) => {
                         if (1..=3).contains(&e.detail) {
                             let at = c.query_pointer(root).ok().and_then(|q| q.reply().ok()).map(|q| (q.root_x as f64, q.root_y as f64));
-                            crate::watch::user_click(at);
+                            let (x, y) = at.unwrap_or((f64::NAN, f64::NAN));
+                            seen::saw_click(x, y);
                         } else {
-                            crate::watch::user_moved();
+                            seen::saw_input(seen::now());
                         }
                     }
-                    Event::XinputRawMotion(e) if !ours.contains(&e.sourceid) => crate::watch::user_moved(),
-                    Event::KeyPress(e) if Some(e.detail) == pause => crate::watch::pause_pressed(),
+                    Event::XinputRawMotion(e) if !ours.contains(&e.sourceid) => seen::saw_input(seen::now()),
+                    Event::KeyPress(e) if Some(e.detail) == pause => seen::saw_pause_shortcut(),
                     _ => {}
                 }
             }

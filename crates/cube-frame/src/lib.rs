@@ -3,12 +3,63 @@
 //! display geometry, RGBA scaling and change detection.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub mod ax;
 pub mod input;
 pub mod ocr;
+pub mod watch;
 
 use serde::Serialize;
+
+/// Poll `done` every `step` until it holds (true) or `timeout` passes (false).
+pub fn wait_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
+
+/// Pick one of an app's windows (`mine`, front to back): by id or title
+/// substring when given, else the one with the accessibility main window's
+/// frame, else the front-most.
+pub fn pick_window(mine: Vec<WindowInfo>, want: Option<&str>, main_frame: Option<Rect>) -> Option<WindowInfo> {
+    if let Some(want) = want {
+        if let Ok(id) = want.parse::<u32>() {
+            return mine.into_iter().find(|w| w.id == id);
+        }
+        let want = want.to_lowercase();
+        return mine.into_iter().find(|w| w.title.as_deref().is_some_and(|t| t.to_lowercase().contains(&want)));
+    }
+    let main = main_frame.and_then(|f| mine.iter().position(|w| w.bounds.approx_eq(&f, 2.0)));
+    mine.into_iter().nth(main.unwrap_or(0))
+}
+
+/// A small capture of `bounds` (`side`), then the full one when `look` wants
+/// it. A small window is already at model resolution: it isn't grabbed twice.
+pub fn capture_watch(
+    bounds: Rect,
+    grab: impl Fn(usize) -> Result<Frame, String>,
+    side: usize,
+    full: usize,
+    look: impl FnOnce(&Frame) -> bool,
+) -> Result<(Frame, Option<Frame>), String> {
+    let thumb = grab(side)?;
+    let frame = if !look(&thumb) {
+        None
+    } else if target_size(bounds, full) == (thumb.width, thumb.height) {
+        Some(thumb.clone())
+    } else {
+        Some(grab(full)?)
+    };
+    Ok((thumb, frame))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Rect {
