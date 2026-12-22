@@ -328,11 +328,20 @@ pub(crate) fn answered(answer: &str) -> String {
 /// Keep a refused command's result with the user's other decisions.
 /// Shell output goes through the security rules: what they match is
 /// [redacted], and the model is told which rules hid it.
-pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::Guard, summary: String, result: Option<String>) {
+pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::Guard, summary: String, result: Option<crate::tools::Ran>) {
     transcript.note(summary);
     match result {
-        Some(output) => {
-            let (output, hit) = guard.scrub(&output);
+        Some(ran) => {
+            let mut hit: Vec<String> = vec![];
+            let output = ran.show(|s| {
+                let (s, names) = guard.scrub(s);
+                for n in names {
+                    if !hit.contains(&n) {
+                        hit.push(n);
+                    }
+                }
+                s
+            });
             transcript.note(output);
             if !hit.is_empty() {
                 transcript.note(format!("[redacted] marks output hidden by the user's security rules ({}). Leave it hidden.", hit.join(", ")));

@@ -15,6 +15,7 @@ pub mod input;
 mod keymap;
 mod kwin;
 pub use cube_ocr as ocr;
+pub use cube_frame::output;
 pub mod overlay;
 mod portal;
 mod pw;

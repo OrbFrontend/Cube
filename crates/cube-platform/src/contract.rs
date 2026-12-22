@@ -181,6 +181,10 @@ fn contract() {
     // Put text you selected in Cube's terminal on the clipboard; Err says why not.
     let _: fn(&str) -> Result<(), String> = clipboard::set;
 
+    // ---- command output -----------------------------------------------------
+    // What a shell command prints, in bounded memory, then as text.
+    let _: fn(crate::output::Output) -> crate::output::Text = crate::output::Output::into_text;
+
     let _ = (wins, Duration::ZERO);
 
     // ---- extras used on one OS only ----------------------------------------

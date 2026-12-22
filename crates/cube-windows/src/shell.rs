@@ -24,9 +24,11 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
+
+use cube_frame::output::{self, Text, settle_lines};
 
 use crate::win::wide;
 
@@ -36,8 +38,8 @@ pub struct Output {
     pub code: Option<i32>,
     /// `halt` stopped it.
     pub halted: bool,
-    pub stdout: String,
-    pub stderr: String,
+    pub stdout: Text,
+    pub stderr: Text,
 }
 
 /// Inheritable pipe: (read end for Cube, write end for the child).
@@ -52,13 +54,24 @@ fn pipe() -> Result<(HANDLE, HANDLE), String> {
     Ok((r, w))
 }
 
-fn drain(h: HANDLE) -> std::thread::JoinHandle<String> {
+fn drain(h: HANDLE) -> std::thread::JoinHandle<Text> {
     let mut f = unsafe { File::from_raw_handle(h.0) };
     std::thread::spawn(move || {
-        let mut b = vec![];
-        let _ = f.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
+        let mut out = output::Output::default();
+        let mut buf = [0; 16384];
+        while let Ok(n @ 1..) = f.read(&mut buf) {
+            out.push(&buf[..n]);
+        }
+        out.into_text()
     })
+}
+
+/// A finished stderr as text.
+fn plain(t: Text) -> Text {
+    // A gap inside a CLIXML block: the rest of the block starts anew after it.
+    let open = |s: &str| s.rfind("<Objs ").is_some_and(|i| !s[i..].contains("</Objs>"));
+    let tail = if t.dropped > 0 && open(&t.head) { format!("#< CLIXML\n<Objs {}", t.tail) } else { t.tail };
+    Text { tail, ..t }.map(plain_stderr)
 }
 
 fn powershell() -> PathBuf {
@@ -165,6 +178,8 @@ pub fn plain_path(p: &Path) -> PathBuf {
 /// or `halt` holds.
 pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
     let workdir = &plain_path(workdir);
+    // One job for the whole tree: a timeout ends every process it started.
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("job: {e}"))? };
     let (out_r, out_w) = pipe()?;
     let (err_r, err_w) = pipe()?;
     let inherit = [out_w, err_w];
@@ -211,12 +226,17 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
     let (to, te) = (drain(out_r), drain(err_r));
     let mut halted = false;
     let code = unsafe {
-        // One job for the whole tree: a timeout ends every process it started.
-        let job = CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("job: {e}"))?;
         let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim as *const _ as *const c_void, size_of_val(&lim) as u32);
-        let _ = AssignProcessToJobObject(job, started.hProcess);
+        // Outside the job nothing could stop it: it hasn't run yet, so don't let it.
+        if let Err(e) = AssignProcessToJobObject(job, started.hProcess) {
+            let _ = TerminateProcess(started.hProcess, 1);
+            for h in [started.hThread, started.hProcess, job] {
+                let _ = CloseHandle(h);
+            }
+            return Err(format!("Could not put the command in a job, so it was not run: {e}"));
+        }
         ResumeThread(started.hThread);
         // Waited in slices, so a halt stops it as soon as a timeout would.
         const SLICE: Duration = Duration::from_millis(50);
@@ -240,7 +260,7 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
         let _ = CloseHandle(started.hProcess);
         code
     };
-    Ok(Output { code, halted, stdout: to.join().unwrap_or_default(), stderr: plain_stderr(&te.join().unwrap_or_default()) })
+    Ok(Output { code, halted, stdout: to.join().unwrap_or_default().map(settle_lines), stderr: plain(te.join().unwrap_or_default()).map(settle_lines) })
 }
 
 /// For `cube setup`: Windows PowerShell starts and writes in a work dir.
@@ -250,10 +270,10 @@ pub fn check() -> Result<(), String> {
     let r = run("Set-Content probe.txt ok; Get-Content probe.txt", &dir, Duration::from_secs(30), &|| false);
     let _ = std::fs::remove_dir_all(&dir);
     let o = r?;
-    if o.code == Some(0) && o.stdout.trim() == "ok" {
+    if o.code == Some(0) && o.stdout.head.trim() == "ok" {
         return Ok(());
     }
-    let why = o.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let why = o.stderr.head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     Err(format!("Windows PowerShell failed (exit {:?}): {why}", o.code))
 }
 
@@ -266,6 +286,17 @@ mod tests {
         let raw = "#< CLIXML\r\nnative-err \r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN><MS><S N=\"Activity\">Preparing modules</S></MS></Obj><S S=\"Error\">Get-Item : Cannot find path 'C:\\nope'._x000D__x000A_</S><S S=\"Error\">x_y &amp; &lt;z&gt; _x005F_x41_ \u{e9}_x000D__x000A_</S><S S=\"warning\">warned</S></Objs>";
         assert_eq!(plain_stderr(raw), "native-err \r\nGet-Item : Cannot find path 'C:\\nope'.\r\nx_y & <z> _x41_ \u{e9}\r\nWARNING: warned\n");
         assert_eq!(plain_stderr("plain text\n"), "plain text\n");
+    }
+
+    #[test]
+    fn clixml_with_its_middle_dropped_still_reads_as_text() {
+        let head = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">first_x000D__x000A_</S><S S=\"Err".to_string();
+        let tail = "of one</S><S S=\"Error\">last_x000D__x000A_</S></Objs>".to_string();
+        let t = plain(Text { head, tail, dropped: 9 });
+        assert_eq!((t.head.as_str(), t.tail.as_str()), ("first\r\n", "last\r\n"));
+        // A program's own output after a gap is left alone.
+        let t = plain(Text { head: "a\n".into(), tail: "z\n".into(), dropped: 9 });
+        assert_eq!((t.head.as_str(), t.tail.as_str()), ("a\n", "z\n"));
     }
 
     /// Runs PowerShell for real: the work dir, a write outside it, and stderr.
@@ -282,10 +313,10 @@ mod tests {
         let _ = std::fs::remove_file(&outside);
         let real = plain_path(&dir).display().to_string();
         assert_eq!(o.code, Some(1), "{o:?}");
-        let lines: Vec<&str> = o.stdout.lines().collect();
+        let lines: Vec<&str> = o.stdout.head.lines().collect();
         assert_eq!(lines, ["hi", real.as_str(), real.as_str()], "PowerShell and native programs start in the work dir: {o:?}");
         assert_eq!(wrote.unwrap().trim(), "there", "writes outside the work dir land: {o:?}");
-        assert!(o.stderr.contains("boom") && !o.stderr.contains("CLIXML"), "{}", o.stderr);
+        assert!(o.stderr.head.contains("boom") && !o.stderr.head.contains("CLIXML"), "{:?}", o.stderr);
     }
 
     /// A halt ends the command and everything it started, as a timeout does.
@@ -297,7 +328,7 @@ mod tests {
         let o = run("Start-Sleep 60; 'after'", &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
-        assert!(o.code.is_none() && o.halted && !o.stdout.contains("after"), "{o:?}");
+        assert!(o.code.is_none() && o.halted && !o.stdout.head.contains("after"), "{o:?}");
     }
 
     #[test]

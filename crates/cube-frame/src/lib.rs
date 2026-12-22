@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub mod ax;
 pub mod input;
 pub mod ocr;
+pub mod output;
 pub mod watch;
 
 use serde::Serialize;

@@ -19,13 +19,18 @@
 //! so a command behaves the same on every machine. The network block holds
 //! the shell's own processes only: apps it asks to do something (Apple
 //! Events, `open`, the session bus) are outside it.
+//!
+//! Output is held in bounded memory and shown to the model with its middle
+//! cut; what is missing is said, and nothing is written to disk. A command has
+//! no terminal, so one that prompts (sudo, ssh) fails at once instead of
+//! waiting for its timeout (lab 62).
 
 #[cfg(unix)]
 use std::io::{PipeReader, Read};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 #[cfg(all(test, target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -36,6 +41,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use std::time::Duration;
 
+use platform::output::Text;
+#[cfg(unix)]
+use platform::output::{Output, settle_lines};
 use serde_json::{Value, json};
 
 pub struct Tools {
@@ -47,6 +55,13 @@ pub struct Tools {
 
 /// The tool's name, as the model calls it.
 pub const NAME: &str = "shell";
+
+/// Seconds a command gets, and the most it can ask for.
+const TIMEOUT: f64 = 30.0;
+const TIMEOUT_MAX: f64 = 600.0;
+
+/// Bytes of output the model is shown: about 2k tokens, less than one look.
+const SHOWN: usize = 6000;
 
 /// The shell commands run in, and how to start it without startup files.
 pub struct Shell {
@@ -110,9 +125,9 @@ pub fn schema(allow_net: bool) -> Value {
     // Windows can't keep one process off the network.
     let network = if allow_net || cfg!(windows) { "Network access enabled." } else { "Network access blocked." };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. {network}{scripting} Background processes stop when the command ends. Returns exit status and truncated stdout and stderr.", shell().name),
+        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. {network}{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr, the middle cut when long.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
-            "command":{"type":"string"},"timeout_s":{"type":"number","description":"default 30, max 120"}}}}})
+            "command":{"type":"string"},"timeout_s":{"type":"number","description":format!("default {TIMEOUT}, max {TIMEOUT_MAX}")}}}}})
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -126,6 +141,42 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}… [{} more bytes]", &s[..cut], s.len() - cut)
 }
 
+/// A call's command and timeout, or why it can't run. Read before you are
+/// asked: a call without a command used to ask you to approve nothing, then
+/// tell the model it had worked.
+fn read_args(args: &Value) -> Result<(&str, f64), String> {
+    let cmd = args["command"].as_str().or(args["cmd"].as_str()).unwrap_or("");
+    if cmd.trim().is_empty() {
+        return Err(format!("Not run: `command` is missing. `{NAME}` takes `command` (string) and `timeout_s` (seconds, optional)."));
+    }
+    let timeout = match &args["timeout_s"] {
+        Value::Null => Some(TIMEOUT),
+        v => v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|t| t.is_finite()),
+    };
+    let timeout = timeout.ok_or_else(|| format!("Not run: `timeout_s` must be a number of seconds, not {}.", args["timeout_s"]))?;
+    Ok((cmd, timeout.clamp(1.0, TIMEOUT_MAX)))
+}
+
+/// Arguments the tool doesn't have, which the model may be counting on.
+fn unknown_args(args: &Value) -> Option<String> {
+    let unknown: Vec<&str> = args.as_object()?.keys().map(String::as_str).filter(|k| !["command", "cmd", "timeout_s"].contains(k)).collect();
+    (!unknown.is_empty()).then(|| format!("Ignored, not arguments of `{NAME}`: {}.", unknown.join(", ")))
+}
+
+/// The command as an approval shows it. Characters a terminal would act on or
+/// hide are written out, so what you read is what runs.
+fn visible(cmd: &str) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    let mut s = String::with_capacity(cmd.len());
+    for c in cmd.chars() {
+        if hidden(c) { s.extend(c.escape_unicode()) } else { s.push(c) }
+    }
+    s
+}
+
 impl Tools {
     pub fn new(workdir: PathBuf, allow_net: bool, session_approved: bool) -> Result<Self, String> {
         std::fs::create_dir_all(&workdir).map_err(|e| format!("Could not create the shell working directory {}: {e}", workdir.display()))?;
@@ -136,22 +187,29 @@ impl Tools {
         Ok(Self { workdir, allow_net, session_approved })
     }
 
-    /// The log summary and the command's output. None means approval
+    /// The log summary and what came of the command. None means approval
     /// didn't come through. The command is stopped once `halt` holds (the
     /// user cancelled, paused or quit), as it is at its timeout.
-    pub fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char, halt: &dyn Fn() -> bool) -> (String, Option<String>) {
-        let cmd = args["command"].as_str().unwrap_or("").to_string();
+    pub fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char, halt: &dyn Fn() -> bool) -> (String, Option<Ran>) {
+        let (cmd, timeout) = match read_args(args) {
+            Ok(a) => a,
+            Err(e) => return ("Shell → not run, unusable arguments".into(), Some(Ran::said(e))),
+        };
         if !self.session_approved {
-            let q = format!("Run this shell command?\nWorking directory · {}\n\n{cmd}", self.workdir.display());
+            let limit = if timeout > TIMEOUT { format!("\nTime limit · {timeout:.0} s") } else { String::new() };
+            let q = format!("Run this shell command?\nWorking directory · {}{limit}\n\n{}", self.workdir.display(), visible(cmd));
             match ask(&q) {
                 'y' => {}
                 's' => self.session_approved = true,
                 _ => return (format!("Shell {cmd:?} → skipped"), None),
             }
         }
-        let timeout = args["timeout_s"].as_f64().unwrap_or(30.0).clamp(1.0, 120.0);
-        let r = if halt() { format!("{HALTED}: it was not run") } else { self.run_shell(&cmd, timeout, halt) };
-        (format!("Shell {:?} → {}", truncate(&cmd, 80), r.lines().next().unwrap_or("")), Some(r))
+        let mut r = if halt() { Ran::said(format!("{HALTED}: it was not run")) } else { self.run_shell(cmd, timeout, halt) };
+        let summary = format!("Shell {:?} → {}", truncate(cmd, 80), r.status.lines().next().unwrap_or(""));
+        if let Some(note) = unknown_args(args) {
+            r.add(&note);
+        }
+        (summary, Some(r))
     }
 
     /// Everything but the network, unless allowed.
@@ -162,18 +220,18 @@ impl Tools {
     }
 
     #[cfg(unix)]
-    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> String {
+    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
         match self.command(cmd) {
             Ok(mut c) => run(&mut c, timeout, halt),
-            Err(e) => e,
+            Err(e) => Ran::said(e),
         }
     }
 
     #[cfg(windows)]
-    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> String {
+    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
         match platform::shell::run(cmd, &self.workdir, Duration::from_secs_f64(timeout), halt) {
-            Ok(o) => report(o.code.map(|c| c.to_string()), timeout, o.halted, &o.stdout, &o.stderr),
-            Err(e) => e,
+            Ok(o) => Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr),
+            Err(e) => Ran::said(e),
         }
     }
 
@@ -233,14 +291,14 @@ fn poll_fd(pipe: &impl AsRawFd) -> libc::pollfd {
 
 // Read one chunk per ready pipe so busy output can't starve the timeout.
 #[cfg(unix)]
-fn drain(pipe: &mut impl Read, fd: &mut libc::pollfd, output: &mut Vec<u8>) {
+fn drain(pipe: &mut impl Read, fd: &mut libc::pollfd, output: &mut Output) {
     if fd.revents == 0 {
         return;
     }
     let mut buf = [0; 16384];
     match pipe.read(&mut buf) {
         Ok(0) => fd.fd = -1,
-        Ok(n) => output.extend_from_slice(&buf[..n]),
+        Ok(n) => output.push(&buf[..n]),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
         Err(_) => fd.fd = -1,
     }
@@ -248,26 +306,36 @@ fn drain(pipe: &mut impl Read, fd: &mut libc::pollfd, output: &mut Vec<u8>) {
 
 /// Run until the timeout or `halt`, and stop the command's processes before returning.
 #[cfg(unix)]
-fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> String {
+fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     #[cfg(target_os = "linux")]
     let (leftovers, stdin) = match std::io::pipe() {
         Ok((reader, writer)) => (Some(reader), Stdio::from(writer)),
-        Err(e) => return format!("Could not create the shell status pipe: {e}"),
+        Err(e) => return Ran::said(format!("Could not create the shell status pipe: {e}")),
     };
     #[cfg(target_os = "macos")]
     let (leftovers, stdin) = (None, Stdio::null());
-    match cmd.process_group(0).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    // A group of its own, so `stop` ends the whole of it. On macOS a session
+    // too: no terminal, so sudo and ssh say so instead of writing a prompt
+    // over Cube's screen and waiting. On Linux bwrap's --new-session does that.
+    #[cfg(target_os = "linux")]
+    cmd.process_group(0);
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // Only setsid runs between fork and exec: it is async-signal-safe.
+        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    match cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(child) => collect(child, timeout, halt, leftovers),
-        Err(e) => format!("Could not start the shell command: {e}"),
+        Err(e) => Ran::said(format!("Could not start the shell command: {e}")),
     }
 }
 
 #[cfg(unix)]
-fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<PipeReader>) -> String {
+fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<PipeReader>) -> Ran {
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut fds = [poll_fd(&stdout), poll_fd(&stderr)];
-    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let (mut o, mut e) = (Output::default(), Output::default());
     let mut pump = || {
         // Each pipe has just one reader. A ready read won't block.
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) } > 0 {
@@ -300,23 +368,25 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
         open = pump();
     }
 
-    let code = status.map(|st| st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()));
-    let mut result = report(code, timeout, halted, &String::from_utf8_lossy(&o), &String::from_utf8_lossy(&e));
-    let after_status = result.find('\n').unwrap();
-    if open {
-        result.insert_str(after_status, "\nStopped reading output because a pipe stayed open.");
-    }
+    let ended = status.map(|st| match (st.code(), st.signal()) {
+        (Some(c), _) => format!("exit {c}"),
+        (None, signal) => format!("killed by signal {}", signal.unwrap_or(0)),
+    });
+    let [o, e] = [o, e].map(|out| out.into_text().map(settle_lines));
+    let mut ran = Ran::new(ended, timeout, halted, o, e);
     if stopped {
-        let note = if halted {
-            "\nIts processes were stopped."
+        ran.add(if halted {
+            "Its processes were stopped."
         } else if status.is_none() {
-            "\nProcesses still running at the timeout were stopped."
+            "Processes still running at the timeout were stopped."
         } else {
-            "\nBackground processes the command started were stopped when it ended."
-        };
-        result.insert_str(after_status, note);
+            "Background processes the command started were stopped when it ended."
+        });
     }
-    result
+    if open {
+        ran.add("Stopped reading output because a pipe stayed open.");
+    }
+    ran
 }
 
 #[cfg(unix)]
@@ -354,15 +424,61 @@ fn stop_namespace(bwrap: libc::pid_t) {
 /// What the model hears when the user stopped a command.
 const HALTED: &str = "Command stopped: the user stopped Cube";
 
-/// What the model is shown: exit code (None: the timeout or a halt stopped
-/// it), then stdout and stderr, cut with room for stderr however long stdout is.
-fn report(code: Option<String>, timeout: f64, halted: bool, o: &str, e: &str) -> String {
-    let code = match code {
-        Some(c) => format!("exit {c}"),
-        None if halted => HALTED.into(),
-        None => format!("Command stopped after the {timeout:.0} s timeout"),
-    };
-    format!("{code}\nstdout:\n{}\nstderr:\n{}", truncate(o, 2000), truncate(e, 1000))
+/// What came of a call, not yet cut to what the model is shown: a security
+/// rule can need a line the cut would lose (a private key's BEGIN).
+#[derive(Debug)]
+pub struct Ran {
+    /// How it ended, then a line for anything else the model should know.
+    status: String,
+    /// stdout and stderr; None when nothing ran.
+    output: Option<(Text, Text)>,
+}
+
+impl Ran {
+    /// `ended` None: the timeout or a halt stopped it.
+    fn new(ended: Option<String>, timeout: f64, halted: bool, stdout: Text, stderr: Text) -> Self {
+        let status = match ended {
+            Some(ended) => ended,
+            None if halted => HALTED.into(),
+            None if timeout < TIMEOUT_MAX => format!("Command stopped after the {timeout:.0} s timeout; `timeout_s` can be up to {TIMEOUT_MAX}"),
+            None => format!("Command stopped after the {timeout:.0} s timeout, the longest there is"),
+        };
+        Self { status, output: Some((stdout, stderr)) }
+    }
+
+    /// Nothing ran, and this is why.
+    fn said(why: String) -> Self {
+        Self { status: why, output: None }
+    }
+
+    fn add(&mut self, line: &str) {
+        self.status = format!("{}\n{line}", self.status);
+    }
+
+    /// The model's text: the status, then the output through `scrub`, in
+    /// `SHOWN` bytes. A long stream gets what the other leaves, and stderr
+    /// always has a third.
+    pub fn show(self, mut scrub: impl FnMut(&str) -> String) -> String {
+        let mut r = self.status;
+        let Some((o, e)) = self.output else { return r };
+        if o.is_empty() && e.is_empty() {
+            return r + "\n(no output)";
+        }
+        let (o, e) = (o.map(&mut scrub), e.map(&mut scrub));
+        let for_o = SHOWN - e.len().min(SHOWN / 3);
+        let for_e = SHOWN - o.len().min(for_o);
+        for (name, text, limit) in [("stdout", o, for_o), ("stderr", e, for_e)] {
+            if !text.is_empty() {
+                r += &format!("\n{name}:\n{}", text.cut(limit));
+            }
+        }
+        r
+    }
+
+    #[cfg(test)]
+    fn text(self) -> String {
+        self.show(str::to_string)
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -378,7 +494,7 @@ mod process_tests {
         let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
         let start = Instant::now();
-        let out = t.run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a));
+        let out = t.run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
         let elapsed = start.elapsed();
         let _ = std::fs::remove_dir_all(dir);
         (out, elapsed)
@@ -401,7 +517,7 @@ mod process_tests {
         let mut child = Command::new("true").process_group(0).stderr(Stdio::piped()).spawn().unwrap();
         child.stdout = Some(OwnedFd::from(reader).into());
         let start = Instant::now();
-        let out = collect(child, 10.0, &|| false, None);
+        let out = collect(child, 10.0, &|| false, None).text();
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
     }
@@ -417,7 +533,7 @@ mod process_tests {
         let (out, elapsed) = shell_command("echo before; sleep 38.4; echo after", 1.0, "timeout");
         assert_sleep_gone("38.4");
         assert!((1.0..3.0).contains(&elapsed.as_secs_f64()), "{elapsed:?}");
-        assert!(out.starts_with("Command stopped after the 1 s timeout\nProcesses still running"), "{out}");
+        assert!(out.starts_with("Command stopped after the 1 s timeout; `timeout_s` can be up to 600\nProcesses still running"), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
 
@@ -432,6 +548,31 @@ mod process_tests {
     pub(super) fn normal() {
         let (out, _) = shell_command("echo hi; echo err >&2; exit 7", 10.0, "normal");
         assert_eq!(out, "exit 7\nstdout:\nhi\n\nstderr:\nerr\n");
+    }
+
+    /// The end of a long output is where the error is, and a command that
+    /// prints without end is held in bounded memory.
+    pub(super) fn long_output() {
+        let (out, _) = shell_command("seq 1 5000; echo 'error: last line' >&2; exit 1", 10.0, "long");
+        assert!(out.starts_with("exit 1\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
+        assert!(out.contains("\n5000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
+        assert!(out.len() < SHOWN + 300, "{}", out.len());
+        let (out, _) = shell_command("yes", 1.0, "endless");
+        assert!(out.contains("timeout") && out.contains("bytes cut here") && out.len() < SHOWN + 300, "{out}");
+    }
+
+    pub(super) fn progress_and_no_output() {
+        let (out, _) = shell_command("for i in $(seq 1 900); do printf '\\r%d%%' $i; done; echo; echo ok", 10.0, "progress");
+        assert_eq!(out, "exit 0\nstdout:\n900%\nok\n");
+        let (out, _) = shell_command("true", 10.0, "quiet");
+        assert_eq!(out, "exit 0\n(no output)");
+    }
+
+    /// Without a terminal a prompt fails at once. Meaningful only when the
+    /// tests run in one (without one it always failed).
+    pub(super) fn no_terminal() {
+        let (out, elapsed) = shell_command("if read x </dev/tty; then echo read; else echo none; fi", 10.0, "tty");
+        assert!(elapsed < Duration::from_secs(3) && out.contains("stdout:\nnone\n"), "{elapsed:?} {out}");
     }
 
     /// Writes land outside the work dir: in home, and in the real temp dir.
@@ -492,16 +633,33 @@ mod linux_tests {
     }
 
     #[test]
+    fn output_is_shown_from_both_ends() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        process_tests::long_output();
+        process_tests::progress_and_no_output();
+    }
+
+    #[test]
+    fn prompts_find_no_terminal() {
+        if find("bwrap").is_none() {
+            return;
+        }
+        process_tests::no_terminal();
+    }
+
+    #[test]
     fn starts_in_the_work_dir_without_network() {
         if find("bwrap").is_none() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("cube-net-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
-        let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false);
+        let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false).text();
         assert!(out.contains("hi"), "{out}");
         assert!(dir.join("inside.txt").exists());
-        let out = t.run_shell("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' '", 10.0, &|| false);
+        let out = t.run_shell("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' '", 10.0, &|| false).text();
         assert!(!out.contains("eth") && !out.contains("wl") && !out.contains("en"), "no network devices but lo: {out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -520,7 +678,7 @@ mod linux_shell_tests {
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false, false).unwrap();
         let mut c = t.command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
-        let out = run(&mut c, 10.0, &|| false);
+        let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -556,6 +714,17 @@ mod macos_tests {
     }
 
     #[test]
+    fn output_is_shown_from_both_ends() {
+        process_tests::long_output();
+        process_tests::progress_and_no_output();
+    }
+
+    #[test]
+    fn prompts_find_no_terminal() {
+        process_tests::no_terminal();
+    }
+
+    #[test]
     fn user_zsh_startup_files_are_skipped() {
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
         let zdot = dir.join("zdot");
@@ -564,7 +733,7 @@ mod macos_tests {
         let t = Tools::new(dir.join("work"), false, false).unwrap();
         let mut c = t.command("echo ran").unwrap();
         c.env("ZDOTDIR", &zdot);
-        let out = run(&mut c, 10.0, &|| false);
+        let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -584,15 +753,68 @@ mod tests {
         let (summary, result) = t.call(&args, &|_| 'n', &|| false);
         assert!(result.is_none() && summary.ends_with("skipped") && !dir.join("f.txt").exists());
         let (_, result) = t.call(&args, &|_| 's', &|| false);
-        let result = result.unwrap();
+        let result = result.unwrap().text();
         assert!(result.starts_with("exit 0") && result.contains("hi"), "{result}");
         assert!(t.session_approved, "'s' trusts the rest of the session");
         let (_, result) = t.call(&json!({"command": "echo again"}), &|_| panic!("not asked again"), &|| false);
-        assert!(result.unwrap().contains("again"));
+        assert!(result.unwrap().text().contains("again"));
         // Stopped by then: approved, but not started.
         let (_, result) = t.call(&json!({"command": "echo late > late.txt"}), &|_| 'y', &|| true);
-        assert_eq!(result.unwrap(), format!("{HALTED}: it was not run"));
+        assert_eq!(result.unwrap().text(), format!("{HALTED}: it was not run"));
         assert!(!dir.join("late.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Bad arguments go back to the model without asking you, and what it
+    /// asked for that the tool doesn't do is said.
+    #[test]
+    fn unusable_arguments_are_reported_not_asked_about() {
+        let dir = std::env::temp_dir().join(format!("cube-args-{}", std::process::id()));
+        let mut t = Tools::new(dir.clone(), false, false).unwrap();
+        for args in [json!({}), json!({"command": "  "}), json!({"script": "echo hi"}), json!({"command": ["echo", "hi"]}), json!({"command": "echo hi", "timeout_s": "soon"})] {
+            let (summary, result) = t.call(&args, &|q| panic!("asked: {q}"), &|| false);
+            assert!(result.unwrap().text().starts_with("Not run: ") && summary.contains("not run"), "{args}");
+        }
+        let (_, result) = t.call(&json!({"cmd": "echo hi", "timeout_s": "20", "workdir": "/x"}), &|_| 'y', &|| false);
+        let result = result.unwrap().text();
+        assert_eq!(result.replace('\r', ""), "exit 0\nIgnored, not arguments of `shell`: workdir.\nstdout:\nhi\n");
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(read_args(&json!({"command": "x", "timeout_s": 9999})), Ok(("x", 600.0)));
+        assert_eq!(read_args(&json!({"command": "x"})), Ok(("x", 30.0)));
+    }
+
+    #[test]
+    fn an_approval_shows_what_runs() {
+        let dir = std::env::temp_dir().join(format!("cube-shown-{}", std::process::id()));
+        let mut t = Tools::new(dir.clone(), false, false).unwrap();
+        let asked = std::cell::RefCell::new(String::new());
+        let ask = |q: &str| { *asked.borrow_mut() = q.into(); 'n' };
+        t.call(&json!({"command": "rm -rf x\r\u{1b}[2Kecho \u{202e}safe\n\tls é", "timeout_s": 300}), &ask, &|| false);
+        let q = asked.borrow();
+        assert!(q.ends_with("Time limit · 300 s\n\nrm -rf x\\u{d}\\u{1b}[2Kecho \\u{202e}safe\n\tls é"), "{q}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Whichever stream is long, the other is whole; both long, stderr has a third.
+    #[test]
+    fn the_streams_share_the_room() {
+        let text = |n: usize| Text { head: "x".repeat(n), ..Text::default() };
+        let ok = |o, e| Ran::new(Some("exit 0".into()), 30.0, false, text(o), text(e)).text();
+        let stderr = |r: &str| r.split_once("\nstderr:\n").unwrap().1.len();
+        assert_eq!(stderr(&ok(50_000, 1500)), 1500);
+        assert!(!ok(500, 5400).contains("cut here"));
+        assert!((2000..2200).contains(&stderr(&ok(50_000, 50_000))));
+    }
+
+    /// The cut would lose a key's BEGIN line and show the rest of the key.
+    #[test]
+    fn a_secret_is_hidden_before_the_cut() {
+        let key = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n", "c2VjcmV0\n".repeat(700));
+        let out = Text { head: "log\n".repeat(3000) + &key + "after\n", ..Text::default() };
+        let mut transcript = cube_llm::transcript::Transcript::new("", cube_llm::Ttl::Short);
+        let ran = Ran::new(Some("exit 0".into()), 30.0, false, out, Text::default());
+        crate::agent::note_shell(&mut transcript, &crate::security::Guard::new(&crate::config::Config::default().rules()), "Shell".into(), Some(ran));
+        let seen = format!("{transcript:?}");
+        assert!(!seen.contains("c2VjcmV0") && seen.contains("[redacted]") && seen.contains("after"), "{seen}");
     }
 }

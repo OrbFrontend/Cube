@@ -2337,6 +2337,8 @@ impl Engine<'_> {
                 let code = self.ctx.prepare_shell();
                 // Pausing or quitting stops a command that is running.
                 let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst);
+                // It can take minutes: shown as work, not as a look.
+                link.set_state(State::Acting);
                 let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify), &halt);
                 agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": summary}));
                 self.link.log(Kind::Act, summary.clone());
