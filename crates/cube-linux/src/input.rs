@@ -305,7 +305,7 @@ fn key(k: Key, down: bool) -> Result<(), String> {
         (Via::X11, Key::Code(c)) => crate::x11::key_code(c, down),
         (Via::X11, Key::Sym(_)) => unreachable!("resolved before pressing"),
         (Via::Wlr, Key::Code(c)) => crate::vinput::key_code(c, down),
-        (Via::Wlr, Key::Sym(sym)) => crate::vinput::key_sym(sym, down),
+        (Via::Wlr, Key::Sym(_)) => unreachable!("resolved before pressing"),
         (Via::Portal, Key::Code(c)) => call("NotifyKeyboardKeycode", |s, _| Ok((s, no_opts(), c, down as u32))),
         (Via::Portal, Key::Sym(sym)) => call("NotifyKeyboardKeysym", |s, _| Ok((s, no_opts(), sym, down as u32))),
     }
@@ -359,7 +359,7 @@ impl Focus {
 
     /// Press each key with its modifiers. A key stays down `down` before
     /// its release (typing: none); the wait ends early on your key or cancel.
-    fn send(mut self, plan: impl IntoIterator<Item = (Key, Vec<i32>)>, down: Duration) -> Result<(), String> {
+    fn send(&mut self, plan: impl IntoIterator<Item = (Key, Vec<i32>)>, down: Duration) -> Result<(), String> {
         as_own(|| {
             let mut held = vec![];
             let mut failed_release = None;
@@ -371,6 +371,11 @@ impl Focus {
                         if shift && !mods.contains(&KEY_LEFTSHIFT) {
                             mods.push(KEY_LEFTSHIFT);
                         }
+                    }
+                    if let (Via::Wlr, Key::Sym(sym)) = (via(), k) {
+                        let (code, more) = crate::vinput::stroke(sym)?;
+                        k = Key::Code(code);
+                        mods.extend(more.into_iter().filter(|m| !mods.contains(m)).collect::<Vec<_>>());
                     }
                     for i in (0..held.len()).rev() {
                         let m = held[i];
@@ -459,7 +464,7 @@ fn wait_modifiers_up() -> Result<(), String> {
 /// checks keys once a frame sees it), then let go.
 pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
     let (flags, mut k) = parse_combo(combo)?;
-    let focus = Focus::start(pid, 1)?;
+    let mut focus = Focus::start(pid, 1)?;
     let mut mods: Vec<i32> = [(CTRL, KEY_LEFTCTRL), (SHIFT, KEY_LEFTSHIFT), (OPT, KEY_LEFTALT), (SUPER, KEY_LEFTMETA)]
         .iter()
         .filter(|(f, _)| flags & f != 0)
@@ -492,26 +497,35 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         focus.total = plan.len();
         return focus.send(plan.into_iter().map(|s| (Key::Code(s.code), s.mods)), Duration::ZERO);
     }
-    let syms: Vec<i32> = text.chars().filter(|c| !c.is_control()).map(keysym).collect();
-    // An X11 app can read a virtual keyboard's own keymap wrong and get other
-    // characters (opensky ff43159, with wtype, which types as `vinput` does; lab 59).
-    if wlr() && desk::route() == DeskRoute::Hypr && !syms.is_empty() && crate::hypr::active_is_xwayland() {
-        return Err("nothing typed: this app runs through XWayland, where typed text can arrive as other characters; it has to be opened in Wayland mode, or the person can type this".into());
-    }
-    if wlr() {
-        crate::vinput::preload(&syms)?;
-    } else if via() == Via::X11 {
+    if via() == Via::X11 {
+        let syms: Vec<i32> = text.chars().filter(|c| !c.is_control()).map(keysym).collect();
         crate::x11::preload(&syms)?;
     }
     wait_modifiers_up()?;
-    let keys = text.chars().filter_map(|c| match c {
-        '\n' => Some(Key::Code(KEY_ENTER)),
-        '\t' => Some(Key::Code(KEY_TAB)),
-        c if c.is_control() => None,
-        c => Some(Key::Sym(keysym(c))),
-    });
-    focus.total = keys.clone().count();
-    focus.send(keys.map(|k| (k, vec![])), Duration::ZERO)
+    let keys = |text: &str| -> Vec<(Key, Vec<i32>)> {
+        let key = |c| match c {
+            '\n' => Some(Key::Code(KEY_ENTER)),
+            '\t' => Some(Key::Code(KEY_TAB)),
+            c if c.is_control() => None,
+            c => Some(Key::Sym(keysym(c))),
+        };
+        text.chars().filter_map(key).map(|k| (k, vec![])).collect()
+    };
+    focus.total = keys(text).len();
+    if !wlr() {
+        return focus.send(keys(text), Duration::ZERO);
+    }
+    for (i, part) in crate::vinput::parts(text, keysym).into_iter().enumerate() {
+        if i > 0 {
+            // An X11 app reads a key with the keymap of the moment it gets to
+            // it: let it catch up before the keymap changes.
+            sleep(Duration::from_millis(200));
+        }
+        let syms: Vec<i32> = part.chars().filter(|c| !c.is_control()).map(keysym).collect();
+        crate::vinput::preload(&syms)?;
+        focus.send(keys(part), Duration::ZERO)?;
+    }
+    Ok(())
 }
 
 /// Keys and modifiers for typing `text` on `layout`, or the characters it has

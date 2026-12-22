@@ -16,7 +16,7 @@ Nothing here was run on a desktop: unit tests, and clippy on all three OSes (`xc
 
 ## Left for a machine
 
-- **Hyprland 4**: does `vinput` really garble text in an XWayland app? If it doesn't, drop the refusal. If it does, try typing through XTest (`x11.rs`) on XWayland's display. Shortcuts with a character (Ctrl+C) use the same keymap and aren't refused: test those too. Sway and niri aren't covered (no XWayland flag is read there).
+- ~~**Hyprland 4**~~: tested in lab 60. XWayland wasn't the cause; the typing is fixed and the refusal removed.
 - **Windows 1**: click while moving the mouse; a game that confines the pointer on click.
 - **Voice 5**: real key taps last longer than 1 ms. Record some, and quiet speech.
 

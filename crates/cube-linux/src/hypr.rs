@@ -135,8 +135,6 @@ struct Monitor {
 struct Active {
     address: Option<String>,
     pid: Option<i32>,
-    #[serde(default)]
-    xwayland: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -158,11 +156,6 @@ fn visible(clients: Vec<Client>, monitors: &[Monitor]) -> Vec<Client> {
 pub(crate) fn active_window() -> Option<(i32, String)> {
     let a: Active = json("j/activewindow").ok()?;
     Some((a.pid.filter(|p| *p > 0)?, a.address?))
-}
-
-/// Is the window with focus an X11 app, running through XWayland?
-pub(crate) fn active_is_xwayland() -> bool {
-    json::<Active>("j/activewindow").is_ok_and(|a| a.xwayland)
 }
 
 pub(crate) fn desk() -> Result<Desk, String> {
@@ -271,8 +264,6 @@ mod tests {
     #[test]
     fn empty_active_window_parses() {
         let a: Active = serde_json::from_str("{}").unwrap();
-        assert!(a.address.is_none() && a.pid.is_none() && !a.xwayland);
-        let a: Active = serde_json::from_str(r#"{"address":"0xa","pid":7,"xwayland":true}"#).unwrap();
-        assert!(a.xwayland);
+        assert!(a.address.is_none() && a.pid.is_none());
     }
 }

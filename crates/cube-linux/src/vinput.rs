@@ -3,10 +3,12 @@
 //! `virtual-keyboard` Wayland protocols (lab note 15). No consent dialog:
 //! these compositors let any client of the session create virtual devices.
 //!
-//! The virtual keyboard carries its own XKB keymap, as `wtype` does: named
-//! keys sit at their usual keycodes, and each character Cube types gets a key
-//! of its own, added to the map when first needed. So typing doesn't depend on
-//! your layout, and an input method can't rewrite it.
+//! The virtual keyboard carries its own XKB keymap: a US keyboard, with any
+//! other character on AltGr of the typing keys, added when first needed. So
+//! typing doesn't depend on your layout, and an input method can't rewrite it.
+//! Only keys people type with are used: Hyprland matches binds by keycode on
+//! your layout, so a character on a spare keycode pressed media and brightness
+//! keys, and Chromium on Wayland ignores most high keycodes (lab 60).
 //!
 //! Absolute pointer positions are relative to the output layout's bounding
 //! box, which comes from `xdg-output` (logical pixels).
@@ -57,6 +59,7 @@ const NAMED: &[(i32, u32)] = &[
     (56, 0xffe9),  // Alt_L
     (57, 0x0020),  // space
     (125, 0xffeb), // Super_L
+    (100, 0xfe03), // ISO_Level3_Shift (AltGr)
     (102, 0xff50), // Home
     (103, 0xff52), // Up
     (104, 0xff55), // Prior
@@ -72,11 +75,35 @@ const NAMED: &[(i32, u32)] = &[
 ];
 
 /// Modifier keys (evdev) and their bit in the XKB modifier mask.
-const MODS: [(i32, u32, &str); 4] = [(42, 1, "Shift"), (29, 4, "Control"), (56, 8, "Mod1"), (125, 64, "Mod4")];
+const MODS: [(i32, u32, &str); 5] = [(100, 128, "Mod5"), (42, 1, "Shift"), (29, 4, "Control"), (56, 8, "Mod1"), (125, 64, "Mod4")];
 
-/// Characters get keycodes from here up.
-const FIRST_FREE: u32 = 200;
-const LAST_FREE: u32 = 255;
+/// The typing keys (first evdev code, unshifted, shifted), as on a US keyboard.
+const ROWS: [(i32, &str, &str); 5] = [
+    (2, "1234567890-=", "!@#$%^&*()_+"),
+    (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+    (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+    (43, "\\", "|"),
+    (44, "zxcvbnm,./", "ZXCVBNM<>?"),
+];
+
+/// (evdev, unshifted, shifted) for every typing key.
+fn typing_keys() -> impl Iterator<Item = (i32, u32, u32)> {
+    ROWS.iter().flat_map(|(first, lo, up)| lo.chars().zip(up.chars()).enumerate().map(move |(i, (l, u))| (first + i as i32, l as u32, u as u32)))
+}
+
+/// Characters a US keyboard lacks fit on AltGr and AltGr+Shift of the typing keys.
+const ROOM: usize = 47 * 2;
+
+/// Where a character is: (evdev, Shift, AltGr).
+fn place(chars: &[u32], sym: u32) -> Option<(i32, bool, bool)> {
+    if sym == 0x20 {
+        return Some((57, false, false));
+    }
+    typing_keys().find_map(|(c, l, u)| if l == sym { Some((c, false, false)) } else if u == sym { Some((c, true, false)) } else { None }).or_else(|| {
+        let i = chars.iter().position(|s| *s == sym)?;
+        Some((typing_keys().nth(i / 2)?.0, i % 2 == 1, true))
+    })
+}
 
 /// The keymap text: named keys, modifier keys, then one key per character.
 /// Keysyms are written as numbers, which xkbcommon resolves like names.
@@ -90,8 +117,11 @@ fn keymap_text(chars: &[u32]) -> String {
     for (evdev, sym) in NAMED {
         key(*evdev as u32 + 8, *sym);
     }
-    for (i, sym) in chars.iter().enumerate() {
-        key(FIRST_FREE + i as u32, *sym);
+    for (i, (evdev, lo, up)) in typing_keys().enumerate() {
+        let code = evdev + 8;
+        let extra = |n: usize| chars.get(i * 2 + n).map_or("NoSymbol".into(), |s| format!("0x{s:x}"));
+        codes += &format!("<K{code}> = {code};\n");
+        syms += &format!("key <K{code}> {{ type = \"FOUR_LEVEL\", [ 0x{lo:x}, 0x{up:x}, {}, {} ] }};\n", extra(0), extra(1));
     }
     let mods: String = MODS.iter().map(|(evdev, _, name)| format!("modifier_map {name} {{ <K{}> }};\n", evdev + 8)).collect();
     format!(
@@ -184,26 +214,52 @@ impl Devices {
         self.flush()
     }
 
-    /// Give the characters without a key one, in one keymap change (when the
-    /// free keycodes run out, the old characters give theirs up).
+    /// Give the characters without a key one, in one keymap change. When they
+    /// don't all fit, the ones not in `syms` give theirs up.
     fn add_chars(&mut self, syms: &[i32]) -> Result<(), String> {
-        let mut missing: Vec<u32> = vec![];
-        for s in syms.iter().map(|s| *s as u32) {
-            if !self.chars.contains(&s) && !missing.contains(&s) {
-                missing.push(s);
-            }
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let room = (LAST_FREE - FIRST_FREE + 1) as usize;
-        if self.chars.len() + missing.len() > room {
-            self.chars.clear();
-            missing.truncate(room);
-        }
-        self.chars.extend(missing);
+        let Some(chars) = with_room(&self.chars, syms) else { return Ok(()) };
+        self.chars = chars;
         self.upload_keymap()
     }
+}
+
+/// The characters to have on AltGr so that `syms` can be typed; None when they
+/// can already. At most `ROOM` characters of `syms` fit (see `parts`).
+fn with_room(chars: &[u32], syms: &[i32]) -> Option<Vec<u32>> {
+    let add = |mut to: Vec<u32>| {
+        for s in syms.iter().map(|s| *s as u32) {
+            if place(&to, s).is_none() {
+                to.push(s);
+            }
+        }
+        to
+    };
+    let mut all = add(chars.to_vec());
+    if all.len() > ROOM {
+        all = add(vec![]);
+        all.truncate(ROOM);
+    }
+    (all != chars).then_some(all)
+}
+
+/// Cut a text into parts whose characters all fit in one keymap, so the
+/// keymap never changes while a part is typed.
+pub(crate) fn parts(text: &str, keysym: impl Fn(char) -> i32) -> Vec<&str> {
+    let (mut out, mut from, mut extra) = (vec![], 0, vec![]);
+    for (i, c) in text.char_indices().filter(|(_, c)| !c.is_control()) {
+        let s = keysym(c) as u32;
+        if place(&extra, s).is_some() {
+            continue;
+        }
+        if extra.len() == ROOM {
+            out.push(&text[from..i]);
+            from = i;
+            extra.clear();
+        }
+        extra.push(s);
+    }
+    out.push(&text[from..]);
+    out
 }
 
 /// Run `f` with the devices, connecting on first use; a failure drops them,
@@ -257,7 +313,7 @@ pub(crate) fn wheel_click(down: bool) -> Result<(), String> {
 /// Press or release a named key or modifier (evdev code).
 pub(crate) fn key_code(evdev: i32, down: bool) -> Result<(), String> {
     with(|d| {
-        if !NAMED.iter().any(|(c, _)| *c == evdev) {
+        if !NAMED.iter().any(|(c, _)| *c == evdev) && !typing_keys().any(|(c, ..)| c == evdev) {
             return Err(format!("no key for evdev code {evdev}"));
         }
         d.key(evdev as u32 + 8, down)?;
@@ -278,12 +334,12 @@ pub(crate) fn preload(syms: &[i32]) -> Result<(), String> {
     with(|d| d.add_chars(syms))
 }
 
-/// Press or release the key for a character (keysym), adding it to the keymap first if needed.
-pub(crate) fn key_sym(sym: i32, down: bool) -> Result<(), String> {
+/// The key and modifiers (evdev) for a character, adding it to the keymap first if needed.
+pub(crate) fn stroke(sym: i32) -> Result<(i32, Vec<i32>), String> {
     with(|d| {
         d.add_chars(&[sym])?;
-        let i = d.chars.iter().position(|s| *s == sym as u32).expect("just added");
-        d.key(FIRST_FREE + i as u32, down)
+        let (code, shift, altgr) = place(&d.chars, sym as u32).expect("just added");
+        Ok((code, [(shift, 42), (altgr, 100)].into_iter().filter(|m| m.0).map(|m| m.1).collect()))
     })
 }
 
@@ -293,10 +349,49 @@ mod tests {
 
     #[test]
     fn keymap_has_named_keys_mods_and_chars() {
-        let k = keymap_text(&[0x61, 0x1001ec7]);
+        let k = keymap_text(&[0x1001ec7, 0x10020ac, 0x1004f60]);
         assert!(k.contains("<K36> = 36;") && k.contains("key <K36> {[ 0xff0d ]};"), "Return at evdev 28 + 8");
-        assert!(k.contains("key <K200> {[ 0x61 ]};") && k.contains("key <K201> {[ 0x1001ec7 ]};"));
-        assert!(k.contains("modifier_map Control { <K37> };") && k.contains("modifier_map Mod4 { <K133> };"));
+        assert!(k.contains("[ 0x31, 0x21, 0x1001ec7, 0x10020ac ]"), "1 ! and two characters on AltGr");
+        assert!(k.contains("[ 0x32, 0x40, 0x1004f60, NoSymbol ]"));
+        assert!(k.contains("modifier_map Control { <K37> };") && k.contains("modifier_map Mod4 { <K133> };") && k.contains("modifier_map Mod5 { <K108> };"));
         assert_eq!(k.matches('{').count(), k.matches('}').count());
+        let mut codes: Vec<&str> = k.lines().filter(|l| l.starts_with("<K")).collect();
+        let n = codes.len();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), n, "a keycode defined twice");
+    }
+
+    #[test]
+    fn characters_sit_on_typing_keys_only() {
+        assert!((0x20..=0x7e).all(|c| place(&[], c).is_some()), "all of ASCII without a keymap change");
+        assert_eq!(place(&[], 'c' as u32), Some((46, false, false)));
+        assert_eq!(place(&[], '!' as u32), Some((2, true, false)));
+        assert_eq!(place(&[], ' ' as u32), Some((57, false, false)));
+        let extra: Vec<u32> = (0..ROOM as u32).map(|i| 0x1004e00 + i).collect();
+        let places: std::collections::HashSet<_> = extra.iter().map(|&s| place(&extra, s).expect("fits")).collect();
+        assert_eq!(places.len(), ROOM, "each has its own place");
+        assert!(places.iter().all(|&(c, _, altgr)| altgr && c <= 53));
+        assert_eq!(place(&extra, 0x1005000), None);
+    }
+
+    #[test]
+    fn a_full_keymap_keeps_what_the_text_needs() {
+        assert_eq!(with_room(&[], &['a' as i32, '!' as i32]), None);
+        assert_eq!(with_room(&[0xe9], &[0xe9]), None);
+        assert_eq!(with_room(&[0xe9], &[0xdf, 0xe9, 0xdf]), Some(vec![0xe9, 0xdf]));
+        let full: Vec<u32> = (0..ROOM as u32).map(|i| 0x1004e00 + i).collect();
+        assert_eq!(with_room(&full, &[full[5] as i32, 0xdf]), Some(vec![full[5], 0xdf]));
+    }
+
+    #[test]
+    fn long_texts_are_cut_where_the_keymap_is_full() {
+        let sym = |c: char| if (c as u32) < 0x100 { c as i32 } else { (0x0100_0000 | c as u32) as i32 };
+        assert_eq!(parts("plain\ntext", sym), ["plain\ntext"]);
+        assert_eq!(parts("", sym), [""]);
+        let long: String = (0..200u32).map(|i| char::from_u32(0x4e00 + i).unwrap()).flat_map(|c| [c, 'a']).collect();
+        let cut = parts(&long, sym);
+        assert_eq!(cut.concat(), long);
+        assert_eq!(cut.iter().map(|p| p.chars().count()).collect::<Vec<_>>(), [2 * ROOM, 2 * ROOM, 400 - 4 * ROOM]);
     }
 }
