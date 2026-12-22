@@ -71,7 +71,7 @@ use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
 
-use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, MarkUse, OnInput, Plan};
+use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan};
 use crate::config::Config;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1111,8 +1111,9 @@ struct Engine<'a> {
     /// Cube's last steps changed the view, and it hasn't looked since.
     follow_up: bool,
     /// Cube acted and hasn't looked since: the look waits for the view to
-    /// hold still (lab 52). True: the steps changed it.
-    after_batch: Option<bool>,
+    /// hold still (lab 52). Whether the steps changed it, and their last
+    /// capture while it can still stand for the view.
+    after_batch: Option<(bool, Option<BatchFrame>)>,
     /// Calls in a row for the same tool that's off, and its name: at
     /// `REFUSALS` Cube holds until you write or change settings.
     refused: Option<(String, u32)>,
@@ -1616,6 +1617,7 @@ impl Engine<'_> {
         self.paused = on;
         let how = self.link.pause.how();
         if on {
+            self.drop_batch_frame();
             self.ctx.release_cursor();
             self.link.set_state(State::Paused(how.clone()));
             self.link.log(Kind::Pause, format!("paused ({how})"));
@@ -1660,6 +1662,7 @@ impl Engine<'_> {
         match &why {
             Some(w) => {
                 self.ctx.release_cursor();
+                self.drop_batch_frame();
                 self.link.set_state(State::Held(w.clone()));
                 self.link.log(Kind::Hold, w.clone());
             }
@@ -1956,6 +1959,19 @@ impl Engine<'_> {
                 views.sort_by_key(|v| view_key(v.as_ref()) != key);
             }
         }
+        // Right after a batch, its own last capture is what settling starts
+        // from: two more to find that out would tell nothing new.
+        if let Some(frame) = self.batch_frame() {
+            let key = self.here_key();
+            let mut w = self.watches.remove(&key).unwrap_or_default();
+            let thumb = frame.scaled(THUMB_SIDE);
+            (w.seen, w.looked) = (Some(thumb.clone()), Some(thumb));
+            (w.last_look, w.by_change) = (Some(Instant::now()), false);
+            self.watches.insert(key, w);
+            found = Some((key, frame));
+            moved = true;
+            views.clear();
+        }
         for view in views {
             let key = view_key(view.as_ref());
             let here = key == self.here_key();
@@ -1999,8 +2015,16 @@ impl Engine<'_> {
         if let Some((key, frame)) = found {
             self.settle = None;
             let (frame, settled) = match self.after_batch.take() {
-                Some(changed) if key == self.here_key() => {
-                    let (frame, settled) = self.ctx.settled(&frame, changed)?;
+                Some((changed, _)) if key == self.here_key() => {
+                    let (frame, settled) = match self.ctx.settled(&frame, changed) {
+                        Ok(r) => r,
+                        // The look is still owed: its baseline must not hide it.
+                        Err(e) => {
+                            self.after_batch = Some((changed, None));
+                            self.relook_view(key);
+                            return Err(e);
+                        }
+                    };
                     // Later checks compare with what this look shows, or
                     // what changed while settling would bring another look.
                     if let Some(w) = self.watches.get_mut(&key)
@@ -2024,6 +2048,28 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// The capture a batch just ended on, if the look at its result can
+    /// start from it: the same app, window and display, not zoomed, moments
+    /// ago, and you did nothing since.
+    fn batch_frame(&mut self) -> Option<Frame> {
+        let BatchFrame { frame, at, view, since } = self.after_batch.as_mut()?.1.take()?;
+        if view != seen_view(&self.ctx) || watch::user_input_since(since) {
+            self.ctx.drop_settled();
+            return None;
+        }
+        let here = self.ctx.display == self.here && !self.ctx.zoomed() && frame.zoom.is_none() && frame.bounds == self.ctx.bounds();
+        let due = self.watches.get(&self.here_key()).is_none_or(|w| w.looked.is_none());
+        (here && due && !self.ctx.switched && at.elapsed() < Duration::from_secs(1)).then_some(frame)
+    }
+
+    /// Cube held or paused: what the batch ended on is no longer the view.
+    fn drop_batch_frame(&mut self) {
+        self.ctx.drop_settled();
+        if let Some((_, frame)) = &mut self.after_batch {
+            *frame = None;
+        }
+    }
+
     fn look(&mut self, frame: Frame, started: Instant, settled: bool) -> Result<(), String> {
         self.follow_up = false;
         self.run = None;
@@ -2035,9 +2081,8 @@ impl Engine<'_> {
             self.ctx.switched = false;
             self.dead.clear();
         }
-        let jpeg = screen::jpeg(&frame)?;
         let guard = self.ctx.opts.guard.clone();
-        let mut seen = agent::collect_marks(pid, &frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some(), Some(&guard));
+        let (jpeg, mut seen) = self.ctx.read_look(&frame)?;
         // Before anything is read from the inbox: a held look keeps what you wrote for the next.
         let (jpeg, hidden) = match agent::gate(&guard, &frame, &seen) {
             agent::Gate::Send(shown, hidden) => (if hidden.is_empty() { jpeg } else { screen::jpeg(&shown)? }, hidden),
@@ -2484,6 +2529,11 @@ impl Engine<'_> {
         let link = self.link;
         let seen = agent::Seen { frame: planned.clone(), sample: Some((planned.clone(), before)) };
         let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on }, &mut acting);
+        // Named before you get your app back below: then it's another view.
+        let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
+        if !matches!(end, Ok(BatchEnd::Finished(_))) {
+            self.ctx.drop_settled();
+        }
         if !acted {
             self.link.log(Kind::Act, steps);
         }
@@ -2516,7 +2566,7 @@ impl Engine<'_> {
             // nothing to show for it, a slow app gets the usual time to react.
             BatchEnd::Finished(changed) => {
                 self.follow_up = changed;
-                self.after_batch = Some(changed);
+                self.after_batch = Some((changed, ended_on));
                 if changed {
                     self.next_check = Instant::now();
                 }
@@ -2548,6 +2598,19 @@ impl Engine<'_> {
             overlay::pump(0.1);
         }
     }
+}
+
+/// The capture a batch ended on, of which app, window and display, and when.
+struct BatchFrame {
+    frame: Frame,
+    view: (i32, u32, Option<u32>),
+    at: Instant,
+    /// The same moment on the input watch's clock.
+    since: u64,
+}
+
+fn seen_view(ctx: &Ctx) -> (i32, u32, Option<u32>) {
+    (ctx.pid, ctx.win.id, ctx.display.as_ref().map(|d| d.id))
 }
 
 /// The model's call didn't run because you paused.

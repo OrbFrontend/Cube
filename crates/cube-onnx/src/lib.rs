@@ -127,8 +127,18 @@ fn runtime_candidates() -> Vec<PathBuf> {
 /// A CPU session for the model at `path`: at most 4 threads, no spinning, and
 /// no arena, so what a big input grows doesn't stay in Cube's process.
 pub fn session(path: &Path) -> Result<Session, String> {
+    session_on(path, threads())
+}
+
+/// The threads a model gets: at most 4.
+pub fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(4)
+}
+
+/// `session` with `threads` threads of its own. One that runs next to
+/// others like it takes 1.
+pub fn session_on(path: &Path, threads: usize) -> Result<Session, String> {
     let env = environment()?;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     // Some distro builds (Ubuntu's 1.23) print hundreds of "Schema error" lines while a session loads.
     quiet_stderr(|| {

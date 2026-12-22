@@ -23,7 +23,7 @@ ureq = { version = "3.6", features = ["json"] }
 
 # Debug builds are what `cargo run` gives, and Cube runs for hours: keep the
 # capture, pixel operations, request serialization and speech recognition optimized there too, while
-# cube-cli stays quick to rebuild and debug. Lab notes 14 and 16.
+# cube-cli stays quick to rebuild and debug. Lab notes 14, 16 and 57.
 [profile.dev.package."*"]
 opt-level = 2
 
@@ -37,6 +37,12 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.cube-mac]
+opt-level = 2
+
+[profile.dev.package.cube-ocr]
+opt-level = 2
+
+[profile.dev.package.cube-onnx]
 opt-level = 2
 
 [profile.dev.package.cube-voice]

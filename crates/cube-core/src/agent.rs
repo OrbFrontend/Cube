@@ -27,6 +27,7 @@ use platform::screen::{self, Frame, WindowInfo};
 use platform::ax;
 use serde_json::{Value, json};
 
+use crate::ahead::{self, Ahead, Early};
 use crate::triage::{self, Failure};
 
 /// The system prompt, for this platform (see `system`).
@@ -407,10 +408,10 @@ pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, 
 
 /// A look's times for `save_look`: from the capture (always-on: the check
 /// that found the change) to the request, its OCR and accessibility walk
-/// (they overlap; `ax_ms` includes telling toolbars from content), and the
-/// model call.
+/// (they overlap; `ax_ms` includes telling toolbars from content), whether
+/// each was done while the screen settled, and the model call.
 pub(crate) fn look_timing(started: Instant, sent: Instant, o: &Observation) -> Value {
-    json!({"prep_ms": sent.duration_since(started).as_millis(), "ocr_ms": o.ocr_ms, "ax_ms": o.ax_ms, "model_ms": sent.elapsed().as_millis()})
+    json!({"prep_ms": sent.duration_since(started).as_millis(), "ocr_ms": o.ocr_ms, "ax_ms": o.ax_ms, "ahead": o.ahead, "model_ms": sent.elapsed().as_millis()})
 }
 
 /// Handle Esc / takeover since `quiet_since`: false means stop the run.
@@ -483,12 +484,19 @@ impl Lease {
 }
 
 pub(crate) struct Ctx {
-    /// A scroll needs the next look's settling pass before it can report
-    /// its distance. Don't wait again if that picture is still current.
-    settled_scroll: Option<(Frame, bool, Instant)>,
+    /// The next look's settling pass, when a step already made it: a scroll
+    /// needs it to report its distance, a final wait spends its last part on
+    /// it. Don't wait again if that picture is still current.
+    already_settled: Option<(Frame, bool, Instant)>,
     /// The last settling pass's final two captures, with no input between
     /// them: what moved by itself before the look (lab 55).
     pub(crate) sample: Option<(Frame, Frame)>,
+    /// What the last settling pass read of the look while it held.
+    pub(crate) ahead: Option<Ahead>,
+    /// The step being run ends its batch: a look comes next.
+    last_step: bool,
+    /// The final `wait` being run: when it started. Its first part is over.
+    wait_from: Option<Instant>,
     lease: Option<Lease>,
     pub(crate) ghost: Option<platform::overlay::Overlay>,
     /// The terminal Cube was started from: never worked in, focus returns there.
@@ -528,8 +536,11 @@ impl Ctx {
     pub(crate) fn new(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
         Self {
             console,
-            settled_scroll: None,
+            already_settled: None,
             sample: None,
+            ahead: None,
+            last_step: false,
+            wait_from: None,
             lease: None,
             ghost: platform::overlay::Overlay::new(),
             home,
@@ -551,7 +562,7 @@ impl Ctx {
         self.display.as_ref().map_or(self.win.bounds, |d| d.bounds)
     }
 
-    fn bounds(&self) -> ax::Rect {
+    pub(crate) fn bounds(&self) -> ax::Rect {
         let whole = self.whole();
         self.zoom.and_then(|z| z.bounds(whole)).unwrap_or(whole)
     }
@@ -788,12 +799,14 @@ impl Drop for BackHome {
     }
 }
 
+/// When a step that shows no effect yet is looked at again: slow apps.
+const LATE_SAMPLE: Duration = Duration::from_millis(650);
+
 /// Count event draining and the ghost's click ripple towards settling time.
-/// Keys and typing can show their result quickly. Keep the original deadline
-/// for slow apps and give pointer gestures and hover menus the full delay.
-fn observation_delays(pointer: bool, elapsed: Duration) -> (Duration, Duration) {
-    let first = Duration::from_millis(if pointer { 350 } else { 180 });
-    (first.saturating_sub(elapsed), Duration::from_millis(650) - first)
+/// Keys and typing can show their result quickly. Give pointer gestures and
+/// hover menus the full delay.
+fn observation_delay(pointer: bool, elapsed: Duration) -> Duration {
+    Duration::from_millis(if pointer { 350 } else { 180 }).saturating_sub(elapsed)
 }
 
 // Settle before a look (lab 52). The frame from a batch's last step was
@@ -806,6 +819,9 @@ pub(crate) const STILL: f64 = 0.002;
 const SETTLE_HOLD: Duration = Duration::from_millis(300);
 /// Give up after this and say so: a video or an animation never settles.
 const SETTLE_CAP: Duration = Duration::from_millis(1500);
+/// How long before a final `wait` ends the settling pass starts: the hold and
+/// the capture it counts from.
+const WAIT_SETTLE: Duration = Duration::from_millis(430);
 /// Captures start at least this far apart, however fast they are.
 const SETTLE_GAP: Duration = Duration::from_millis(100);
 /// The caption's ending for a look taken while the screen still changed.
@@ -816,13 +832,17 @@ pub(crate) const STILL_CHANGING: &str = " The screen was still changing after 1.
 /// it must stay still for `SETTLE_HOLD`; otherwise one matching capture
 /// will do. `clock` is the time since the call. Returns the last capture,
 /// whether it settled, and the capture before it (or `last`): a pair with
-/// no input between them, to tell what moves by itself (lab 55).
+/// no input between them, to tell what moves by itself (lab 55). The last
+/// capture starts no earlier than `floor`. `held` gets each capture that matches the one before
+/// while the pass goes on: the look may be that picture.
 pub(crate) fn settle(
     last: &Frame,
     changed: bool,
+    floor: Duration,
     mut capture: impl FnMut() -> Result<Frame, String>,
     mut clock: impl FnMut() -> Duration,
     mut pause: impl FnMut(Duration),
+    mut held: impl FnMut(&Frame),
 ) -> Result<(Frame, bool, Frame), String> {
     let mut prev: Option<(Frame, Duration)> = None;
     let mut hold = changed;
@@ -833,7 +853,7 @@ pub(crate) fn settle(
         let now = clock();
         let (before, before_at) = prev.as_ref().map_or((last, Duration::ZERO), |(f, t)| (f, *t));
         // No new picture comes (a full-screen app): nothing to wait for.
-        if frame.maybe_old {
+        if frame.maybe_old && started >= floor {
             return Ok((frame, true, before.clone()));
         }
         if screen::changed_more_than(before, &frame, STILL) {
@@ -841,15 +861,18 @@ pub(crate) fn settle(
             hold = true;
         } else {
             let since = *still_since.get_or_insert(before_at);
-            if !hold || now.saturating_sub(since) >= SETTLE_HOLD {
+            if started >= floor && (!hold || now.saturating_sub(since) >= SETTLE_HOLD) {
                 return Ok((frame, true, before.clone()));
             }
+            held(&frame);
         }
-        if now >= SETTLE_CAP {
+        if started >= floor && now >= floor + SETTLE_CAP {
             return Ok((frame, false, before.clone()));
         }
         prev = Some((frame, now));
-        if let Some(rest) = (started + SETTLE_GAP).checked_sub(clock()) {
+        // One more that would run past the floor starts at it instead.
+        let next = if now < floor && now + (now - started) > floor { floor } else { started + SETTLE_GAP };
+        if let Some(rest) = next.checked_sub(clock()) {
             pause(rest);
         }
     }
@@ -884,6 +907,8 @@ pub(crate) struct Observation {
     pub(crate) n_ax: usize,
     pub(crate) ocr_ms: u128,
     pub(crate) ax_ms: u128,
+    /// The text, the controls: read while the screen settled (lab 57).
+    pub(crate) ahead: (bool, bool),
     /// What the security rules found (only with a guard). Marks it covers
     /// are left out of `marks` and the listing.
     pub(crate) verdict: crate::security::Verdict,
@@ -972,32 +997,21 @@ fn already_shown(marks: &[Mark], label: &str, state: Option<ax::ControlState>, (
 /// `screen`: the frame comes from a display; controls that other apps' windows
 /// cover are left out.
 /// `guard`: check everything read against the security rules.
-pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool, guard: Option<&crate::security::Guard>) -> Observation {
+/// `early`: what was already read of this very frame (`ahead`).
+pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool, guard: Option<&crate::security::Guard>, early: Early) -> Observation {
     let (fw, fh) = (frame.width as f64, frame.height as f64);
     let to_px = |x: f64, y: f64| (x * fw / 1000.0, y * fh / 1000.0);
-    let recognize = || {
-        let start = Instant::now();
-        let text = platform::ocr::recognize_at_scale(jpeg, frame.enlargement());
-        (text, start.elapsed())
-    };
-    // Keep AX on the main thread. OCR only needs the immutable JPEG and
-    // can run while the application answers the accessibility queries.
-    let ((ocr, ocr_time), ax::Controls { list: controls_in, chrome: chrome_areas }, walk_time) = if usage == MarkUse::RelocateText {
-        (recognize(), ax::Controls::default(), Duration::ZERO)
+    let ahead = (early.text.is_some(), early.walk.is_some());
+    // OCR only needs the immutable JPEG and can run while the application
+    // answers the accessibility queries.
+    let ((ocr, ocr_time), (ax::Controls { list: controls_in, chrome: chrome_areas }, walk_time)) = if usage == MarkUse::RelocateText {
+        (ahead::read(frame, jpeg), Default::default())
     } else {
         std::thread::scope(|scope| {
-            let worker = scope.spawn(recognize);
-            let start = Instant::now();
-            let mut controls = ax::controls_in(pid, frame.bounds, 120);
-            if screen {
-                let wins = screen::windows();
-                controls.list.retain(|c| {
-                    let (cx, cy) = (c.frame.x + c.frame.w / 2.0, c.frame.y + c.frame.h / 2.0);
-                    wins.iter().find(|w| w.bounds.contains(cx, cy)).is_none_or(|w| w.pid == pid)
-                });
-            }
-            let elapsed = start.elapsed();
-            (worker.join().expect("OCR worker panicked"), controls, elapsed)
+            let worker = early.text.is_none().then(|| scope.spawn(|| ahead::read(frame, jpeg)));
+            let walk = early.walk.unwrap_or_else(|| ahead::walk(pid, frame.bounds, screen));
+            let text = early.text.unwrap_or_else(|| worker.expect("no text yet").join().expect("OCR worker panicked"));
+            (text, walk)
         })
     };
     let ocr_ms = ocr_time.as_millis();
@@ -1082,7 +1096,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
     if usage != MarkUse::Prompt {
-        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, verdict, ocr_error };
+        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, verdict, ocr_error };
     }
     let mut listing = format!("Text on screen (OCR, {n_ocr} items):\nCONTENT:\n{content}");
     if !chrome.is_empty() {
@@ -1091,7 +1105,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     if !controls.is_empty() {
         listing += &format!("CONTROLS (accessibility; click by id like text):\n{controls}");
     }
-    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, verdict, ocr_error }
+    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, ahead, verdict, ocr_error }
 }
 
 fn control_label(name: &str, key: &str, parent: Option<&str>, duplicate: bool) -> String {
@@ -1284,7 +1298,8 @@ fn moves_caret(combo: &str) -> bool {
 impl Ctx {
     /// Do one step of a batch planned on `frame`.
     fn step(&mut self, st: &Value, aim: &Aim, frame: &Frame, dead: &mut DeadSpots) -> Result<Outcome, String> {
-        self.settled_scroll = None;
+        self.already_settled = None;
+        self.ahead = None;
         let text = st["text"].as_str().unwrap_or("");
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
@@ -1320,8 +1335,7 @@ impl Ctx {
                 }
             }
             "wait" => {
-                sleep(Duration::from_secs_f64(st["seconds"].as_f64().unwrap_or(1.0).clamp(0.2, 5.0)));
-                Ok((self.capture()?, "waited".into(), true))
+                Ok((self.wait(wait_time(st))?, "waited".into(), true))
             }
             other => refused(frame, format!("ERROR unknown action {other}")),
         }
@@ -1501,16 +1515,60 @@ impl Ctx {
     /// `frame`, or a newer one once the screen holds still (see `settle`).
     /// The bool: it settled.
     pub(crate) fn settled(&mut self, frame: &Frame, changed: bool) -> Result<(Frame, bool), String> {
-        if let Some((last, settled, when)) = self.settled_scroll.take()
+        if let Some((last, settled, when)) = self.already_settled.take()
             && when.elapsed() <= Duration::from_secs(1)
             && (last.shares_pixels(frame) || self.ambient && last.bounds == frame.bounds && !screen::changed_more_than(&last, frame, STILL))
         {
             return Ok((frame.clone(), settled));
         }
+        self.settle_from(frame, changed, Duration::ZERO, true)
+    }
+
+    /// One settling pass (see `settle`). With `read`, a look follows: read
+    /// its text and controls while it holds.
+    fn settle_from(&mut self, frame: &Frame, changed: bool, floor: Duration, read: bool) -> Result<(Frame, bool), String> {
         let t = Instant::now();
-        let (frame, settled, before) = settle(frame, changed, || self.capture(), || t.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))?;
+        // The capture may move to another app or display: `finish` checks.
+        let mut ahead = read.then(|| Ahead::new(self.pid, self.display.is_some(), !self.opts.guard.is_empty()));
+        let held = |f: &Frame| {
+            if let Some(a) = &mut ahead {
+                a.held(f);
+            }
+        };
+        let (frame, settled, before) = settle(frame, changed, floor, || self.capture(), || t.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()), held)?;
+        self.ahead = ahead;
         self.sample = Some((before, frame.clone()));
         Ok((frame, settled))
+    }
+
+    /// Forget the picture the last step settled on and what was read of it:
+    /// something may have happened since.
+    pub(crate) fn drop_settled(&mut self) {
+        self.already_settled = None;
+        self.ahead = None;
+    }
+
+    /// The `wait` step. One that ends its batch takes its full time too, but
+    /// its last part is the settling pass the look needs anyway.
+    fn wait(&mut self, time: Duration) -> Result<Frame, String> {
+        let Some(start) = self.wait_from.take() else {
+            sleep(time);
+            return self.capture();
+        };
+        let first = self.capture()?;
+        let (after, settled) = self.settle_from(&first, true, time.saturating_sub(start.elapsed()), true)?;
+        self.already_settled = Some((after.clone(), settled, Instant::now()));
+        Ok(after)
+    }
+
+    /// The picture to send for a look at `frame`, before the security rules
+    /// change it, and what it shows.
+    pub(crate) fn read_look(&mut self, frame: &Frame) -> Result<(Vec<u8>, Observation), String> {
+        let screen = self.display.is_some();
+        let (jpeg, early) = self.ahead.take().map(|a| a.finish(self.pid, screen, frame)).unwrap_or_default();
+        let jpeg = jpeg.map_or_else(|| screen::jpeg(frame), Ok)?;
+        let seen = collect_marks(self.pid, frame, &jpeg, MarkUse::Prompt, screen, Some(&self.opts.guard), early);
+        Ok((jpeg, seen))
     }
 
     pub(crate) fn capture(&mut self) -> Result<Frame, String> {
@@ -1555,7 +1613,7 @@ impl Ctx {
     }
 
     fn observe_since(&mut self, before: &Frame, at: Option<(f64, f64)>, sent: Instant) -> Result<Outcome, String> {
-        let (initial, retry) = observation_delays(at.is_some(), sent.elapsed());
+        let initial = observation_delay(at.is_some(), sent.elapsed());
         if !initial.is_zero() {
             platform::overlay::pump(initial.as_secs_f64());
         }
@@ -1563,7 +1621,7 @@ impl Ctx {
         let c = screen::diff(before, &after, at);
         let (ok, what) = judge(c, None);
         if !ok {
-            platform::overlay::pump(retry.as_secs_f64());
+            platform::overlay::pump(LATE_SAMPLE.saturating_sub(sent.elapsed()).as_secs_f64());
             let later = self.capture()?;
             let (ok, what) = judge(screen::diff(before, &later, at), None);
             let what = if !ok && later.maybe_old { CANT_TELL.into() } else { what };
@@ -1744,15 +1802,14 @@ impl Ctx {
         let (after, mut what, mut ok) = if kind == "scroll" {
             // A bounce can move a whole pane temporarily. Measure only
             // after the usual settling pass, using its first and last frames.
-            let (delay, retry) = observation_delays(true, sent.elapsed());
-            platform::overlay::pump(delay.as_secs_f64());
+            platform::overlay::pump(observation_delay(true, sent.elapsed()).as_secs_f64());
             let first = self.capture()?;
             let changed = screen::changed_more_than(before, &first, STILL);
             if !changed {
-                platform::overlay::pump(retry.as_secs_f64());
+                platform::overlay::pump(LATE_SAMPLE.saturating_sub(sent.elapsed()).as_secs_f64());
             }
-            let (after, settled) = self.settled(&first, changed)?;
-            self.settled_scroll = Some((after.clone(), settled, Instant::now()));
+            let (after, settled) = self.settle_from(&first, changed, Duration::ZERO, self.last_step)?;
+            self.already_settled = Some((after.clone(), settled, Instant::now()));
             let (ok, what) = judge_scroll(before, &after, (x, y), dy, settled, &first);
             (after, what, ok)
         } else {
@@ -2062,8 +2119,7 @@ impl Task<'_> {
         let guard = self.ctx.opts.guard.clone();
         let mut held: Option<(String, Instant)> = None;
         loop {
-            let jpeg = screen::jpeg(&self.frame)?;
-            let seen = collect_marks(self.ctx.pid, &self.frame, &jpeg, MarkUse::Prompt, self.ctx.display.is_some(), Some(&guard));
+            let (jpeg, seen) = self.ctx.read_look(&self.frame)?;
             match gate(&guard, &self.frame, &seen) {
                 Gate::Send(shown, hidden) => {
                     if let Some((why, since)) = held {
@@ -2345,6 +2401,9 @@ impl Task<'_> {
         let mut log = vec![];
         let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone() };
         let end = run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
+        if !matches!(end, Ok(BatchEnd::Finished(_))) {
+            self.ctx.drop_settled();
+        }
         for line in log {
             self.transcript.note(line);
         }
@@ -2543,6 +2602,11 @@ fn approval_effects(effects: &[String]) -> String {
 
 /// One step, short, for approvals: ids come with the text they stand for,
 /// so the user can tell what "click a3" would press.
+/// How long a `wait` step waits.
+fn wait_time(st: &Value) -> Duration {
+    Duration::from_secs_f64(st["seconds"].as_f64().unwrap_or(1.0).clamp(0.2, 5.0))
+}
+
 /// How long a key step holds its key down: none for a press, which lasts
 /// the platform's `TAP`.
 fn key_hold(st: &Value) -> Duration {
@@ -2687,7 +2751,7 @@ impl Aim {
         }
         let controls = ends.into_iter().flatten().any(|m| m.id.starts_with('a'));
         let usage = if controls { MarkUse::RelocateControl } else { MarkUse::RelocateText };
-        let fresh = collect_marks(ctx.pid, frame, &screen::jpeg(frame)?, usage, ctx.display.is_some(), Some(&ctx.opts.guard)).marks;
+        let fresh = collect_marks(ctx.pid, frame, &screen::jpeg(frame)?, usage, ctx.display.is_some(), Some(&ctx.opts.guard), Early::default()).marks;
         let mut found = true;
         for m in [&mut self.mark, &mut self.to_mark] {
             if let Some(old) = m.as_ref() {
@@ -2913,6 +2977,21 @@ pub(crate) fn run_batch(
         if i == 0 {
             before_first();
         }
+        ctx.last_step = rest == 0;
+        ctx.wait_from = None;
+        if ctx.last_step && action == "wait" {
+            ctx.wait_from = Some(Instant::now());
+            sleep(wait_time(st).saturating_sub(WAIT_SETTLE));
+            // Its last part captures and reads the screen: not once you stepped in.
+            if task && platform::watch::cancelled() {
+                log.push(format!("{n}. cancelled by user input"));
+                return Ok(BatchEnd::Stop);
+            }
+            if let Some(why) = took_over(*quiet_since) {
+                log.push(format!("{n}. {why} during the wait"));
+                return Ok(BatchEnd::Interrupted(why));
+            }
+        }
         let (after, result, ok) = ctx.step(st, &aim, frame, dead)?;
         say!(ctx.console, "turn {turn}.{n}: {desc} → {result}");
         audit(json!({"ts": now_secs(), "turn": turn, "step": n, "action": desc, "result": result}));
@@ -2960,7 +3039,13 @@ pub(crate) mod tests {
     /// (the last one repeats) and takes `cost` ms; returns the value it settled
     /// on, whether it settled, when, and how many captures it took.
     fn settle_script(changed: bool, cost: u64, shows: &[u8]) -> (u8, bool, u64, usize) {
+        settle_until(0, changed, cost, shows).0
+    }
+
+    /// `settle_script` with a `floor`; also how many captures it reported as held.
+    fn settle_until(floor: u64, changed: bool, cost: u64, shows: &[u8]) -> ((u8, bool, u64, usize), usize) {
         use std::cell::Cell;
+        let held = Cell::new(0);
         let shot = |v: u8| Frame::new(8, 8, vec![v * 50; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
         let now = Cell::new(Duration::ZERO);
         let taken = Cell::new(0);
@@ -2970,12 +3055,25 @@ pub(crate) mod tests {
             now.set(now.get() + Duration::from_millis(cost));
             Ok(shot(shows[i.min(shows.len() - 1)]))
         };
-        let (frame, settled, before) = settle(&shot(0), changed, capture, || now.get(), |d| now.set(now.get() + d)).unwrap();
+        let (frame, settled, before) = settle(&shot(0), changed, Duration::from_millis(floor), capture, || now.get(), |d| now.set(now.get() + d), |_| held.set(held.get() + 1)).unwrap();
         // The pair it returns is its last two captures, or `last` and the one.
         let i = taken.get();
         let shown = |i: usize| if i == 0 { 0 } else { shows[(i - 1).min(shows.len() - 1)] };
         assert_eq!((before.rgba()[0] / 50, frame.rgba()[0] / 50), (shown(i - 1), shown(i)));
-        (frame.rgba()[0] / 50, settled, now.get().as_millis() as u64, taken.get())
+        ((frame.rgba()[0] / 50, settled, now.get().as_millis() as u64, taken.get()), held.get())
+    }
+
+    #[test]
+    fn a_final_wait_takes_its_time_and_its_stillness_counts() {
+        // Still all along: ends with a capture that starts at the floor.
+        assert_eq!(settle_until(430, true, 130, &[0]), ((0, true, 560, 4), 3));
+        // Drawn just before the wait ends: it must hold still from there.
+        let ((v, settled, at, _), _) = settle_until(300, true, 130, &[0, 0, 1]);
+        assert!(v == 1 && settled && at >= 300 + 130 + 300, "{at}");
+        // It never settles: 1.5 s past the floor, as after a wait before.
+        let moving: Vec<u8> = (0..40).map(|i| 1 + i % 2).collect();
+        let ((_, settled, at, _), held) = settle_until(300, true, 130, &moving);
+        assert!(!settled && at >= 1800 && held == 0);
     }
 
     #[test]
@@ -3013,11 +3111,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wait_is_not_answered_with_a_capture_begun_before_it_ended() {
+        // The screen changes at 990 ms; the pass runs from 570 to a floor at 1000.
+        let shot = |v: u8| Frame::new(8, 8, vec![v; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
+        for cost in [7, 60, 130, 400] {
+            let now = std::cell::Cell::new(Duration::from_millis(570));
+            let capture = || {
+                let v = if now.get() >= Duration::from_millis(990) { 200 } else { 0 };
+                now.set(now.get() + Duration::from_millis(cost));
+                Ok(shot(v))
+            };
+            let clock = || now.get() - Duration::from_millis(570);
+            let (frame, ..) = settle(&shot(0), true, Duration::from_millis(430), capture, clock, |d| now.set(now.get() + d), |_| {}).unwrap();
+            assert_eq!(frame.rgba()[0], 200, "captures of {cost} ms");
+        }
+    }
+
+    #[test]
     fn no_new_picture_means_nothing_to_wait_for() {
         let mut old = Frame::new(8, 8, vec![9; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
         old.maybe_old = true;
         let last = Frame::new(8, 8, vec![0; 8 * 8 * 4], old.bounds);
-        let (frame, settled, before) = settle(&last, true, || Ok(old.clone()), || Duration::ZERO, |_| {}).unwrap();
+        let (frame, settled, before) = settle(&last, true, Duration::ZERO, || Ok(old.clone()), || Duration::ZERO, |_| {}, |_| {}).unwrap();
         assert!(settled && frame.maybe_old && before.shares_pixels(&last));
     }
 
@@ -3026,14 +3141,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn faster_observation_preserves_the_late_sample() {
+    fn the_first_look_at_an_effect_counts_what_already_passed() {
         let ms = Duration::from_millis;
-        for (pointer, elapsed, first) in [(false, 0, 180), (true, 0, 350), (true, 200, 150)] {
-            let (wait, retry) = observation_delays(pointer, ms(elapsed));
-            assert_eq!(wait, ms(first));
-            assert_eq!(ms(elapsed) + wait + retry, ms(650));
+        for (pointer, elapsed, first) in [(false, 0, 180), (true, 0, 350), (true, 200, 150), (true, 500, 0)] {
+            assert_eq!(observation_delay(pointer, ms(elapsed)), ms(first));
         }
-        assert_eq!(observation_delays(true, ms(500)).0, Duration::ZERO);
     }
 
     #[test]
@@ -3356,7 +3468,7 @@ pub(crate) mod tests {
         use crate::security::{Action, Guard, Rule, Verdict};
         let frame = Frame::new(4, 4, vec![200; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
         let seen = |hits: Vec<(&str, Action)>, ocr_error: Option<&str>| Observation {
-            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0,
+            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false),
             verdict: Verdict { boxes: vec![ax::Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }], hits: hits.into_iter().map(|(n, a)| (n.to_string(), a)).collect() },
             ocr_error: ocr_error.map(String::from),
         };
@@ -3378,7 +3490,7 @@ pub(crate) mod tests {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
-            settled_scroll: None, sample: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
+            already_settled: None, sample: None, ahead: None, last_step: false, wait_from: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, screen: false, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),

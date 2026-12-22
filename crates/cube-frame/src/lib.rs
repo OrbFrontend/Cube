@@ -208,6 +208,14 @@ impl Frame {
         Arc::ptr_eq(&self.pixels, &other.pixels)
     }
 
+    /// Both show exactly the same of the same place, and are current.
+    pub fn same_picture(&self, other: &Self) -> bool {
+        (self.width, self.height, self.bounds, self.zoom) == (other.width, other.height, other.bounds, other.zoom)
+            && !self.maybe_old
+            && !other.maybe_old
+            && (self.shares_pixels(other) || self.pixels == other.pixels)
+    }
+
     /// Resize directly from the source, even when the desktop uses fractional scaling.
     pub fn scaled(&self, max_side: usize) -> Self {
         let (w, h) = target_size(self.bounds, max_side);
@@ -298,6 +306,32 @@ pub fn changed_more_than(a: &Frame, b: &Frame, threshold: f64) -> bool {
         }
     }
     false
+}
+
+/// Two pictures of the same place that differ in nothing wider than a text
+/// caret. Any difference counts, however faint.
+pub fn only_caret_differs(a: &Frame, b: &Frame) -> bool {
+    const WIDE: usize = 3;
+    const HIGH: usize = 64;
+    if (a.width, a.height, a.bounds, a.zoom) != (b.width, b.height, b.bounds, b.zoom) || a.maybe_old || b.maybe_old {
+        return false;
+    }
+    let (mut left, mut right, mut top) = (usize::MAX, 0, None);
+    let row = a.width * 4;
+    for (y, (p, q)) in a.rgba().chunks_exact(row).zip(b.rgba().chunks_exact(row)).enumerate() {
+        if p == q {
+            continue;
+        }
+        for (x, (p, q)) in p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0).enumerate() {
+            if p != q {
+                (left, right) = (left.min(x), right.max(x));
+                if right - left >= WIDE || y - *top.get_or_insert(y) >= HIGH {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Change inside the box around a 0–1000 grid point, without a full-frame scan.
@@ -792,6 +826,19 @@ mod tests {
         assert!(!changed_more_than(&a, &exact, 0.002));
         assert!(changed_more_than(&a, &over, 0.002));
         assert!(!changed_more_than(&exact, &over, 0.002));
+    }
+
+    #[test]
+    fn a_caret_is_thin_and_a_check_mark_is_not() {
+        let blank = frame(200, 100, |_, _| 0);
+        let caret = frame(200, 100, |x, y| if (50..52).contains(&x) && (20..40).contains(&y) { 255 } else { 0 });
+        let check = frame(200, 100, |x, y| if (50..60).contains(&x) && (20..30).contains(&y) { 255 } else { 0 });
+        assert!(only_caret_differs(&blank, &caret) && only_caret_differs(&blank, &blank.clone()));
+        assert!(!only_caret_differs(&blank, &check) && !only_caret_differs(&caret, &check));
+        assert!(!blank.same_picture(&caret) && blank.same_picture(&frame(200, 100, |_, _| 0)));
+        let elsewhere = Frame { bounds: Rect { x: 9.0, ..blank.bounds }, ..blank.clone() };
+        assert!(!blank.same_picture(&elsewhere) && !only_caret_differs(&blank, &elsewhere));
+        assert!(!blank.same_picture(&blank.clone().maybe_old()));
     }
 
     #[test]

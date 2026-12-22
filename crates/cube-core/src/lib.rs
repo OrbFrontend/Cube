@@ -4,6 +4,7 @@
 //! that the engine, at the `ambient::Link` end, reads. A task reports and
 //! asks through an `agent::Console`.
 
+mod ahead;
 pub mod agent;
 pub mod ambient;
 pub mod config;

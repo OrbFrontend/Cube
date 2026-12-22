@@ -25,6 +25,12 @@ const CTC_LAG: f64 = 11.0;
 
 /// Per line, its frames (class id, confidence); and the frame count T of the batch.
 pub(crate) type Frames = (Vec<Vec<(i64, f32)>>, usize);
+/// Crops for the reader: B × 1 × 32 × `w`, each padded on the right from its own width.
+pub(crate) struct Batch {
+    pub px: Vec<f32>,
+    pub w: usize,
+    pub widths: Vec<i64>,
+}
 /// A line's centre polyline and body height.
 type Geometry = (Vec<[f32; 2]>, f32);
 
@@ -32,8 +38,8 @@ type Geometry = (Vec<[f32; 2]>, f32);
 pub(crate) trait Nets: detect::Net {
     /// Refine net: B × 1 × 48 × W crops (widths) → (log height scale, centre shift) per line.
     fn refine(&mut self, x: Vec<f32>, b: usize, w: usize, widths: Vec<i64>) -> Result<Vec<[f32; 2]>, String>;
-    /// Reader: B × 1 × 32 × W crops (widths) → frames per line (class id, confidence), and the frame count T.
-    fn read(&mut self, x: Vec<f32>, b: usize, w: usize, widths: Vec<i64>) -> Result<Frames, String>;
+    /// Reader: for each batch, in order, the frames per line (class id, confidence) and the frame count T.
+    fn read(&mut self, batches: Vec<Batch>) -> Result<Vec<Frames>, String>;
     /// The reader's characters: class k is chars[k − 1], 0 is blank.
     fn chars(&self) -> &[char];
 }
@@ -145,7 +151,7 @@ fn cut(gray: &Gray, centre: &[[f32; 2]], h: f32, pol: Polarity) -> Crop {
 fn read(m: &mut impl Nets, crops: &[Crop]) -> Result<Vec<Reading>, String> {
     let mut order: Vec<usize> = (0..crops.len()).collect();
     order.sort_by_key(|k| crops[*k].w);
-    let mut out = vec![Reading { text: vec![], xs: vec![], conf: 0.0 }; crops.len()];
+    let (mut batches, mut members) = (vec![], vec![]);
     let mut i = 0;
     while i < order.len() {
         let mut j = i + 1;
@@ -161,12 +167,16 @@ fn read(m: &mut impl Nets, crops: &[Crop]) -> Result<Vec<Reading>, String> {
                 x[(b * ROWS + r) * w..(b * ROWS + r) * w + c.w].copy_from_slice(&c.px[r * c.w..(r + 1) * c.w]);
             }
         }
-        let (frames, t) = m.read(x, batch.len(), w, batch.iter().map(|k| crops[*k].w as i64).collect())?;
+        batches.push(Batch { px: x, w, widths: batch.iter().map(|k| crops[*k].w as i64).collect() });
+        members.push((batch, w));
+        i = j;
+    }
+    let mut out = vec![Reading { text: vec![], xs: vec![], conf: 0.0 }; crops.len()];
+    for ((batch, w), (frames, t)) in members.into_iter().zip(m.read(batches)?) {
         let fw = w as f64 / t.max(1) as f64;
         for (k, fr) in batch.iter().zip(frames) {
             out[*k] = collapse(&fr, fw, m.chars());
         }
-        i = j;
     }
     Ok(out)
 }

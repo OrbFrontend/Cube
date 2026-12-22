@@ -15,7 +15,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 use super::detect;
-use super::read::{Frames, Nets};
+use super::read::{Batch, Frames, Nets};
 
 /// An unmodified copy of these four files from greasebird/myna-ocr at cb972d4a (Apache-2.0, with
 /// its LICENSE, NOTICE and DATA.md), kept so the pinned files can't go away with the upstream repo.
@@ -34,7 +34,9 @@ const WEIGHTS: Pinned = Pinned {
 pub(crate) struct Myna {
     det: Session,
     refine: Session,
-    rec: Session,
+    /// The reader, once per thread: its batches are small, and spreading each one over threads
+    /// takes longer than reading several at once (lab note 57).
+    rec: Vec<Session>,
     chars: Vec<char>,
 }
 
@@ -90,7 +92,8 @@ fn load() -> Result<Myna, String> {
     let dir = models_dir()?;
     WEIGHTS.fetch(&dir)?;
     let open = |name: &str| cube_onnx::session(&dir.join(name));
-    let (det, refine, rec) = (open("det.onnx")?, open("refine.onnx")?, open("rec_topk.onnx")?);
+    let (det, refine) = (open("det.onnx")?, open("refine.onnx")?);
+    let rec = (0..cube_onnx::threads()).map(|_| cube_onnx::session_on(&dir.join("rec_topk.onnx"), 1)).collect::<Result<_, _>>()?;
     let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("meta.json")).map_err(err)?).map_err(err)?;
     let vocab = match &meta["vocab"] {
         serde_json::Value::String(s) => serde_json::from_str(s).map_err(err)?,
@@ -134,24 +137,46 @@ impl Nets for Myna {
         Ok(data.chunks(2).map(|p| [p[0], p[1]]).collect())
     }
 
-    fn read(&mut self, x: Vec<f32>, b: usize, w: usize, widths: Vec<i64>) -> Result<Frames, String> {
-        let x = Tensor::from_array(([b, 1, 32, w], x)).map_err(err)?;
-        let wd = Tensor::from_array(([b], widths)).map_err(err)?;
-        let out = self.rec.run(ort::inputs!["x" => x, "widths" => wd]).map_err(err)?;
-        let (shape, ids) = out["ids"].try_extract_tensor::<i64>().map_err(err)?;
-        let (_, conf) = out["conf"].try_extract_tensor::<f32>().map_err(err)?;
-        let (_, lengths) = out["lengths"].try_extract_tensor::<i64>().map_err(err)?;
-        let t = shape.get(1).copied().unwrap_or(0) as usize;
-        let lines = (0..b)
-            .map(|k| {
-                let n = (lengths.get(k).copied().unwrap_or(0).max(0) as usize).min(t);
-                (0..n).map(|f| (ids[k * t + f], conf[k * t + f])).collect()
-            })
-            .collect();
-        Ok((lines, t))
+    fn read(&mut self, batches: Vec<Batch>) -> Result<Vec<Frames>, String> {
+        let n = batches.len();
+        // They come narrowest first: each thread takes the widest left, so none starts a long one last.
+        let left = Mutex::new(batches.into_iter().enumerate().collect::<Vec<_>>());
+        let work = |rec: &mut Session| {
+            let mut out = vec![];
+            loop {
+                let next = left.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((i, batch)) = next else { return Ok(out) };
+                out.push((i, read_batch(rec, batch)?));
+            }
+        };
+        let done = std::thread::scope(|scope| {
+            let workers: Vec<_> = self.rec.iter_mut().take(n).map(|rec| scope.spawn(|| work(rec))).collect();
+            workers.into_iter().map(|w| w.join().expect("OCR reader panicked")).collect::<Result<Vec<_>, String>>()
+        })?;
+        let mut done: Vec<(usize, Frames)> = done.into_iter().flatten().collect();
+        done.sort_by_key(|d| d.0);
+        Ok(done.into_iter().map(|d| d.1).collect())
     }
 
     fn chars(&self) -> &[char] {
         &self.chars
     }
+}
+
+fn read_batch(rec: &mut Session, Batch { px, w, widths }: Batch) -> Result<Frames, String> {
+    let b = widths.len();
+    let x = Tensor::from_array(([b, 1, 32, w], px)).map_err(err)?;
+    let wd = Tensor::from_array(([b], widths)).map_err(err)?;
+    let out = rec.run(ort::inputs!["x" => x, "widths" => wd]).map_err(err)?;
+    let (shape, ids) = out["ids"].try_extract_tensor::<i64>().map_err(err)?;
+    let (_, conf) = out["conf"].try_extract_tensor::<f32>().map_err(err)?;
+    let (_, lengths) = out["lengths"].try_extract_tensor::<i64>().map_err(err)?;
+    let t = shape.get(1).copied().unwrap_or(0) as usize;
+    let lines = (0..b)
+        .map(|k| {
+            let n = (lengths.get(k).copied().unwrap_or(0).max(0) as usize).min(t);
+            (0..n).map(|f| (ids[k * t + f], conf[k * t + f])).collect()
+        })
+        .collect();
+    Ok((lines, t))
 }

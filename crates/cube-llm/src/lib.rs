@@ -215,6 +215,10 @@ impl Client {
                 0,
                 ureq::Agent::config_builder()
                     .timeout_connect(Some(Duration::from_secs(20)))
+                    // Turns can be over ureq's 15 s apart: keep the
+                    // connection rather than shake hands again. One the
+                    // server closed meanwhile is noticed before it is used.
+                    .max_idle_age(Duration::from_secs(60))
                     .timeout_global(Some(Duration::from_secs(180)))
                     .http_status_as_error(false)
                     .build()
