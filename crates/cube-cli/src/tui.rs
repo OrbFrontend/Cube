@@ -321,23 +321,32 @@ enum Field {
 
 /// Each setting, with its label and help.
 const FIELDS: [(Field, &str, &str); 16] = [
-    (Field::Endpoint, "Endpoint", "Where model requests go. ←→ choose a provider; Enter types any OpenAI-compatible or Anthropic URL, which is kept with the providers. A base URL is probed for its chat route; one ending in /chat/completions or /messages is used as is. Del twice forgets the selected URL, if it’s one you added."),
-    (Field::ApiKey, "  API key", "The key for the endpoint above: each endpoint keeps its own, and choosing one switches to its key. Saved in config.json, readable only by you. Left empty, Cube uses the provider’s environment variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or CUBE_API_KEY. Servers on this machine usually need none."),
-    (Field::Model, "Model", "Enter lists the models the endpoint offers (OpenRouter: only those that take images); type to filter. If it can’t list them, Enter uses what you type."),
-    (Field::Options, "  Request options", "Press Enter to adjust how much history the model sees, how long replies can be, and other model settings."),
+    (Field::Endpoint, "Endpoint", "Choose a provider or enter an OpenAI-compatible or Anthropic server URL."),
+    (Field::ApiKey, "  API key", "Cube saves a separate key for each endpoint. Leave blank to use an environment variable or connect without a key."),
+    (Field::Model, "  Model", "Choose a model that can read screenshots, or enter its ID."),
+    (Field::Options, "    Request options", "Adjust reply length, conversation history and other settings for this model."),
+    (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
+    (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
+    (Field::Approval, "Approval", "Always asks before desktop actions. Changes only asks before actions like sending a message. Off skips all prompts, even for enabled shell commands."),
+    (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", cube_core::os::SCREEN_HELP),
-    (Field::Cursor, "Borrow cursor", "Lets Cube move your pointer for hover, drag, and pointer actions it can’t perform through accessibility. Cube waits for idle input before using it."),
-    (Field::Tools, "Tools", "Which tools the model has while Cube is always on. One that’s on is in the model’s tools and allowed; one that’s off is left out, and refused if the model calls it anyway. Enter opens them."),
-    (Field::Approval, "Approval", "Changes only asks about actions like sending a message or deleting a file. Always asks before desktop actions. Off skips prompts, even for enabled shell commands."),
-    (Field::Quiet, "Idle time before desktop actions", "Cube waits until you’ve stopped using the mouse and keyboard for this long before it acts."),
-    (Field::MinLook, "Minimum time between looks", "Sets the shortest interval between looks, including looks prompted by a message. After its own step changes the screen, Cube looks right away. Each look is one model call."),
-    (Field::BusyLook, "Look interval while active", "After this interval, a change on screen can trigger a look while you work. A new message also triggers a look."),
-    (Field::Budget, "Hourly model budget", "Cube holds when model costs over the past 60 minutes reach this amount, across endpoints. Endpoints that don’t report cost aren’t counted, and Cube warns when that happens."),
-    (Field::Security, "Security", "Before the model sees a screenshot, Cube checks the text it reads on screen (OCR and accessibility) against each rule. Redact blacks out the text and goes on. Hold shows the model nothing until the text is gone. Stop ends a task run or pauses always-on mode. In window titles and shell output, every active rule redacts. OCR can miss small or stylized text. Enter opens the rules."),
+    (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
+    (Field::Quiet, "Idle time before desktop actions", "How long Cube waits after you stop typing or moving the mouse."),
+    (Field::MinLook, "Minimum time between looks", "Space out looks to reduce costs. Cube can still look right after it changes the screen."),
+    (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
-    (Field::Speak, "Speak replies", "Says aloud what Cube tells you and asks, in the system voice. For another voice, set speech_url in config.json to an OpenAI-compatible server (…/v1) with speech_key, speech_model and speech_voice. Ctrl+T talks to Cube instead of typing: it listens until you pause, or until you press it again. Whisper (250 MB, downloaded the first time) turns what you say into text on this computer; set voice_language in config.json (\"en\", \"vi\", …) if it mistakes your language."),
-    (Field::Updates, "Check for updates", "On: when Cube starts, it asks GitHub once whether there is a new release, and if there is, shows what’s new and offers to install it. Nothing is installed unless you press Enter there. Off: Cube doesn’t ask; cube update --check and cube update still do. Builds from source never update."),
+    (Field::Speak, "Speak replies", "Read replies and questions aloud."),
+    (Field::Updates, "Check for updates", "Check for new releases at startup. You decide when to install them."),
 ];
+
+/// The settings in two columns, for a window with the width: each group's
+/// heading and how many of `FIELDS` it takes, in order.
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Model and cost", 5), ("Safety", 3)], [("Looks and actions", 5), ("App", 3)]];
+/// Rows in the taller column, with a blank one between groups.
+const COLUMN_ROWS: u16 = 11;
+/// The right column's width, and the least the left one is worth having.
+const RIGHT: u16 = 56;
+const LEFT: u16 = 60;
 
 impl Field {
     fn is_text(self) -> bool {
@@ -489,6 +498,10 @@ struct Perms {
 }
 
 impl Perms {
+    /// Nothing left to set up.
+    fn ready(&self) -> bool {
+        self.ax && self.screen && self.input && self.key != KeySource::Missing && self.capture_fix.is_none()
+    }
     fn check(cfg: &Config) -> Self {
         Self {
             ax: platform::ax::is_trusted(),
@@ -756,22 +769,22 @@ enum Opt {
 const OPTS: [(Opt, &str, &str); 8] = [
     (Opt::Temperature, "Temperature", "Higher values make responses more varied."),
     (Opt::TopP, "Top P", "Lower values narrow the range of words the model considers."),
-    (Opt::MaxTokens, "Max output tokens", "Limits the length of each response. For models that use max_completion_tokens, set it under Extra fields."),
-    (Opt::Context, "Soft context limit", "A larger context keeps more conversation detail before Cube summarizes older activity. Smaller settings can save time and money. If your model has a lower limit, Cube uses that limit."),
-    (Opt::Reasoning, "Reasoning effort", "Choose how much effort the model spends thinking. Use a level your provider supports."),
-    (Opt::ToolChoice, "Tool choice", "Auto lets the model choose when to use a tool. Required asks the provider to enforce a tool call."),
-    (Opt::KeepReasoning, "Keep reasoning", "Include earlier reasoning so the model can build on it."),
+    (Opt::MaxTokens, "Max output tokens", "Limit the length of each reply."),
+    (Opt::Context, "Soft context limit", "Lower limits summarize older activity sooner and can reduce costs."),
+    (Opt::Reasoning, "Reasoning effort", "Choose how much effort the model spends thinking."),
+    (Opt::ToolChoice, "Tool choice", "Auto lets the model decide. Required calls for a tool on every turn."),
+    (Opt::KeepReasoning, "Keep reasoning", "Share earlier reasoning with the model on later turns."),
     (Opt::Extra, "Extra fields", "Add or override request fields with a JSON object like {\"top_k\": 40}. Use null to remove a field."),
 ];
 
 /// What each always-on tool lets the model do, by its name in `config::TOOLS`.
 fn tool_help(name: &str) -> &'static str {
     match name {
-        "computer" => "Desktop actions on what Cube sees: click, type, press keys, choose menu items, scroll, drag and zoom in. Off, Cube can still watch and talk but not act.",
-        "ask" => "Stop and ask you a question, answered here. Off, the model can’t wait for an answer from you.",
-        "idle" => "Say there’s nothing to do on this look. Off, every look must act, talk or end.",
-        "tell" => "Show you a short message here, and as a desktop notification while Cube isn’t in front.",
-        "end" => "End the conversation once everything you asked is finished: Cube stops looking until you write again.",
+        "computer" => "Control apps with clicks, keystrokes and gestures.",
+        "ask" => "Ask a question and wait for your answer.",
+        "idle" => "Wait quietly when there’s nothing to do.",
+        "tell" => "Send you a short message.",
+        "end" => "Stop watching when the task is done, until you write again.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
         _ => "",
     }
@@ -1079,17 +1092,17 @@ fn state_style(st: &State) -> (&'static str, Color) {
 
 fn state_line(st: &State) -> String {
     match st {
-        State::Starting => "Loading settings and starting the desktop session.".into(),
+        State::Starting => "Starting Cube.".into(),
         State::Unavailable(why) | State::Held(why) => why.clone(),
         State::Ended(why) => format!("{why} Write to go on."),
         State::WaitingForApp(app) => format!("Switch back to {app} to continue the plan."),
         State::Paused(how) => format!("Paused ({how}). Resume with Esc or {}.", cube_core::os::PAUSE_SHORT),
-        State::Pausing => "Stopping: nothing more goes to the model or the screen.".into(),
+        State::Pausing => "Pausing.".into(),
         State::Resuming => "Resuming.".into(),
-        State::Watching => "Checking the screen for changes worth a look.".into(),
-        State::Yielding => "Desktop actions wait until the mouse and keyboard are idle.".into(),
-        State::Looking(view) => format!("Looking at a screenshot of {view} with the model."),
-        State::Replying => "Answering you with the model, without a screenshot.".into(),
+        State::Watching => "Watching for screen changes.".into(),
+        State::Yielding => "Waiting for you to finish typing or using the mouse.".into(),
+        State::Looking(view) => format!("Looking at {view}."),
+        State::Replying => "Replying without a screenshot.".into(),
         State::Question(_) => "Waiting for your answer.".into(),
         State::Approval => "Answer the request below.".into(),
         State::Acting => cube_core::os::ACTING_NOTE.into(),
@@ -2296,6 +2309,9 @@ impl App {
     fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize, edit: Option<&Editor>) {
         let width = area.width.saturating_sub(4) as usize;
         let full = FIELDS.len() as u16 + 2;
+        // Side by side where they fit, or else one list, which scrolls.
+        let wide = COLUMN_ROWS + 2;
+        let columns = width as u16 >= LEFT + RIGHT;
         let mut about = self.about.borrow_mut();
         type Panel = (OptsText, String, fn(usize) -> Hit);
         let opts: Option<Panel> = if let Some(p) = &self.opts {
@@ -2310,66 +2326,93 @@ impl App {
             None
         };
         // A short window takes rows from the list first, then from the texts.
-        let [list, help, perms] = match &opts {
+        let setup = self.setup_text(width);
+        let ([list, help, perms], columns) = match &opts {
             Some((t, _, _)) => {
+                let columns = columns && area.height >= wide + t.height();
+                let full = if columns { wide } else { full };
                 let [list, panel] = share(area.height, &[(0, 3), (1, t.height()), (0, full), (1, u16::MAX)]);
-                [list, panel, 0]
+                ([list, panel, 0], columns)
             }
             None => {
                 let about = tallest(FIELDS.iter().map(|f| f.2), width) as u16 + 2;
-                share(area.height, &[(0, 3), (1, 3), (2, 3), (0, 7), (1, 5), (2, 6), (0, full), (1, about), (2, u16::MAX)])
+                let setup = setup.len() as u16 + 2;
+                let columns = columns && area.height >= wide + 6;
+                let heights = if columns {
+                    share(area.height, &[(0, wide), (1, 3), (2, 3), (1, about), (2, setup)])
+                } else {
+                    share(area.height, &[(0, 3), (1, 3), (2, 3), (0, 7), (1, 5), (2, setup.min(6)), (0, full), (1, about), (2, setup)])
+                };
+                (heights, columns)
             }
         };
         let [list, help, perms] = Layout::vertical([list, help, perms].map(Constraint::Length)).areas(area);
         let inner = panel("Settings").inner(list);
         let mut pane = self.list.borrow_mut();
         let before = pane.top;
-        pane.fit(list, inner.height as usize, FIELDS.len());
+        pane.fit(list, if columns { FIELDS.len() } else { inner.height as usize }, FIELDS.len());
         pane.follow(sel..sel + 1);
-        let top = pane.top;
-        let lines: Vec<Line> = FIELDS
-            .iter()
-            .enumerate()
-            .skip(top)
-            .take(pane.rows)
-            .map(|(i, &(fl, label, _))| {
-                let on = i == sel;
-                let label = Span::raw(format!(" {} {label:<37}", if on { "▸" } else { " " }));
-                let row = Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner);
-                let room = (inner.width as usize).saturating_sub(label.width());
-                let arrows = on && fl.steps();
-                let mut value = fl.value(&self.cfg);
-                if fl == Field::ApiKey
-                    && let Some(e) = self.key_trouble()
-                {
-                    value += &format!(" · model list failed: {e}");
+        // One setting in its row, its label padded to `pad`.
+        let line = |i: usize, row: Rect, pad: usize| {
+            let (fl, label, _) = FIELDS[i];
+            let on = i == sel;
+            let label = Span::raw(format!(" {} {label:<pad$}", if on { "▸" } else { " " }));
+            let room = (row.width as usize).saturating_sub(label.width());
+            let arrows = on && fl.steps();
+            let mut value = fl.value(&self.cfg);
+            if fl == Field::ApiKey
+                && let Some(e) = self.key_trouble()
+            {
+                value += &format!(" · model list failed: {e}");
+            }
+            let shown = ellipsize(&value, room.saturating_sub(if arrows { 4 } else { 0 }));
+            if edit.is_none() && self.picker.is_none() && opts.is_none() {
+                if arrows {
+                    // The ‹ › arrows around the value step it down and up.
+                    let x = row.x + label.width() as u16;
+                    let v = shown.width() as u16;
+                    self.hit(Rect { x, width: 2, ..row }.intersection(row), Hit::Field(i, -1));
+                    self.hit(Rect { x: x + 2 + v, width: 2, ..row }.intersection(row), Hit::Field(i, 1));
                 }
-                let shown = ellipsize(&value, room.saturating_sub(if arrows { 4 } else { 0 }));
-                if edit.is_none() && self.picker.is_none() && opts.is_none() {
-                    if arrows {
-                        // The ‹ › arrows around the value step it down and up.
-                        let x = row.x + label.width() as u16;
-                        let v = shown.width() as u16;
-                        self.hit(Rect { x, width: 2, ..row }.intersection(row), Hit::Field(i, -1));
-                        self.hit(Rect { x: x + 2 + v, width: 2, ..row }.intersection(row), Hit::Field(i, 1));
-                    }
-                    self.hit(row, Hit::Field(i, 0));
-                }
-                let value = match (on, edit, &self.picker) {
-                    (true, Some(ed), _) if fl == Field::ApiKey => ed.masked().scrolled(room).spans,
-                    (true, Some(ed), _) => ed.scrolled(room).spans,
-                    (true, None, Some(p)) => p.filter.scrolled(room).spans,
-                    _ => vec![Span::raw(if arrows { format!("‹ {shown} ›") } else { shown })],
-                };
-                let mut spans = vec![label];
-                spans.extend(value.into_iter().map(|span| span.patch_style(Style::new().cyan())));
-                Line::from(spans)
-            })
-            .collect();
+                self.hit(row, Hit::Field(i, 0));
+            }
+            let value = match (on, edit, &self.picker) {
+                (true, Some(ed), _) if fl == Field::ApiKey => ed.masked().scrolled(room).spans,
+                (true, Some(ed), _) => ed.scrolled(room).spans,
+                (true, None, Some(p)) => p.filter.scrolled(room).spans,
+                _ => vec![Span::raw(if arrows { format!("‹ {shown} ›") } else { shown })],
+            };
+            let mut spans = vec![label];
+            spans.extend(value.into_iter().map(|span| span.patch_style(Style::new().cyan())));
+            Line::from(spans)
+        };
         let title = if pane.max() > 0 { format!("Settings · {}", pane.range()) } else { "Settings".into() };
-        f.render_widget(Paragraph::new(lines).block(panel(&title)), list);
+        f.render_widget(panel(&title), list);
+        if columns {
+            let mut next = 0;
+            let sides = Layout::horizontal([Constraint::Min(0), Constraint::Length(RIGHT)]).areas::<2>(inner);
+            for (side, groups) in sides.into_iter().zip(COLUMNS) {
+                let first = next;
+                let last = first + groups.iter().map(|g| g.1).sum::<usize>();
+                let pad = FIELDS[first..last].iter().map(|f| f.1.width()).max().unwrap_or(0) + 3;
+                let mut rows = side.rows();
+                for (n, (heading, count)) in groups.into_iter().enumerate() {
+                    if let Some(row) = rows.nth(usize::from(n > 0)) {
+                        f.render_widget(Line::styled(heading, Style::new().dark_gray().bold()), row);
+                    }
+                    for (i, row) in (next..next + count).zip(rows.by_ref()) {
+                        f.render_widget(line(i, row, pad), row);
+                    }
+                    next += count;
+                }
+            }
+        } else {
+            for (i, row) in (pane.top..FIELDS.len()).zip(inner.rows()) {
+                f.render_widget(line(i, row, 37), row);
+            }
+        }
         if let Some(p) = &self.picker {
-            self.draw_models(f, Rect { height: help.height + perms.height, ..help }, p);
+            self.draw_models(f, Rect { height: area.bottom().saturating_sub(help.y), ..help }, p);
             return;
         }
         if let Some((t, title, hit)) = opts {
@@ -2382,23 +2425,35 @@ impl App {
         about.show(FIELDS[sel].2);
         let text = wrap(FIELDS[sel].2, width).into_iter().map(|l| Line::styled(l, Style::new().dark_gray())).collect();
         text_box(f, help, "About this setting", PAGE_KEYS, text, &mut about);
-        text_box(f, perms, "Setup", PAGE_KEYS, self.setup_text(width), &mut self.setup.borrow_mut());
+        text_box(f, perms, "Setup", PAGE_KEYS, setup, &mut self.setup.borrow_mut());
     }
 
-    /// What Cube can reach, with how to fix it, wrapped.
+    /// What Cube can reach, with how to fix it, wrapped. One line says so
+    /// when there is nothing to fix.
     fn setup_text(&self, width: usize) -> Vec<Line<'static>> {
         let mark = |ok: bool| {
             let (mark, style) = if ok { (cube_core::os::YES, Style::new().green()) } else { (cube_core::os::NO, Style::new().light_red()) };
             Span::styled(format!("{mark} "), style.bold())
         };
         let p = &self.perms;
+        let note = Line::styled(cube_core::os::PERM_NOTE, Style::new().dark_gray());
+        let log = Line::styled(format!("Log: {}", self.log_path), Style::new().dark_gray());
+        if p.ready() {
+            let mut lines = vec![Line::from(vec![mark(true), Span::raw(format!("Ready · All access granted · {}", p.key.describe()))])];
+            // There the note is about apps no check can see.
+            if cfg!(windows) {
+                lines.push(note);
+            }
+            lines.push(log);
+            return lines.iter().flat_map(|l| wrap_line(l, width)).collect();
+        }
         let mut lines = vec![
             Line::from(vec![mark(p.ax), Span::raw(cube_core::os::PERM_AX)]),
             Line::from(vec![mark(p.screen), Span::raw(cube_core::os::PERM_SCREEN)]),
             Line::from(vec![mark(p.input), Span::raw(cube_core::os::PERM_INPUT)]),
             Line::from(vec![mark(p.key != KeySource::Missing), Span::raw(p.key.describe())]),
-            Line::from(Span::styled(cube_core::os::PERM_NOTE, Style::new().dark_gray())),
-            Line::from(Span::styled(format!("Log: {}", self.log_path), Style::new().dark_gray())),
+            note,
+            log,
         ];
         if let Some(cmd) = &p.capture_fix {
             lines.insert(2, Line::from(vec![mark(false), Span::raw("Enable direct window capture, then press r · "), Span::styled(cmd.clone(), Style::new().yellow())]));
@@ -2467,18 +2522,15 @@ impl App {
             rows.push((i, Line::from(vec![Span::raw(label), Span::styled(value, Style::new().cyan())])));
         }
         let dim = Style::new().dark_gray();
-        let note = "On: in the model’s tools and allowed. Off: left out, and refused if the model calls it anyway.";
-        let mut about: Vec<Line> = wrap(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Line::styled(l, dim)).collect();
-        about.push(Line::default());
-        about.extend(wrap(note, width).into_iter().map(|l| Line::styled(l, dim)));
-        let most = tallest(cube_core::config::TOOLS.iter().map(|t| tool_help(t.0)), width) + 1 + wrap(note, width).len();
+        let about = wrap(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Line::styled(l, dim)).collect();
+        let most = tallest(cube_core::config::TOOLS.iter().map(|t| tool_help(t.0)), width);
         OptsText { rows, at: sel..sel + 1, about, most }
     }
 
     /// Cube's rules, yours, then the row for adding one.
     fn security_text(&self, p: &SecurityPanel, width: usize, pane: &mut Pane) -> OptsText {
-        const PATTERNS: &str = "Patterns are Rust regular expressions. Cube checks each line of screen text as read and with spaces removed. Prefix a pattern with (?i) to ignore case.";
-        const UNTIL: &str = "The rule covers everything from the matching line down to the line that matches Until, or the bottom if none does.";
+        const PATTERNS: &str = "Use a Rust regular expression. Add (?i) to ignore case. Cube also checks each line without spaces.";
+        const UNTIL: &str = "The rule extends through the Until match or to the bottom of the screen.";
         let rules = self.cfg.rules();
         // Leave room for the selection mark, the gap and “‹ Redact ›”.
         let names = rules.iter().map(|r| r.name.width()).max().unwrap_or(0).min(width.saturating_sub(15));
@@ -2510,7 +2562,7 @@ impl App {
         }
         let mut lines = vec![];
         let note = match p.edit.as_ref().map(|edit| edit.field) {
-            Some(RuleField::Name) => "Leave the name empty to use the pattern as the name.",
+            Some(RuleField::Name) => "Leave blank to use the pattern as the name.",
             Some(RuleField::Until) => {
                 lines.extend(wrap("Leave empty to cover only the match.", width));
                 UNTIL
@@ -2601,32 +2653,29 @@ impl App {
         let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
         let t = vec![
             h("Getting started"),
-            Line::from("In Settings, choose an endpoint, add its API key (or use a server on this machine) and pick a model. Then write what you want done on the main screen. Cube waits for your first message before it looks at anything."),
+            Line::from("Choose an endpoint and model in Settings. Add a key if your provider requires one. Cube waits for your first message before looking at your screen."),
             Line::from(""),
-            h("Checks and looks"),
-            Line::from("Cube checks the active window or your displays for changes with small captures that stay on this machine. When a look is due, Cube sends a screenshot, recognized text, available controls, and recent context to the model. Each look is one model call and counts toward the hourly budget."),
-            Line::from("A look is due when the screen changed and you are idle, after the look interval while you work, or as soon as you send a message. Cube keeps recent messages across restarts. Press Ctrl+L twice on the main screen to clear the conversation context."),
-            Line::from("Enter sends a message. While Cube’s window is in front, Cube answers it here, without a screenshot, and acts once you’re back in an app. Ctrl+R sends it to be done instead: Cube switches to the last app you were in, named above the message box, and acts on your message there at once. Ctrl+R with nothing typed switches back and acts on what you said before. When Cube’s answer here is to act, it goes back too, unless you’re typing."),
+            h("Messages"),
+            Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot or switch back to your app to act."),
+            Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
+            Line::from("Cube remembers recent messages across restarts. Press Ctrl+L twice to clear them from context."),
+            Line::from(""),
+            h("What the model sees"),
+            Line::from("Cube checks for screen changes locally. Each look sends the model a screenshot, screen text, available controls and recent context."),
             Line::from(""),
             h("Desktop actions"),
-            Line::from("Cube waits for idle input and checks the capture again before acting. A change in the target or a large change in the image cancels the plan."),
+            Line::from("Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan."),
             Line::from(cube_core::os::INPUT_STOPS_ACTIONS),
-            Line::from("One approval covers all the desktop actions listed in that request. For shell commands, you can approve one command or the current shell session."),
+            Line::from("One approval covers all listed desktop actions. You can approve shell commands individually or for the session."),
             Line::from(""),
             h("Pause and resume"),
             Line::from(format!("Press Esc on the main screen or {}.", cube_core::os::PAUSE_LONG)),
-            Line::from("It takes effect at once: a look in progress is dropped (your message waits for the next), an open request closes, and desktop actions stop before the next step."),
+            Line::from("Pausing cancels the current look, closes open requests and stops actions before the next step."),
             Line::from(cube_core::os::ESC_PAUSES),
-            Line::from("Cube also holds while the screen is locked, text matches a Hold rule, or the hourly model budget is reached."),
             Line::from(""),
-            h("Typing"),
-            Line::from("Text fields take the usual shell and editor keys. Ctrl or Alt with Backspace, Delete or an arrow works by word. Ctrl+W, Ctrl+U and Ctrl+K cut, Ctrl+Y puts back, and Ctrl+Z undoes. Line breaks in a paste become spaces."),
-            Line::from(""),
-            h("Scrolling"),
-            Line::from("What doesn’t fit scrolls. PgUp and PgDn move the activity log on the main screen and the texts under the settings. The mouse wheel moves what is under it."),
-            Line::from(""),
-            h("Mouse"),
-            Line::from("Click a reply, look or message of yours in the activity log to open or close it, and a long one under Your messages too. Click a setting to choose it and again to change it, and the keys at the bottom to press them."),
+            h("Shortcuts"),
+            Line::from("Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit."),
+            Line::from("PgUp and PgDn scroll the activity log or settings help. Click a message to expand it."),
             Line::from(cube_core::os::SELECT_TEXT),
         ];
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
@@ -2639,7 +2688,7 @@ impl App {
         let r = &o.release;
         let mut t = vec![Line::from(Span::styled(format!("Cube {} is out. This is {}.", r.tag, update::version()), Style::new().bold())), Line::from("")];
         t.push(match &o.state {
-            Install::Asked => Line::from("Enter downloads it from GitHub, checks it against the release’s checksums and puts it in place of this cube, with the ONNX Runtime beside it. Cube keeps running as it is; the new version starts the next time you open it."),
+            Install::Asked => Line::from("Press Enter to install the update from GitHub. Restart Cube to use it."),
             Install::Running(_) => Line::styled("Downloading and installing…", Style::new().fg(Color::Yellow)),
             Install::Done(Ok(_)) => Line::styled(format!("Installed {}. Quit and start cube again to use it.", r.tag), Style::new().fg(Color::Green)),
             Install::Done(Err(e)) => Line::styled(format!("Couldn’t install it: {e}"), Style::new().fg(Color::LightRed)),
@@ -2905,7 +2954,10 @@ mod tests {
         }
         shared.lock().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
         let voice = Voice::idle(cube.clone());
-        (App { screen, ..App::new(cube, voice, Config::default(), String::new()) }, rx)
+        let mut a = App { screen, ..App::new(cube, voice, Config::default(), String::new()) };
+        // The same setup list whatever this machine allows.
+        a.perms.ax = false;
+        (a, rx)
     }
 
     fn render(a: &App) -> String {
@@ -3299,7 +3351,7 @@ mod tests {
         a.shared.lock().pending = None;
         // Help: a click anywhere goes back.
         a.screen = Screen::Help;
-        tap(&mut a, "Checks and looks");
+        tap(&mut a, "What the model sees");
         assert!(matches!(a.screen, Screen::Settings { .. }));
     }
 
@@ -3316,7 +3368,7 @@ mod tests {
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
         let start = at(&a, 20);
-        assert!(start.contains("Getting started") && start.contains("lines 1–15 of ") && !start.contains("Click a reply"), "{start}");
+        assert!(start.contains("Getting started") && start.contains("lines 1–15 of ") && !start.contains("Click a message"), "{start}");
         assert!(start.contains("↑↓ scroll") && start.contains("any other key back"), "{start}");
         press(&mut a, KeyCode::Up);
         assert_eq!(at(&a, 20), start, "already at the top");
@@ -3329,7 +3381,7 @@ mod tests {
             press(&mut a, KeyCode::PageDown);
         }
         let end = at(&a, 20);
-        assert!(end.contains("Click a reply") && end.contains(last) && !end.contains("Checks and looks"), "{end}");
+        assert!(end.contains("Click a message") && end.contains(last) && !end.contains("What the model sees"), "{end}");
         press(&mut a, KeyCode::Up);
         assert_ne!(at(&a, 20), end, "one press up from the end moves at once");
         // Back to the settings, and it opens at the top again.
@@ -3339,7 +3391,7 @@ mod tests {
         assert_eq!(at(&a, 20), start);
         // It all fits: the wheel does nothing, and ↓ is any key.
         let tall = at(&a, 80);
-        assert!(tall.contains("Checks and looks") && tall.contains(last) && !tall.contains("lines 1–") && tall.contains(" any key back"), "{tall}");
+        assert!(tall.contains("What the model sees") && tall.contains(last) && !tall.contains("lines 1–") && tall.contains(" any key back"), "{tall}");
         wheel(&mut a, MouseEventKind::ScrollDown);
         assert!(matches!(a.screen, Screen::Help));
         press(&mut a, KeyCode::Down);
@@ -3397,23 +3449,57 @@ mod tests {
 
         // A text longer than its box comes first; another setting's starts at its top.
         a.screen = Screen::Settings { sel: 1, edit: None };
-        let key = sized(&a, 80, 24);
-        assert!(key.contains("About this setting · lines 1–3 of ") && key.contains("PgUp PgDn") && !key.contains("usually need none"), "{key}");
+        let key = sized(&a, 34, 24);
+        assert!(key.contains("About this setting · lines 1–3") && !key.contains("key."), "{key}");
         press(&mut a, KeyCode::PageDown);
-        let rest = sized(&a, 80, 24);
-        assert!(rest.contains("usually need none") && rest.contains("Setup · lines 1–4 of "), "{rest}");
+        let rest = sized(&a, 34, 24);
+        assert!(rest.contains("key.") && rest.contains("Setup · lines 1–4 of "), "{rest}");
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, 80, 24).contains("Where model requests go."));
+        assert!(sized(&a, 34, 24).contains("Choose a provider"));
         // While a value is typed too, and the keys don't reach it.
         a.screen = Screen::Settings { sel: 1, edit: Some(Editor::new("sk")) };
-        sized(&a, 80, 24);
+        sized(&a, 34, 24);
         press(&mut a, KeyCode::PageDown);
         assert!(matches!(&a.screen, Screen::Settings { edit: Some(e), .. } if e.value() == "sk"));
-        assert!(!sized(&a, 80, 24).contains("About this setting · lines 1–"));
+        assert!(!sized(&a, 34, 24).contains("About this setting · lines 1–"));
 
         // With the room, nothing scrolls and all of it shows.
         let tall = sized(&a, 80, 44);
-        assert!(!tall.contains("· lines") && tall.contains("usually need none") && tall.contains("cube.log"), "{tall}");
+        assert!(!tall.contains("· lines") && tall.contains("key.") && tall.contains("cube.log"), "{tall}");
+    }
+
+    /// In a wide window the settings are two columns of groups, and a click
+    /// lands on the one drawn. Setup is one line once nothing is missing.
+    #[test]
+    fn settings_take_two_columns_in_a_wide_window() {
+        assert_eq!(COLUMNS.iter().flatten().map(|g| g.1).sum::<usize>(), FIELDS.len());
+        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        a.perms = Perms { ax: true, screen: true, input: true, key: KeySource::Settings, capture_fix: None };
+        let size = (142, 32);
+        let out = sized(&a, size.0, size.1);
+        for (heads, rows) in [(["Model and cost", "Looks and actions"], ["Endpoint", "Capture scope"]), (["Safety", "App"], ["Tools", "Desktop notifications"])] {
+            let at = out.lines().position(|l| heads.iter().all(|h| l.contains(h))).unwrap_or_else(|| panic!("{heads:?}:\n{out}"));
+            assert!(rows.iter().all(|r| out.lines().nth(at + 1).unwrap().contains(r)), "{rows:?}:\n{out}");
+        }
+        assert!(out.contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"), "{out}");
+        assert!(out.contains("Ready · All access granted") && !out.contains(cube_core::os::PERM_AX), "{out}");
+        let at = spot_in(&a, "Safety", size);
+        click(&mut a, at);
+        assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }), "headings ignore clicks");
+        // Every setting is on screen, marked once chosen, and takes a click.
+        for (i, (_, label, _)) in FIELDS.iter().enumerate() {
+            a.screen = Screen::Settings { sel: (i + 1) % FIELDS.len(), edit: None };
+            let at = spot_in(&a, &format!("  {label} "), size);
+            click(&mut a, (at.0 + 2, at.1));
+            assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel == i), "{label}");
+            assert!(sized(&a, size.0, size.1).contains(&format!("▸ {label}")), "{label}");
+        }
+        assert!(!sized(&a, 100, 40).contains("Safety"), "one list in a narrow window");
+        a.perms.input = false;
+        assert!(sized(&a, size.0, size.1).contains(cube_core::os::PERM_INPUT));
+        if std::env::var("SHOW").is_ok() {
+            println!("{out}\n{}", sized(&a, 142, 24));
+        }
     }
 
     /// The wheel moves what it is over, and a click lands on the row drawn.
@@ -3436,13 +3522,13 @@ mod tests {
         let out = sized(&a, w, h);
         assert!(out.contains("Setup · lines 2–") && sel(&a) == FIELDS.len() - 1, "{out}");
         // The first click chooses, the list stays put, the second changes.
-        let row = out.lines().position(|l| l.contains("Hourly model budget")).unwrap() as u16;
+        let row = out.lines().position(|l| l.contains("Look interval while active")).unwrap() as u16;
         click(&mut a, (5, row));
-        assert!(FIELDS[sel(&a)].0 == Field::Budget);
-        assert!(sized(&a, w, h).lines().nth(row as usize).unwrap().contains("▸ Hourly model budget"));
-        let budget = a.cfg.budget_per_hour;
+        assert!(FIELDS[sel(&a)].0 == Field::BusyLook);
+        assert!(sized(&a, w, h).lines().nth(row as usize).unwrap().contains("▸ Look interval while active"));
+        let before = Field::BusyLook.value(&a.cfg);
         click(&mut a, (5, row));
-        assert!(a.cfg.budget_per_hour > budget);
+        assert_ne!(Field::BusyLook.value(&a.cfg), before);
         // Where it all fits the wheel changes nothing.
         let before = sized(&a, 116, 50);
         wheel_over(&mut a, "Endpoint", (116, 50), MouseEventKind::ScrollDown);
@@ -3457,7 +3543,7 @@ mod tests {
         let list = sized(&a, 116, 23);
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 23);
-        assert!(open.contains("▸   Request options") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
+        assert!(open.contains("▸     Request options") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
         press(&mut a, KeyCode::Esc);
         assert_eq!(sized(&a, 116, 23), list, "the list comes back as it was");
         press(&mut a, KeyCode::Enter);
@@ -3531,7 +3617,7 @@ mod tests {
         press(&mut a, KeyCode::Up);
         wheel_over(&mut a, "▸ + Add a rule", (60, 16), MouseEventKind::ScrollDown);
         assert!(sized(&a, 60, 16).contains("▸ + Add a rule"));
-        assert!(render(&a).contains("Rust regular expressions"));
+        assert!(render(&a).contains("Rust regular expression"));
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, "Notes");
         press(&mut a, KeyCode::Enter);
@@ -3615,7 +3701,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 30);
         assert!(open.contains("Tools · always on") && open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
-        assert!(open.contains("Desktop actions on what Cube sees"), "{open}");
+        assert!(open.contains("Control apps with clicks"), "{open}");
         // Shell, the last row: on.
         press(&mut a, KeyCode::Up);
         press(&mut a, KeyCode::Right);
