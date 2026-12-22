@@ -16,7 +16,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 pub use cube_frame::input::{Button, Route, TAP};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -34,7 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GetCursorPos, GetSystemMetrics,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, ClipCursor, GetClipCursor, GetCursorPos, GetSystemMetrics,
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
@@ -419,13 +419,25 @@ pub fn cursor_location() -> (f64, f64) {
     (p.x as f64, p.y as f64)
 }
 
-/// Absolute coordinates over the whole virtual desktop, 0..=65535.
-fn normalized(x: f64, y: f64) -> (i32, i32) {
-    let (vx, vy, vw, vh) = unsafe {
+/// The virtual desktop: left, top, width, height.
+fn virtual_desktop() -> (i32, i32, i32, i32) {
+    unsafe {
         (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
-    };
-    let n = |v: f64, origin: i32, size: i32| (((v - origin as f64) * 65535.0 / (size.max(2) - 1) as f64).round() as i32).clamp(0, 65535);
-    (n(x, vx, vw), n(y, vy, vh))
+    }
+}
+
+/// A pixel as an absolute mouse coordinate. Windows divides the desktop into
+/// 65,536 steps and rounds down, so round up to land on the same pixel (lab 59).
+fn absolute(v: f64, origin: i32, size: i32) -> i32 {
+    let size = size.max(1) as i64;
+    let pixel = (v.round() as i64 - origin as i64).clamp(0, size - 1);
+    ((pixel * 65536 + size - 1) / size) as i32
+}
+
+/// Absolute coordinates over the whole virtual desktop.
+fn normalized(x: f64, y: f64) -> (i32, i32) {
+    let (vx, vy, vw, vh) = virtual_desktop();
+    (absolute(x, vx, vw), absolute(y, vy, vh))
 }
 
 fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
@@ -479,6 +491,54 @@ fn press(button: Button, down: bool) -> Result<(), String> {
         send(&[event]); // best effort: don't leave the button held
     }
     result
+}
+
+/// The pointer held on the pixel it landed on, so a nudge of the mouse between
+/// the move and the press can't take the click elsewhere (opensky 8be06d3).
+struct Pin {
+    at: POINT,
+    /// The confinement before, and ours. None: Windows refused, only `check` guards.
+    clip: Option<(RECT, RECT)>,
+}
+
+impl Pin {
+    /// Right after `move_to(x, y)`.
+    fn at(x: f64, y: f64) -> Result<Self, String> {
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at) }.map_err(|e| format!("can't check where the pointer is: {e}"))?;
+        if (at.x as f64 - x).abs() > 1.0 || (at.y as f64 - y).abs() > 1.0 {
+            return Err("the pointer was moved away just before the press; nothing was pressed".into());
+        }
+        let ours = RECT { left: at.x, top: at.y, right: at.x + 1, bottom: at.y + 1 };
+        let mut before = RECT::default();
+        let held = unsafe { GetClipCursor(&mut before).is_ok() && ClipCursor(Some(&ours)).is_ok() };
+        Ok(Self { at, clip: held.then_some((before, ours)) })
+    }
+
+    /// Call right before a press: the click goes wherever the pointer is.
+    fn check(&self) -> Result<(), String> {
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p) }.map_err(|e| format!("can't check where the pointer is: {e}"))?;
+        if p != self.at {
+            return Err("the pointer was moved away just before the press".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let Some((before, ours)) = self.clip else { return };
+        let mut now = RECT::default();
+        // The click may have made a game confine the pointer itself: leave that.
+        if unsafe { GetClipCursor(&mut now) }.is_err() || now != ours {
+            return;
+        }
+        let (x, y, w, h) = virtual_desktop();
+        // Not confined reads as the whole desktop: lift ours, so it can't outlive a display change.
+        let free = before == RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let _ = unsafe { ClipCursor(if free { None } else { Some(&before) }) };
+    }
 }
 
 struct RestoreDpi(DPI_AWARENESS_CONTEXT);
@@ -566,11 +626,13 @@ pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) -> Result
     wait_modifiers_up()?;
     check_point(x, y)?;
     move_to(x, y)?;
+    let pin = Pin::at(x, y)?;
     sleep(Duration::from_millis(30));
     for n in 1..=count.max(1) {
         if n > 1 {
             sleep(Duration::from_millis(60));
         }
+        pin.check().map_err(|e| format!("{e}; {} of {} clicks were sent", n - 1, count.max(1)))?;
         press(button, true)?;
         sleep(Duration::from_millis(40));
         press(button, false)?;
@@ -585,8 +647,11 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
     check_point(x1, y1)?;
     check_point(x2, y2)?;
     move_to(x1, y1)?;
+    let pin = Pin::at(x1, y1)?;
     sleep(Duration::from_millis(40));
+    pin.check().map_err(|e| format!("{e}; nothing was dragged"))?;
     press(Button::Left, true)?;
+    drop(pin);
     sleep(Duration::from_millis(80));
     let steps = 16;
     for i in 1..=steps {
@@ -796,6 +861,22 @@ mod tests {
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [66, 2]);
         let long = "x".repeat(200);
         assert!(text_batches(&long).iter().all(|b| b.len() == TYPE_CHUNK * 2 || b.len() == 200 * 2 % (TYPE_CHUNK * 2)));
+    }
+
+    #[test]
+    fn absolute_coordinates_land_on_their_pixel() {
+        for size in [1, 1280, 1366, 1920, 2560, 3440, 3840, 4480, 7680] {
+            for origin in [0, -2560] {
+                for v in 0..size {
+                    let a = absolute((v + origin) as f64, origin, size) as i64;
+                    assert!((0..65536).contains(&a));
+                    assert_eq!(a * size as i64 / 65536, v as i64, "{v} of {size}");
+                }
+            }
+        }
+        // Outside the desktop: its edge (`move_to` then sees the miss).
+        assert_eq!(absolute(-5.0, 0, 1920), 0);
+        assert_eq!(absolute(5000.0, 0, 1920), absolute(1919.0, 0, 1920));
     }
 
     #[test]

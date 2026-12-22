@@ -269,6 +269,26 @@ fn guard_pointer() -> Result<(), String> {
     at_pointer.or(d.active_pid).map_or(Ok(()), guard_prompt)
 }
 
+/// Press a button at (x, y), where the pointer was just moved: a press goes
+/// wherever the pointer is, and a nudge of the mouse may have moved it since.
+/// Only X11 and Hyprland say at once where it is; elsewhere the press just goes.
+fn press_at(code: i32, x: f64, y: f64) -> Result<(), String> {
+    let now = match via() {
+        Via::X11 => crate::x11::cursor(),
+        Via::Wlr if desk::route() == DeskRoute::Hypr => crate::hypr::cursor(),
+        _ => None,
+    };
+    if now.is_some_and(|p| moved_off(p, (x, y))) {
+        return Err("the pointer was moved away just before the press".into());
+    }
+    button(code, true)
+}
+
+/// Positions come back in whole pixels, so a little off is still there.
+fn moved_off(now: (f64, f64), at: (f64, f64)) -> bool {
+    (now.0 - at.0).abs() > 2.0 || (now.1 - at.1).abs() > 2.0
+}
+
 fn button(code: i32, down: bool) -> Result<(), String> {
     if down {
         guard_pointer()?;
@@ -473,6 +493,11 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         return focus.send(plan.into_iter().map(|s| (Key::Code(s.code), s.mods)), Duration::ZERO);
     }
     let syms: Vec<i32> = text.chars().filter(|c| !c.is_control()).map(keysym).collect();
+    // An X11 app can read a virtual keyboard's own keymap wrong and get other
+    // characters (opensky ff43159, with wtype, which types as `vinput` does; lab 59).
+    if wlr() && desk::route() == DeskRoute::Hypr && !syms.is_empty() && crate::hypr::active_is_xwayland() {
+        return Err("nothing typed: this app runs through XWayland, where typed text can arrive as other characters; it has to be opened in Wayland mode, or the person can type this".into());
+    }
     if wlr() {
         crate::vinput::preload(&syms)?;
     } else if via() == Via::X11 {
@@ -552,7 +577,7 @@ pub fn click(route: Route, x: f64, y: f64, button_: Button, count: i64) -> Resul
             if n > 1 {
                 sleep(Duration::from_millis(60));
             }
-            button(code, true)?;
+            press_at(code, x, y).map_err(|e| format!("{e}; {} of {} clicks were sent", n - 1, count.max(1)))?;
             sleep(Duration::from_millis(40));
             button(code, false)?;
         }
@@ -566,7 +591,7 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
     as_own(|| {
         motion(x1, y1)?;
         sleep(Duration::from_millis(40));
-        button(BTN_LEFT, true)?;
+        press_at(BTN_LEFT, x1, y1).map_err(|e| format!("{e}; nothing was dragged"))?;
         sleep(Duration::from_millis(80));
         let steps = 16;
         let mut at = (x1, y1);
@@ -678,6 +703,12 @@ mod tests {
     #[test]
     fn wheel_clicks_round_to_110_px() {
         assert_eq!([100, -100, 50, 1, 0, 400, -1500, 50_000].map(wheel_clicks), [1, -1, 1, 1, 0, 4, -14, 100]);
+    }
+
+    #[test]
+    fn a_nudged_pointer_is_off_the_point() {
+        assert!(!moved_off((100.0, 201.0), (100.6, 199.5)));
+        assert!(moved_off((104.0, 200.0), (100.0, 200.0)) && moved_off((100.0, 190.0), (100.0, 200.0)));
     }
 
     #[test]

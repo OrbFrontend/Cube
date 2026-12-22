@@ -18,6 +18,9 @@ const ENOUGH_SPEECH: Duration = Duration::from_millis(100);
 const ROOM: Duration = Duration::from_millis(200);
 /// Quieter than this is never speech, however quiet the room.
 const MIN_SPEECH_RMS: f32 = 0.01;
+/// A sample counts for at most this many times the speech threshold: a key tap
+/// is a peak of a millisecond, louder than a vowel over a whole frame (lab 59).
+const PEAK: f32 = 4.0;
 /// One step of the speech detector.
 const FRAME: Duration = Duration::from_millis(20);
 /// A microphone that gives only exact zeros this long is off (macOS gives
@@ -35,6 +38,11 @@ pub enum Ended {
     Stopped,
     /// The time allowed ran out.
     TimeUp,
+}
+
+/// The loudness of a frame, no sample counting for more than `cap`.
+fn rms(frame: &[f32], cap: f32) -> f32 {
+    (frame.iter().map(|s| s.abs().min(cap).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
 /// Follows a recording as it comes in and says when you've finished talking:
@@ -69,17 +77,17 @@ impl Talk {
             let f = &self.pending[at..at + self.frame];
             at += self.frame;
             self.any_sound |= f.iter().any(|&s| s != 0.0);
-            let rms = (f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32).sqrt();
             self.frames += 1;
             if self.frames <= self.frames_in(ROOM) {
-                self.room.push(rms);
+                self.room.push(rms(f, f32::INFINITY));
                 self.floor = self.room.iter().sum::<f32>() / self.room.len() as f32;
                 continue;
             }
             if !self.any_sound && self.frames >= self.frames_in(DEAD_MIC) {
                 return Err(NO_SOUND.into());
             }
-            if rms > (3.0 * self.floor).max(MIN_SPEECH_RMS) {
+            let threshold = (3.0 * self.floor).max(MIN_SPEECH_RMS);
+            if rms(f, PEAK * threshold) > threshold {
                 self.speech_frames += 1;
                 self.quiet_frames = 0;
             } else {
@@ -485,6 +493,36 @@ mod tests {
         audio.extend(tone(rate, 0.04, 0.5));
         audio.extend(noise(rate, 9.0, 0.002));
         assert_eq!(run(rate, &audio).unwrap().unwrap().0, Ended::NothingSaid);
+    }
+
+    /// `audio` with a loud 1 ms key tap every 150 ms from `from` seconds on.
+    fn typing_over(rate: u32, mut audio: Vec<f32>, from: f64) -> Vec<f32> {
+        let (start, every, tap) = ((rate as f64 * from) as usize, rate as usize * 150 / 1000, rate as usize / 1000);
+        for at in (start..audio.len() - tap).step_by(every) {
+            for (i, s) in audio[at..at + tap].iter_mut().enumerate() {
+                *s = if i % 2 == 0 { 0.9 } else { -0.9 };
+            }
+        }
+        audio
+    }
+
+    #[test]
+    fn typing_isnt_speech() {
+        for rate in [16_000, 48_000] {
+            let audio = typing_over(rate, noise(rate, 10.0, 0.002), 0.5);
+            assert_eq!(run(rate, &audio).unwrap().unwrap().0, Ended::NothingSaid);
+        }
+    }
+
+    #[test]
+    fn typing_after_speech_doesnt_keep_it_open() {
+        let rate = 48_000;
+        let mut audio = noise(rate, 0.5, 0.002);
+        audio.extend(tone(rate, 1.0, 0.3));
+        audio.extend(noise(rate, 3.0, 0.002));
+        let (ended, at) = run(rate, &typing_over(rate, audio, 1.6)).unwrap().unwrap();
+        assert_eq!(ended, Ended::Paused);
+        assert!((2.6..2.9).contains(&at), "{at}");
     }
 
     #[test]
