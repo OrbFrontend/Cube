@@ -262,7 +262,9 @@ pub(crate) fn wheel(n: i32) -> Result<(), String> {
 
 /// An evdev keycode (Linux input codes): X keycodes are evdev + 8.
 pub(crate) fn key_code(evdev: i32, down: bool) -> Result<(), String> {
-    fake(if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT }, (evdev + 8) as u8, 0, 0)
+    fake(if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT }, (evdev + 8) as u8, 0, 0)?;
+    // A release the server hasn't read when the process exits is lost, and the key stays down.
+    if down { Ok(()) } else { x()?.c.sync().map_err(err) }
 }
 
 /// The keyboard map, cached: keycode → keysyms.
