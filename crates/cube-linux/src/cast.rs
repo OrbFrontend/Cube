@@ -10,7 +10,7 @@
 //!
 //! The first time, the desktop asks you (KDE: a dialog; Hyprland: the share
 //! picker, where "allow restore token" must be ticked); the grant is kept with
-//! a restore token, so later runs start silently. One session per run, not one
+//! a restore token per launcher, so later runs start silently. One session per run, not one
 //! per capture: KDE posts a notification for every new session (lab note 15).
 
 use std::collections::HashMap;
@@ -60,10 +60,55 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static LAST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 
+/// The restore token's file. The desktop ties a grant to the app that started
+/// Cube (its app id comes from the systemd unit), so each launcher keeps its
+/// own: with one file, allowing Cube in one terminal made KDE ask again in the
+/// other, every time. A launcher without an app unit (ssh) uses the plain name.
 fn token_file(input: bool) -> std::path::PathBuf {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    match launcher(&cgroup) {
+        Some(app) => shared_token_file(input).with_file_name(format!("{}-{app}", token_name(input))),
+        None => shared_token_file(input),
+    }
+}
+
+fn token_name(input: bool) -> &'static str {
     // The RemoteDesktop name predates screen capture through it: kept, so an
     // existing grant still restores silently.
-    portal::state_dir().join(if input { "remote-desktop-token" } else { "screencast-token" })
+    if input { "remote-desktop-token" } else { "screencast-token" }
+}
+
+/// Where older versions kept the one token, for every launcher.
+fn shared_token_file(input: bool) -> std::path::PathBuf {
+    portal::state_dir().join(token_name(input))
+}
+
+/// This launcher's token, else the shared one (perhaps this launcher's grant
+/// from an older version; if it is another's, the desktop just asks).
+fn saved_token(input: bool) -> Option<String> {
+    [token_file(input), shared_token_file(input)]
+        .iter()
+        .find_map(|f| std::fs::read_to_string(f).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
+}
+
+/// Ask again next time. The shared one goes too, or it would be restored instead.
+fn forget_token(input: bool) {
+    let _ = std::fs::remove_file(token_file(input));
+    let _ = std::fs::remove_file(shared_token_file(input));
+}
+
+/// The app whose systemd unit this process is in, from `/proc/self/cgroup`:
+/// `app-<app>-<random>.scope`, `app-<app>@<random>.service` (systemd's
+/// desktop environment naming), without the part that changes per start.
+fn launcher(cgroup: &str) -> Option<String> {
+    let unit = cgroup.trim().rsplit('/').find_map(|u| u.strip_prefix("app-"))?;
+    let name = unit.rsplit_once('.')?.0;
+    let app = match name.split_once('@') {
+        Some((app, _)) => app,
+        None => name.rsplit_once('-').map_or(name, |(app, _)| app),
+    };
+    let safe: String = app.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    (!safe.is_empty()).then_some(safe)
 }
 
 fn portal_prop(iface: &str, name: &str) -> Option<u32> {
@@ -116,7 +161,7 @@ fn open() -> Result<Session, String> {
     }
     let kind = if input { "RemoteDesktop" } else { "ScreenCast" };
     let session = portal::create_session(kind)?;
-    let restore = std::fs::read_to_string(token_file(input)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let restore = saved_token(input);
     // A later step failing leaves no half-open session behind (KDE notifies per session).
     struct Closer(Option<OwnedObjectPath>);
     impl Drop for Closer {
@@ -199,7 +244,7 @@ fn open() -> Result<Session, String> {
     }
     if !keep_token(input, devices, monitors.len()) {
         // Ask again next run. A screen without input still works for this session.
-        let _ = std::fs::remove_file(token_file(input));
+        forget_token(input);
     } else if let Some(t) = portal::get::<String>(&started, "restore_token") {
         let _ = std::fs::create_dir_all(portal::state_dir());
         let _ = std::fs::write(token_file(input), t);
@@ -286,7 +331,7 @@ pub(crate) fn ask_input_again() -> Result<(OwnedObjectPath, Vec<Monitor>), Strin
             reset();
             // For NO_MONITOR, open already removed the token for that session kind.
             if e == NOT_ALLOWED {
-                let _ = std::fs::remove_file(token_file(true));
+                forget_token(true);
             }
             input_session()
         }
@@ -408,6 +453,17 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_launcher_has_its_own_name() {
+        let l = |unit: &str| super::launcher(&format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n"));
+        assert_eq!(l("app-org.kde.konsole-1918.scope/main.scope").as_deref(), Some("org.kde.konsole"));
+        assert_eq!(l("app-org.kde.konsole-2044.scope/tab(77).scope"), l("app-org.kde.konsole-1918.scope"));
+        assert_eq!(l("app-gnome-code\\x2durl-99.scope").as_deref(), Some("gnome-code_x2durl"));
+        assert_eq!(l("app-org.kde.yakuake@autostart.service").as_deref(), Some("org.kde.yakuake"));
+        assert_eq!(super::launcher("0::/user.slice/user-1000.slice/session-32.scope\n"), None);
+        assert_eq!(super::launcher(""), None);
+    }
+
     #[test]
     fn restore_only_usable_grants() {
         assert!(!super::keep_token(true, 3, 0));
