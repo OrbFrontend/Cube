@@ -563,8 +563,8 @@ struct App {
     help_back: usize,
     /// The approval on screen: a new question starts at the top.
     approval: RefCell<Option<Shown>>,
-    /// The reply, look or message shown in full in the activity log, by its
-    /// number (see `Shared::log_dropped`), so new entries don't move it.
+    /// The entry shown in full in the activity log, by its number
+    /// (see `Shared::log_dropped`), so new entries don't move it.
     expanded: Option<u64>,
     /// The message opened under "Your messages": a newer one starts closed.
     told_open: Option<String>,
@@ -652,9 +652,11 @@ struct LogView {
     hold: Option<(u64, isize)>,
     /// An entry was just opened: scroll as little as shows it.
     reveal: bool,
-    /// The same for the first entry shown, and how many rows fit, as last drawn.
+    /// The same for the first entry shown, and how many rows and columns
+    /// fit, as last drawn.
     first: (u64, isize),
     rows: usize,
+    width: usize,
 }
 
 /// The model list and the endpoint and key it was fetched with.
@@ -959,15 +961,24 @@ const QUIT_GRACE: Duration = Duration::from_millis(1500);
 /// buttons ignore clicks until it has been visible this long.
 const CLICK_GUARD: Duration = Duration::from_millis(600);
 
-/// Replies, looks and your messages can be long; ↑↓ or a click opens
-/// them in full.
-fn expands(k: Kind) -> bool {
-    matches!(k, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User)
+/// Whether ↑↓ or a click opens this entry in full: replies, looks and your
+/// messages always, any other where its line is cut at `width`.
+fn expands(e: &ambient::Entry, width: usize) -> bool {
+    matches!(e.kind, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User) || one_line(&e.text).width() > entry_room(width)
 }
 
 /// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
 /// the tag in seven columns, and a space.
 const ENTRY_INDENT: usize = 17;
+
+/// Columns for an entry's text in a log this wide.
+fn entry_room(width: usize) -> usize {
+    width.saturating_sub(ENTRY_INDENT).max(1)
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// `offered`: a newer release, if the check at start finds one (`update::check`).
 fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>) -> Result<(), String> {
@@ -1931,9 +1942,10 @@ impl App {
     fn expand_next(&mut self, older: bool) {
         let s = self.shared.lock();
         let at = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).map(|i| i as usize).filter(|&i| i < s.log().len());
-        let hit = |&(_, e): &(usize, &ambient::Entry)| expands(e.kind);
-        let all = s.log().iter().enumerate();
         let v = self.log_view.get_mut();
+        let width = v.width;
+        let hit = |&(_, e): &(usize, &ambient::Entry)| expands(e, width);
+        let all = s.log().iter().enumerate();
         // Scrolled up, the first to open is the newest on screen.
         let end = if v.hold.is_some() { v.first.0.saturating_sub(s.log_dropped()) as usize + v.rows } else { s.log().len() };
         let next = match (at, older) {
@@ -2291,14 +2303,15 @@ impl App {
             if lines.is_empty() {
                 v.first = (id, row);
             }
-            let hit = expands(s.log()[i].kind).then_some(Hit::Entry(id, row));
+            // An open one closes, even if the window grew until it fits.
+            let hit = (open == Some(i) || expands(&s.log()[i], width)).then_some(Hit::Entry(id, row));
             let entry = entry_lines(&s.log()[i], open == Some(i), width);
             lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
             hits.resize(lines.len(), hit);
         }
         // Where it would be anyway isn't held: new entries move it along.
         v.hold = (top != newest).then_some(v.first);
-        (v.reveal, v.rows) = (false, rows);
+        (v.reveal, v.rows, v.width) = (false, rows, width);
         self.log_view.set(v);
         let newer = (0..n).filter(|&i| line(i) >= end).count();
         let title = if open.is_some_and(|o| line(o) < end && line(o) + tall > end) {
@@ -2680,7 +2693,7 @@ impl App {
             Line::from(""),
             h("Shortcuts"),
             Line::from("Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit."),
-            Line::from("PgUp and PgDn scroll the activity log or settings help. Click a message to expand it."),
+            Line::from("PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it."),
             Line::from(cube_core::os::SELECT_TEXT),
         ];
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
@@ -2802,12 +2815,11 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Line<'static
         _ => Style::new(),
     };
     let tag_style = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
-    let room = width.saturating_sub(ENTRY_INDENT).max(1);
+    let room = entry_room(width);
     let body: Vec<String> = if open {
         e.text.lines().flat_map(|l| wrap(l, room)).collect()
     } else {
-        let flat = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        vec![ellipsize(&flat, room)]
+        vec![ellipsize(&one_line(&e.text), room)]
     };
     let head = [Span::styled(format!("{} ", e.clock), Style::new().dark_gray()), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
     body.into_iter()
@@ -3215,12 +3227,14 @@ mod tests {
         a.key(KeyEvent::from(KeyCode::Up));
         let open = render(&a);
         assert!(open.contains("1. Someone shared a build link.") && open.contains("after the demo.") && open.contains("Cube’s terminal has focus"), "{open}");
-        // Up again: the entry before it that opens (Tell, User, Look and
-        // Idle), skipping the rest.
+        // Up again: the entry before it that opens, skipping short lines
+        // of the other kinds.
         a.key(KeyEvent::from(KeyCode::Up));
         assert_eq!(a.expanded, Some(1 + 8));
         a.key(KeyEvent::from(KeyCode::Up));
         assert_eq!(a.expanded, Some(1 + 7), "your message opens too");
+        a.key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(a.expanded, Some(1 + 4), "the step's line is cut");
         a.key(KeyEvent::from(KeyCode::Up));
         assert_eq!(a.expanded, Some(1 + 2));
         a.key(KeyEvent::from(KeyCode::Up));
@@ -3236,7 +3250,7 @@ mod tests {
         t.draw(|f| a.draw(f)).unwrap();
         let short = format!("{}", t.backend());
         assert!(short.contains("A dialogue with three replies") && short.contains("newer below"), "{short}");
-        for _ in 0..5 {
+        for _ in 0..6 {
             a.key(KeyEvent::from(KeyCode::Down));
         }
         assert_eq!(a.expanded, None);
@@ -3256,6 +3270,35 @@ mod tests {
         a.key(KeyEvent::from(KeyCode::Up));
         let open = render(&a);
         assert!(open.contains("then run the regression suite"), "{open}");
+    }
+
+    /// A line of any kind opens where it is cut, by click or ↑, and not
+    /// where it fits.
+    #[test]
+    fn any_cut_line_opens() {
+        let mut a = app(Screen::Home);
+        let first = a.shared.lock().log().len() as u64;
+        let text = format!("click t5 {}last step", "then click t6 ".repeat(10));
+        let kinds = [Kind::Info, Kind::Act, Kind::Step, Kind::Yield, Kind::Hold, Kind::Pause, Kind::Error];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let clock = format!("15:00:0{i}");
+            a.shared.lock().push_log(ambient::Entry { clock: clock.clone(), kind, text: text.clone() });
+            assert!(!render(&a).contains("last step"));
+            tap(&mut a, &clock);
+            assert_eq!(a.expanded, Some(first + i as u64));
+            assert!(render(&a).contains("last step"));
+            // Wide enough for one line, it still closes.
+            let at = spot_in(&a, &clock, (240, 30));
+            click(&mut a, at);
+            assert_eq!(a.expanded, None);
+            let at = spot_in(&a, &clock, (240, 30));
+            click(&mut a, at);
+            assert_eq!(a.expanded, None, "nothing is cut");
+        }
+        render(&a);
+        press(&mut a, KeyCode::Up);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.expanded, Some(first + 5));
     }
 
     /// Draw at 110×30 and return where `text` starts.
@@ -3310,7 +3353,7 @@ mod tests {
     #[test]
     fn clicks() {
         let (mut a, rx) = app_with(Screen::Home);
-        // A reply opens and closes; lines that don't expand do nothing.
+        // A reply opens and closes; a short line of another kind does nothing.
         let at = spot(&a, "The guard accepted");
         click(&mut a, at);
         assert_eq!(a.expanded, Some(9));
