@@ -1,6 +1,6 @@
 //! Cube’s terminal UI, ambient and task modes, and desktop diagnostics.
 
-use std::process::ExitCode;
+use std::io::Write;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -785,18 +785,31 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
 }
 
-fn main() -> ExitCode {
+/// End Cube now. On macOS and Linux a usual exit first runs the destructors of
+/// ONNX Runtime's C++ globals, under a thread that may still be loading a model
+/// (`platform::ocr::prepare` at start): quitting then crashed. Windows ends the
+/// other threads first.
+fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    unsafe { libc::_exit(code) };
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
+fn main() {
     // Die quietly on a closed pipe (`cube ax dump | head`) instead of panicking.
     #[cfg(unix)]
     unsafe { signal(13 /* SIGPIPE */, 0 /* SIG_DFL */) };
     platform::init();
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    let code = match run() {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    let _ = std::io::stdout().flush();
+    exit(code)
 }
 
 #[cfg(test)]
@@ -816,6 +829,27 @@ mod tests {
         // What `cube type --pid $EMPTY TEXT` leaves once TEXT is taken.
         assert_eq!(target_pid(&mut args(&["--pid"])), Err("--pid needs a value".into()));
         assert_eq!(target_pid(&mut args(&["--app"])), Err("--app needs a value".into()));
+    }
+
+    /// Ending Cube runs nothing registered for exit, which is where C++ globals
+    /// are destroyed. The test starts itself as the Cube that ends.
+    #[cfg(unix)]
+    #[test]
+    fn exits_without_exit_handlers() {
+        const ENDS: &str = "CUBE_TEST_EXIT";
+        extern "C" fn handler() {
+            unsafe { libc::_exit(99) }
+        }
+        if std::env::var_os(ENDS).is_some() {
+            assert_eq!(unsafe { libc::atexit(handler) }, 0);
+            exit(7);
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::exits_without_exit_handlers"])
+            .env(ENDS, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(7), "{ended:?}");
     }
 
     #[test]

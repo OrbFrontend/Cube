@@ -1566,7 +1566,7 @@ impl App {
                 Some(exe) => restart(&exe),
                 None => eprintln!("The engine didn't stop within {} s of quitting; exiting anyway.", QUIT_GRACE.as_secs_f64()),
             }
-            std::process::exit(0);
+            crate::exit(0);
         });
         updated
     }
