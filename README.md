@@ -60,7 +60,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 ## Getting Started
 
-Paste the command for your system into a terminal. It downloads the latest release, checks it, and installs it for your user only, without admin rights. When it finishes, it tells you what to run next.
+Paste the command for your system into a terminal. It downloads the latest release, checks it, and installs it for your user only, without admin rights. When it finishes, it tells you what to run next. On Windows, it also adds Cube to the Start menu.
 
 macOS and Linux:
 
@@ -77,6 +77,8 @@ powershell -c "irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/insta
 macOS may warn you about pasting into Terminal. That is a general warning for text copied from a browser: choose Paste Anyway to go on. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first.
 
 Cube looks for updates when it starts. Press Enter to update, and Cube restarts by itself. You can also run `cube update`, or turn the check off in Settings › Check for updates. Builds from source don't update.
+
+To remove Cube on Windows, delete `%LOCALAPPDATA%\Programs\Cube` and `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Cube.lnk`.
 
 To install by hand, download the archive for your system from [Releases](../../releases): macOS (Apple Silicon or Intel), Linux and Windows (x86_64 or ARM64). Unpack it and keep `cube` together with the library beside it (ONNX Runtime, for OCR and voice). The builds aren't signed. macOS stops a `cube` downloaded in a browser: run `xattr -d com.apple.quarantine cube` once, or allow it in System Settings → Privacy & Security. Windows may show SmartScreen: More info → Run anyway.
 

@@ -87,19 +87,43 @@
         $key.Close()
     }
 
+    # The icon comes from cube.exe. Cube works without the shortcut, so a
+    # failure here doesn't stop the install.
+    $exe = Join-Path $app 'cube.exe'
+    $menu = [Environment]::GetFolderPath('Programs')
+    $link = Join-Path $menu 'Cube.lnk'
+    try {
+        # Not WScript.Shell, which garbles letters outside the system's code
+        # page. This one only edits a shortcut, so it starts from an empty file.
+        [IO.File]::WriteAllBytes($link, [byte[]]@())
+        $shortcut = (New-Object -ComObject Shell.Application).NameSpace($menu).ParseName('Cube.lnk').GetLink
+        $shortcut.Path = $exe
+        $shortcut.WorkingDirectory = $env:USERPROFILE
+        $shortcut.Description = 'Cube'
+        $shortcut.Save()
+        $inMenu = $true
+    } catch {
+        $inMenu = $false
+        Remove-Item $link -ErrorAction SilentlyContinue
+    }
+
     Write-Host "Installed Cube $tag in $app."
+    if ($inMenu) {
+        Write-Host 'To start, open Cube from the Start menu.'
+    } else {
+        Write-Host "Couldn't add Cube to the Start menu."
+    }
     if (($env:Path -split ';') -contains $app) {
-        Write-Host 'To start, run: cube setup'
+        Write-Host 'From a terminal, run: cube setup'
     } else {
         # A window reads PATH only when it opens, and a child process such as
         # powershell -c can't change it there. This line reaches the window
         # only if the script runs in the user's own PowerShell session.
         $env:Path = "$($env:Path.TrimEnd(';'));$app"
         # Has to work in both cmd and PowerShell, which quote paths differently.
-        $here = Join-Path $app 'cube.exe'
+        $here = $exe
         if ($here -match '\s') { $here = "cmd /c `"$here`"" }
-        Write-Host ''
-        Write-Host "This window can't find cube yet. Open a new terminal window and run: cube setup"
-        Write-Host "Or, to start in this window, run: $here setup"
+        Write-Host 'From a new terminal window, run: cube setup'
+        Write-Host "From this window, which can't find cube yet, run: $here setup"
     }
 }
