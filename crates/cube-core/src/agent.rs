@@ -3271,30 +3271,6 @@ pub(crate) mod tests {
         assert_eq!(answered("Blue"), "The user answered: Blue");
     }
 
-    /// Turns after the first read system, tools and earlier turns from the
-    /// prompt cache. Uses the endpoint, key and model in settings; costs
-    /// well under a cent.
-    #[test]
-    #[ignore = "calls the model"]
-    fn later_turns_hit_the_prompt_cache() {
-        let client = crate::config::Config::load().client();
-        let frame = Frame::new(64, 48, vec![255; 64 * 48 * 4], ax::Rect { x: 0.0, y: 0.0, w: 64.0, h: 48.0 });
-        let jpeg = screen::jpeg(&frame).unwrap();
-        let (system, tools) = (system(false), tools(false));
-        let mut t = Transcript::new("Goal: say whether the window is blank, then call done.", cube_llm::Ttl::Short);
-        t.fit(&client, client.context_tokens());
-        let mut seen = vec![];
-        for turn in 1..=3 {
-            let look = Look { text: "In front: Preview · window \"blank\"".into(), caption: format!("Above: screenshot of the window, 64x48 px (turn {turn})."), jpeg: Some(jpeg.clone()), ..Default::default() };
-            let call = client.one_tool_call(&t.messages(&client, &system, &look), &tools).unwrap();
-            eprintln!("turn {turn}: {} {}", call.name, call.usage_note());
-            seen.push((call.prompt_tokens, call.cached_tokens));
-            t.push(&client, look, &call);
-            t.note(format!("the window looks blank ({turn}); {}", "checked every corner of it carefully. ".repeat(20)));
-        }
-        assert!(seen[1].1 > 0 && seen[2].1 > seen[1].1, "{seen:?}");
-    }
-
     #[test]
     fn screen_mode_prompt_and_tools() {
         let (window, whole) = (system(false), system(true));

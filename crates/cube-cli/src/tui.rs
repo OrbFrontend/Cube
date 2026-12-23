@@ -2857,7 +2857,7 @@ impl App {
             Line::from("Choose an endpoint and model in Settings. Add a key if your provider requires one. Cube waits for your first message before looking at your screen."),
             Line::from(""),
             h("Messages"),
-            Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot or switch back to your app to act."),
+            Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act."),
             Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
             Line::from("Cube remembers recent messages across restarts. Press Ctrl+L twice to clear them and the activity log, and start fresh."),
             Line::from(""),

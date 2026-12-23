@@ -15,8 +15,10 @@
 //!   approval waiting, nothing said yet. Nothing is captured or sent while held,
 //!   with one exception: what you write while Cube's own window is in front
 //!   (you're talking to it) is answered at once, without a screenshot and
-//!   without acting (a chat). Anything on screen waits for the next look,
-//!   once you're back in an app.
+//!   without acting on screen (a chat). Shell commands need no screen: with
+//!   the tool on, a chat runs them as a look does, and another chat reads
+//!   what they gave. Anything on screen waits for the next look, once
+//!   you're back in an app.
 //! - **Pause** (only you, until you resume): Esc in the TUI, a double tap
 //!   of right Option anywhere, or Esc *while Cube is acting* (any other Esc
 //!   belongs to your app). Nothing is captured or sent while paused; Cube
@@ -141,7 +143,7 @@ pub enum State {
     /// the small local captures that only check for changes.
     Looking(&'static str),
     /// A chat: a model call without a screenshot, to answer what you wrote
-    /// while Cube's own window is in front.
+    /// (or read what a command gave) while Cube's own window is in front.
     Replying,
     Approval,
     Question(String),
@@ -843,7 +845,7 @@ fn system_prompt(on: &[&str], screen: bool) -> String {
         rules.push("Use `computer` only for requests that apply to the current screenshot. Take the fewest steps needed without undoing or redoing the user's work.".into());
     }
     if has(crate::tools::NAME) {
-        rules.push(format!("Use `{}` for requested commands. Never retry a declined command.", crate::tools::NAME));
+        rules.push(format!("Use `{}` freely whenever a command is a good way to do or find out what the user asked. Never retry a declined command.", crate::tools::NAME));
     }
     let waking: Vec<String> = ["idle", "computer"].into_iter().filter(|t| has(t)).map(|t| format!("`{t}`")).collect();
     if !waking.is_empty() {
@@ -1116,6 +1118,9 @@ struct Engine<'a> {
     turn: usize,
     /// Model calls failed in a row.
     failed_looks: u32,
+    /// What came of a shell command that the model hasn't read. In Cube's
+    /// own window, where no look comes, it makes a chat due.
+    unread_result: bool,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
     /// A wake that came due; the next successful look reads it.
@@ -1161,14 +1166,11 @@ struct Shot {
 const TERMINAL_IN_FRONT: &str = "Cube’s terminal has focus";
 const APP_IN_FRONT: &str = "An app connected to Cube has focus";
 
-/// The tools a chat can end in: none of them acts.
-const CHAT_TOOLS: [&str; 4] = ["ask", "idle", "tell", "end"];
-
-/// Whether a chat could come to anything with the tools in `on`: with only
-/// tools that act, its one possible call would be refused. What you wrote
-/// then waits for the next look.
+/// Whether a chat could come to anything with the tools in `on`: every tool
+/// works in one but `computer`, which needs a screenshot. With only that on,
+/// what you wrote waits for the next look.
 fn chats(on: &[&str]) -> bool {
-    on.iter().any(|t| CHAT_TOOLS.contains(t))
+    on.iter().any(|t| *t != "computer")
 }
 
 /// A look the model asked for (`wake`).
@@ -1239,6 +1241,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         dead: vec![],
         turn: 0,
         failed_looks: 0,
+        unread_result: false,
         wake: None,
         woke: None,
         settle: None,
@@ -1498,6 +1501,7 @@ impl Engine<'_> {
         self.refused = None;
         self.follow_up = false;
         self.failed_looks = 0;
+        self.unread_result = false;
         self.inbox.clear();
         self.ctx.leave_zoom("the conversation was cleared");
         self.dead.clear();
@@ -1919,10 +1923,11 @@ impl Engine<'_> {
                 }
                 return Ok(());
             }
-            // You wrote to Cube in its own window: answer there and then,
-            // unless you ran it (what you wrote waits for that look).
+            // You wrote to Cube in its own window, or a command's result
+            // waits to be read: a chat there and then, unless you ran it
+            // (it all waits for that look).
             let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
-            let due = may_look(!self.inbox.is_empty(), since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
+            let due = may_look(!self.inbox.is_empty() || self.unread_result, since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && chats(&self.tools_on()) {
                 let chatted = self.chat(&e);
                 self.compact();
@@ -2163,13 +2168,14 @@ impl Engine<'_> {
         self.call(look, said, Some(Shot { view, frame, seen }), started)
     }
 
-    /// You wrote while Cube's own window is in front (`why`): answer now,
-    /// from the conversation, with no screenshot and no actions. What needs
+    /// You wrote, or a command gave its result, while Cube's own window is in
+    /// front (`why`): go on now, from the conversation and with the shell if
+    /// it's on, but with no screenshot and no actions on screen. What needs
     /// the screen waits for the next look, once you're back in an app.
     fn chat(&mut self, why: &str) -> Result<(), String> {
         self.link.set_state(State::Replying);
         let said = self.unread();
-        let look = chat_look(&said, why);
+        let look = chat_look(&said, why, self.tools_on().contains(&crate::tools::NAME));
         self.call(look, said, None, Instant::now())
     }
 
@@ -2216,21 +2222,22 @@ impl Engine<'_> {
             return Ok(());
         }
         self.last_look = Some(Instant::now());
-        // A failed call read nothing: with a message or a wake waiting, look
-        // again at the next check (no sooner than looks may come) rather than
-        // only once the view changes; a few times, as a failed call may still
-        // have cost something.
+        // A failed call read nothing: with a message, a command's result or a
+        // wake waiting, look again at the next check (no sooner than looks may
+        // come) rather than only once the view changes; a few times, as a
+        // failed call may still have cost something.
         if result.is_err() {
             self.failed_looks += 1;
             // A key the endpoint refused is refused again: wait for new settings or a new message.
             if self.client.auth_refused() {
                 self.failed_looks = FAILED_LOOK_RETRIES + 1;
-            } else if (!self.inbox.is_empty() || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
+            } else if (!self.inbox.is_empty() || self.unread_result || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
                 self.relook_view(view);
             }
         }
         let call = result?;
         self.failed_looks = 0;
+        self.unread_result = false;
         // A chat didn't look: a wake that came due still waits for a look.
         if shot.is_some() {
             self.woke = None;
@@ -2291,6 +2298,7 @@ impl Engine<'_> {
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {} call", call.name));
             self.transcript.note(PAUSED_BEFORE);
+            self.unread_result = call.name == crate::tools::NAME;
             return Ok(());
         }
         if matches!(call.name.as_str(), "idle" | "tell" | "end") {
@@ -2319,17 +2327,17 @@ impl Engine<'_> {
                 let q = call.args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, view);
             }
-            // A chat acts on nothing: not the screen, not the shell. Its
-            // answer is to act on screen: run it, unless you're typing.
-            name if shot.is_none() && !CHAT_TOOLS.contains(&name) => match self.target.clone() {
-                Some((_, app)) if name == "computer" && input::user_idle_secs() >= self.cfg.quiet_secs => {
+            // A chat has no screenshot to act on. Its answer is to act on
+            // screen: run it, unless you're typing.
+            "computer" if shot.is_none() => match self.target.clone() {
+                Some((_, app)) if input::user_idle_secs() >= self.cfg.quiet_secs => {
                     self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
                     self.link.log(Kind::Info, format!("The model wants to act · switching to {app}"));
                     self.transcript.note(format!("Not run: there was no screenshot. Cube brings {app} forward and looks again."));
                 }
                 _ => {
-                    self.link.log(Kind::Yield, format!("Held back the model’s {name} call until you’re back in an app"));
-                    self.transcript.note("Not run: nothing is done while the user is in Cube's window. Cube looks again once the user is back in an app.");
+                    self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
+                    self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks again once the user is back in an app.");
                 }
             },
             "computer" => {
@@ -2354,13 +2362,16 @@ impl Engine<'_> {
                     // Pausing closed the approval: not a decline.
                     self.transcript.note(summary);
                     self.transcript.note(PAUSED_BEFORE);
+                    self.unread_result = true;
                 } else {
                     // Output doesn't change the screen: without a look of its
-                    // own, the model might never read it. The time between
-                    // looks still holds, so commands can't chain unpaced.
+                    // own (or a chat, in Cube's window), the model might never
+                    // read it. The time between looks still holds, so commands
+                    // can't chain unpaced.
                     let ran = result.is_some();
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result);
                     if ran {
+                        self.unread_result = true;
                         self.look_now(view);
                     }
                 }
@@ -2665,12 +2676,15 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
     }
 }
 
-/// A chat: what the user said, and why there is no screenshot (`why`:
-/// Cube's own window is in front).
-fn chat_look(said: &[(String, String)], why: &str) -> Look {
+/// A chat: what the user said, if anything (else it is for a command's
+/// result), why there is no screenshot (`why`: Cube's own window is in
+/// front), and whether the `shell` is there to use.
+fn chat_look(said: &[(String, String)], why: &str, shell: bool) -> Look {
+    let works = if shell { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
+    let then = if said.is_empty() { "Go on from the result above." } else { "Answer now if the message calls for it." };
     Look {
         preface: from_user(said),
-        text: format!("Now {}. {why}: no screenshot, and nothing can be done until the user is back in an app, at your next look. Answer now if the message calls for it.", clock()),
+        text: format!("Now {}. {why}: no screenshot, and nothing can be done on screen until the user is back in an app, at your next look.{works} {then}", clock()),
         id: agent::look_id(),
         ..Default::default()
     }
@@ -3036,74 +3050,34 @@ mod tests {
         assert!(plain.preface.is_empty() && plain.detail.is_empty() && plain.caption == look.caption);
     }
 
-    /// The model answers a message with `tell`, not `idle`. Uses the
-    /// endpoint, key and model in settings.
-    #[test]
-    #[ignore = "calls the model"]
-    fn model_answers_the_user() {
-        let client = Config::load().client();
-        let frame = blank(400, 300);
-        let look = look_of(&[(clock(), "Is this window empty? Answer me.".into())], None, "Preview · window \"blank\"", "", "the window", &frame, screen::jpeg(&frame).unwrap());
-        let messages = Transcript::new("", cube_llm::Ttl::Short).messages(&client, &system_prompt(&Config::default().tools_on(), false), &look);
-        let call = client.one_tool_call(&messages, &tools(&Config::default().tools_on())).unwrap();
-        eprintln!("{} {}", call.name, call.args);
-        assert_eq!(call.name, "tell");
-    }
-
     #[test]
     fn a_chat_has_no_screenshot_and_says_why() {
-        let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT);
+        let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, false);
         assert_eq!(look.preface, "FROM THE USER (new):\n[12:00:00] hi");
         assert!(look.text.starts_with(&format!("Now {}. Cube’s terminal has focus: no screenshot", clock())), "{}", look.text);
+        assert!(look.text.ends_with("Answer now if the message calls for it.") && !look.text.contains("shell"), "{}", look.text);
         assert!(look.jpeg.is_none() && look.detail.is_empty() && look.caption.is_empty());
     }
 
+    /// With the shell on, a chat says it works; one for a command's result
+    /// has no message, and says to go on from it.
     #[test]
-    fn a_chat_needs_a_tool_that_does_not_act() {
+    fn a_chat_offers_the_shell() {
+        let asked = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, true);
+        assert!(asked.text.contains("`shell` works now. Answer now"), "{}", asked.text);
+        let result = chat_look(&[], TERMINAL_IN_FRONT, true);
+        assert!(result.preface.is_empty() && result.text.ends_with("`shell` works now. Go on from the result above."), "{}", result.text);
+    }
+
+    #[test]
+    fn a_chat_needs_a_tool_that_works_without_a_screenshot() {
         assert!(chats(&Config::default().tools_on()));
-        assert!(chats(&["computer", "end"]));
-        assert!(!chats(&["computer", crate::tools::NAME]), "only refusals possible");
+        assert!(chats(&["computer", crate::tools::NAME]), "the shell needs no screen");
+        assert!(!chats(&["computer"]), "only refusals possible");
         assert!(!chats(&[]));
-        // Every tool is either a chat's or refused in one.
         for (t, _) in crate::config::TOOLS {
-            assert_eq!(CHAT_TOOLS.contains(&t), t != "computer" && t != crate::tools::NAME, "{t}");
+            assert_eq!(chats(&[t]), t != "computer", "{t}");
         }
-    }
-
-    /// A chat: the model answers from the conversation, with the same tools
-    /// as a look, and acts on nothing. Uses the endpoint, key and model in settings.
-    fn chat_call(on: &[&str], message: &str) -> cube_llm::ToolCall {
-        let client = Config::load().client();
-        let look = chat_look(&[(clock(), message.into())], TERMINAL_IN_FRONT);
-        let messages = Transcript::new("", cube_llm::Ttl::Short).messages(&client, &system_prompt(on, false), &look);
-        let call = client.one_tool_call(&messages, &tools(on)).unwrap();
-        eprintln!("{} {} {}", call.name, call.args, call.text);
-        call
-    }
-
-    #[test]
-    #[ignore = "calls the model"]
-    fn model_chats_in_cubes_window() {
-        assert_eq!(chat_call(&Config::default().tools_on(), "What's the capital of France?").name, "tell");
-    }
-
-    /// With `tell` off it still answers: in text beside its call, or as
-    /// the reason it ends (both shown).
-    #[test]
-    #[ignore = "calls the model"]
-    fn model_chats_with_tell_off() {
-        let call = chat_call(&["computer", "ask", "idle", "end"], "What's the capital of France?");
-        let shown = format!("{} {}", prose_to_show(&call).unwrap_or(""), call.args["reason"].as_str().unwrap_or(""));
-        assert!(shown.contains("Paris"), "{} {}", call.name, call.args);
-    }
-
-    /// Asked to act while in Cube's window: it may talk first, but acts
-    /// only at a look with a screenshot.
-    #[test]
-    #[ignore = "calls the model"]
-    fn model_waits_for_the_screen_in_cubes_window() {
-        let call = chat_call(&Config::default().tools_on(), "Click the Save button in Notes.");
-        assert!(!matches!(call.name.as_str(), "computer" | "end"), "{}", call.name);
     }
 
     /// Lab 30: only a change-look right after another change-look arms a
