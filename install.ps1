@@ -88,5 +88,18 @@
     }
 
     Write-Host "Installed Cube $tag in $app."
-    Write-Host 'To start, open a new terminal and run: cube setup'
+    if (($env:Path -split ';') -contains $app) {
+        Write-Host 'To start, run: cube setup'
+    } else {
+        # A window reads PATH only when it opens, and a child process such as
+        # powershell -c can't change it there. This line reaches the window
+        # only if the script runs in the user's own PowerShell session.
+        $env:Path = "$($env:Path.TrimEnd(';'));$app"
+        # Has to work in both cmd and PowerShell, which quote paths differently.
+        $here = Join-Path $app 'cube.exe'
+        if ($here -match '\s') { $here = "cmd /c `"$here`"" }
+        Write-Host ''
+        Write-Host "This window can't find cube yet. Open a new terminal window and run: cube setup"
+        Write-Host "Or, to start in this window, run: $here setup"
+    }
 }
