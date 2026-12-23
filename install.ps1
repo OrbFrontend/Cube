@@ -1,5 +1,6 @@
-# Installs the latest Cube release on Windows, for this user only:
-#   powershell -c "irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex"
+# Installs the latest Cube release on Windows, for this user only. In PowerShell:
+#   irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex
+# Not as powershell -c "...": Defender has flagged that command line.
 # Run it again to update or repair. Archive names and layout come from
 # .github/workflows/release.yml. Has to work in Windows PowerShell 5.1.
 
@@ -113,17 +114,11 @@
     } else {
         Write-Host "Couldn't add Cube to the Start menu."
     }
-    if (($env:Path -split ';') -contains $app) {
-        Write-Host 'From a terminal, run: cube setup'
-    } else {
-        # A window reads PATH only when it opens, and a child process such as
-        # powershell -c can't change it there. This line reaches the window
-        # only if the script runs in the user's own PowerShell session.
+    # For the window this runs in. One that started it through powershell -c
+    # keeps the PATH it opened with, hence the hint.
+    if (($env:Path -split ';') -notcontains $app) {
         $env:Path = "$($env:Path.TrimEnd(';'));$app"
-        # Has to work in both cmd and PowerShell, which quote paths differently.
-        $here = $exe
-        if ($here -match '\s') { $here = "cmd /c `"$here`"" }
-        Write-Host 'From a new terminal window, run: cube setup'
-        Write-Host "From this window, which can't find cube yet, run: $here setup"
     }
+    Write-Host 'From a terminal, run: cube setup'
+    Write-Host "If cube isn't found, open a new terminal window first."
 }

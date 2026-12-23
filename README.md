@@ -68,11 +68,13 @@ macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.sh | sh
 ```
 
-Windows, in PowerShell or Command Prompt:
+Windows, in PowerShell (not Command Prompt):
 
 ```powershell
-powershell -c "irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex"
+irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex
 ```
+
+Microsoft Defender can flag commands that download and run a script, whatever the script does. If it blocks this one, leave Defender on and install by hand, as described below.
 
 macOS may warn you about pasting into Terminal. That is a general warning for text copied from a browser: choose Paste Anyway to go on. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first.
 
