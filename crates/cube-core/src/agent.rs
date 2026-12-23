@@ -2092,9 +2092,9 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let (mut system, mut tools) = (system(ctx.opts.screen), tools(ctx.opts.screen));
-    if let Some(code) = &ctx.opts.code {
+    if ctx.opts.code.is_some() {
         system += CODE_PROMPT;
-        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(code.allow_net));
+        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema());
     }
     let frame = ctx.capture()?;
     let mut t = Task {

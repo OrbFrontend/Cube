@@ -1,9 +1,7 @@
 //! The shell tool on Windows: Windows PowerShell, run as the user, so a
 //! command reads and writes whatever the user can. It used to run in an
 //! AppContainer (lab 20) that could write only in the work dir; models were
-//! asked to write elsewhere and couldn't (lab 56). Without the container
-//! Windows has no way to keep one process off the network (that takes a
-//! firewall rule, and an administrator), so commands always have it.
+//! asked to write elsewhere and couldn't (lab 56).
 //! A job object holds the whole process tree, so a timeout (or Cube quitting)
 //! ends every process the command started.
 

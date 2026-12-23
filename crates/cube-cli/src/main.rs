@@ -44,7 +44,6 @@ Task options
                              none also allows enabled shell commands.
   --code                     Enable shell commands
   --workdir DIR              Set the shell working directory
-  --net                      Enable network access for shell commands (Windows always has it)
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
   A goal that starts with -- goes in quotes.
@@ -413,7 +412,6 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         Some(other) => return Err(format!("--approve {other}: expected effects, all or none")),
     };
     let code_on = a.flag("--code");
-    let allow_net = a.flag("--net");
     let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from);
     let model = a.opt("--model")?;
     let max_turns = a.num("--steps")?.unwrap_or(15);
@@ -431,7 +429,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         return Err(e);
     }
     let workdir = workdir.unwrap_or_else(|| config::dir().join(format!("work/{}", agent::now_secs())));
-    let code = if code_on { Some(tools::Tools::new(workdir, allow_net, approval_policy == agent::ApprovalPolicy::Never)?) } else { None };
+    let code = if code_on { Some(tools::Tools::new(workdir, approval_policy == agent::ApprovalPolicy::Never)?) } else { None };
     let guard = cube_core::security::Guard::new(&cfg.rules());
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");

@@ -910,7 +910,7 @@ fn tools(on: &[&str]) -> Value {
         json!({"type":"function","function":{"name":"end","description":"End the conversation: Cube stops looking until the user writes again.",
             "parameters":{"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1,
                 "description":"why nothing the user asked needs more looks; shown to the user"}}}}}),
-        crate::tools::schema(false),
+        crate::tools::schema(),
     ];
     // A timer the model sets on its own call (lab 24: as a separate tool
     // it lost to `idle`; as a field Haiku set it whenever it mattered).
@@ -1279,7 +1279,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
 fn options(cfg: &Config) -> Result<agent::Options, String> {
     let code = if cfg.tool_on(crate::tools::NAME) {
         let ts = agent::now_secs();
-        Some(crate::tools::Tools::new(crate::config::dir().join(format!("work/{ts}")), false, cfg.approval_policy == agent::ApprovalPolicy::Never)?)
+        Some(crate::tools::Tools::new(crate::config::dir().join(format!("work/{ts}")), cfg.approval_policy == agent::ApprovalPolicy::Never)?)
     } else {
         None
     };

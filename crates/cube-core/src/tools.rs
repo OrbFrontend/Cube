@@ -6,19 +6,18 @@
 //!
 //! Commands start in the work dir and read and write whatever the user can:
 //! approval is the guard (lab 56; writes used to stop at the work dir, and
-//! models asked to write elsewhere couldn't). No network unless --net, where
-//! the OS can block it. Timeout. macOS: zsh under a `sandbox-exec` profile
-//! that only denies the network. Linux: bash (or POSIX sh where there is no
-//! bash) under `bwrap` (the root bound writable, its own network and PIDs, a
-//! new session so it can't type into the terminal); without bwrap the tool
-//! refuses to run. Windows: Windows PowerShell as a plain process in a job
-//! (cube-windows `shell`), always with the network.
+//! models asked to write elsewhere couldn't). They have the user's network
+//! too: it used to be blocked, and models couldn't reach even a server on this
+//! machine. Timeout. macOS: zsh under a `sandbox-exec` profile that denies
+//! nothing the command needs and only marks it as Cube's (`platform::left`).
+//! Linux: bash (or POSIX sh where there is no bash) under `bwrap` (the root
+//! bound writable, its own PIDs, a new session so it can't type into the
+//! terminal); without bwrap the tool refuses to run. Windows: Windows
+//! PowerShell as a plain process in a job (cube-windows `shell`).
 //!
 //! The shell is Cube's choice, never the user's login shell: the model writes
 //! one syntax, and the user's startup files (~/.zshenv, $BASH_ENV) stay out,
-//! so a command behaves the same on every machine. The network block holds
-//! the shell's own processes only: apps it asks to do something (Apple
-//! Events, `open`, the session bus) are outside it.
+//! so a command behaves the same on every machine.
 //!
 //! Output is held in bounded memory and shown to the model with its middle
 //! cut; what is missing is said, and nothing is written to disk. A command has
@@ -55,7 +54,6 @@ use serde_json::{Value, json};
 
 pub struct Tools {
     pub workdir: PathBuf,
-    pub allow_net: bool,
     /// Approved for the whole run (full auto, or "s" at a prompt).
     pub session_approved: bool,
 }
@@ -127,12 +125,10 @@ fn find(cmd: &str) -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-pub fn schema(allow_net: bool) -> Value {
+pub fn schema() -> Value {
     let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
-    // Windows can't keep one process off the network.
-    let network = if allow_net || cfg!(windows) { "Network access enabled." } else { "Network access blocked." };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. {network}{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr, the middle cut when long.", shell().name),
+        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. Network access enabled.{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr, the middle cut when long.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string"},"timeout_s":{"type":"number","description":format!("default {TIMEOUT}, max {TIMEOUT_MAX}")}}}}})
 }
@@ -185,13 +181,13 @@ fn visible(cmd: &str) -> String {
 }
 
 impl Tools {
-    pub fn new(workdir: PathBuf, allow_net: bool, session_approved: bool) -> Result<Self, String> {
+    pub fn new(workdir: PathBuf, session_approved: bool) -> Result<Self, String> {
         std::fs::create_dir_all(&workdir).map_err(|e| format!("Could not create the shell working directory {}: {e}", workdir.display()))?;
         let workdir = workdir.canonicalize().map_err(|e| e.to_string())?;
         // Without the `\\?\` that canonicalize adds: approvals show this path.
         #[cfg(windows)]
         let workdir = platform::shell::plain_path(&workdir);
-        Ok(Self { workdir, allow_net, session_approved })
+        Ok(Self { workdir, session_approved })
     }
 
     /// The log summary and what came of the command. None means approval
@@ -219,12 +215,10 @@ impl Tools {
         (summary, Some(r))
     }
 
-    /// Everything but the network, unless allowed. And the mark that says whose
-    /// command this is.
+    /// Everything allowed, and the mark that says whose command this is.
     #[cfg(target_os = "macos")]
     fn profile(&self) -> String {
-        let net = if self.allow_net { "" } else { "(deny network*)\n(allow network* (local unix))\n" };
-        format!("(version 1)\n(allow default)\n{net}{}", platform::left::rule())
+        format!("(version 1)\n(allow default)\n{}", platform::left::rule())
     }
 
     #[cfg(unix)]
@@ -252,20 +246,16 @@ impl Tools {
         Ok(c)
     }
 
-    /// bwrap arguments: the root writable (the real /tmp too), no network
-    /// unless allowed, its own PIDs so a timeout can end them all, a new
-    /// session (no TIOCSTI into our tty).
+    /// bwrap arguments: the root writable (the real /tmp too), the user's
+    /// network, its own PIDs so a timeout can end them all, a new session (no
+    /// TIOCSTI into our tty).
     #[cfg(target_os = "linux")]
     fn sandbox_args(&self) -> Vec<String> {
         let w = self.workdir.display().to_string();
-        let mut a: Vec<String> = [
+        [
             "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
             "--chdir", &w, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1",
-        ].iter().map(|s| s.to_string()).collect();
-        if !self.allow_net {
-            a.push("--unshare-net".into());
-        }
-        a
+        ].iter().map(|s| s.to_string()).collect()
     }
 
     #[cfg(target_os = "linux")]
@@ -507,7 +497,7 @@ mod process_tests {
     /// As `shell_command`, halted once `after` has passed.
     fn halted_command(cmd: &str, timeout: f64, name: &str, after: Option<Duration>) -> (String, Duration) {
         let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), false, false).unwrap();
+        let t = Tools::new(dir.clone(), false).unwrap();
         let start = Instant::now();
         let out = t.run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
         let elapsed = start.elapsed();
@@ -556,7 +546,7 @@ mod process_tests {
         // command ends once it is: W closes when `sleep` starts.
         let detach = |s: &str| format!("perl -e 'pipe R, W; if (!fork) {{ setpgrp; $SIG{{TERM}} = \"IGNORE\"; exec \"sleep\", \"{s}\" }} close W; <R>' >/dev/null 2>&1");
         if let Ok(ends) = std::env::var("CUBE_TEST_ENDS") {
-            let t = Tools::new(std::env::temp_dir().join(format!("cube-ends-{}", std::process::id())), false, false).unwrap();
+            let t = Tools::new(std::env::temp_dir().join(format!("cube-ends-{}", std::process::id())), false).unwrap();
             let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
             t.run_shell(&detach(&left), 10.0, &|| false);
             println!("left {:?}", platform::session::left_running());
@@ -739,17 +729,15 @@ mod linux_tests {
     }
 
     #[test]
-    fn starts_in_the_work_dir_without_network() {
+    fn starts_in_the_work_dir() {
         if find("bwrap").is_none() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cube-net-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), false, false).unwrap();
+        let dir = std::env::temp_dir().join(format!("cube-workdir-{}", std::process::id()));
+        let t = Tools::new(dir.clone(), false).unwrap();
         let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false).text();
         assert!(out.contains("hi"), "{out}");
         assert!(dir.join("inside.txt").exists());
-        let out = t.run_shell("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' '", 10.0, &|| false).text();
-        assert!(!out.contains("eth") && !out.contains("wl") && !out.contains("en"), "no network devices but lo: {out}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -765,7 +753,7 @@ mod linux_shell_tests {
             return;
         }
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), false, false).unwrap();
+        let t = Tools::new(dir.clone(), false).unwrap();
         let mut c = t.command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
         let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
@@ -819,7 +807,7 @@ mod macos_tests {
         let zdot = dir.join("zdot");
         std::fs::create_dir_all(&zdot).unwrap();
         std::fs::write(zdot.join(".zshenv"), "echo LOADED_ZSHENV\n").unwrap();
-        let t = Tools::new(dir.join("work"), false, false).unwrap();
+        let t = Tools::new(dir.join("work"), false).unwrap();
         let mut c = t.command("echo ran").unwrap();
         c.env("ZDOTDIR", &zdot);
         let out = run(&mut c, 10.0, &|| false).text();
@@ -832,10 +820,32 @@ mod macos_tests {
 mod tests {
     use super::*;
 
+    /// A command reaches a server on this machine, as the user's own would.
+    #[test]
+    fn commands_have_the_network() {
+        #[cfg(target_os = "linux")]
+        if find("bwrap").is_none() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("cube-net-{}", std::process::id()));
+        let t = Tools::new(dir.clone(), false).unwrap();
+        // The backlog takes the connection: nothing has to accept it.
+        let connect = if cfg!(windows) {
+            format!("(New-Object Net.Sockets.TcpClient('127.0.0.1', {port})).Connected")
+        } else {
+            format!("perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(\"127.0.0.1:{port}\") ? \"True\" : \"failed: $@\"'")
+        };
+        let out = t.run_shell(&connect, 20.0, &|| false).text();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(out.starts_with("exit 0") && out.contains("True"), "{out}");
+    }
+
     #[test]
     fn approval_once_session_or_no() {
         let dir = std::env::temp_dir().join(format!("cube-tools-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false, false).unwrap();
+        let mut t = Tools::new(dir.clone(), false).unwrap();
         // Windows PowerShell 5.1 has no `&&`.
         let write = if cfg!(windows) { "Set-Content f.txt hi; Get-Content f.txt" } else { "echo hi > f.txt && cat f.txt" };
         let args = json!({"command": write});
@@ -859,7 +869,7 @@ mod tests {
     #[test]
     fn unusable_arguments_are_reported_not_asked_about() {
         let dir = std::env::temp_dir().join(format!("cube-args-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false, false).unwrap();
+        let mut t = Tools::new(dir.clone(), false).unwrap();
         for args in [json!({}), json!({"command": "  "}), json!({"script": "echo hi"}), json!({"command": ["echo", "hi"]}), json!({"command": "echo hi", "timeout_s": "soon"})] {
             let (summary, result) = t.call(&args, &|q| panic!("asked: {q}"), &|| false);
             assert!(result.unwrap().text().starts_with("Not run: ") && summary.contains("not run"), "{args}");
@@ -875,7 +885,7 @@ mod tests {
     #[test]
     fn an_approval_shows_what_runs() {
         let dir = std::env::temp_dir().join(format!("cube-shown-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false, false).unwrap();
+        let mut t = Tools::new(dir.clone(), false).unwrap();
         let asked = std::cell::RefCell::new(String::new());
         let ask = |q: &str| { *asked.borrow_mut() = q.into(); 'n' };
         t.call(&json!({"command": "rm -rf x\r\u{1b}[2Kecho \u{202e}safe\n\tls é", "timeout_s": 300}), &ask, &|| false);
