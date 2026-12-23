@@ -1030,7 +1030,6 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     if update::just_updated() {
         app.flash = Some((format!("Updated to {}", update::version()), Color::Green));
     }
-    let mut last_age = None;
     let mut input = true;
     let mut wide = vec![];
     let mut copying: Option<mpsc::Receiver<(String, Result<(), String>)>> = None;
@@ -1053,7 +1052,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         if app.restart.is_some() && app.quitting.is_none() {
             break Ok(app.quit());
         }
-        if (app.needs_draw(&mut last_age) || input)
+        if (app.needs_draw() || input)
             && let Err(e) = term.draw(|f| {
                 app.draw(f);
                 redraw_tails(f.buffer_mut(), &mut wide);
@@ -1480,15 +1479,10 @@ impl App {
         self.commit(cfg);
     }
 
-    /// Keep polling for approvals and keys at the same pace. The only clock
-    /// visible between events is the relative age on the home screen.
-    fn needs_draw(&self, last_age: &mut Option<(u64, char)>) -> bool {
-        let s = self.shared.lock();
-        let age = if matches!(self.screen, Screen::Home) { s.last_look.map(ambient::age) } else { None };
+    /// Whether what Cube shows changed since the last draw.
+    fn needs_draw(&self) -> bool {
         let version = self.shared.version();
-        let changed = self.drawn.replace(version) != version || *last_age != age;
-        *last_age = age;
-        changed
+        self.drawn.replace(version) != version
     }
 
     /// An endpoint stepped to: shown and saved, sent to the engine by `settle`.
@@ -1831,7 +1825,7 @@ impl App {
                     let _ = self.cube.forget();
                 } else {
                     self.forget_armed = true;
-                    self.flash = Some(("Press Ctrl+L again to clear conversation context".into(), Color::Yellow));
+                    self.flash = Some(("Press Ctrl+L again to clear everything and start fresh".into(), Color::Yellow));
                 }
             }
             _ => self.input.key(k),
@@ -2147,7 +2141,7 @@ impl App {
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
-                ("Ctrl+L", "clear context", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
+                ("Ctrl+L", "clear", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
                 QUIT,
             ],
             Screen::Settings { .. } if self.picker.is_some() => &[
@@ -2447,26 +2441,13 @@ impl App {
     /// What the Now panel says: label, value and its style.
     fn now(&self, s: &Shared) -> Vec<(&'static str, String, Style)> {
         let (_, color, state) = state_shown(&s.shown_state());
-        let last = match s.last_look {
-            Some(t) if s.note.trim().is_empty() => ambient::ago(t),
-            Some(t) => format!("{} · {}", ambient::ago(t), s.note),
-            None => "—".into(),
-        };
-        let mut items = vec![
-            ("State", state, Style::new().fg(color)),
-            ("Last target", if s.front.is_empty() { "—".to_string() } else { s.front.clone() }, Style::new()),
-            ("Last look", last, Style::new()),
-        ];
+        let mut items = vec![("State", state, Style::new().fg(color))];
         if let Some((at, check)) = &s.wake {
             items.push(("Wakes", if check.is_empty() { at.clone() } else { format!("{at} · {check}") }, Style::new()));
         }
-        let session = format!(
-            "Looks {} · Times acted {} · Model cost ${:.4}{}",
-            s.looks,
-            s.action_batches,
-            s.spent_total,
-            if s.cost_unknown { " (this endpoint doesn’t report cost)" } else { "" }
-        );
+        let k = |n: u64| format!("{}k", (n + 500) / 1000);
+        let context = s.context.map_or("0".into(), |(used, most)| format!("{} / {}", k(used), k(most)));
+        let session = format!("Looks {} · Times acted {} · Context {context}", s.looks, s.action_batches);
         items.push(("Session", session, Style::new()));
         items
     }
@@ -2878,7 +2859,7 @@ impl App {
             h("Messages"),
             Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot or switch back to your app to act."),
             Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
-            Line::from("Cube remembers recent messages across restarts. Press Ctrl+L twice to clear them from context."),
+            Line::from("Cube remembers recent messages across restarts. Press Ctrl+L twice to clear them and the activity log, and start fresh."),
             Line::from(""),
             h("What the model sees"),
             Line::from("Cube checks for screen changes locally. Each look sends the model a screenshot, screen text, available controls and recent context."),
@@ -3193,7 +3174,7 @@ mod tests {
             s.model = "anthropic/claude-haiku-5.5".into();
             s.front = "Google Chrome · Dialogue test".into();
             s.note = "A dialogue with three replies is open.".into();
-            s.last_look = Some(std::time::Instant::now());
+            s.context = Some((12_400, 32_000));
             s.looks = 7;
             s.action_batches = 1;
             s.spent_hour = 0.0041;
@@ -3244,24 +3225,16 @@ mod tests {
     }
 
     #[test]
-    fn idle_ui_only_redraws_for_visible_changes() {
-        let mut a = app(Screen::Home);
-        a.shared.lock().last_look = None;
-        let mut age = None;
-        assert!(a.needs_draw(&mut age));
-        assert!(!a.needs_draw(&mut age));
-        a.shared.lock().last_look = Some(std::time::Instant::now() - Duration::from_secs(125));
-        assert!(a.needs_draw(&mut age));
-        assert_eq!(age, Some((2, 'm')));
-        assert!(!a.needs_draw(&mut age));
-        a.screen = Screen::Help;
-        assert!(a.needs_draw(&mut age));
+    fn idle_ui_only_redraws_for_changes() {
+        let a = app(Screen::Home);
+        assert!(a.needs_draw());
+        assert!(!a.needs_draw());
         // Any change to what Cube shows draws once.
-        a.shared.lock().last_look = Some(std::time::Instant::now());
-        assert!(a.needs_draw(&mut age));
-        assert!(!a.needs_draw(&mut age));
+        a.shared.lock().looks += 1;
+        assert!(a.needs_draw());
+        assert!(!a.needs_draw());
         a.shared.touch();
-        assert!(a.needs_draw(&mut age));
+        assert!(a.needs_draw());
     }
 
     #[test]
@@ -3441,7 +3414,7 @@ mod tests {
         a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
         assert!(rx.try_recv().is_err(), "another key in between disarms");
         a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget)));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget(_))));
         a.key(k(KeyCode::Tab, KeyModifiers::NONE));
         a.key(k(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(a.screen, Screen::Help));
@@ -3665,7 +3638,7 @@ mod tests {
     fn footer_wraps_when_narrow() {
         let (mut a, _rx) = app_with(Screen::Home);
         let size = (40, 24);
-        let rows: Vec<u16> = ["Enter send", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+L clear context", "Ctrl+C quit"]
+        let rows: Vec<u16> = ["Enter send", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+L clear", "Ctrl+C quit"]
             .iter()
             .map(|key| spot_in(&a, key, size).1)
             .collect();
@@ -3718,10 +3691,10 @@ mod tests {
         tap(&mut a, "Ctrl+R to execute immediately");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(..))), "{:?}", rx.try_recv().map(|_| ()));
         while rx.try_recv().is_ok() {}
-        tap(&mut a, "Ctrl+L clear context");
+        tap(&mut a, "Ctrl+L clear");
         assert!(rx.try_recv().is_err(), "one click only asks");
-        tap(&mut a, "Ctrl+L clear context");
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget)));
+        tap(&mut a, "Ctrl+L clear");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget(_))));
         tap(&mut a, "settings");
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }));
         // A setting: the first click chooses it, the next changes it.
@@ -4185,7 +4158,7 @@ mod tests {
     #[test]
     fn now_panel_keeps_every_row() {
         let a = app(Screen::Home);
-        a.shared.lock().note = "A dialogue with three replies is open. ".repeat(6) + "That is all.";
+        a.shared.lock().wake = Some(("14:30:00".into(), "see whether the download finished. ".repeat(6) + "That is all."));
         let roomy = sized(&a, 80, 40);
         assert!(roomy.contains("That is all.") && roomy.contains("Session"), "{roomy}");
         let short = sized(&a, 60, 20);
@@ -4195,9 +4168,8 @@ mod tests {
         let size = (60, 16);
         let mut a = a;
         let start = sized(&a, size.0, size.1);
-        assert!(start.contains("Now · lines 1–2 of 4") && start.contains("appears, pi…") && start.contains("The guard accepted"), "{start}");
+        assert!(start.contains("Now · lines 1–2 of 3") && start.contains("appears, pi…") && start.contains("The guard accepted"), "{start}");
         wheel_over(&mut a, "State", size, MouseEventKind::ScrollDown);
-        wheel_over(&mut a, "Last look", size, MouseEventKind::ScrollDown);
         let end = sized(&a, size.0, size.1);
         assert!(end.contains("Session") && end.contains("The guard accepted"), "{end}");
     }
@@ -4762,6 +4734,6 @@ mod tests {
         let a = app(Screen::Home);
         a.shared.lock().cost_unknown = true;
         let home = render(&a);
-        assert!(home.contains("spend unknown") && home.contains("doesn’t report cost"), "{home}");
+        assert!(home.contains("spend unknown"), "{home}");
     }
 }

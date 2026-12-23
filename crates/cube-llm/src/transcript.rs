@@ -303,6 +303,8 @@ pub struct Transcript {
     calls: usize,
     /// Tokens a request may hold before the oldest turns are retired (`fit`).
     limit: u64,
+    /// The context that limit leaves room for a reply in.
+    context: u64,
     /// The provider's count of the last request, and Cube's estimate of the
     /// conversation as it was then.
     counted: Option<(u64, u64)>,
@@ -340,7 +342,7 @@ fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option
 
 impl Transcript {
     pub fn new(head: impl Into<String>, ttl: Ttl) -> Self {
-        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, counted: None }
+        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, context: CONTEXT, counted: None }
     }
 
     /// Size the conversation for the context set in the client's Request
@@ -349,7 +351,8 @@ impl Transcript {
     /// changed.
     pub fn fit(&mut self, client: &Client, listed: Option<u64>) -> Option<u64> {
         let chosen = client.options.context.unwrap_or(CONTEXT);
-        let limit = listed.map_or(chosen, |l| l.min(chosen)).saturating_sub(REPLY).max(MIN_LIMIT);
+        self.context = listed.map_or(chosen, |l| l.min(chosen));
+        let limit = self.context.saturating_sub(REPLY).max(MIN_LIMIT);
         (std::mem::replace(&mut self.limit, limit) != limit).then_some(limit)
     }
 
@@ -547,6 +550,11 @@ impl Transcript {
             Some((counted, then)) => (counted + now).saturating_sub(then),
             None => FIXED + now,
         }
+    }
+
+    /// How many tokens the conversation and a reply may take, as last `fit`.
+    pub fn context(&self) -> u64 {
+        self.context
     }
 
     /// The looks still in the conversation, oldest first.

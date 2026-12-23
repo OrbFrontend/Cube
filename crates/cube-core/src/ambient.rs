@@ -169,7 +169,9 @@ pub struct Shared {
     pub cost_unknown: bool,
     pub looks: usize,
     pub action_batches: usize,
-    pub last_look: Option<Instant>,
+    /// Tokens in the conversation now, and how many it may hold. None
+    /// before the first look.
+    pub context: Option<(u64, u64)>,
     /// An approval question waiting for y / s / n.
     pub pending: Option<Approval>,
     pub input_closed: bool,
@@ -242,6 +244,17 @@ impl Shared {
         if self.log.pop_front().is_some() {
             self.log_dropped += 1;
         }
+    }
+
+    /// Start over as if Cube had just started; what was spent still counts.
+    /// The log keeps what you sent from entry `asked` on, and what followed:
+    /// it came after you asked. Numbers go on, so readers miss nothing new.
+    fn clear(&mut self, asked: u64) {
+        let kept = self.entries_from(asked).find(|(_, e)| e.kind == Kind::User).map_or(self.log_end(), |(n, _)| n);
+        self.log.drain(..(kept - self.log_dropped) as usize);
+        self.log_dropped = kept;
+        self.note.clear();
+        (self.looks, self.action_batches, self.context) = (0, 0, None);
     }
 
     /// The number the next log entry gets.
@@ -459,8 +472,9 @@ pub enum Cmd {
     /// Do it now (`Handle::run`): what the user wrote, if anything, and
     /// when; then back to the app they were in, and a look.
     Run(Option<String>, Instant),
-    /// Forget everything the user said, and what happened since.
-    Forget,
+    /// Forget everything the user said, and what happened since; and the
+    /// number the next log entry had when asked.
+    Forget(u64),
 }
 
 /// What a connected app shows the user itself: Cube doesn't notify for it.
@@ -590,7 +604,8 @@ impl Handle {
 
     /// Forget everything you said, and what happened since.
     pub fn forget(&self) -> Result<(), String> {
-        self.send(Cmd::Forget)
+        let asked = self.shared.lock().log_end();
+        self.send(Cmd::Forget(asked))
     }
 
     /// Changed settings, for the engine to take.
@@ -749,7 +764,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start_paused: bool) {
             match link.rx.recv() {
                 Ok(Cmd::Config(c)) => break Some(*c),
                 Ok(Cmd::Quit) | Err(_) => break None,
-                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::Forget)) => link.deferred.lock().unwrap().push(c),
+                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::Forget(_))) => link.deferred.lock().unwrap().push(c),
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(_)) => {}
             }
@@ -906,20 +921,6 @@ fn tools(on: &[&str]) -> Value {
     }
     out.retain(|t| t["function"]["name"].as_str().is_some_and(|n| on.contains(&n)));
     Value::Array(out)
-}
-
-pub fn age(t: Instant) -> (u64, char) {
-    let s = t.elapsed().as_secs();
-    match s {
-        0..=59 => (s, 's'),
-        60..=3599 => (s / 60, 'm'),
-        _ => (s / 3600, 'h'),
-    }
-}
-
-pub fn ago(t: Instant) -> String {
-    let (n, unit) = age(t);
-    format!("{n}{unit} ago")
 }
 
 /// What the user said in looks no longer in the conversation: the newest
@@ -1337,7 +1338,7 @@ impl Engine<'_> {
                 }
                 Cmd::Say(text, at) => self.hear(text, at),
                 Cmd::Run(text, at) => self.go(text, at),
-                Cmd::Forget => self.forget(),
+                Cmd::Forget(asked) => self.forget(asked),
             }
         }
     }
@@ -1493,8 +1494,10 @@ impl Engine<'_> {
     }
 
     /// Start over: nothing said, nothing happened. Cube holds until you speak.
-    fn forget(&mut self) {
+    fn forget(&mut self, asked: u64) {
         self.refused = None;
+        self.follow_up = false;
+        self.failed_looks = 0;
         self.inbox.clear();
         self.ctx.leave_zoom("the conversation was cleared");
         self.dead.clear();
@@ -1509,7 +1512,7 @@ impl Engine<'_> {
         self.publish_wake();
         self.save_said();
         self.relook();
-        self.link.log(Kind::Info, "Cleared Cube’s conversation context");
+        self.link.shared.lock().clear(asked);
     }
 
     /// The model calls `end`: no more looks, wakes or settle looks until you
@@ -1587,6 +1590,11 @@ impl Engine<'_> {
             self.transcript.head = head(&self.earlier);
             self.publish_said();
         }
+        self.publish_context();
+    }
+
+    fn publish_context(&self) {
+        self.link.shared.lock().context = Some((self.transcript.tokens(), self.transcript.context()));
     }
 
     /// Show what the user said; after a change, also keep it for next time.
@@ -2232,6 +2240,7 @@ impl Engine<'_> {
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         self.transcript.push(&self.client, look, &call);
         self.transcript.fit(&self.client, context);
+        self.publish_context();
         self.publish_said();
         let cost = call.cost.unwrap_or(0.0);
         self.spend.push_back((Instant::now(), cost));
@@ -2247,7 +2256,6 @@ impl Engine<'_> {
             s.looks += 1;
             s.spent_hour = spent;
             s.spent_total = self.total;
-            s.last_look = self.last_look;
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
         let acts = matches!(call.name.as_str(), "computer" | "ask") || call.name == crate::tools::NAME;
@@ -2805,7 +2813,7 @@ mod tests {
         assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
         assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, _)) if t == "open my mail"));
         assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), _)) if t == "now"));
-        assert!(matches!(link.next_cmd(), Some(Cmd::Forget)));
+        assert!(matches!(link.next_cmd(), Some(Cmd::Forget(_))));
         assert!(link.next_cmd().is_none());
     }
 
@@ -2846,6 +2854,25 @@ mod tests {
         assert_eq!((s.log().len(), s.log_dropped(), s.log_end()), (LOG_KEPT, 3, LOG_KEPT as u64 + 3));
         let (n, e) = s.entries_from(0).next().unwrap();
         assert_eq!((n, e.text.as_str()), (3, "3"), "the dropped ones are gone");
+    }
+
+    /// Cleared, nothing is left but the spending and what you sent since.
+    #[test]
+    fn clearing_starts_fresh() {
+        let entry = |kind, text: &str| Entry { clock: clock(), kind, text: text.into() };
+        let mut s = Shared { looks: 3, action_batches: 1, note: "a page".into(), context: Some((9_000, 32_000)), spent_hour: 0.2, ..Shared::default() };
+        s.push_log(entry(Kind::User, "old"));
+        s.push_log(entry(Kind::Look, "a page"));
+        let asked = s.log_end();
+        s.push_log(entry(Kind::Look, "one that was under way"));
+        s.clear(asked);
+        assert_eq!((s.log().len(), s.log_end()), (0, 3), "numbers go on");
+        assert_eq!((s.looks, s.action_batches, s.note.as_str(), s.context, s.spent_hour), (0, 0, "", None, 0.2));
+        let asked = s.log_end();
+        s.push_log(entry(Kind::Look, "another"));
+        s.push_log(entry(Kind::User, "new"));
+        s.clear(asked);
+        assert_eq!(s.entries_from(0).map(|(n, e)| (n, e.text.as_str())).collect::<Vec<_>>(), [(4, "new")]);
     }
 
     /// Notifications skip what a connected app shows; its pid is Cube's own.

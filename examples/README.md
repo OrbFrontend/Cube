@@ -93,7 +93,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
 | `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
 | `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
-| `{"type": "forget"}` | Clears everything the user said, as Ctrl+L in the TUI |
+| `{"type": "forget"}` | Starts fresh, as Ctrl+L in the TUI: clears everything the user said, the activity log, `note`, `looks` and `action_batches`. Spending stays, and `seq` counts on. If your app shows the log, clear it when you send this |
 | `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it. The first time, Whisper has to be downloaded (250 MB): until it is, `listen` gets an `error` unless it says `"download": true` |
 | `{"type": "hush"}` | Stop saying what's being said aloud |
 
