@@ -475,12 +475,14 @@ enum Screen {
 struct Offer {
     release: Arc<Release>,
     state: Install,
+    /// The choice selected: Yes or No.
+    yes: bool,
     /// When the update screen opened for it.
     shown: Option<Instant>,
 }
 
-/// Enter on the update screen installs only once it has been up this long:
-/// a key meant for what was there before doesn't.
+/// Enter, 1 and 2 on the update screen choose only once it has been up this
+/// long: a key meant for what was there before doesn't.
 const OFFER_GRACE: Duration = Duration::from_secs(1);
 
 enum Install {
@@ -1046,7 +1048,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             input = true;
         }
         if let Ok(r) = offered.try_recv() {
-            app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked, shown: None });
+            app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked, yes: true, shown: None });
         }
         input |= app.tend_offer();
         if app.restart.is_some() && app.quitting.is_none() {
@@ -1707,28 +1709,37 @@ impl App {
         false
     }
 
+    /// Yes or No: ↑↓ and Enter, or the choice's number. Esc is No.
     fn update_key(&mut self, k: KeyEvent) {
         let Some(o) = &mut self.offer else { return self.screen = Screen::Home };
-        let pane = self.update_view.get_mut();
-        if let Some(by) = scroll_step(k.code, pane.rows).filter(|_| pane.max() > 0) {
-            pane.scroll(by);
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let pane = self.update_view.get_mut();
+            _ = scroll_step(k.code, pane.rows).is_some_and(|by| pane.scroll(by));
+            return;
+        }
+        if matches!(o.state, Install::Running(_)) {
             return;
         }
         let settled = o.shown.is_none_or(|at| at.elapsed() >= OFFER_GRACE);
-        match (&o.state, k.code) {
-            (Install::Running(_), _) => {}
-            (Install::Asked | Install::Failed(_), KeyCode::Enter) if settled => {
-                let (tx, rx) = mpsc::channel();
-                let r = o.release.clone();
-                std::thread::spawn(move || tx.send(r.install()));
-                o.state = Install::Running(rx);
+        o.yes = match k.code {
+            KeyCode::Up | KeyCode::Down => {
+                o.yes = !o.yes;
+                return;
             }
-            (Install::Asked, KeyCode::Esc) => {
-                self.flash = Some(("To update later, run: cube update".into(), Color::Yellow));
-                self.screen = Screen::Home;
-            }
-            (Install::Asked, _) | (Install::Failed(_), KeyCode::Enter) => {}
-            (Install::Failed(_), _) => self.screen = Screen::Home,
+            KeyCode::Enter if settled => o.yes,
+            KeyCode::Char('1') if settled => true,
+            KeyCode::Char('2') if settled => false,
+            KeyCode::Esc => false,
+            _ => return,
+        };
+        if o.yes {
+            let (tx, rx) = mpsc::channel();
+            let r = o.release.clone();
+            std::thread::spawn(move || tx.send(r.install()));
+            o.state = Install::Running(rx);
+        } else {
+            self.flash = Some(("To update later, run: cube update".into(), Color::Yellow));
+            self.screen = Screen::Home;
         }
     }
 
@@ -1964,7 +1975,10 @@ impl App {
                 return if now.max() > 0 && now.area.contains(at) { _ = now.scroll(by) } else { self.scroll_log(by) };
             }
             Screen::Help => self.help.get_mut().max() > 0,
-            Screen::Update => self.update_view.get_mut().max() > 0,
+            Screen::Update => {
+                self.update_view.get_mut().scroll(by);
+                return;
+            }
             Screen::Settings { .. } if self.picker.is_some() => true,
             Screen::Settings { sel, .. } => {
                 if let Some(pane) = [self.about.get_mut(), self.setup.get_mut()].into_iter().find(|p| p.area.contains(at)) {
@@ -2180,9 +2194,8 @@ impl App {
             Screen::Help if self.help.borrow().max() > 0 => &[SCROLL, ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Help => &[ANY],
             Screen::Update => match self.offer.as_ref().map(|o| &o.state) {
-                Some(Install::Asked) => &[("Enter", "update", Some((KeyCode::Enter, NONE))), ("Esc", "later", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
+                Some(Install::Asked | Install::Failed(_)) => &[CHOOSE, ("Enter", "confirm", Some((KeyCode::Enter, NONE))), ("Esc", "not now", Some((KeyCode::Esc, NONE))), QUIT],
                 Some(Install::Running(_)) => &[QUIT],
-                Some(Install::Failed(_)) => &[("Enter", "try again", Some((KeyCode::Enter, NONE))), BACK],
                 _ => &[ANY],
             },
         };
@@ -2885,28 +2898,46 @@ impl App {
         self.text_box(f, area, "Using Cube", "", lines, &mut self.help.borrow_mut());
     }
 
+    /// The question and its choices, a row each, over the release notes, or
+    /// over why the update failed.
     fn draw_update(&self, f: &mut Frame, area: Rect) {
         let Some(o) = &self.offer else { return };
         let r = &o.release;
-        let mut t = vec![Line::from(Span::styled(format!("Update available: {} → {}", update::version(), r.tag), Style::new().bold())), Line::from("")];
-        t.push(match &o.state {
-            Install::Asked => Line::from("Press Enter to update. Cube will restart."),
+        let width = area.width.saturating_sub(4) as usize;
+        let ask = match &o.state {
+            Install::Asked => Line::from("Update now? Cube will restart."),
             Install::Running(_) => Line::styled("Updating… Cube will restart when it’s done.", Style::new().fg(Color::Yellow)),
-            Install::Failed(e) => Line::styled(format!("Update failed: {e}"), Style::new().fg(Color::LightRed)),
-        });
-        if !r.notes.trim().is_empty() {
-            t.extend([Line::from(""), Line::from(Span::styled("What’s new", Style::new().bold()))]);
-            t.extend(r.notes.trim().lines().map(|l| Line::from(l.to_string())));
+            Install::Failed(_) => Line::styled("Update failed. Try again?", Style::new().fg(Color::LightRed)),
+        };
+        let head = Line::styled(format!("Update available: {} → {}", update::version(), r.tag), Style::new().bold());
+        let mut top: Vec<Row> = [head, Line::from(""), ask].iter().flat_map(|l| wrap_line(l, width)).collect();
+        let choices = top.len() as u16;
+        if !matches!(o.state, Install::Running(_)) {
+            for (yes, label) in [(true, " 1. Yes"), (false, " 2. No")] {
+                let (mark, style) = if yes == o.yes { ("▸", Style::new().cyan()) } else { (" ", Style::new()) };
+                top.push(Line::styled(format!("{mark}{label}"), style).into());
+            }
         }
-        let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
+        // Each step of an install starts at the top of its text.
+        let (step, title, text) = match &o.state {
+            Install::Failed(e) => ("failed", "What went wrong", e.trim()),
+            Install::Asked => ("asked", "What’s new", r.notes.trim()),
+            Install::Running(_) => ("running", "What’s new", r.notes.trim()),
+        };
+        let height = top.len() as u16 + 2;
+        let height = if text.is_empty() || area.height < height + 3 { area.height } else { height };
+        let [question, under] = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(area);
+        let inner = panel("").inner(question);
+        for (row, key) in inner.rows().skip(choices as usize).take(top.len() - choices as usize).zip(['1', '2']) {
+            self.hit(row, Hit::Key(KeyCode::Char(key), KeyModifiers::NONE));
+        }
+        self.boxed(f, question, "Update", top);
         let mut pane = self.update_view.borrow_mut();
-        // Each step of an install starts at the top, where it says how it went.
-        pane.show(match &o.state {
-            Install::Asked => "asked",
-            Install::Running(_) => "running",
-            Install::Failed(_) => "failed",
-        });
-        self.text_box(f, area, "Update", "", lines, &mut pane);
+        pane.show(step);
+        let lines = text.lines().flat_map(|l| wrap_line(&Line::from(l.to_string()), width)).collect();
+        if under.height > 0 {
+            self.text_box(f, under, title, PAGE_KEYS, lines, &mut pane);
+        }
     }
 }
 
@@ -4478,30 +4509,63 @@ mod tests {
     }
 
     /// A newer release opens its screen once, from the main screen only, and
-    /// Esc leaves it uninstalled.
+    /// No leaves it uninstalled until the next start.
     #[test]
     fn offers_an_update_once() {
         let mut a = app(Screen::Settings { sel: 0, edit: None });
-        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked, shown: None });
+        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked, yes: true, shown: None });
         assert!(!a.tend_offer() && matches!(a.screen, Screen::Settings { .. }), "not over the settings");
         press(&mut a, KeyCode::Esc);
         type_text(&mut a, "hi");
         assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "not while you write");
         a.input = Editor::default();
         assert!(a.tend_offer() && matches!(a.screen, Screen::Update));
-        press(&mut a, KeyCode::Enter);
-        assert!(matches!(a.offer.as_ref().unwrap().state, Install::Asked), "an Enter at once doesn't install");
+        for key in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('2')] {
+            press(&mut a, key);
+            assert!(matches!(a.screen, Screen::Update) && matches!(a.offer.as_ref().unwrap().state, Install::Asked), "a key at once chooses nothing");
+        }
         let out = sized(&a, 100, 30);
-        assert!(out.contains("→ v9.0.0") && out.contains("- Faster looks") && out.contains("Enter update") && out.contains("Esc later"), "{out}");
-        press(&mut a, KeyCode::Esc);
+        assert!(out.contains("→ v9.0.0") && out.contains("Update now?") && out.contains("- Faster looks"), "{out}");
+        assert!(out.contains("▸ 1. Yes") && out.contains("  2. No"), "{out}");
+        *a.offer.as_mut().unwrap().shown.as_mut().unwrap() -= OFFER_GRACE;
+        press(&mut a, KeyCode::Down);
+        let out = sized(&a, 100, 30);
+        assert!(out.contains("  1. Yes") && out.contains("▸ 2. No"), "{out}");
+        press(&mut a, KeyCode::Enter);
         assert!(matches!(a.screen, Screen::Home) && matches!(a.offer.as_ref().unwrap().state, Install::Asked));
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("cube update")));
         assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "only once");
+        // Esc and a click anywhere on its row are No too.
+        a.screen = Screen::Update;
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home));
+        a.screen = Screen::Update;
+        let (x, y) = spot(&a, "2. No");
+        click(&mut a, (x + 40, y));
+        assert!(matches!(a.screen, Screen::Home));
         // An install that failed says why and can be tried again.
         a.offer.as_mut().unwrap().state = Install::Failed("permission denied".into());
         a.screen = Screen::Update;
         let out = sized(&a, 100, 30);
-        assert!(out.contains("Update failed: permission denied") && out.contains("Enter try again"), "{out}");
+        assert!(out.contains("Update failed. Try again?") && out.contains("permission denied") && out.contains("1. Yes"), "{out}");
+    }
+
+    /// Long release notes scroll under the choices, which stay on screen.
+    #[test]
+    fn update_choices_stay_over_long_notes() {
+        let mut a = app(Screen::Update);
+        let notes: String = (1..=60).map(|i| format!("- change {i}.\n")).collect();
+        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", &notes)), state: Install::Asked, yes: true, shown: None });
+        let out = sized(&a, 60, 20);
+        assert!(out.contains("▸ 1. Yes") && out.contains("change 1.") && !out.contains("change 60."), "{out}");
+        for _ in 0..20 {
+            press(&mut a, KeyCode::PageDown);
+            sized(&a, 60, 20);
+        }
+        let out = sized(&a, 60, 20);
+        assert!(out.contains("▸ 1. Yes") && out.contains("  2. No") && out.contains("change 60."), "{out}");
+        let out = sized(&a, 40, 12);
+        assert!(out.contains("1. Yes") && out.contains("2. No"), "{out}");
     }
 
     /// An update restarts Cube once nothing waits for your answer. What
@@ -4513,7 +4577,7 @@ mod tests {
             let mut a = app(Screen::Update);
             let (tx, rx) = mpsc::channel();
             tx.send(Ok(PathBuf::from("cube"))).unwrap();
-            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "")), state: Install::Running(rx), shown: Some(Instant::now()) });
+            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "")), state: Install::Running(rx), yes: true, shown: Some(Instant::now()) });
             a
         };
         let mut a = updated();
