@@ -60,39 +60,23 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 ## Getting Started
 
-Paste the command for your system into a terminal. It downloads the latest release, checks it, and installs it for your user only, without admin rights. When it finishes, it tells you what to run next. On Windows, it also adds Cube to the Start menu.
+Run the installer for your system or download Cube from [Releases](../../releases).
 
-macOS and Linux:
+**macOS and Linux** ([install.sh](install.sh))
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.sh | sh
 ```
 
-Windows, in PowerShell (not Command Prompt):
+**Windows in PowerShell** ([install.ps1](install.ps1))
 
 ```powershell
 irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex
 ```
 
-Microsoft Defender can flag commands that download and run a script, whatever the script does. If it blocks this one, leave Defender on and install by hand, as described below.
+Run `cube` to start. On Linux and Windows, run `cube setup` first.
 
-macOS may warn you about pasting into Terminal. That is a general warning for text copied from a browser: choose Paste Anyway to go on. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first.
-
-Cube looks for updates when it starts. Press Enter to update, and Cube restarts by itself. You can also run `cube update`, or turn the check off in Settings › Check for updates. Builds from source don't update.
-
-To remove Cube on Windows, delete `%LOCALAPPDATA%\Programs\Cube` and `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Cube.lnk`.
-
-To install by hand, download the archive for your system from [Releases](../../releases): macOS (Apple Silicon or Intel), Linux and Windows (x86_64 or ARM64). Unpack it and keep `cube` together with the library beside it (ONNX Runtime, for OCR and voice). The builds aren't signed. macOS stops a `cube` downloaded in a browser: run `xattr -d com.apple.quarantine cube` once, or allow it in System Settings → Privacy & Security. Windows may show SmartScreen: More info → Run anyway.
-
-To build it yourself instead, with [Rust](https://rustup.rs) (on Linux, also ONNX Runtime 1.17+: `sudo apt install libonnxruntime-dev`):
-
-```sh
-cargo install --path crates/cube-cli
-```
-
-Run `cube` to open the terminal UI. On Linux and Windows, run `cube setup` first: it switches on what Cube needs and checks your desktop and key. On macOS, Settings shows which permissions are missing.
-
-In the terminal UI, press Tab for Settings and choose your endpoint, API key and model; each endpoint keeps its own key and model. Then type to Cube, or run a one-off task with `cube agent "your task"`. Cube looks at nothing until your first message. `cube help` lists every command.
+In Settings, choose an endpoint, enter your API key if needed, and select a model. Then type your first task in chat.
 
 ## License
 
