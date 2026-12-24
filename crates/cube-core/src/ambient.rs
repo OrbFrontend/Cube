@@ -1166,6 +1166,24 @@ struct Shot {
 const TERMINAL_IN_FRONT: &str = "Cube’s terminal has focus";
 const APP_IN_FRONT: &str = "An app connected to Cube has focus";
 
+/// How long a message sent from a connected app waits for focus to go back
+/// to the app you were in, before it's answered without a screenshot.
+const FOCUS_BACK: Duration = Duration::from_millis(300);
+
+/// Whether you're back in an app (`in_app`) within `FOCUS_BACK`.
+fn focus_comes_back(mut in_app: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    loop {
+        if in_app() {
+            return true;
+        }
+        if t.elapsed() >= FOCUS_BACK {
+            return false;
+        }
+        overlay::pump(0.02);
+    }
+}
+
 /// Whether a chat could come to anything with the tools in `on`: every tool
 /// works in one but `computer`, which needs a screenshot. With only that on,
 /// what you wrote waits for the next look.
@@ -1929,6 +1947,12 @@ impl Engine<'_> {
             let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
             let due = may_look(!self.inbox.is_empty() || self.unread_result, since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && chats(&self.tools_on()) {
+                // An app's typing box closes as it sends: focus may still be
+                // on its way back to the app you were in.
+                if e == APP_IN_FRONT && focus_comes_back(|| ax::frontmost_pid().is_ok_and(|p| self.own(p).is_none())) {
+                    self.next_check = Instant::now();
+                    return Ok(());
+                }
                 let chatted = self.chat(&e);
                 self.compact();
                 // Unless the chat ended the conversation, or you paused meanwhile.
@@ -2755,6 +2779,18 @@ mod tests {
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), 's');
         tx.send(Cmd::Answer(3, 'Y')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), 'y');
+    }
+
+    /// A message from a connected app gets a look if focus leaves the app's
+    /// typing box soon after, and a chat only if you stay in it.
+    #[test]
+    fn a_message_waits_for_focus_to_come_back() {
+        let mut checks = 0;
+        assert!(focus_comes_back(|| { checks += 1; checks == 3 }), "the box closed a little later");
+        assert_eq!(checks, 3, "and no longer than that");
+        let t = Instant::now();
+        assert!(!focus_comes_back(|| false), "you're still in it");
+        assert!(t.elapsed() >= FOCUS_BACK);
     }
 
     /// A frontend's commands follow the same rules whoever sends them.

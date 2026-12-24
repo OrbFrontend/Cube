@@ -1278,9 +1278,10 @@ pub fn press_menu_active(pid: i32, path: &str) -> Result<(String, u128), String>
 
 // ---- app and window focus (through the desktop route) -------------------------
 
-/// The pid of the active window.
+/// The pid of the active window, now: the cached window list can still show
+/// one that just closed.
 pub fn frontmost_pid() -> Result<i32, Error> {
-    screen::desk().ok().and_then(|d| d.active_pid).ok_or(Error::Ax { op: "active window", code: -25212 })
+    desk::fresh().ok().and_then(|d| d.active_pid).ok_or(Error::Ax { op: "active window", code: -25212 })
 }
 
 /// Chromium/Electron expose web content only when started with accessibility

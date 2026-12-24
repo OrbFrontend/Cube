@@ -165,18 +165,33 @@ pub(crate) fn active_window() -> Option<(i32, String)> {
 
 /// The current window list (cached briefly).
 pub(crate) fn desk() -> Result<Desk, String> {
-    if let Some((t, d)) = DESK.lock().unwrap().as_ref()
-        && t.elapsed() < DESK_TTL
-    {
-        return Ok(d.clone());
-    }
-    let d = match route() {
+    no_older_than(DESK_TTL, &DESK, read)
+}
+
+/// The window list as it is now, for questions a moment-old one gets wrong:
+/// which app is in front, right after a window closed (lab note 64).
+pub(crate) fn fresh() -> Result<Desk, String> {
+    no_older_than(Duration::ZERO, &DESK, read)
+}
+
+fn read() -> Result<Desk, String> {
+    match route() {
         Route::Kwin => kwin::desk(),
         Route::Hypr => hypr::desk(),
         Route::X11 => x11::desk(),
         Route::Generic => generic::desk(),
-    }?;
-    *DESK.lock().unwrap() = Some((Instant::now(), d.clone()));
+    }
+}
+
+/// The list in `cache` if it is younger than `age`, else a new one, kept there.
+fn no_older_than(age: Duration, cache: &Mutex<Option<(Instant, Desk)>>, read: impl FnOnce() -> Result<Desk, String>) -> Result<Desk, String> {
+    if let Some((t, d)) = cache.lock().unwrap().as_ref()
+        && t.elapsed() < age
+    {
+        return Ok(d.clone());
+    }
+    let d = read()?;
+    *cache.lock().unwrap() = Some((Instant::now(), d.clone()));
     Ok(d)
 }
 
@@ -222,7 +237,21 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::Win;
+    use super::*;
+
+    /// The pet's typing box was in front a moment ago and has closed: the
+    /// brief cache still shows it, a fresh read doesn't, nor does the cache after.
+    #[test]
+    fn a_fresh_read_sees_a_window_that_just_closed() {
+        let front = |pid| Desk { windows: vec![], cursor: None, active_pid: Some(pid) };
+        let (typing_box, app) = (1, 2);
+        let cache = Mutex::new(Some((Instant::now(), front(typing_box))));
+        let hour = Duration::from_secs(3600);
+        let ask = |age| no_older_than(age, &cache, || Ok(front(app))).unwrap().active_pid;
+        assert_eq!(ask(hour), Some(typing_box), "questions about one moment share a list");
+        assert_eq!(ask(Duration::ZERO), Some(app));
+        assert_eq!(ask(hour), Some(app), "the fresh list replaces the old one");
+    }
 
     fn win(client: [f64; 4], boxes: &[[f64; 4]]) -> Win {
         let boxes = boxes.to_vec();
