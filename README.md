@@ -4,7 +4,7 @@ Cube lets an AI model look at your screen and use your apps the way you do: it r
 
 <div align="center">
   <p><strong>Desktop Pet Demo</strong></p>
-  <video src="https://github.com/user-attachments/assets/42691b2f-a6e8-4c7e-bfd8-2d2edde37c25" width="800" controls></video>
+  <video src="https://github.com/user-attachments/assets/5f773cbb-b582-445a-94b2-af2ab0a6ff0a" width="800" controls></video>
 </div>
 
 <div align="center">
