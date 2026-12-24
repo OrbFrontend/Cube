@@ -363,14 +363,6 @@ pub(crate) fn audit(entry: Value) {
 /// How many looks `save_look` keeps.
 const LOOKS_KEPT: usize = 50;
 
-/// Whether `save_look` keeps anything: yes, unless `CUBE_SAVE_LOOKS=0`.
-/// A look is a screenshot and a whole conversation, written after every
-/// model call; only the newest `LOOKS_KEPT` stay.
-pub(crate) fn saving_looks() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CUBE_SAVE_LOOKS").is_none_or(|v| v != "0"))
-}
-
 /// A new look's id: the time in ms, which also names its saved copy.
 pub(crate) fn look_id() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -382,9 +374,9 @@ pub(crate) fn look_id() -> u128 {
 /// besides the system prompt (`conversation`, from `Transcript::record`:
 /// each screenshot named `look:<id>`, on disk while its look is among the
 /// newest `LOOKS_KEPT`). `timing`: where the look's time went, in ms
-/// (`look_timing`). Nothing unless `saving_looks`.
+/// (`look_timing`). Only in debug mode (`config::debug`).
 pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, reply: &Result<cube_llm::ToolCall, String>, model: &str, timing: Value) {
-    if !saving_looks() {
+    if !crate::config::debug() {
         return;
     }
     let conversation = conversation();

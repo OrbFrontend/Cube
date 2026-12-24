@@ -99,7 +99,7 @@ impl Ahead {
             let why = if self.at.elapsed() > FRESH { "too old" } else { "another app or view" };
             return (None, Early { miss: [Some(why.into()), Some(why.into())], ..Default::default() });
         }
-        let miss = if crate::agent::saving_looks() { self.miss(frame) } else { [None, None] };
+        let miss = if crate::config::debug() { self.miss(frame) } else { [None, None] };
         let read = self.reads.into_iter().find(|r| r.of.same_picture(frame)).and_then(|r| r.worker.join().ok()?.ok());
         let walk = self.walk.filter(|w| walk_holds(&w.of, frame, self.strict)).and_then(|w| w.worker.join().ok());
         let (jpeg, text) = read.unzip();

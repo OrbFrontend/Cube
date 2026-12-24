@@ -421,6 +421,23 @@ pub fn save_ended(reason: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// Debug mode: what the model was shown and what it answered is kept after
+/// every model call (`agent::save_look`). On in builds from source; off in
+/// GitHub releases, where that would wear the user's SSD and leave their
+/// screen on it. `CUBE_DEBUG=1` or `0` says otherwise.
+pub fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Only the release workflow names a build.
+    *ON.get_or_init(|| debug_mode(std::env::var("CUBE_DEBUG").ok().as_deref(), option_env!("CUBE_VERSION").is_some()))
+}
+
+fn debug_mode(asked: Option<&str>, release: bool) -> bool {
+    match asked {
+        None | Some("") => !release,
+        Some(v) => v != "0",
+    }
+}
+
 /// How big a log in the settings folder grows before a new one starts.
 const LOG_BYTES: u64 = 1 << 20;
 
@@ -641,6 +658,13 @@ mod tests {
         let c = Config::parse(br#"{"brief": "pick the kindest option"}"#).unwrap();
         assert_eq!(c.legacy_brief.as_deref(), Some("pick the kindest option"));
         assert!(!serde_json::to_string(&c).unwrap().contains("brief"));
+    }
+
+    #[test]
+    fn debug_mode_is_off_in_releases_unless_asked_for() {
+        assert!(debug_mode(None, false) && !debug_mode(None, true));
+        assert!(debug_mode(Some(""), false) && !debug_mode(Some(""), true));
+        assert!(debug_mode(Some("1"), true) && !debug_mode(Some("0"), false));
     }
 
     #[test]

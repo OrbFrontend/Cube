@@ -67,6 +67,11 @@ Apps (a desktop pet, a voice loop, a script)
   folder on macOS, and on Linux in $XDG_RUNTIME_DIR/cube (else the settings folder).
   On Windows it is the named pipe \\.\pipe\cube-USERNAME. Protocol: examples/README.md.
 
+Debug mode
+  CUBE_DEBUG=1 keeps the last 50 looks: each screenshot sent to the model, with the
+  conversation and its reply, in the looks folder in Cube's settings folder. Builds
+  from source do so unless CUBE_DEBUG=0; releases don't, to spare your disk.
+
 Desktop inspection
   cube shot [TARGET] [--window ID|TITLE] [--zoom x,y,x2,y2] FILE.jpg
                              Save a window screenshot

@@ -3249,7 +3249,7 @@ mod tests {
         assert_eq!(prose_to_show(&said("idle", json!({}), " \n")), None);
     }
 
-    /// Lab 44: replay a saved look (kept unless `CUBE_SAVE_LOOKS=0`) against a
+    /// Lab 44: replay a saved look (kept in debug mode) against a
     /// live model and print what Cube would show.
     /// `CUBE_LOOK=~/.config/cube/looks/<id>.json`, optionally
     /// `CUBE_ENDPOINT` (default http://localhost:5000/v1) and `CUBE_MODEL`

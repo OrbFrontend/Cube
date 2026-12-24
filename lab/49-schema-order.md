@@ -23,6 +23,6 @@ DeepSeek on OpenRouter sent `x2` 3/3 even with the sorted schema.
 
 - serde_json `preserve_order` for the workspace: every `json!` keeps the order it is written in, both in schemas and in replayed calls.
 - `agent::tests::schemas_keep_the_written_order`.
-- Saved looks are on again by default (lab 48 made them opt-in): `CUBE_SAVE_LOOKS=0` turns them off. This run had none to read.
+- Saved looks are on again by default (lab 48 made them opt-in): `CUBE_SAVE_LOOKS=0` turns them off (now `CUBE_DEBUG=0`, see [48](48-disk-io.md)). This run had none to read.
 
 Lab 50 found Google's Vertex forcing alphabetical order on the same kind of keys, whatever the schema says. Steps are now branches with every key required, so no decoder's order matters: see [50-key-order.md](50-key-order.md).

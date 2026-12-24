@@ -47,6 +47,7 @@ jobs:
       - name: Name the build
         run: |
           tag="${{ github.event.release.tag_name }}"
+          # A named build also has debug mode off (cube_core::config::debug).
           echo "CUBE_VERSION=${tag:-dev-${GITHUB_SHA::7}}" >> "$GITHUB_ENV"
           # Where cube update looks for newer releases (crates/cube-cli/src/update.rs).
           echo "CUBE_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
