@@ -431,11 +431,7 @@ impl Field {
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools => {
                 let on = c.tools_on();
-                match on.len() {
-                    0 => "None".into(),
-                    n if n == cube_core::config::TOOLS.len() => format!("All · {}", on.join(", ")),
-                    _ => on.join(", "),
-                }
+                if on.is_empty() { "None".into() } else { on.join(", ") }
             }
             Field::Approval => c.approval_policy.label().into(),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
@@ -2466,7 +2462,7 @@ impl App {
             _ if self.quitting.is_some() && self.restart.is_some() => &[("s", "stop them and restart", None), ("l", "leave them running and restart", None), ("Esc", "restart later", Some((KeyCode::Esc, NONE)))],
             _ if self.quitting.is_some() => &[("s", "stop them and quit", None), ("l", "leave them running and quit", None), ("Esc", "don't quit", Some((KeyCode::Esc, NONE)))],
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
-            _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), SCROLL, QUIT],
+            _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), QUIT],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
@@ -2876,10 +2872,10 @@ impl App {
         type Panel = (OptsText, String, fn(usize) -> Hit);
         let opts: Option<Panel> = if let Some(p) = &self.opts {
             about.show(OPTS[p.sel].0.help(&self.cfg.options()));
-            Some((self.opts_text(p, width), format!("Request options{{}} · {} at {}", self.cfg.model(), self.cfg.endpoint()), Hit::Opt))
+            Some((self.opts_text(p, width), "Request options{}".into(), Hit::Opt))
         } else if let Some(i) = self.tool_sel {
             about.show(tool_help(cube_core::config::TOOLS[i].0));
-            Some((self.tools_text(i, width), "Tools{} · always on".into(), Hit::Tool))
+            Some((self.tools_text(i, width), "Tools{}".into(), Hit::Tool))
         } else if let Some(p) = &self.security {
             Some((self.security_text(p, width, &mut about), "Security rules{}".into(), Hit::Rule))
         } else {
@@ -3000,7 +2996,7 @@ impl App {
         let note = Line::styled(cube_core::os::PERM_NOTE, Style::new().dark_gray());
         let log = Line::styled(format!("Log: {}", self.log_path), Style::new().dark_gray());
         if p.ready() {
-            let mut lines = vec![Line::from(vec![mark(true), Span::raw(format!("Ready · All access granted · {}", p.key.describe()))])];
+            let mut lines = vec![Line::from(vec![mark(true), Span::raw("Ready")])];
             // There the note is about apps no check can see.
             if cfg!(windows) {
                 lines.push(note);
@@ -3180,7 +3176,7 @@ impl App {
         let room = area.height.saturating_sub(2) as usize;
         let dim = Style::new().dark_gray();
         let (title, lines) = match self.models() {
-            Models::Loading => (format!("Models · loading from {}", self.cfg.endpoint()), vec![Line::from(Span::styled("Enter uses what you type.", dim))]),
+            Models::Loading => ("Models · loading".into(), vec![Line::from(Span::styled("Enter uses what you type.", dim))]),
             Models::Failed(e) => {
                 let lines = [Line::from(e), Line::from(""), Line::styled("Type a model ID and press Enter.", dim)];
                 let rows = lines.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
@@ -3206,7 +3202,8 @@ impl App {
                 if matches.is_empty() {
                     lines.push(Line::from(Span::styled(format!("No match. Enter uses “{}” as the model ID.", p.filter.value().trim()), dim)));
                 }
-                (format!("Models · {} of {} · type to filter", matches.len(), all.len()), lines)
+                let title = if matches.len() == all.len() { format!("Models · {}", all.len()) } else { format!("Models · {} of {}", matches.len(), all.len()) };
+                (title, lines)
             }
         };
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(&title)), area);
@@ -4426,7 +4423,7 @@ mod tests {
             assert!(rows.iter().all(|r| out.lines().nth(at + 1).unwrap().contains(r)), "{rows:?}:\n{out}");
         }
         assert!(out.contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"), "{out}");
-        assert!(out.contains("Ready · All access granted") && !out.contains(cube_core::os::PERM_AX), "{out}");
+        assert!(out.contains(&format!("{} Ready", cube_core::os::YES)) && !out.contains(cube_core::os::PERM_AX), "{out}");
         let at = spot_in(&a, "Safety", size);
         click(&mut a, at);
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }), "headings ignore clicks");
@@ -4630,13 +4627,14 @@ mod tests {
         assert!(list.contains("computer, ask, idle, tell, end") && !list.contains("Shell commands"), "{list}");
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 30);
-        assert!(open.contains("Tools · always on") && open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
+        assert!(open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
         assert!(open.contains("Control apps with clicks"), "{open}");
         // Shell, the last row: on.
         press_keys(&mut a, [KeyCode::Up, KeyCode::Right]);
         assert!(a.cfg.tool_on(cube_core::tools::NAME));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::tools::NAME)));
-        assert!(sized(&a, 116, 30).contains("▸ shell      ‹ On ›"));
+        let all = sized(&a, 116, 30);
+        assert!(all.contains("▸ shell      ‹ On ›") && !all.contains("All · "), "{all}");
         // Idle by a click: select, then toggle.
         tap(&mut a, "idle   ");
         assert!(a.cfg.tool_on("idle"));
@@ -5289,7 +5287,7 @@ mod tests {
         // (a test binary never has KWin's grant, and its hint takes two rows).
         a.perms.capture_fix = None;
         let shown = render(&a);
-        assert!(shown.contains("Saved · ••••1234") && !shown.contains("secret") && shown.contains("API key saved in settings"), "{shown}");
+        assert!(shown.contains("Saved · ••••1234") && !shown.contains("secret") && a.perms.key == KeySource::Settings, "{shown}");
         assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("API key saved"), "a new key isn't a new endpoint");
     }
 
@@ -5300,7 +5298,7 @@ mod tests {
         *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(models) };
         press(&mut a, KeyCode::Enter);
         let open = render(&a);
-        assert!(open.contains("Models · 4 of 4") && open.contains(&format!("{} anthropic/claude-haiku-5.5", cube_core::os::YES)) && open.contains("Esc cancel"), "{open}");
+        assert!(open.contains("Models · 4 ") && open.contains(&format!("{} anthropic/claude-haiku-5.5", cube_core::os::YES)) && open.contains("Esc cancel"), "{open}");
         type_text(&mut a, "son 5.5");
         assert!(render(&a).contains("Models · 1 of 4"));
         press(&mut a, KeyCode::Enter);
@@ -5332,7 +5330,7 @@ mod tests {
         assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Defaults")), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
         let open = tall(&a);
-        assert!(open.contains("Request options · anthropic/claude-haiku-5.5 at https://openrouter.ai/api/v1") && open.contains("‹ Cube default (0.2) ›"), "{open}");
+        assert!(open.contains("‹ Cube default (0.2) ›"), "{open}");
         assert!(open.contains(r#"Sends (chat/completions): {"tool_choice":"auto","parallel_tool_calls":false,"temperature":0.2}"#), "{open}");
         // ←→ steps: temperature not sent.
         press(&mut a, KeyCode::Right);
