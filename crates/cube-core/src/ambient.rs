@@ -90,6 +90,7 @@ use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan, Scope};
 use crate::clock::{self, now_ms};
 use crate::config::Config;
 use crate::images::{self, Pasted};
+use crate::repeats::Repeats;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1333,6 +1334,8 @@ const REFUSALS: u32 = 3;
 /// What `refused` counts for a `computer` call whose steps were malformed.
 const MALFORMED: &str = "computer steps";
 const MISSING_TEXT: &str = "missing text";
+/// And for steps that ran too often already (`Repeats`).
+const LOOPING: &str = "the same steps";
 /// And for a reply that ended at its length limit inside a call.
 const CUT_OFF: &str = "cut off";
 
@@ -1545,6 +1548,7 @@ struct Engine<'a> {
     /// Said once per endpoint: its calls don't report what they cost.
     warned_cost: bool,
     dead: DeadSpots,
+    repeats: Repeats,
     turn: usize,
     /// Model calls failed in a row.
     failed_looks: u32,
@@ -1801,6 +1805,7 @@ impl<'a> Engine<'a> {
             spending: Spending::default(),
             warned_cost: false,
             dead: vec![],
+            repeats: Repeats::default(),
             turn: 0,
             failed_looks: 0,
             unread_result: false,
@@ -1970,6 +1975,7 @@ impl Engine<'_> {
         // A message to answer: a run before it doesn't hold the chat back.
         self.run = None;
         self.refused = None;
+        self.repeats.clear();
         self.failed_looks = 0;
         self.inbox.push((at, text));
         self.reopen();
@@ -2011,6 +2017,7 @@ impl Engine<'_> {
             Some(t) => self.hear(t, clock::ms_at(at), images),
             None => {
                 self.refused = None;
+                self.repeats.clear();
                 self.reopen();
                 self.save();
                 self.look_now(self.here_key());
@@ -2113,6 +2120,7 @@ impl Engine<'_> {
     fn install(&mut self, p: Parked) {
         let Parked { transcript, state } = p;
         self.refused = None;
+        self.repeats.clear();
         self.follow_up = false;
         self.failed_looks = 0;
         self.unread_result = false;
@@ -2552,6 +2560,7 @@ impl Engine<'_> {
             let (until, why) = match what.as_str() {
                 MALFORMED => ("Waiting for your message.".into(), format!("The model's desktop actions were malformed {n} times in a row · write to go on")),
                 MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row · write to go on")),
+                LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished · check the screen, then write to go on".into()),
                 CUT_OFF => (
                     "Waiting for your message or a higher Max output tokens in Request options.".into(),
                     format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Request options or write to go on"),
@@ -3194,8 +3203,8 @@ impl Engine<'_> {
             self.refuse(MISSING_TEXT, &format!("Not run. {} needs a nonempty {key} string.", call.name), view);
             return Ok(());
         }
-        // A malformed batch counts until one runs (`act`).
-        if call.name != "computer" || self.refused.as_ref().is_none_or(|(n, _)| n != MALFORMED) {
+        // Malformed or repeated steps count until others run (`act`).
+        if call.name != "computer" || self.refused.as_ref().is_none_or(|(n, _)| n != MALFORMED && n != LOOPING) {
             self.refused = None;
         }
         if matches!(call.name.as_str(), "idle" | "computer") {
@@ -3508,6 +3517,7 @@ impl Engine<'_> {
                 self.transcript.note_user(agent::answered(&a));
                 self.link.log(Kind::User, a);
                 self.dead.clear();
+                self.repeats.clear();
             }
         }
         self.look_now(view);
@@ -3559,10 +3569,21 @@ impl Engine<'_> {
             self.refuse(MALFORMED, why, view);
             return Ok(());
         }
+        let did = plan.did(marks, planned);
+        // Steps you approve yourself may repeat.
+        if !plan.needs_ok
+            && let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now())
+        {
+            audit(json!({"turn": turn, "model": self.client.model, "steps": plan.steps, "repeated": n}));
+            self.link.log(Kind::Yield, format!("Skipped {steps} (done {n} times already)"));
+            self.refuse(LOOPING, &agent::looped(n), view);
+            return Ok(());
+        }
         self.refused = None;
         if self.ctx.stay && plan.steps.iter().any(|st| st["action"] == "window") {
             return self.skip(format!("Skipped {steps} ({MOVED})"), format!("Not done. {STAY}"));
         }
+        let window = self.ctx.win.id;
         let answer = if plan.needs_ok {
             self.ctx.release_cursor();
             let front = self.link.shared.lock().front.clone();
@@ -3717,6 +3738,9 @@ impl Engine<'_> {
             // At once, not at the check planned before the model call. With
             // nothing to show for it, a slow app gets the usual time to react.
             BatchEnd::Finished(changed) => {
+                if changed {
+                    self.repeats.ran(window, did, Instant::now());
+                }
                 self.follow_up = changed;
                 self.after_batch = Some((changed, ended_on));
                 self.since_batch = Some(SinceBatch { at: Instant::now(), why: if changed { vec![] } else { vec!["the batch changed nothing"] } });
@@ -4851,6 +4875,26 @@ mod tests {
         let counts: Vec<u32> = (0..REFUSALS).map(|_| count_refusal(&mut r, "ask")).collect();
         assert_eq!(counts.last(), Some(&(REFUSALS + 1)));
         assert_eq!(r, Some(("ask".into(), REFUSALS + 1)));
+    }
+
+    /// Told twice that it repeats itself, then Cube waits until you write.
+    #[test]
+    fn the_same_steps_over_and_over_wait_for_you() {
+        let (_h, link) = started(&temp("repeats"), Session::Last);
+        let mut e = engine(&link);
+        let frame = Frame::new(100, 100, vec![0; 100 * 100 * 4], ax::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
+        let args = json!({"note":"","steps":[{"action":"click","x":50,"y":50,"effect":"none"},{"action":"type_text","text":"milk","effect":"none"}]});
+        let did = Plan::new(&args, &[], &frame, &e.ctx, e.cfg.approval_policy).did(&[], &frame);
+        for _ in 0..5 {
+            e.repeats.ran(e.ctx.win.id, did.clone(), Instant::now());
+        }
+        for n in 1..=REFUSALS {
+            e.act(1, &args, &[], &frame, 0, Instant::now()).unwrap();
+            assert_eq!(e.refused, Some((LOOPING.into(), n)));
+        }
+        e.hear("go on".into(), 1, vec![]);
+        assert!(e.refused.is_none());
+        assert_eq!(e.repeats.too_often(e.ctx.win.id, &did, Instant::now()), None);
     }
 
     /// Only auto window has `window`, and a chat there can go to one (lab 65).

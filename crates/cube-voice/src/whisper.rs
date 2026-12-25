@@ -50,6 +50,36 @@ const N_FRAMES: usize = CHUNK_SAMPLES / HOP_LENGTH;
 const TOKENS_PER_SECOND: usize = 16;
 const TOKEN_SLACK: usize = 16;
 
+/// System languages ("pt-BR", "nb_NO.UTF-8") as Whisper codes.
+fn own_languages(locales: impl IntoIterator<Item = String>) -> Vec<String> {
+    let code = |l: String| {
+        let base = l.split(['-', '_', '.', '@']).next().unwrap_or("").to_lowercase();
+        match base.as_str() {
+            "nb" => "no".into(),
+            "fil" => "tl".into(),
+            "iw" => "he".into(),
+            "jv" => "jw".into(),
+            _ => base,
+        }
+    };
+    locales.into_iter().map(code).filter(|c| !matches!(c.as_str(), "" | "c" | "posix")).collect()
+}
+
+/// What to add to a language's score. Whisper easily takes a short request
+/// for another language ("Abre Chrome" for Polish), so this computer's own
+/// count ten times as much, and English three times, since most apps have
+/// English names. On a computer that is only in English, that would drown out
+/// every other language (opensky b56f7e4).
+fn likelier(code: &str, own: &[String]) -> f32 {
+    let weight: f32 = match code {
+        _ if own.iter().all(|o| o == "en") => 1.0,
+        "en" => 3.0,
+        _ if own.iter().any(|o| o == code) => 10.0,
+        _ => 1.0,
+    };
+    weight.ln()
+}
+
 /// Slaney filters from 0 to 8 kHz, one row of nonzero (bin, weight) pairs per band.
 fn mel_filters(n_mels: usize) -> Vec<Vec<(usize, f64)>> {
     let hz_per_mel = 200.0 / 3.0;
@@ -303,7 +333,7 @@ impl Whisper {
     }
 
     /// Up to 30 s of 16 kHz mono samples in [-1, 1]. `language`: a Whisper code ("en", "vi"),
-    /// or None to use the one the model hears. Empty text, complete, when the model judges the clip
+    /// or None to use the one the model hears, this computer's languages first (`likelier`). Empty text, complete, when the model judges the clip
     /// speechless with probability above 0.6 (Orb's host value).
     pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>) -> Result<Transcript, String> {
         if audio.len() > CHUNK_SAMPLES {
@@ -319,16 +349,11 @@ impl Whisper {
         if f64::from(log_softmax(&heard, self.no_timestamps - 1).exp()) > 0.6 {
             return Ok(Transcript { text: String::new(), complete: true });
         }
-        let mut language_id = self.languages[0].1;
-        for (code, id) in &self.languages {
-            if Some(code.as_str()) == language {
-                language_id = *id;
-                break;
-            }
-            if heard[*id] > heard[language_id] {
-                language_id = *id;
-            }
-        }
+        let own = own_languages(sys_locale::get_locales());
+        let chosen = self.languages.iter().find(|(code, _)| Some(code.as_str()) == language);
+        let score = |(code, id): &(String, usize)| heard[*id] + likelier(code, &own);
+        let likeliest = || self.languages.iter().max_by(|a, b| score(a).total_cmp(&score(b))).expect("checked when loaded");
+        let language_id = chosen.unwrap_or_else(likeliest).1;
         let prompt = [self.start, language_id, self.transcribe_id, self.no_timestamps];
         let budget = self.max_length.saturating_sub(prompt.len())
             .min(TOKENS_PER_SECOND * audio.len() / SAMPLE_RATE + TOKEN_SLACK);
@@ -377,6 +402,19 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::Instant;
+
+    #[test]
+    fn own_languages_are_likelier() {
+        let own = |l: &[&str]| own_languages(l.iter().map(|s| s.to_string()));
+        assert_eq!(own(&["pt-BR", "en_US.UTF-8", "nb-NO", "C.UTF-8", "POSIX", ""]), ["pt", "en", "no"]);
+        let spanish = own(&["es-ES"]);
+        assert!(likelier("es", &spanish) > likelier("en", &spanish) && likelier("en", &spanish) > likelier("pl", &spanish));
+        // Likelier, not certain: a clear lead of another language stands.
+        assert!(likelier("es", &spanish) < 3.0);
+        for own in [own(&["en-GB"]), own(&[])] {
+            assert!(["en", "es", "pl"].iter().all(|c| likelier(c, &own) == 0.0));
+        }
+    }
 
     #[test]
     fn gpt2_bytes() {

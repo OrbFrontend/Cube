@@ -10,6 +10,7 @@ publish.workspace = true
 # downloaded once at build time, so the Mac needs nothing installed. Elsewhere
 # the runtime is loaded at run time, so building needs no system libraries.
 [dependencies]
+cube-http = { path = "../cube-http" }
 ureq.workspace = true
 sha2 = "0.11"
 cube-dirs = { path = "../cube-dirs" }

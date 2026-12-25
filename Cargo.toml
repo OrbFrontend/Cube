@@ -18,8 +18,11 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 block2 = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-# HTTPS for model calls and model downloads. lab/probes/xcheck turns its TLS off to check other OSes.
-ureq = { version = "3.6", features = ["json"] }
+# HTTPS for model calls and model downloads, set up in cube-http. lab/probes/xcheck
+# takes its crypto out to check other OSes.
+ureq = { version = "3.6", features = ["json", "platform-verifier", "socks-proxy", "win-system-proxy"] }
+# Whether Linux has any certificates to trust; the platform verifier uses it too.
+rustls-native-certs = "0.8"
 # Markdown in replies: shown by cube-cli, said by cube-voice.
 pulldown-cmark = { version = "0.13.6", default-features = false }
 

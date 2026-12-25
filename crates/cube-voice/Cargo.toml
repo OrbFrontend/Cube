@@ -12,7 +12,10 @@ publish.workspace = true
 cube-onnx = { path = "../cube-onnx" }
 pulldown-cmark.workspace = true
 realfft = "3"
+# The languages this computer is set to: a hint for what is spoken.
+sys-locale = "0.3"
 serde_json.workspace = true
+cube-http = { path = "../cube-http" }
 ureq.workspace = true
 
 # The microphone and speakers: CoreAudio and WASAPI, in pure Rust. Linux uses

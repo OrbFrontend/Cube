@@ -28,6 +28,7 @@ use platform::ax;
 use serde_json::{Value, json};
 
 use crate::ahead::{self, Ahead, Early};
+use crate::repeats::{Did, Repeats};
 use crate::triage::{self, Failure};
 
 /// Shared across task and always-on, including when only the shell can act.
@@ -108,10 +109,13 @@ impl Navigation {
 /// The keys of a zoom's box: all of them, or none to see the whole view.
 const CORNERS: [&str; 4] = ["x", "y", "x2", "y2"];
 
+/// What `type_text` can press for a line break instead of Return.
+const SOFT_BREAK: &str = "shift+return";
+
 const EFFECTS: [&str; 7] = ["none", "send", "submit", "pay", "delete", "install", "settings"];
 
 /// Step shapes: the actions that take them and their keys, `effect` aside.
-const SHAPES: [(&[&str], &[&str]); 13] = [
+const SHAPES: [(&[&str], &[&str]); 14] = [
     (&["click", "double_click", "right_click", "hover"], &["target"]),
     (&["click", "double_click", "right_click", "hover"], &["x", "y"]),
     (&["drag"], &["target", "to_target"]),
@@ -121,6 +125,7 @@ const SHAPES: [(&[&str], &[&str]); 13] = [
     (&["scroll"], &["target", "dy"]),
     (&["scroll"], &["x", "y", "dy"]),
     (&["type_text", "key", "menu", "open_app", "window", "display"], &["text"]),
+    (&["type_text"], &["text", "line_break"]),
     (&["key"], &["text", "seconds"]),
     (&["wait"], &["seconds"]),
     (&["zoom"], &[]),
@@ -140,6 +145,7 @@ pub(crate) fn computer_tool(nav: Navigation) -> Value {
                 "text" if keys.len() == 1 => json!({"type":"string","description":nav.text_help()}),
                 "text" | "target" | "to_target" => json!({"type":"string"}),
                 "dy" => json!({"type":"integer"}),
+                "line_break" => json!({"type":"string","enum":[SOFT_BREAK],"description":"Use for text with line breaks in a chat or message box, where return would send it unfinished."}),
                 "seconds" if names == ["key"] => json!({"type":"number","description":"Hold for up to 5 seconds. Omit for a tap."}),
                 "seconds" => json!({"type":"number","description":"Wait 0.2–5 seconds."}),
                 "x" | "y" | "x2" | "y2" => json!({"type":"number"}),
@@ -1474,7 +1480,7 @@ impl Ctx {
         let text = st["text"].as_str().unwrap_or("");
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
-            "type_text" => match input::type_text(self.pid, text) {
+            "type_text" => match type_text(self.pid, text, st["line_break"] == SOFT_BREAK) {
                 Ok(()) => self.observe(frame, None),
                 Err(e) => refused(frame, format!("ERROR {e}")),
             },
@@ -2134,6 +2140,7 @@ fn check_step(st: &Value, ctx: &Ctx) -> Result<(), String> {
         "text" => st[k].is_string(),
         "target" | "to_target" => st[k].as_str().is_some_and(|s| !s.trim().is_empty()),
         "dy" => st[k].as_i64().is_some(),
+        "line_break" => st[k] == SOFT_BREAK,
         _ => st[k].is_number(),
     };
     // A zoom matches its no-key shape whatever it holds: half a box isn't one.
@@ -2148,12 +2155,41 @@ fn check_step(st: &Value, ctx: &Ctx) -> Result<(), String> {
     if action == "key" && st.get("seconds").is_some() && key_hold(st).is_zero() {
         return Err("key seconds must be a positive number for a hold. Omit seconds for a tap.".into());
     }
+    // It also matches the plain shape, which would press Return and send.
+    if action == "type_text" && st.get("line_break").is_some_and(|b| b != SOFT_BREAK) {
+        return Err(format!("line_break must be {SOFT_BREAK:?}. Omit it to press return."));
+    }
     if action == "scroll" && st["dy"].as_i64() == Some(0) {
         return Err("scroll needs nonzero dy in screenshot pixels".into());
     }
     // Before you are asked to approve it.
     if action == "window" {
         ctx.open_window(st["text"].as_str().unwrap_or(""))?;
+    }
+    Ok(())
+}
+
+/// Type `text`. With `soft`, line breaks are Shift+Return: in a chat, Return
+/// sends what is there so far (opensky 3e84a98). The model says which, since
+/// neither is right everywhere: Shift+Return goes up a cell in a spreadsheet
+/// and runs the cell in a notebook.
+fn type_text(pid: i32, text: &str, soft: bool) -> Result<(), String> {
+    if !soft {
+        return input::type_text(pid, text);
+    }
+    let since = platform::watch::now();
+    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    for (i, line) in lines.iter().enumerate() {
+        let typed = |e: String| if i == 0 { e } else { format!("{e} ({i} of {} lines were typed)", lines.len()) };
+        if i > 0 {
+            if platform::watch::cancelled() || platform::watch::user_key_since(since) {
+                return Err(typed("the user pressed a key; stopped typing".into()));
+            }
+            input::key_combo(pid, SOFT_BREAK, Duration::ZERO).map_err(typed)?;
+        }
+        if !line.is_empty() {
+            input::type_text(pid, line).map_err(typed)?;
+        }
     }
     Ok(())
 }
@@ -2178,6 +2214,9 @@ struct Task<'a> {
     /// The look's last two captures, with no input between them (`Seen`).
     look_sample: Option<(Frame, Frame)>,
     dead: DeadSpots,
+    repeats: Repeats,
+    /// The model was told that it repeats itself: once more, and Cube asks you.
+    looping: bool,
     /// Takeover is measured from the end of Cube's previous action.
     quiet_since: u64,
     /// Unusable model replies in a row.
@@ -2272,7 +2311,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let frame = ctx.capture()?;
     let mut t = Task {
-        goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, look_sample: None, dead: vec![], quiet_since,
+        goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, look_sample: None, dead: vec![], repeats: Repeats::default(), looping: false, quiet_since,
         bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
     };
     let mut result = Ok(());
@@ -2614,6 +2653,19 @@ impl Task<'_> {
             self.transcript.note(why.clone());
             return Ok(Flow::Next);
         }
+        let did = plan.did(marks, &self.frame);
+        // Steps you approve yourself may repeat.
+        if !plan.needs_ok
+            && let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now())
+        {
+            self.transcript.note(looped(n));
+            if !std::mem::replace(&mut self.looping, true) {
+                return Ok(Flow::Next);
+            }
+            return Ok(Flow::Ask(format!("I did the same steps {n} times ({}) and can't tell if that's finished. Should I go on?", plan.summary.join(" → "))));
+        }
+        self.looping = false;
+        let window = self.ctx.win.id;
         let approved = !plan.needs_ok || {
             self.ctx.release_cursor();
             let yes = self.ctx.console.choose(&plan.question("", note), crate::ambient::ApprovalScope::ActionBatch.choices()) == 'y';
@@ -2661,6 +2713,9 @@ impl Task<'_> {
             Err(e) => return Err(e),
         };
         self.changed = changed;
+        if changed {
+            self.repeats.ran(window, did, Instant::now());
+        }
         if waiting {
             return Ok(Flow::Next);
         }
@@ -2685,6 +2740,11 @@ impl Task<'_> {
                 self.give_up(format!("stuck for {} turns, no one to ask", self.stalled));
                 return Ok(false);
             }
+            if self.looping {
+                say!(self.ctx.console, "Task ended · the same steps over and over and no way to ask for help");
+                self.give_up("repeated the same steps, no one to ask".into());
+                return Ok(false);
+            }
             self.transcript.note(NO_ANSWER);
             return Ok(true);
         };
@@ -2698,6 +2758,8 @@ impl Task<'_> {
         self.transcript.note_user(answered(&answer));
         self.stalled = 0;
         self.idle_batches = 0;
+        self.looping = false;
+        self.repeats.clear();
         self.dead.clear();
         self.quiet_since = platform::watch::now();
         self.ctx.retarget()?;
@@ -2776,6 +2838,23 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// Its steps, to tell whether they are done again and again.
+    pub(crate) fn did(&self, marks: &[Mark], frame: &Frame) -> Vec<Did> {
+        let did = |st: &Value| {
+            let action = st["action"].as_str().unwrap_or("").to_string();
+            let aim = is_pointer(&action).then(|| Aim::new(st, marks, frame));
+            let name = aim.as_ref().and_then(|a| a.mark.as_ref()).map(|m| m.text.clone());
+            Did {
+                text: name.or_else(|| st["text"].as_str().map(str::to_string)).unwrap_or_default(),
+                at: aim.as_ref().map(Aim::at),
+                to: aim.as_ref().filter(|_| action == "drag").map(Aim::to),
+                dy: st["dy"].as_i64(),
+                action,
+            }
+        };
+        self.steps.iter().map(did).collect()
+    }
+
     pub(crate) fn new(args: &Value, marks: &[Mark], frame: &Frame, ctx: &Ctx, policy: ApprovalPolicy) -> Self {
         let mut steps = args["steps"].as_array().cloned().unwrap_or_default();
         let mut dropped = 0;
@@ -2886,6 +2965,7 @@ fn step_summary(st: &Value, marks: &[Mark]) -> String {
         None => format!("({:.0},{:.0})", st[x].as_f64().unwrap_or(-1.0), st[y].as_f64().unwrap_or(-1.0)),
     };
     match a {
+        "type_text" if st["line_break"] == SOFT_BREAK => format!("type {:?} with {SOFT_BREAK}", short(text)),
         "type_text" => format!("type {:?}", short(text)),
         "key" => key_summary(st),
         "menu" | "open_app" | "window" | "display" => format!("{a} {text}"),
@@ -2911,6 +2991,11 @@ fn screen_dy(frame: &Frame, dy: i64) -> i32 {
 
 fn is_pointer(action: &str) -> bool {
     matches!(action, "click" | "double_click" | "right_click" | "scroll" | "hover" | "drag")
+}
+
+/// What the model hears when it does the same thing too often (`Repeats`).
+pub(crate) fn looped(n: usize) -> String {
+    format!("Not done: these same steps already ran {n} times, and each time something changed. The task may be finished, or done too often: check what the screen shows. Go on with what is left, if anything.")
 }
 
 /// Where a step points on the 0–1000 grid: the marks its ids name
@@ -3576,13 +3661,13 @@ pub(crate) mod tests {
             expected.extend(["wait", "zoom"]);
             assert_eq!(step_actions(&t), expected);
             let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap().as_array().unwrap();
-            assert_eq!(branches.len(), 13);
+            assert_eq!(branches.len(), 14);
             for b in branches {
                 let props = &b["properties"];
                 assert_eq!(props["effect"], json!({"type":"string","enum":EFFECTS}));
                 if props["text"].is_object() {
                     let help = props["text"]["description"].as_str().unwrap_or("");
-                    let hold = props["seconds"].is_object();
+                    let hold = props["seconds"].is_object() || props["line_break"].is_object();
                     assert_eq!(help.contains("app name"), !hold);
                     assert_eq!(help.contains("display number"), screen && !hold);
                 }
@@ -3622,6 +3707,20 @@ pub(crate) mod tests {
         assert_eq!(hold(json!({"text":"w","seconds":"2"})), 0.0);
         assert_eq!(step_summary(&json!({"action":"key","text":"w","seconds":2}), &[]), "key w held 2s");
         assert_eq!(step_summary(&json!({"action":"key","text":"ctrl+s"}), &[]), "key ctrl+s");
+    }
+
+    /// Return in a chat would send the first line alone.
+    #[test]
+    fn typed_line_breaks_can_be_soft() {
+        let (ctx, _) = zoom_fixture();
+        let step = |v: Value| check_steps(&[v], 1, &ctx);
+        assert!(step(json!({"action":"type_text","text":"a\nb","effect":"none"})).is_ok());
+        let soft = json!({"action":"type_text","text":"a\nb","line_break":"shift+return","effect":"none"});
+        assert!(step(soft.clone()).is_ok());
+        assert_eq!(step_summary(&soft, &[]), "type \"a\\nb\" with shift+return");
+        for bad in [json!("return"), json!(null), json!(true)] {
+            assert!(step(json!({"action":"type_text","text":"a\nb","line_break":bad,"effect":"none"})).unwrap_err().contains("line_break"));
+        }
     }
 
     #[test]
@@ -3766,7 +3865,7 @@ pub(crate) mod tests {
     fn steps_with_unknown_keys_and_repeated_drags() {
         let (mut ctx, frame) = zoom_fixture();
         let mangled = check_steps(&[json!({"action":"type_text","text":"hi","effect ":"send"})], 1, &ctx).unwrap_err();
-        assert!(mangled.starts_with("ERROR step 1: unknown key \"effect \"") && mangled.contains("effect, seconds, target"), "{mangled}");
+        assert!(mangled.starts_with("ERROR step 1: unknown key \"effect \"") && mangled.contains("effect, line_break, seconds, target"), "{mangled}");
         let drag = json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360,"effect":"none"});
         assert!(check_steps(&[drag], 1, &ctx).unwrap_err().contains("\"x2 \""));
         let mut dead = DeadSpots::new();

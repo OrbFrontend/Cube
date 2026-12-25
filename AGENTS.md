@@ -9,7 +9,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 - `cube-cli`: the TUI and commands. `cube-host`: voice and the app socket (protocol in `examples/README.md`).
 - `cube-llm`: OpenAI-compatible and Anthropic requests, and the transcript.
 - `cube-platform`: picks `cube-mac` / `cube-linux` / `cube-windows`; `contract.rs` is the interface, shared types are in `cube-frame`.
-- `cube-ocr`, `cube-voice` (on `cube-onnx`), `cube-dirs` (where files live). `lab/`: dated spike notes and throwaway probes, not product code.
+- `cube-ocr`, `cube-voice` (on `cube-onnx`), `cube-dirs` (where files live), `cube-http` (certificates and proxy: every HTTP agent starts there). `lab/`: dated spike notes and throwaway probes, not product code.
 - Debug mode (`config::debug`) keeps the last 50 looks (screenshot, conversation, reply, timings) in `looks/` in the settings folder. On in builds from source, off in GitHub releases; `CUBE_DEBUG=1` or `0` overrides.
 - `examples/pet/`: a Tauri desktop pet that users copy and restyle with their own agents, outside the workspace (on Linux it needs WebKitGTK headers). `src-tauri/` is the Rust shell for window and socket rules, `src/` the page, `character/` who the pet is; `src/cube.js` is the page's API, documented in `examples/pet/AGENTS.md`, which is written for those agents.
 

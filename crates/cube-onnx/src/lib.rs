@@ -7,7 +7,7 @@
 //! Weights come from Hugging Face at a pinned revision, are checked by SHA-256,
 //! and are kept in Cube's data folder (`data_dir`).
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -267,7 +267,7 @@ fn part_path(path: &Path) -> PathBuf {
 
 /// For downloads. `total` ends a request however slowly its answer trickles in.
 pub fn agent(total: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    cube_http::public()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_read(Some(Duration::from_secs(60)))
@@ -276,21 +276,101 @@ pub fn agent(total: Option<Duration>) -> ureq::Agent {
         .into()
 }
 
-/// Stream `url` (`what`, for messages) into `out`, the file at `path`,
-/// returning its SHA-256.
-pub fn download(http: &ureq::Agent, url: &str, what: &str, path: &Path, mut out: std::fs::File) -> Result<String, String> {
-    let failed = |e: &dyn std::fmt::Display| format!("downloading {what}: {e}");
-    let mut resp = http.get(url).call().map_err(|e| failed(&e))?;
-    let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 1 << 16];
+/// How often a download is tried without getting anywhere, waiting 1, 2 and 4 s.
+const TRIES: u32 = 4;
+/// Getting this much further starts the count again.
+const PROGRESS: u64 = 1 << 20;
+
+/// Stream `url` (`what`, for messages) into `out`, the empty file at `path`,
+/// returning its SHA-256. A dropped connection or a busy host is tried again,
+/// carrying on from what is there (opensky 49b7f5b, f08d3d6).
+pub fn download(http: &ureq::Agent, url: &str, what: &str, path: &Path, out: std::fs::File) -> Result<String, String> {
+    let mut part = Part { out, hash: Sha256::new(), len: 0 };
+    let (mut tries, mut from) = (0, 0);
     loop {
-        let n = reader.read(&mut buf).map_err(|e| failed(&e))?;
-        if n == 0 {
-            return Ok(hex(&hash.finalize()));
+        let e = match part.fetch(http, url) {
+            Ok(()) => return Ok(hex(&part.hash.finalize())),
+            Err(Failed::Disk(e)) => return Err(format!("{}: {e}", path.display())),
+            Err(Failed::Net(e)) => e,
+        };
+        if part.len >= from + PROGRESS {
+            (tries, from) = (0, part.len);
         }
-        hash.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", path.display()))?;
+        tries += 1;
+        if tries >= TRIES || !passing(&e) {
+            return Err(format!("downloading {what}: {e}"));
+        }
+        std::thread::sleep(Duration::from_secs(1 << (tries - 1)));
+    }
+}
+
+/// Whether trying again may help. Not once the time for all of it is up.
+fn passing(e: &ureq::Error) -> bool {
+    use ureq::Error as E;
+    match e {
+        E::StatusCode(s) => matches!(s, 408 | 429 | 500..),
+        E::Timeout(t) => !matches!(t, ureq::Timeout::Global),
+        E::Io(_) | E::ConnectionFailed | E::HostNotFound | E::Protocol(_) => true,
+        _ => false,
+    }
+}
+
+enum Failed {
+    Net(ureq::Error),
+    Disk(std::io::Error),
+}
+
+/// A file as far as it is downloaded.
+struct Part {
+    out: std::fs::File,
+    hash: Sha256,
+    len: u64,
+}
+
+impl Part {
+    /// Get what is missing, or everything where the server can't carry on.
+    fn fetch(&mut self, http: &ureq::Agent, url: &str) -> Result<(), Failed> {
+        // Compressed on the way, a range would count other bytes.
+        let whole = || http.get(url).header("Accept-Encoding", "identity");
+        let mut req = whole();
+        if self.len > 0 {
+            req = req.header("Range", format!("bytes={}-", self.len));
+        }
+        let mut resp = match req.call() {
+            // The range starts past the end: what is there can't be right.
+            Err(ureq::Error::StatusCode(416)) if self.len > 0 => {
+                self.restart().map_err(Failed::Disk)?;
+                whole().call()
+            }
+            r => r,
+        }
+        .map_err(Failed::Net)?;
+        let goes_on = resp.status() == 206
+            && resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_some_and(|r| r.starts_with(&format!("bytes {}-", self.len)));
+        if self.len > 0 && !goes_on {
+            self.restart().map_err(Failed::Disk)?;
+            if resp.status() == 206 {
+                resp = whole().call().map_err(Failed::Net)?;
+            }
+        }
+        let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| Failed::Net(e.into()))?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.out.write_all(&buf[..n]).map_err(Failed::Disk)?;
+            self.hash.update(&buf[..n]);
+            self.len += n as u64;
+        }
+    }
+
+    fn restart(&mut self) -> std::io::Result<()> {
+        self.out.set_len(0)?;
+        self.out.seek(SeekFrom::Start(0))?;
+        (self.hash, self.len) = (Sha256::new(), 0);
+        Ok(())
     }
 }
 
@@ -324,6 +404,73 @@ mod tests {
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(sha256_of(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each answer to the next request in turn; what each asked for as its range.
+    fn serve(answers: Vec<String>) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut asked = vec![];
+            for answer in answers {
+                let mut c = BufReader::new(listener.accept().unwrap().0);
+                let head: Vec<String> = c.by_ref().lines().map(Result::unwrap).take_while(|l| !l.is_empty()).collect();
+                asked.push(head.iter().find_map(|l| l.to_lowercase().strip_prefix("range: ").map(String::from)));
+                c.get_mut().write_all(answer.as_bytes()).unwrap();
+            }
+            asked
+        });
+        (url, server)
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_dropped_download_carries_on() {
+        let dir = std::env::temp_dir().join(format!("cube-onnx-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let get = |name: &str, answers: Vec<String>| {
+            let path = dir.join(name);
+            let (url, server) = serve(answers);
+            let http: ureq::Agent = cube_http::to(&url).timeout_per_read(Some(Duration::from_secs(5))).build().into();
+            let got = download(&http, &url, "a file", &path, std::fs::File::create(&path).unwrap());
+            (got, std::fs::read_to_string(&path).unwrap(), server.join().unwrap())
+        };
+        let abc = || Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string());
+        let cut = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na".to_string();
+        let rest = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\nConnection: close\r\n\r\nbc";
+        assert_eq!(get("resumed", vec![cut.clone(), rest.into()]), (abc(), "abc".into(), vec![None, Some("bytes=1-".into())]));
+        // A server without ranges sends all of it again.
+        let all = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_string();
+        assert_eq!(get("whole", vec![cut, all.clone()]).0, abc());
+        let busy = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        assert_eq!(get("busy", vec![busy, all]).0, abc());
+        // Asking again won't bring it back.
+        let gone = "HTTP/1.1 404 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        assert!(get("gone", vec![gone]).0.unwrap_err().contains("404"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Over the network (by hand): a host behind a redirect carries on too.
+    #[test]
+    #[ignore]
+    fn live_resume() {
+        let url = "https://huggingface.co/openai/whisper-tiny/resolve/main/vocab.json";
+        let http = agent(None);
+        let path = std::env::temp_dir().join(format!("cube-onnx-live-{}", std::process::id()));
+        let get = |part: &mut Part| part.fetch(&http, url).map_err(|_| "failed").unwrap();
+        let new = || Part { out: std::fs::File::create(&path).unwrap(), hash: Sha256::new(), len: 0 };
+        let mut whole = new();
+        get(&mut whole);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut part = new();
+        part.out.write_all(&bytes[..1000]).unwrap();
+        part.hash.update(&bytes[..1000]);
+        part.len = 1000;
+        get(&mut part);
+        assert_eq!((part.len, hex(&part.hash.finalize())), (whole.len, hex(&whole.hash.finalize())));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

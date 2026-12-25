@@ -39,7 +39,7 @@ pub fn speak(text: &str, how: &Speech, stop: &dyn Fn() -> bool) -> Result<(), St
 fn fetch(text: &str, how: &Speech) -> Result<(Vec<i16>, u32), String> {
     let url = format!("{}/audio/speech", how.url.trim().trim_end_matches('/'));
     let body = serde_json::json!({"model": how.model, "voice": how.voice, "input": text, "response_format": "wav"});
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = cube_http::to(&url).timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
     let mut req = agent.post(&url);
     if !how.key.trim().is_empty() {
         req = req.header("Authorization", &format!("Bearer {}", how.key.trim()));

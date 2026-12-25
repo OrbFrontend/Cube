@@ -507,7 +507,7 @@ impl Pin {
         let mut at = POINT::default();
         unsafe { GetCursorPos(&mut at) }.map_err(|e| format!("can't check where the pointer is: {e}"))?;
         if (at.x as f64 - x).abs() > 1.0 || (at.y as f64 - y).abs() > 1.0 {
-            return Err("the pointer was moved away just before the press; nothing was pressed".into());
+            return Err("the pointer was moved away again at once; nothing was sent".into());
         }
         let ours = RECT { left: at.x, top: at.y, right: at.x + 1, bottom: at.y + 1 };
         let mut before = RECT::default();
@@ -699,6 +699,11 @@ fn set_position(x: f64, y: f64) -> Result<(), String> {
 /// scrolls three lines in most apps.
 const PIXELS_PER_NOTCH: f64 = 100.0;
 
+/// How long the pointer rests before the wheel turns. Chromium apps can count
+/// a wheel event twice when the pointer got there less than about 45 ms
+/// before (opensky 4069bb5).
+const WHEEL_REST: Duration = Duration::from_millis(100);
+
 /// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).
 /// `Route::Global` leaves the cursor there.
 pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
@@ -709,13 +714,16 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
     const MAX_TOTAL: i64 = 6 * (i16::MAX as i64 / 120 * 120);
     let total = (-(dy as f64) / PIXELS_PER_NOTCH * 120.0).round() as i64;
     let steps = cube_frame::input::scroll_steps(total.clamp(-MAX_TOTAL, MAX_TOTAL), 120);
+    let held; // until the last step
     let target = match route {
         Route::Pid(pid) => Some(target_at(pid, x, y)?),
         Route::Global => {
             wait_modifiers_up()?;
             check_point(x, y)?;
             move_to(x, y)?;
-            sleep(Duration::from_millis(30));
+            held = Pin::at(x, y)?;
+            sleep(WHEEL_REST);
+            held.check().map_err(|_| "the pointer was moved away just before the scroll; nothing was sent")?;
             None
         }
     };

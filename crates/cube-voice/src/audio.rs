@@ -14,10 +14,14 @@ const WAIT_FOR_SPEECH: Duration = Duration::from_secs(8);
 const PAUSE_ENDS: Duration = Duration::from_millis(1200);
 /// How much speech counts as having said something.
 const ENOUGH_SPEECH: Duration = Duration::from_millis(100);
-/// The first moment of a recording, taken as the room's noise.
-const ROOM: Duration = Duration::from_millis(200);
+/// How far back to look for the room's noise.
+const ROOM: Duration = Duration::from_secs(3);
+/// How much to hear before judging any of it.
+const FIRST: Duration = Duration::from_millis(200);
 /// Quieter than this is never speech, however quiet the room.
 const MIN_SPEECH_RMS: f32 = 0.01;
+/// Speech this loud needn't be three times the room's noise.
+const CLEAR_SPEECH_RMS: f32 = 0.125;
 /// A sample counts for at most this many times the speech threshold: a key tap
 /// is a peak of a millisecond, louder than a vowel over a whole frame (lab 59).
 const PEAK: f32 = 4.0;
@@ -46,62 +50,83 @@ fn rms(frame: &[f32], cap: f32) -> f32 {
 }
 
 /// Follows a recording as it comes in and says when you've finished talking:
-/// speech is a frame well above the room's noise (its first `ROOM`).
+/// speech is a frame well above the room's noise. The room is the quietest
+/// moments of the last seconds, so talking at once isn't taken for it, and a
+/// fan that starts meanwhile doesn't keep the recording open (opensky a4667a7).
+/// What was heard before is judged again as the room gets clearer.
 struct Talk {
     frame: usize,
-    pending: Vec<f32>,
-    frames: usize,
-    room: Vec<f32>,
-    floor: f32,
+    /// The recording so far; `levels` has the loudness of each whole frame.
+    samples: Vec<f32>,
+    levels: Vec<f32>,
+    /// What the counts below were made with.
+    threshold: f32,
     speech_frames: usize,
     quiet_frames: usize,
+    /// Stays: a room that gets louder doesn't take back what you said.
+    said: bool,
     any_sound: bool,
 }
 
 impl Talk {
     fn new(rate: u32) -> Self {
         let frame = (rate as f64 * FRAME.as_secs_f64()) as usize;
-        Self { frame: frame.max(1), pending: vec![], frames: 0, room: vec![], floor: 0.0, speech_frames: 0, quiet_frames: 0, any_sound: false }
+        Self { frame: frame.max(1), samples: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, said: false, any_sound: false }
     }
 
     fn frames_in(&self, d: Duration) -> usize {
         (d.as_secs_f64() / FRAME.as_secs_f64()).round() as usize
     }
 
+    /// How loud speech is at least, by the room of late.
+    fn speech_level(&self) -> f32 {
+        let mut recent = self.levels[self.levels.len().saturating_sub(self.frames_in(ROOM))..].to_vec();
+        let at = recent.len() / 20;
+        let floor = *recent.select_nth_unstable_by(at, f32::total_cmp).1;
+        (3.0 * floor).min(CLEAR_SPEECH_RMS).max(1.7 * floor).max(MIN_SPEECH_RMS)
+    }
+
+    fn count(&mut self, i: usize) {
+        let f = &self.samples[i * self.frame..(i + 1) * self.frame];
+        if rms(f, PEAK * self.threshold) > self.threshold {
+            self.speech_frames += 1;
+            self.quiet_frames = 0;
+        } else {
+            self.quiet_frames += 1;
+        }
+    }
+
     /// Mono samples at `rate`, as they arrive. Some when the recording should end.
     fn feed(&mut self, samples: &[f32]) -> Result<Option<Ended>, String> {
-        self.pending.extend_from_slice(samples);
-        let mut at = 0;
-        let mut ended = None;
-        while ended.is_none() && self.pending.len() - at >= self.frame {
-            let f = &self.pending[at..at + self.frame];
-            at += self.frame;
+        self.samples.extend_from_slice(samples);
+        while (self.levels.len() + 1) * self.frame <= self.samples.len() {
+            let i = self.levels.len();
+            let f = &self.samples[i * self.frame..(i + 1) * self.frame];
             self.any_sound |= f.iter().any(|&s| s != 0.0);
-            self.frames += 1;
-            if self.frames <= self.frames_in(ROOM) {
-                self.room.push(rms(f, f32::INFINITY));
-                self.floor = self.room.iter().sum::<f32>() / self.room.len() as f32;
+            self.levels.push(rms(f, f32::INFINITY));
+            let frames = i + 1;
+            if frames < self.frames_in(FIRST) {
                 continue;
             }
-            if !self.any_sound && self.frames >= self.frames_in(DEAD_MIC) {
+            if !self.any_sound && frames >= self.frames_in(DEAD_MIC) {
                 return Err(NO_SOUND.into());
             }
-            let threshold = (3.0 * self.floor).max(MIN_SPEECH_RMS);
-            if rms(f, PEAK * threshold) > threshold {
-                self.speech_frames += 1;
-                self.quiet_frames = 0;
+            let threshold = self.speech_level();
+            if (threshold / self.threshold - 1.0).abs() > 0.1 {
+                (self.threshold, self.speech_frames, self.quiet_frames) = (threshold, 0, 0);
+                (0..frames).for_each(|i| self.count(i));
             } else {
-                self.quiet_frames += 1;
+                self.count(i);
             }
-            let said = self.speech_frames >= self.frames_in(ENOUGH_SPEECH);
-            if said && self.quiet_frames >= self.frames_in(PAUSE_ENDS) {
-                ended = Some(Ended::Paused);
-            } else if !said && self.frames >= self.frames_in(WAIT_FOR_SPEECH) {
-                ended = Some(Ended::NothingSaid);
+            self.said |= self.speech_frames >= self.frames_in(ENOUGH_SPEECH);
+            if self.said && self.quiet_frames >= self.frames_in(PAUSE_ENDS) {
+                return Ok(Some(Ended::Paused));
+            }
+            if !self.said && frames >= self.frames_in(WAIT_FOR_SPEECH) {
+                return Ok(Some(Ended::NothingSaid));
             }
         }
-        self.pending.drain(..at);
-        Ok(ended)
+        Ok(None)
     }
 }
 
@@ -232,16 +257,13 @@ mod imp {
         let stream = input(&device, supported.config(), supported.sample_format(), buf.clone())?;
         stream.play().map_err(err)?;
         let mut talk = Talk::new(rate);
-        let mut all = vec![];
         let start = Instant::now();
         let ended = loop {
             std::thread::sleep(Duration::from_millis(30));
             let new = std::mem::take(&mut *buf.lock().unwrap());
             if let Some(e) = talk.feed(&new)? {
-                all.extend(new);
                 break e;
             }
-            all.extend(new);
             if stop() {
                 break Ended::Stopped;
             }
@@ -250,7 +272,7 @@ mod imp {
             }
         };
         drop(stream);
-        Ok((resample(&all, rate, RECORD_RATE), ended))
+        Ok((resample(&talk.samples, rate, RECORD_RATE), ended))
     }
 
     pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -358,7 +380,6 @@ mod imp {
             }
         });
         let mut talk = Talk::new(RECORD_RATE);
-        let mut all = vec![];
         let mut odd: Option<u8> = None;
         let start = Instant::now();
         let ended = loop {
@@ -379,9 +400,7 @@ mod imp {
                 odd = bytes.pop();
             }
             let new: Vec<f32> = bytes.chunks(2).map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0).collect();
-            let fed = talk.feed(&new);
-            all.extend(new);
-            match fed {
+            match talk.feed(&new) {
                 Ok(Some(e)) => break e,
                 Ok(None) => {}
                 Err(e) => {
@@ -399,7 +418,7 @@ mod imp {
         };
         let _ = child.kill();
         let _ = child.wait();
-        Ok((all, ended))
+        Ok((talk.samples, ended))
     }
 
     pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -484,6 +503,36 @@ mod tests {
         let (ended, at) = run(rate, &noise(rate, 10.0, 0.003)).unwrap().unwrap();
         assert_eq!(ended, Ended::NothingSaid);
         assert!((7.9..8.1).contains(&at), "{at}");
+    }
+
+    /// Syllables: 120 ms of tone, 60 ms of room.
+    fn speech(rate: u32, secs: f64, amp: f32) -> Vec<f32> {
+        (0..(secs / 0.18) as usize).flat_map(|_| [tone(rate, 0.12, amp), noise(rate, 0.06, 0.002)].concat()).collect()
+    }
+
+    /// The start used to be taken for the room, so the rest was never louder.
+    #[test]
+    fn talking_at_once_is_heard() {
+        for (rate, amp, secs) in [(16_000, 0.05, 0.36), (48_000, 0.1, 1.0), (16_000, 0.1, 6.0), (48_000, 0.6, 2.0)] {
+            let audio = [speech(rate, secs, amp), noise(rate, 9.0, 0.002)].concat();
+            let (ended, at) = run(rate, &audio).unwrap().unwrap();
+            assert_eq!(ended, Ended::Paused, "{amp} for {secs} s");
+            assert!((secs + 0.9..secs + 1.4).contains(&at), "{amp} for {secs} s ended at {at}");
+        }
+    }
+
+    #[test]
+    fn a_fan_that_starts_doesnt_keep_it_open() {
+        let rate = 16_000;
+        let mut audio = [noise(rate, 0.5, 0.002), speech(rate, 1.5, 0.3), noise(rate, 12.0, 0.002)].concat();
+        for (s, fan) in audio[rate as usize..].iter_mut().zip(noise(rate, 13.0, 0.05)) {
+            *s += fan;
+        }
+        let (ended, at) = run(rate, &audio).unwrap().unwrap();
+        assert_eq!(ended, Ended::Paused);
+        assert!(at < 5.5, "{at}");
+        // One that ran all along isn't speech.
+        assert_eq!(run(rate, &noise(rate, 10.0, 0.15)).unwrap().unwrap().0, Ended::NothingSaid);
     }
 
     #[test]

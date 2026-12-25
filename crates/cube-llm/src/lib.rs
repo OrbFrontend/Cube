@@ -255,27 +255,28 @@ impl Reply {
     }
 }
 
+/// A request in flight when the Mac sleeps can hang on a dead connection
+/// after wake: time it out and retry instead. Status codes are read by the
+/// caller: a refusal's text says what to change.
+fn agent(endpoint: &str) -> ureq::Agent {
+    cube_http::to(endpoint)
+        .timeout_resolve(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        // Turns can be over ureq's 15 s apart: keep the connection rather
+        // than shake hands again. One the server closed meanwhile is noticed
+        // before it is used.
+        .max_idle_age(Duration::from_secs(60))
+        .timeout_per_read(Some(QUIET))
+        .timeout_per_write(Some(QUIET))
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+}
+
 impl Client {
     pub fn new(endpoint: &str, api_key: &str, model: &str) -> Self {
         Self {
-            // A request in flight when the Mac sleeps can hang on a dead
-            // connection after wake: time it out and retry instead. Status
-            // codes are read here: a refusal's text says what to change.
-            http: Mutex::new((
-                0,
-                ureq::Agent::config_builder()
-                    .timeout_resolve(Some(Duration::from_secs(20)))
-                    .timeout_connect(Some(Duration::from_secs(20)))
-                    // Turns can be over ureq's 15 s apart: keep the
-                    // connection rather than shake hands again. One the
-                    // server closed meanwhile is noticed before it is used.
-                    .max_idle_age(Duration::from_secs(60))
-                    .timeout_per_read(Some(QUIET))
-                    .timeout_per_write(Some(QUIET))
-                    .http_status_as_error(false)
-                    .build()
-                    .new_agent(),
-            )),
+            http: Mutex::new((0, agent(endpoint.trim()))),
             endpoint: endpoint.trim().to_string(),
             api_key: api_key.trim().to_string(),
             model: model.trim().to_string(),
@@ -373,6 +374,15 @@ impl Client {
         used.shutdown();
     }
 
+    /// Go the way the system's proxy setting says now, if that changed.
+    fn follow_proxy(&self) {
+        let proxy = cube_http::proxy_to(&self.endpoint);
+        let mut http = self.http.lock().unwrap();
+        if http.1.config().proxy() != proxy.as_ref() {
+            *http = (http.0 + 1, agent(&self.endpoint));
+        }
+    }
+
     fn load(&self, model: &str) -> Facts {
         self.facts.lock().unwrap().get(model).cloned().unwrap_or_default()
     }
@@ -468,6 +478,7 @@ impl Client {
                 }
                 Err(e) if attempt < 3 => {
                     eprintln!("Model request failed: {e}. Retrying model request.");
+                    self.follow_proxy();
                     self.pause(Duration::from_millis(800 * attempt as u64))?;
                 }
                 Err(e) => return Err(format!("Model request failed: {e}")),
@@ -1010,6 +1021,27 @@ mod tests {
             assert_eq!(c.load("test").took.len(), 4);
             server.join().unwrap();
         }
+    }
+
+    /// A VPN program that ends leaves its proxy dead: the next try goes the
+    /// way the system says now.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_retry_follows_the_proxy_setting() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let gone = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let mut c = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let proxy = ureq::Proxy::new(&format!("http://{gone}")).unwrap();
+        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(Some(proxy)).build().new_agent()));
+        let server = std::thread::spawn(move || {
+            use std::io::{BufReader, Write};
+            let mut only = BufReader::new(listener.accept().unwrap().0);
+            read_request(&mut only);
+            let body = streamed("idle");
+            write!(only.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"hi"})], &json!([])).unwrap().name, "idle");
+        server.join().unwrap();
     }
 
     /// However quick the model's last calls were, and past what the
