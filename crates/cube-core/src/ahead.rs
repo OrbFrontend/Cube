@@ -24,7 +24,8 @@ const FRESH: Duration = Duration::from_secs(2);
 pub(crate) type Text = (Result<Vec<TextMark>, String>, Duration);
 /// A picture's JPEG and its text.
 type Read = Result<(Vec<u8>, Text), String>;
-pub(crate) type Walk = (ax::Controls, Duration);
+/// The app's controls, and what had the keyboard.
+pub(crate) type Walk = (ax::Controls, Option<ax::Focused>, Duration);
 
 /// Load text recognition now, off to the side: ~0.2 s that the first look
 /// would wait for. A failure shows at that look.
@@ -136,7 +137,8 @@ pub(crate) fn read(frame: &Frame, jpeg: &[u8]) -> Text {
     (text, start.elapsed())
 }
 
-/// The app's controls in `bounds`; with `screen`, those no other app's window covers.
+/// The app's controls in `bounds`, and what has the keyboard. With `screen`,
+/// only controls no other app's window covers.
 pub(crate) fn walk(pid: i32, bounds: ax::Rect, screen: bool) -> Walk {
     let start = Instant::now();
     let mut controls = ax::controls_in(pid, bounds, 120);
@@ -147,7 +149,8 @@ pub(crate) fn walk(pid: i32, bounds: ax::Rect, screen: bool) -> Walk {
             wins.iter().find(|w| w.bounds.contains(cx, cy)).is_none_or(|w| w.pid == pid)
         });
     }
-    (controls, start.elapsed())
+    let focus = ax::focused(pid);
+    (controls, focus, start.elapsed())
 }
 
 #[cfg(test)]
@@ -163,7 +166,7 @@ mod tests {
     }
 
     fn ahead(reads: Vec<Job<Read>>, walked: Frame) -> Ahead {
-        Ahead { pid: 7, screen: false, strict: false, reads, walk: Some(Job::start(&walked, |_| (ax::Controls::default(), Duration::ZERO))), at: Instant::now() }
+        Ahead { pid: 7, screen: false, strict: false, reads, walk: Some(Job::start(&walked, |_| (ax::Controls::default(), None, Duration::ZERO))), at: Instant::now() }
     }
 
     #[test]

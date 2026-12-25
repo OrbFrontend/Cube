@@ -116,6 +116,35 @@ pub struct Controls {
     pub chrome: Option<Vec<Rect>>,
 }
 
+/// The element that has the keyboard, as read at one moment.
+#[derive(Debug, Clone)]
+pub struct Focused {
+    /// Equal for the same element of an app; pages recreate theirs.
+    pub id: u64,
+    pub node: Node,
+}
+
+impl Focused {
+    pub fn new(handle: impl std::hash::Hash, node: Node) -> Self {
+        use std::hash::BuildHasher;
+        Self { id: std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(handle), node }
+    }
+
+    /// Whether `now` is plainly another field than this one was: another
+    /// element in another place. Not one that covers the old one (a
+    /// spreadsheet edits a cell in a box on top of it), nor the same control
+    /// recreated elsewhere, nor an entry of a list (suggestions take the focus
+    /// while you type in their field). Without both places, it can't tell.
+    pub fn left_for(&self, now: &Focused) -> bool {
+        let (Some(a), Some(b)) = (self.node.frame, now.node.frame) else { return false };
+        let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+        let name = |n: &Node| n.title.clone().or_else(|| n.description.clone());
+        let recreated = self.node.role == now.node.role && name(&self.node).is_some() && name(&self.node) == name(&now.node);
+        let entry = |n: &Node| matches!(n.role.as_str(), "AXRow" | "AXCell" | "AXMenuItem" | "AXStaticText" | "AXList" | "AXMenu");
+        self.id != now.id && apart && !recreated && !entry(&self.node) && !entry(&now.node)
+    }
+}
+
 /// The controls and pressable or typable elements one hit test finds at a
 /// point, for a click: `E` is the platform's element handle.
 pub struct ClickTargets<E> {
@@ -245,6 +274,19 @@ impl Node {
     pub fn is_text_input(&self) -> bool {
         TEXT_INPUT_ROLES.contains(&self.role.as_str()) || self.subrole.as_deref() == Some("AXSearchField")
     }
+    /// Whether a click on this checkbox, switch, radio button or tab worked,
+    /// by its state after it. None: another control, or a state isn't known.
+    /// A button that is on or off (a web page's own switch, on Linux) only
+    /// counts when it flipped: pages may leave its state as it was.
+    pub fn clicked(&self, now: Option<ControlState>) -> Option<bool> {
+        use ControlState::{Off, On, Selected};
+        match (self.role.as_str(), self.state, now?) {
+            ("AXCheckBox" | "AXSwitch", Some(was @ (On | Off)), now @ (On | Off)) => Some(now != was),
+            ("AXButton", Some(was @ (On | Off)), now @ (On | Off)) if now != was => Some(true),
+            ("AXRadioButton" | "AXTab", _, now @ (On | Off | Selected)) => Some(now != Off),
+            _ => None,
+        }
+    }
     pub fn is_visible(&self) -> bool {
         self.frame.map(|f| f.w >= 1.0 && f.h >= 1.0).unwrap_or(false)
     }
@@ -356,6 +398,50 @@ mod tests {
 
     fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn a_click_flips_a_toggle_and_picks_a_radio_button() {
+        use ControlState::{Expanded, Off, On, Selected};
+        let was = |role, state| Node { state, ..n(role, None, vec![]) };
+        for (role, before, after, want) in [
+            ("AXCheckBox", Some(Off), Some(On), Some(true)),
+            ("AXCheckBox", Some(On), Some(On), Some(false)),
+            ("AXSwitch", Some(On), Some(Off), Some(true)),
+            // Mixed, or gone.
+            ("AXCheckBox", None, Some(On), None),
+            ("AXCheckBox", Some(On), None, None),
+            ("AXRadioButton", Some(Off), Some(On), Some(true)),
+            ("AXRadioButton", Some(Selected), Some(Selected), Some(true)),
+            ("AXRadioButton", Some(Off), Some(Off), Some(false)),
+            ("AXTab", None, None, None),
+            ("AXTab", None, Some(Expanded), None),
+            ("AXButton", Some(Off), Some(Off), None),
+            ("AXButton", Some(Off), Some(On), Some(true)),
+            ("AXButton", None, Some(On), None),
+        ] {
+            assert_eq!(was(role, before).clicked(after), want, "{role} {before:?} {after:?}");
+        }
+    }
+
+    #[test]
+    fn another_field_is_another_element_elsewhere() {
+        let at = |id: u64, role: &str, name: Option<&str>, x: f64| {
+            let node = Node { title: name.map(String::from), ..n(role, Some(r(x, 0.0, 100.0, 20.0)), vec![]) };
+            Focused::new(id, node)
+        };
+        let user = at(1, "AXTextField", Some("User"), 0.0);
+        assert!(user.left_for(&at(2, "AXSecureTextField", Some("Password"), 200.0)));
+        assert!(user.left_for(&at(2, "AXButton", Some("OK"), 200.0)));
+        assert!(at(1, "AXTextField", None, 0.0).left_for(&at(2, "AXTextField", None, 200.0)), "one-time code boxes");
+        // The same one, moved; recreated in place or elsewhere; a box on top.
+        assert!(!user.left_for(&at(1, "AXTextField", Some("User"), 200.0)));
+        assert!(!user.left_for(&at(2, "AXTextField", Some("User"), 200.0)));
+        assert!(!user.left_for(&at(2, "AXTextArea", None, 50.0)));
+        assert!(!user.left_for(&at(2, "AXRow", Some("Suggestion"), 200.0)));
+        // Without a place it can't tell.
+        let nowhere = Focused::new(2, n("AXTextField", None, vec![]));
+        assert!(!user.left_for(&nowhere) && !nowhere.left_for(&user));
     }
 
     #[test]

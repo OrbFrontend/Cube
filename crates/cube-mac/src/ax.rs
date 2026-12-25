@@ -70,7 +70,7 @@ fn ax_error_name(code: i32) -> &'static str {
 pub use cube_frame::Rect;
 /// The platform contract's element handle.
 pub type Element = CFRetained<AXUIElement>;
-pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
+pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Focused, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{Want, climb, is_chrome};
 use cube_frame::{WindowInfo, wait_until};
 
@@ -819,6 +819,20 @@ pub fn app_name(pid: i32) -> Option<String> {
 /// Does the element have keyboard focus right now?
 pub fn is_focused(el: &AXUIElement) -> bool {
     attr_bool(el, "AXFocused") == Some(true)
+}
+
+/// The element of `pid` that has the keyboard; None when the app doesn't say.
+pub fn focused(pid: i32) -> Option<Focused> {
+    let app = app_element(pid);
+    let _limit = limit(&app, 0.25);
+    let el = bounded(copy_attr(&app, "AXFocusedUIElement").ok()?.downcast::<AXUIElement>().ok()?);
+    let node = read_node(&el, "focus".into()).0;
+    Some(Focused::new(&el, node))
+}
+
+/// The control's state now; None when unknown, or the control is gone.
+pub fn state_of(el: &AXUIElement) -> Option<ControlState> {
+    read_node(el, String::new()).0.state
 }
 
 /// Launch an app by name, or switch to it (`open -a`).

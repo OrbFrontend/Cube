@@ -73,7 +73,7 @@ fn fail(op: &'static str) -> impl Fn(String) -> Error {
 }
 
 pub use cube_frame::Rect;
-pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, INTERACTIVE_ACTIONS, INTERACTIVE_ROLES, Node, PRESS_ROLES, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
+pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Focused, INTERACTIVE_ACTIONS, INTERACTIVE_ROLES, Node, PRESS_ROLES, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{Want, climb, is_chrome, shortcut_bits};
 
 // ---- the accessibility bus --------------------------------------------------
@@ -971,6 +971,15 @@ fn focused_element(pid: i32) -> Option<Element> {
     (pid_of_bus(conn, &el.bus) == Some(pid) && el.states() & ST_FOCUSED != 0).then_some(el)
 }
 
+/// The element of `pid` that has the keyboard. None when no focus event said
+/// so since Cube started to watch, which the first call does.
+pub fn focused(pid: i32) -> Option<Focused> {
+    let el = focused_element(pid)?;
+    let info = zbus::block_on(read(a11y().ok()?, &el, false)).ok()?;
+    let node = to_node(&info, "focus".into(), origin_for(pid, &el), "");
+    Some(Focused::new(&el, node))
+}
+
 /// A password field of the app in front has keyboard focus.
 pub fn focused_is_password() -> bool {
     if !is_trusted() {
@@ -1160,6 +1169,11 @@ pub fn focus_element(el: &Element) -> bool {
 
 pub fn is_focused(el: &Element) -> bool {
     el.states() & ST_FOCUSED != 0
+}
+
+/// The control's state now; None when unknown, or the control is gone.
+pub fn state_of(el: &Element) -> Option<ControlState> {
+    control_state(el.states())
 }
 
 // ---- menus --------------------------------------------------------------------

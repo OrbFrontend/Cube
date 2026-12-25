@@ -6,7 +6,7 @@
 //!
 //! Shared types live in cube-frame and are re-exported by each platform:
 //! `Rect`, `WindowInfo`, `Display`, `Frame`, `Change`, `Moving` (screen), `Node`,
-//! `WalkOptions`, `Snapshot`, `Control` (ax), `TextMark` (ocr), `Button`,
+//! `WalkOptions`, `Snapshot`, `Control`, `Focused` (ax), `TextMark` (ocr), `Button`,
 //! `Route` (input). Roles and actions use macOS AX names everywhere.
 //! Coordinates are global points with a top-left origin, the space that
 //! input events use (macOS points, Wayland logical pixels, Windows physical
@@ -49,8 +49,12 @@ fn contract() {
         let _: Result<(), ax::Error> = ax::press_element(el);
         let _: bool = ax::focus_element(el);
         let _: bool = ax::is_focused(el);
+        // Read fresh from the app, after a click.
+        let _: Option<ax::ControlState> = ax::state_of(el);
     }
     let _: Option<(ax::Element, ax::Node)> = ax::text_input_at(0, 0.0, 0.0);
+    // What has the keyboard in an app; None: the app or desktop can't say.
+    let _: Option<ax::Focused> = ax::focused(0);
     // Both with one hit test, for a click; `landed`: an element of the app is there.
     let both: ax::ClickTargets<ax::Element> = ax::click_targets(0, 0.0, 0.0);
     let _: (bool, Option<(ax::Element, ax::Node)>, Option<(ax::Element, ax::Node)>) = (both.landed, both.press, both.field);

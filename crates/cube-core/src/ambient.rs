@@ -86,7 +86,7 @@ use serde_json::{Value, json};
 
 use crate::sessions::{self, Loaded, Store};
 use crate::tools::Job;
-use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan, Scope};
+use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
 use crate::clock::{self, now_ms};
 use crate::config::Config;
 use crate::images::{self, Pasted};
@@ -3256,7 +3256,7 @@ impl Engine<'_> {
                     self.link.log(Kind::Look, line());
                 }
                 let shot = shot.expect("a chat doesn't get here");
-                self.act(turn, &call.args, &shot.seen.marks, &shot.frame, shot.view, started)?;
+                self.act(turn, &call.args, &shot.seen, &shot.frame, shot.view, started)?;
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let link = self.link;
@@ -3560,7 +3560,8 @@ impl Engine<'_> {
     /// Run a planned batch: approve if needed, wait for a quiet moment,
     /// make sure the plan still fits the screen, then act; your input
     /// drops the rest.
-    fn act(&mut self, turn: usize, args: &Value, marks: &[Mark], planned: &Frame, view: u32, started: Instant) -> Result<(), String> {
+    fn act(&mut self, turn: usize, args: &Value, read: &Observation, planned: &Frame, view: u32, started: Instant) -> Result<(), String> {
+        let marks = &read.marks;
         let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
         let steps = plan.summary.join(" → ");
         if let Some(why) = &plan.invalid {
@@ -3690,7 +3691,7 @@ impl Engine<'_> {
         let mut log = vec![];
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
         let link = self.link;
-        let seen = agent::Seen { frame: planned.clone(), sample: Some((planned.clone(), before)) };
+        let seen = agent::Seen { frame: planned.clone(), sample: Some((planned.clone(), before)), focus: read.focus.clone() };
         let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, wrote: &|| link.wrote() }, &mut acting);
         // Named before you get your app back below: then it's another view.
         let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
@@ -4889,7 +4890,7 @@ mod tests {
             e.repeats.ran(e.ctx.win.id, did.clone(), Instant::now());
         }
         for n in 1..=REFUSALS {
-            e.act(1, &args, &[], &frame, 0, Instant::now()).unwrap();
+            e.act(1, &args, &Observation::default(), &frame, 0, Instant::now()).unwrap();
             assert_eq!(e.refused, Some((LOOPING.into(), n)));
         }
         e.hear("go on".into(), 1, vec![]);

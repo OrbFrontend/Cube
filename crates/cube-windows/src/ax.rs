@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub use cube_frame::Rect;
-pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
+pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Focused, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
 use cube_frame::ax::{PRESS_ROLES, Want, climb, is_chrome, menu_path, shortcut_bits};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIRangeValuePattern, UISelectionItemPattern, UITogglePattern,
@@ -688,6 +688,23 @@ pub fn focus_element(el: &Element) -> bool {
 
 pub fn is_focused(el: &Element) -> bool {
     el.has_keyboard_focus().unwrap_or(false)
+}
+
+/// The element that has the keyboard, if `pid`'s window is in front (a web
+/// view's elements belong to another process). None when nothing says.
+pub fn focused(pid: i32) -> Option<Focused> {
+    if screen::is_protected(pid) || win::foreground().map(win::window_pid) != Some(pid) {
+        return None;
+    }
+    let u = uia().ok()?;
+    let el = u.auto.get_focused_element_build_cache(&u.one).ok()?;
+    let id = el.get_runtime_id().ok().filter(|id| !id.is_empty())?;
+    Some(Focused::new(id, to_node(&read(&el), "focus".into(), None)))
+}
+
+/// The control's state now; None when unknown, or the control is gone.
+pub fn state_of(el: &Element) -> Option<ControlState> {
+    read(&el.build_updated_cache(&uia().ok()?.one).ok()?).state
 }
 
 /// The app whose window a click at global point (x, y) reaches. Not UI

@@ -573,6 +573,9 @@ pub(crate) struct Ctx {
     pub(crate) ahead: Option<Ahead>,
     /// The step being run ends its batch: a look comes next.
     last_step: bool,
+    /// The last click changed the screen but not the toggle it was for (a
+    /// dialog may ask first): not a dead spot.
+    unswitched: bool,
     /// The final `wait` being run: when it started. Its first part is over.
     wait_from: Option<Instant>,
     lease: Option<Lease>,
@@ -622,6 +625,7 @@ impl Ctx {
             sample: None,
             ahead: None,
             last_step: false,
+            unswitched: false,
             wait_from: None,
             lease: None,
             ghost: platform::overlay::Overlay::new(),
@@ -1080,6 +1084,7 @@ impl Mark {
 }
 
 /// What the model is told is on screen, with the marks it can click by id.
+#[derive(Default)]
 pub(crate) struct Observation {
     pub(crate) marks: Vec<Mark>,
     pub(crate) listing: String,
@@ -1091,6 +1096,8 @@ pub(crate) struct Observation {
     pub(crate) ahead: (bool, bool),
     /// Why each wasn't. None too when nothing settled before this look.
     pub(crate) miss: [Option<String>; 2],
+    /// What had the keyboard, where the app says.
+    pub(crate) focus: Option<ax::Focused>,
     /// What the security rules found (only with a guard). Marks it covers
     /// are left out of `marks` and the listing.
     pub(crate) verdict: crate::security::Verdict,
@@ -1184,7 +1191,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     let (ahead, miss) = ((early.text.is_some(), early.walk.is_some()), early.miss);
     // OCR only needs the immutable JPEG and can run while the application
     // answers the accessibility queries.
-    let ((ocr, ocr_time), (ax::Controls { list: controls_in, chrome: chrome_areas }, walk_time)) = if usage == MarkUse::RelocateText {
+    let ((ocr, ocr_time), (ax::Controls { list: controls_in, chrome: chrome_areas }, focus, walk_time)) = if usage == MarkUse::RelocateText {
         (ahead::read(frame, jpeg), Default::default())
     } else {
         std::thread::scope(|scope| {
@@ -1274,7 +1281,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
     if usage != MarkUse::Prompt {
-        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, verdict, ocr_error };
+        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, focus, verdict, ocr_error };
     }
     let mut listing = format!("OCR ({n_ocr}):\nCONTENT:\n{content}");
     if !chrome.is_empty() {
@@ -1283,7 +1290,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     if !controls.is_empty() {
         listing += &format!("CONTROLS:\n{controls}");
     }
-    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, verdict, ocr_error }
+    Observation { marks, listing, n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, focus, verdict, ocr_error }
 }
 
 fn control_label(name: &str, key: &str, parent: Option<&str>, duplicate: bool) -> String {
@@ -1358,6 +1365,24 @@ const NO_VISIBLE_CHANGE: &str = "No visible change";
 const CARET_ONLY: &str = "No visible change beyond the caret, if it moved";
 const CANT_TELL: &str = "Can't tell whether it worked: Cube gets no new picture of this full-screen app";
 const CURSOR_WAIT_EXPIRED: &str = "Timed out waiting for idle input to borrow the cursor";
+
+/// When to ask a toggle again that doesn't show a click yet.
+const TOGGLE_LATER: Duration = Duration::from_millis(300);
+
+/// Whether a click on the toggle `node` worked, by its state after it, and
+/// what to say about that. Without a state, `seen` (the screen changed)
+/// decides.
+fn toggled(node: &ax::Node, state: Option<ax::ControlState>, seen: bool) -> (bool, String) {
+    let (Some(ok), Some(state)) = (node.clicked(state), state) else { return (seen, String::new()) };
+    let what = match (node.role.as_str(), node.subrole.as_deref()) {
+        (_, Some("AXSwitch")) | ("AXSwitch", _) => "switch",
+        (_, Some("AXTabButton")) | ("AXTab", _) => "tab",
+        ("AXRadioButton", _) => "radio button",
+        ("AXButton", _) => "button",
+        _ => "checkbox",
+    };
+    (ok, format!("the {what} is {} {}", if ok { "now" } else { "still" }, state.name()))
+}
 
 /// Judge the effect of an action from the frames before and after it.
 /// `ambient` is how much changed between two samples with no input.
@@ -1543,8 +1568,9 @@ impl Ctx {
         if dead.iter().any(|(a, start, stop)| a == repeat && close(*start, (x, y)) && close(*stop, end)) {
             return refused(frame, "BLOCKED: the same action at this spot already had no visible effect; try something different");
         }
+        self.unswitched = false;
         let r = if action == "drag" { self.drag(frame, (x, y), to)? } else { self.pointer(frame, action, x, y, dy)? };
-        if !r.2 && !r.1.starts_with("ERROR ") && r.1 != CURSOR_WAIT_EXPIRED && !r.0.maybe_old {
+        if !r.2 && !r.1.starts_with("ERROR ") && r.1 != CURSOR_WAIT_EXPIRED && !r.0.maybe_old && !self.unswitched {
             dead.push((repeat.to_string(), (x, y), end));
         }
         Ok(r)
@@ -1932,6 +1958,30 @@ impl Ctx {
         Ok(r)
     }
 
+    /// After a click on `press` with the outcome `r`: whether a checkbox,
+    /// switch, radio button or tab is now what the click should make it. Pixels
+    /// alone can't tell: a hover highlight is a change, a small switch none.
+    fn check_toggle(&mut self, before: &Frame, at: (f64, f64), press: &(ax::Element, ax::Node), r: Outcome) -> Result<Outcome, String> {
+        let (el, node) = press;
+        let (mut after, mut what, seen) = r;
+        let toggle = matches!(node.role.as_str(), "AXCheckBox" | "AXSwitch" | "AXRadioButton" | "AXTab");
+        if !toggle && (node.role != "AXButton" || node.state.is_none()) {
+            return Ok((after, what, seen));
+        }
+        let mut state = ax::state_of(el);
+        if node.clicked(state) == Some(false) {
+            platform::overlay::pump(TOGGLE_LATER.as_secs_f64());
+            state = ax::state_of(el);
+            after = self.capture()?;
+            if !seen {
+                what = judge(screen::diff(before, &after, Some(at)), None).1;
+            }
+        }
+        let (ok, says) = toggled(node, state, seen);
+        self.unswitched = !ok && seen;
+        Ok((after, if says.is_empty() { what } else { format!("{says} · {what}") }, ok))
+    }
+
     fn pointer_to(&mut self, pid: i32, before: &Frame, kind: &str, (x, y): (f64, f64), (gx, gy): (f64, f64), dy: i64) -> Result<Outcome, String> {
         // One hit test answers both: a control to press, a field to focus.
         let ax::ClickTargets { landed, press, field: mut found } = if kind == "click" { ax::click_targets(pid, gx, gy) } else { ax::ClickTargets::default() };
@@ -1945,7 +1995,11 @@ impl Ctx {
                 if !late {
                     self.tiers[0] += 1;
                 }
-                let (after, what, ok) = self.observe(before, Some((x, y)))?;
+                let mut r = self.observe(before, Some((x, y)))?;
+                if !late {
+                    r = self.check_toggle(before, (x, y), press.as_ref().expect("pressed"), r)?;
+                }
+                let (after, what, ok) = r;
                 let label = short(node.label().unwrap_or(""));
                 return Ok((after, format!("accessibility press {} {label:?}{} · {what}", node.role, if late { " timed out" } else { "" }), ok));
             }
@@ -2010,7 +2064,11 @@ impl Ctx {
             let (ok, what) = judge_scroll(before, &after, (x, y), dy, settled, &first);
             (after, what, ok)
         } else {
-            self.observe_since(before, Some((x, y)), sent)?
+            let r = self.observe_since(before, Some((x, y)), sent)?;
+            match &press {
+                Some(p) => self.check_toggle(before, (x, y), p, r)?,
+                None => r,
+            }
         };
         if let Some((el, node)) = &field
             && !ok
@@ -2213,6 +2271,8 @@ struct Task<'a> {
     frame: Frame,
     /// The look's last two captures, with no input between them (`Seen`).
     look_sample: Option<(Frame, Frame)>,
+    /// What had the keyboard at the look.
+    look_focus: Option<ax::Focused>,
     dead: DeadSpots,
     repeats: Repeats,
     /// The model was told that it repeats itself: once more, and Cube asks you.
@@ -2311,7 +2371,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let frame = ctx.capture()?;
     let mut t = Task {
-        goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, look_sample: None, dead: vec![], repeats: Repeats::default(), looping: false, quiet_since,
+        goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, look_sample: None, look_focus: None, dead: vec![], repeats: Repeats::default(), looping: false, quiet_since,
         bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
     };
     let mut result = Ok(());
@@ -2493,7 +2553,8 @@ impl Task<'_> {
         if platform::watch::cancelled() {
             return Ok(takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn));
         }
-        let Observation { marks, n_ocr, n_ax, ocr_ms, ax_ms, .. } = seen;
+        let Observation { marks, n_ocr, n_ax, ocr_ms, ax_ms, focus, .. } = seen;
+        self.look_focus = focus;
         let call = match result {
             Ok(c) => c,
             // A reply without a usable tool call (or a transient API error)
@@ -2689,7 +2750,7 @@ impl Task<'_> {
             self.transcript.note(format!("NOTE: you have only waited for {} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.", self.idle_batches));
         }
         let mut log = vec![];
-        let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone() };
+        let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone(), focus: self.look_focus.clone() };
         let end = run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
         if !matches!(end, Ok(BatchEnd::Finished(_))) {
             self.ctx.drop_settled();
@@ -3213,6 +3274,35 @@ fn user_took_over(since_ms: u64, paused: &std::sync::atomic::AtomicBool) -> Opti
 pub(crate) struct Seen {
     pub(crate) frame: Frame,
     pub(crate) sample: Option<(Frame, Frame)>,
+    pub(crate) focus: Option<ax::Focused>,
+}
+
+/// Whether a step types into or edits whatever field has the keyboard, or
+/// sends what is in it.
+fn uses_field(st: &Value) -> bool {
+    let text = st["text"].as_str().unwrap_or("").to_lowercase();
+    match st["action"].as_str() {
+        Some("type_text") => true,
+        Some("key") => match text.split('+').map(str::trim).next_back() {
+            Some("return" | "enter" | "backspace" | "delete" | "forwarddelete" | "forward_delete") => true,
+            Some("v" | "x") => text.contains('+'),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Before step `i`: the field that has the keyboard now, if it is another
+/// than at the look (a login form jumped to its next box, a dialog opened in
+/// the page). After a step that may have moved the focus on purpose, the
+/// look's field says nothing.
+fn focus_moved(steps: &[Value], i: usize, seen: &Seen, now: impl FnOnce() -> Option<ax::Focused>) -> Option<ax::Focused> {
+    let still = |st: &Value| matches!(st["action"].as_str(), Some("wait" | "scroll" | "hover"));
+    if !uses_field(&steps[i]) || !steps[..i].iter().all(still) {
+        return None;
+    }
+    let then = seen.focus.as_ref()?;
+    now().filter(|now| then.left_for(now))
 }
 
 /// How long after a capture the one that tells what moves by itself comes.
@@ -3319,6 +3409,16 @@ pub(crate) fn run_batch(
         if stale {
             log.push(format!("{n}. {desc} → SKIPPED: the screen changed and this id is no longer where it was; look again"));
             say!(ctx.console, "turn {turn}.{n}: {desc} → skipped (target moved or disappeared)");
+            break;
+        }
+        if let Some(now) = focus_moved(&plan.steps, i, seen, || ax::focused(ctx.pid)) {
+            // Role and place only: names aren't checked by the security rules here.
+            let (x, y, w, h) = screen::to_grid(frame.bounds, now.node.frame.expect("compared by place"));
+            let (px, py) = grid_to_px(frame, (x + w / 2.0, y + h / 2.0));
+            let role = now.node.role.trim_start_matches("AX").to_lowercase();
+            log.push(format!("{n}. {desc} → SKIPPED: the keyboard is in another field than when you looked (now a {role} at ({px:.0},{py:.0})); click the field you mean first"));
+            say!(ctx.console, "turn {turn}.{n}: {desc} → skipped (the keyboard focus moved)");
+            skip_rest(log);
             break;
         }
         if i == 0 {
@@ -3549,6 +3649,61 @@ pub(crate) mod tests {
         assert!(judge(change(0.001, None), None).0, "a few typed characters count");
         assert!(!judge(change(0.00002, None), None).0, "a blinking caret does not");
         assert!(!judge(change(0.001, Some(0.0)), None).0, "for a click, the same small change elsewhere does not");
+    }
+
+    fn node(role: &str, state: Option<ax::ControlState>) -> ax::Node {
+        ax::Node {
+            path: String::new(), role: role.into(), subrole: None, title: None, description: None, value: None, identifier: None,
+            frame: None, enabled: None, state, actions: vec![], children: vec![],
+        }
+    }
+
+    #[test]
+    fn toggles_are_judged_by_their_state() {
+        use ax::ControlState::{Off, On, Selected};
+        let says = |role, was, now, seen| toggled(&node(role, was), now, seen);
+        // It flipped, seen or not; it didn't, whatever else changed on screen.
+        assert_eq!(says("AXCheckBox", Some(Off), Some(On), false), (true, "the checkbox is now on".into()));
+        assert_eq!(says("AXCheckBox", Some(Off), Some(Off), true), (false, "the checkbox is still off".into()));
+        assert_eq!(says("AXRadioButton", None, Some(Selected), false), (true, "the radio button is now selected".into()));
+        // No state to go by: pixels decide, as for any other control.
+        for (role, was, now) in [("AXCheckBox", Some(Off), None), ("AXCheckBox", None, Some(On)), ("AXButton", None, None)] {
+            assert_eq!(says(role, was, now, true), (true, String::new()));
+            assert_eq!(says(role, was, now, false), (false, String::new()));
+        }
+        let mut tab = node("AXRadioButton", None);
+        tab.subrole = Some("AXTabButton".into());
+        assert_eq!(toggled(&tab, Some(Selected), true).1, "the tab is now selected");
+    }
+
+    #[test]
+    fn focus_is_compared_until_the_batch_moves_it() {
+        let field = |id: u64, x: f64| {
+            let mut n = node("AXTextField", None);
+            n.frame = Some(ax::Rect { x, y: 0.0, w: 50.0, h: 20.0 });
+            ax::Focused::new(id, n)
+        };
+        let frame = Frame::new(4, 4, vec![0; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
+        let seen = |focus| Seen { frame: frame.clone(), sample: None, focus };
+        let (here, there) = (seen(Some(field(1, 0.0))), || Some(field(2, 100.0)));
+        let moved = |steps: Value| focus_moved(steps.as_array().unwrap(), steps.as_array().unwrap().len() - 1, &here, there).is_some();
+        let typed = json!({"action": "type_text", "text": "a"});
+        assert!(moved(json!([typed])));
+        assert!(moved(json!([{"action": "wait", "seconds": 1}, typed])));
+        for text in ["return", "ctrl+enter", "BackSpace", "ctrl+v"] {
+            assert!(moved(json!([{"action": "key", "text": text}])), "{text}");
+        }
+        for text in ["tab", "escape", "v", "ctrl+l", "down"] {
+            assert!(!moved(json!([{"action": "key", "text": text}])), "{text}");
+        }
+        // The batch's own click, key or typing may have moved it on purpose.
+        for before in [json!({"action": "click", "x": 1, "y": 1}), json!({"action": "key", "text": "tab"}), typed.clone(), json!({"action": "menu", "text": "Edit > Find"})] {
+            assert!(!moved(json!([before, typed])));
+        }
+        // Unknown on either side.
+        let steps = [typed];
+        assert!(focus_moved(&steps, 0, &seen(None), there).is_none());
+        assert!(focus_moved(&steps, 0, &here, || None).is_none());
     }
 
     #[test]
@@ -3828,7 +3983,7 @@ pub(crate) mod tests {
         use crate::security::{Action, Guard, Rule, Verdict};
         let frame = Frame::new(4, 4, vec![200; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
         let seen = |hits: Vec<(&str, Action)>, ocr_error: Option<&str>| Observation {
-            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false), miss: [None, None],
+            marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false), miss: [None, None], focus: None,
             verdict: Verdict { boxes: vec![ax::Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }], hits: hits.into_iter().map(|(n, a)| (n.to_string(), a)).collect() },
             ocr_error: ocr_error.map(String::from),
         };
@@ -3850,7 +4005,7 @@ pub(crate) mod tests {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
-            already_settled: None, sample: None, ahead: None, last_step: false, wait_from: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
+            already_settled: None, sample: None, ahead: None, last_step: false, unswitched: false, wait_from: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, brought: false, stay: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, scope: Scope::Window, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
