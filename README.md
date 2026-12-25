@@ -15,7 +15,7 @@ Cube lets an AI model look at your screen and use your apps the way you do: it r
 
 Cube works **vision first**. Every step it takes a screenshot, reads the text in it with local OCR, and asks the model what to do. When an app exposes its accessibility tree, Cube uses it as a shortcut for more precise targets, but it never depends on it. That is why it works in a video game as well as in a text editor.
 
-When it acts, Cube uses the **gentlest way that works**:
+When it acts, Cube tries from the **gentlest ways**:
 
 1. Press the control directly through accessibility, without moving the cursor
 2. Send the click or keystroke to that one app, so your cursor and focus stay where they are
@@ -45,7 +45,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 ## Drawbacks
 
-1. **Speed**: every step is a screenshot plus a model call, so a step takes seconds, not milliseconds
+1. **Speed**: every step is a screenshot plus a model call, so a step takes seconds
 2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you
 3. **Cost**: cheap with a small model, but always-on mode looks at the screen many times an hour
 4. **Not every app listens**: some ignore background input, so Cube needs to borrow your cursor, which you have to allow
@@ -53,10 +53,9 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 ## Requirements
 
 1. A model that accepts images and can call tools
-2. An API key for an OpenAI-compatible or Anthropic endpoint (OpenRouter by default), or a local model server
-3. **macOS**: permission for your terminal app under Accessibility, Screen Recording and Input Monitoring. On an Intel Mac, ONNX Runtime for OCR and voice (`brew install onnxruntime`)
-4. **Linux**: KDE, GNOME, Hyprland, Sway or X11
-5. **Windows**: tested on Windows 10
+2. **macOS**: permission for your terminal app under Accessibility, Screen Recording and Input Monitoring. On an Intel Mac, ONNX Runtime for OCR and voice (`brew install onnxruntime`)
+3. **Linux**: KDE, GNOME, Hyprland, Sway or X11
+4. **Windows**: tested on Windows 10
 
 ## Getting Started
 
