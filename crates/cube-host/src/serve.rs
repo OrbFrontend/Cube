@@ -104,6 +104,10 @@ fn log_line(seq: u64, e: &Entry) -> Value {
     if let Some(face) = &e.expression {
         line["expression"] = json!(face);
     }
+    if e.kind == Kind::Tell {
+        // For an app with a voice of its own.
+        line["spoken"] = json!(cube_voice::spoken::words(&e.text));
+    }
     line
 }
 
@@ -484,6 +488,15 @@ mod tests {
         let plain = Entry::new("14:00:00", Kind::Tell, "Done.");
         assert!(log_line(1, &plain).get("expression").is_none());
         assert_eq!(log_line(2, &Entry { expression: Some("glad".into()), ..plain })["expression"], "glad");
+    }
+
+    /// An app's own voice gets the words Cube's would say.
+    #[test]
+    fn replies_carry_what_a_voice_says() {
+        let text = "**Done:**\n\n|File|Size|\n|-|-|\n|`a.txt`|12|";
+        let line = log_line(1, &Entry::new("14:00:00", Kind::Tell, text));
+        assert_eq!((&line["text"], &line["spoken"]), (&json!(text), &json!("Done:\nFile: a.txt, Size: 12.")));
+        assert!(log_line(2, &Entry::new("14:00:00", Kind::Look, "a page")).get("spoken").is_none(), "only replies are said");
     }
 
     #[test]

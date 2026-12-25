@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::time::Duration;
 
+mod markdown;
 #[cfg(windows)]
 mod paste;
 mod select;

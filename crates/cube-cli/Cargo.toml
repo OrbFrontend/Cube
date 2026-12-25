@@ -25,6 +25,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 crossterm = { version = "0.29", default-features = false, features = ["osc52"] }
 unicode-segmentation = "1.14"
 unicode-width = "0.2.3"
+pulldown-cmark.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

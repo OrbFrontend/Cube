@@ -17,9 +17,10 @@ pub struct Speech {
     pub voice: String,
 }
 
-/// Say `text` and return once it's said, or soon after `stop` says so.
+/// Say the words of `text`, which may be Markdown, and return once they're
+/// said, or soon after `stop` says so.
 pub fn speak(text: &str, how: &Speech, stop: &dyn Fn() -> bool) -> Result<(), String> {
-    let text = text.trim();
+    let text = &*crate::spoken::words(text);
     if text.is_empty() {
         return Ok(());
     }

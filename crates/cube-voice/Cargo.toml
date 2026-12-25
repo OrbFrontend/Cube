@@ -10,6 +10,7 @@ publish.workspace = true
 # speech endpoint.
 [dependencies]
 cube-onnx = { path = "../cube-onnx" }
+pulldown-cmark.workspace = true
 realfft = "3"
 serde_json.workspace = true
 ureq.workspace = true

@@ -19,7 +19,7 @@ Cube is a program that uses the computer for its user. This folder is a desktop 
 |---|---|
 | `pose` | `offline`, `resting`, `watching`, `thinking`, `acting` or `asking`. Six drawings are enough |
 | `bubble` | What the pet says, or null |
-| `reply` | `{seq, text, expression}`: the last thing Cube said, questions included, or null. It outlives the bubble. `expression` is one of the pet's, or null |
+| `reply` | `{seq, text, spoken, expression}`: the last thing Cube said, questions included, or null. It outlives the bubble. `text` can be Markdown; `spoken` is its words alone, for a voice. `expression` is one of the pet's, or null |
 | `buttons` | `[{label, send}]`. On a click, call `send(button.send)` |
 | `typing` | `"reply"` while Cube waits for a typed answer, else `"say"`. `type()` opens the typing box either way |
 | `detail` | Why Cube is in this state, when it says |
@@ -39,7 +39,7 @@ Without a persona the pet talks as Cube. To give it one, write `persona.md` and 
 
 **A voice.** The pet makes its own: Cube sends the text and stays quiet when `speaks` is `true`. Set it only once the pet does speak.
 
-- Say `reply.text` when `reply.seq` changes, and stop what you were saying before.
+- Say `reply.spoken` when `reply.seq` changes, and stop what you were saying before. It can be empty: then say nothing.
 - Stop at once when `status.voice.hearing` isn't `"off"`: the microphone is on and would hear the pet.
 - Ask the speech engine from the shell, in a file of its own such as `src-tauri/src/voice.rs`: the page can't reach the network (rule 2). `Pet::change` in `main.rs` sees every new `reply`. Hand the sound to the page and play it with Web Audio (`decodeAudioData`); its volume can move the mouth. Try it before the user has clicked the pet: a web view may hold back sound until then.
 - A speech server on another machine hears everything Cube says, which can be private. Prefer one on this machine, and tell the user if it isn't.

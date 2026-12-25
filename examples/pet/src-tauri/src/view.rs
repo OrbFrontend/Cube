@@ -36,6 +36,9 @@ pub struct View {
 pub struct Reply {
     pub seq: u64,
     pub text: String,
+    /// The words of `text`, which can be Markdown, for a voice to say. Empty
+    /// if there are none.
+    pub spoken: String,
     /// One of the pet's expressions, if the model picked one.
     pub expression: Option<String>,
 }
@@ -88,6 +91,8 @@ impl Fold {
             self.view.reply = Some(Reply {
                 seq: v["seq"].as_u64().unwrap_or_default(),
                 text: text.unwrap_or_default().into(),
+                // An older Cube sends only the text.
+                spoken: v["spoken"].as_str().or(text).unwrap_or_default().into(),
                 expression: v["expression"].as_str().map(String::from),
             });
         }
@@ -199,16 +204,18 @@ mod tests {
         let watching = status("watching", Value::Null, Value::Null);
         let mut f = after(&[watching.clone(), line(1, "reply", "old"), json!({"type": "welcome", "protocol": 1, "id": 1})]);
         assert_eq!(f.view.reply, None, "said before the pet came");
-        let mut happy = line(2, "reply", "Done.");
+        let mut happy = line(2, "reply", "**Done.**");
         happy["expression"] = json!("happy");
+        happy["spoken"] = json!("Done.");
         f.take(&happy).unwrap();
-        assert_eq!(f.view.reply, Some(Reply { seq: 2, text: "Done.".into(), expression: Some("happy".into()) }));
+        assert_eq!(f.view.reply, Some(Reply { seq: 2, text: "**Done.**".into(), spoken: "Done.".into(), expression: Some("happy".into()) }));
         f.dismiss();
         f.take(&watching).unwrap();
         f.take(&line(3, "error", "no")).unwrap();
         assert_eq!(f.view.reply.as_ref().map(|r| r.seq), Some(2), "not said again, and an error isn't Cube talking");
         f.take(&line(4, "reply", "Done.")).unwrap();
         assert_eq!(f.view.reply.as_ref().map(|r| (r.seq, r.expression.clone())), Some((4, None)), "the same words are said again");
+        assert_eq!(f.view.reply.as_ref().map(|r| r.spoken.as_str()), Some("Done."), "from a Cube that sends no words to say");
         f.take(&status("question", json!("Which app?"), Value::Null)).unwrap();
         f.take(&line(5, "reply", "Which app?")).unwrap();
         assert_eq!(f.view.reply.as_ref().map(|r| r.text.as_str()), Some("Which app?"), "questions too");

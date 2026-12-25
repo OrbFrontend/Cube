@@ -3,4 +3,5 @@
 
 pub mod audio;
 pub mod speak;
+pub mod spoken;
 pub mod whisper;

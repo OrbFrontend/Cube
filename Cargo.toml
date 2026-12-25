@@ -20,6 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # HTTPS for model calls and model downloads. lab/probes/xcheck turns its TLS off to check other OSes.
 ureq = { version = "3.6", features = ["json"] }
+# Markdown in replies: shown by cube-cli, said by cube-voice.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 # Debug builds are what `cargo run` gives, and Cube runs for hours: keep the
 # capture, pixel operations, request serialization and speech recognition optimized there too, while

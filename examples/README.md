@@ -75,8 +75,10 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 **`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
 
 ```json
-{"type": "log", "seq": 118, "clock": "14:02:15", "kind": "reply", "text": "Skipped the tutorial."}
+{"type": "log", "seq": 118, "clock": "14:02:15", "kind": "reply", "text": "**Skipped** the tutorial.", "spoken": "Skipped the tutorial."}
 ```
+
+The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice to read: only its words, with a sentence for each heading, list item and table row. It is empty when there is nothing to say. Only a `reply` has it; if one doesn't, this Cube is older, so say `text`.
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
@@ -108,7 +110,7 @@ What `hello` does:
 - **`shows`**: what your app shows the user itself: `reply` (Cube's messages), `question`, `approval`. Cube sends no desktop notification for those while you're connected. It still notifies about the rest.
 - **`name`**: how pausing from your app is described.
 - **`character`**: who Cube is to the user while you're connected, `{"name": "Rex", "persona": "Rex is an old beagle…", "expressions": ["glad", "stern"]}`. Cube writes its messages and questions as them. What it does, when it looks and the words of approvals don't change, and the conversation goes on. `persona` (8,000 characters at most) is read by the model at every look, so keep it short. `expressions` is optional: the model picks one for each message, but may leave it out, so have a default face. Of several apps with a character, the last to say hello has the word; when it leaves, the one before does.
-- **`speaks`**: `true` if your app says Cube's replies aloud. Cube's own voice then stays quiet. Stop at once when `voice.hearing` isn't `off`, or the microphone hears you.
+- **`speaks`**: `true` if your app says Cube's replies aloud (their `spoken`). Cube's own voice then stays quiet. Stop at once when `voice.hearing` isn't `off`, or the microphone hears you.
 
 ## For an always-on-top pet
 

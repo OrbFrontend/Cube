@@ -36,6 +36,7 @@ use cube_core::ambient::Cmd;
 use cube_core::agent::{ApprovalPolicy, Scope};
 use cube_core::config::{Config, KeySource};
 
+use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
@@ -528,7 +529,7 @@ impl Perms {
 }
 
 /// Cut text to `width` columns, line by line.
-fn wrap_hard(text: &str, width: usize) -> Vec<(Join, String)> {
+pub fn wrap_hard(text: &str, width: usize) -> Vec<(Join, String)> {
     let width = width.max(1);
     let mut rows = vec![];
     for line in text.lines() {
@@ -2334,7 +2335,7 @@ impl App {
         if let State::Question(q) = &s.state {
             let (height, title, reply) = input_box("Your answer", &self.reply, body.width, (body.height / 2).saturating_sub(2));
             let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
-            let lines = q.lines().flat_map(|l| wrap_rows(l, question.width.saturating_sub(4) as usize)).map(Row::from).collect();
+            let lines = markdown::rows(q, question.width.saturating_sub(4) as usize);
             let mut asked = self.asked.borrow_mut();
             asked.show(q);
             self.text_box(f, question, "Cube asks", " · ↑↓", lines, &mut asked);
@@ -2967,7 +2968,10 @@ impl App {
         self.boxed(f, question, "Update", top);
         let mut pane = self.update_view.borrow_mut();
         pane.show(step);
-        let lines = text.lines().flat_map(|l| wrap_line(&Line::from(l.to_string()), width)).collect();
+        let lines = match &o.state {
+            Install::Failed(_) => text.lines().flat_map(|l| wrap_rows(l, width)).map(Row::from).collect(),
+            _ => markdown::rows(text, width),
+        };
         if under.height > 0 {
             self.text_box(f, under, title, PAGE_KEYS, lines, &mut pane);
         }
@@ -3068,16 +3072,21 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     };
     let tag_style = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
     let room = entry_room(width);
-    let body: Vec<(Join, String)> = if open {
-        e.text.lines().flat_map(|l| wrap_rows(l, room)).collect()
-    } else {
-        vec![(Join::Break, ellipsize(&one_line(&e.text), room))]
+    // Only the model writes Markdown: the rest shows as it is.
+    let prose = matches!(e.kind, Kind::Tell | Kind::End);
+    let body: Vec<Row> = match (open, prose) {
+        (true, true) => markdown::rows(&e.text, room),
+        (true, false) => e.text.lines().flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
+        (false, _) => {
+            let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&e.text) };
+            vec![(Join::Break, ellipsize(&text, room)).into()]
+        }
     };
     let head = [Span::styled(format!("{} ", e.clock), Style::new().dark_gray()), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
     body.into_iter()
         .enumerate()
-        .map(|(n, text)| {
-            let row = Row::from(text).style(text_style);
+        .map(|(n, row)| {
+            let row = row.style(text_style);
             if n > 0 {
                 return row.after(Span::raw(" ".repeat(ENTRY_INDENT)));
             }
@@ -3138,7 +3147,7 @@ fn wrap_rows(text: &str, width: usize) -> Vec<(Join, String)> {
 }
 
 /// `wrap` for a line with styles: each character keeps its own.
-fn wrap_line(line: &Line, width: usize) -> Vec<Row> {
+pub fn wrap_line(line: &Line, width: usize) -> Vec<Row> {
     let mut styles = line.spans.iter().flat_map(|s| s.content.chars().filter(|c| !c.is_whitespace()).map(move |_| s.style));
     let mut style = Style::new();
     let mut styled = |row: String| {
@@ -3442,6 +3451,10 @@ mod tests {
         *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(vec![a.cfg.model()]) };
         a.picker = Some(Picker { filter: Editor::default(), sel: None });
         screens.push(a);
+        let mut a = app(Screen::Home);
+        a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
+        press(&mut a, KeyCode::Up);
+        screens.push(a);
         for a in &screens {
             let mut t = Terminal::new(TestBackend::new(110, 60)).unwrap();
             t.draw(|f| a.draw(f)).unwrap();
@@ -3556,6 +3569,31 @@ mod tests {
         press_keys(&mut a, [KeyCode::Down; 6]);
         assert_eq!(a.expanded, None);
         assert_eq!(render(&a), closed);
+    }
+
+    const REPORT: &str = "## Builds\n\nTwo **failed** overnight:\n\n| Branch | Result | Why |\n|---|:-:|---|\n| `main` | ok | |\n| `beta` | failed | the disk filled up while it was linking, twice, and nobody noticed until the morning |\n\n- Free some space\n  - `target` is the biggest\n- Run it again\n\n> Ask first.";
+
+    /// Replies and questions show their Markdown; what you wrote stays as it is.
+    #[test]
+    fn replies_and_questions_show_markdown() {
+        let mut a = app(Screen::Home);
+        a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
+        let closed = render(&a);
+        assert!(closed.contains("reply   Builds Two failed overnight: Branch Result Why main ok beta"), "{closed}");
+        press(&mut a, KeyCode::Up);
+        let open = sized(&a, 110, 45);
+        let rows = ["reply   Builds ", "  Two failed overnight:", "  Branch  Result  Why ", "  main      ok ", "  beta    failed  the disk", "  • Free some space", "    • target is the biggest", "  │ Ask first."];
+        assert!(rows.iter().all(|r| open.contains(r)) && !open.contains("**"), "{open}");
+        if std::env::var("SHOW").is_ok() {
+            println!("{open}");
+        }
+        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(a.copy.take().as_deref(), Some(REPORT), "copied as written");
+        a.shared.lock().push_log(ambient::Entry::new("14:20:00", Kind::User, "keep **this**"));
+        assert!(sized(&a, 110, 45).contains("keep **this**"));
+        a.shared.lock().state = State::Question("Which?\n- **this**\n- that".into());
+        let asked = render(&a);
+        assert!(asked.contains("│ • this ") && asked.contains("│ • that "), "{asked}");
     }
 
     /// A long message of yours shows where it is cut, and opens in full;
@@ -4587,7 +4625,7 @@ mod tests {
             assert!(matches!(a.screen, Screen::Update) && matches!(a.offer.as_ref().unwrap().state, Install::Asked), "a key at once chooses nothing");
         }
         let out = sized(&a, 100, 30);
-        assert!(out.contains("→ v9.0.0") && out.contains("Update now?") && out.contains("- Faster looks"), "{out}");
+        assert!(out.contains("→ v9.0.0") && out.contains("Update now?") && out.contains("• Faster looks"), "{out}");
         assert!(out.contains("▸ 1. Yes") && out.contains("  2. No"), "{out}");
         *a.offer.as_mut().unwrap().shown.as_mut().unwrap() -= OFFER_GRACE;
         press(&mut a, KeyCode::Down);
