@@ -928,7 +928,7 @@ fn tool_help(name: &str) -> &'static str {
 const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
 const MAX_TOKENS: [Option<u64>; 9] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384), Some(32_000), Some(64_000), Some(cube_llm::options::MAX_TOKENS)];
-const CONTEXTS: [u64; 7] = [8_000, 16_000, 32_000, 64_000, CONTEXT, 200_000, 1_000_000];
+const CONTEXTS: [u64; 8] = [8_000, 16_000, 32_000, 64_000, CONTEXT, 200_000, 400_000, 1_000_000];
 const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
 const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
 
