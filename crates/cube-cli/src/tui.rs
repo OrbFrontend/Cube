@@ -2118,7 +2118,7 @@ impl App {
         let sent = match commands::parse(&text) {
             Parsed::Message if now => self.cube.run_with(&text, &self.pasted),
             Parsed::Message => self.cube.say_with(&text, &self.pasted),
-            Parsed::Command(command, _) => return self.command(command),
+            Parsed::Command(command, text) => return self.command(command, text.as_deref()),
             Parsed::Wrong(why) => return self.flash = Some((why, Color::Yellow)),
         };
         match sent {
@@ -2138,9 +2138,20 @@ impl App {
         self.forget_images();
     }
 
-    fn command(&mut self, command: Command) {
+    /// Do a command, given the text after it if there is any.
+    fn command(&mut self, command: Command, text: Option<&str>) {
+        // Refused, it stays in the box, to send once Cube goes on.
+        if command == Command::Compact && self.shared.lock().pause.is_on() {
+            return self.flash = Some((ambient::COMPACT_PAUSED.into(), Color::Yellow));
+        }
         self.written();
         match command {
+            Command::Compact => {
+                self.flash = Some(match self.cube.compact(text) {
+                    Ok(()) => ("Compacting the conversation · the activity log says when it is done".into(), Color::Green),
+                    Err(e) => (e, Color::Red),
+                });
+            }
             Command::Clear => self.new_session(),
             Command::Resume => self.open_sessions(),
             Command::Model => {
@@ -4364,6 +4375,27 @@ mod tests {
         }
     }
 
+    /// It needs a model call, which pausing rules out: what you wrote stays
+    /// for after you resume.
+    #[test]
+    fn compacting_waits_for_you_to_resume() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.input = Editor::new("/compact keep the file names");
+        a.shared.lock().pause.set(true, "test");
+        press(&mut a, KeyCode::Enter);
+        assert!(rx.try_recv().is_err() && a.input.value() == "/compact keep the file names");
+        assert!(render(&a).contains("Resume Cube first"));
+        a.shared.lock().pause.set(false, "test");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Compact(Some(t))) if t == "keep the file names"));
+        // Chosen in the list, it is ready for its text, and runs without.
+        type_text(&mut a, "/com");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.input.value(), "/compact ");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Compact(None))) && a.input.value().is_empty());
+    }
+
     #[test]
     fn a_command_forgets_the_images_of_its_text() {
         let (mut a, _rx) = app_with(Screen::Home);
@@ -4428,7 +4460,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "filled in, not run");
         a.input = Editor::new("/");
         let (x, y) = spot(&a, "/help");
-        let last = spot(&a, "Commands").1 + COMMANDS.len() as u16 + 1;
+        let last = spot(&a, "╭ Commands").1 + COMMANDS.len() as u16 + 1;
         // Its border and what is under it: neither opens an entry, and no
         // hidden text is copied.
         for at in [(x - 2, y), (x, last)] {

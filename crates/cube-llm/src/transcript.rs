@@ -50,15 +50,17 @@ const EARLIER: &str = "Earlier in this conversation (older turns, summarized):";
 const LINE_CHARS: usize = 400;
 
 /// A summary replaces either the retiring turns alone or the entire prefix.
-fn summary_prompt(whole: bool, words: u64) -> String {
+/// `focus`: what the user asked to keep, besides what is always kept.
+fn summary_prompt(whole: bool, words: u64, focus: Option<&str>) -> String {
     let task = if whole {
         "Combine the earlier summary and subsequent turns into one replacement summary."
     } else {
         "Write the next summary paragraph for the turns above, without repeating any earlier summary."
     };
+    let focus = focus.map(|f| format!(" The user asked to keep this in particular: {f}")).unwrap_or_default();
     format!("Cube is shortening this conversation. {task} No tool calls. Use plain prose under {words} words, without headings or preamble. \
              Keep user requests, answers and decisions, actions and results, failed approaches, app and window state, exact details needed later and remaining work. \
-             For each completed part, keep its look number and what it showed when available.")
+             For each completed part, keep its look number and what it showed when available.{focus}")
 }
 
 fn tokens(chars: usize) -> u64 {
@@ -389,6 +391,16 @@ pub struct Compaction {
     pub note: Option<String>,
 }
 
+/// Asks the model for a summary: the request in, its words out.
+pub type Write<'a> = dyn FnMut(&[Value]) -> Result<String, String> + 'a;
+
+/// Why there is no summary.
+enum NoSummary {
+    /// The client was stopped.
+    Stopped(String),
+    Failed(String),
+}
+
 #[derive(Debug)]
 pub struct Transcript {
     /// First in the conversation whatever is dropped: the goal, or what the
@@ -677,7 +689,7 @@ impl Transcript {
     /// rambling summary leaves a line for each turn instead; a stopped one
     /// retires nothing (screenshots still go). Call it between turns: the
     /// summary takes a model call.
-    pub fn compact(&mut self, client: &Client, system: &str, write: &mut dyn FnMut(&[Value]) -> Result<String, String>) -> Compaction {
+    pub fn compact(&mut self, client: &Client, system: &str, write: &mut Write) -> Compaction {
         self.shed_screenshots();
         let next = self.turns.last().map_or(0, Turn::look_tokens);
         let size = self.tokens() + next;
@@ -692,42 +704,67 @@ impl Transcript {
         if cut == 0 {
             return Compaction::default();
         }
+        let note = match self.summarize(client, system, cut, None, write) {
+            Ok((text, whole)) => return self.retire(cut, &text, whole),
+            Err(NoSummary::Stopped(_)) => return Compaction::default(),
+            Err(NoSummary::Failed(e)) => format!("Kept brief notes on earlier activity. {e}"),
+        };
+        for t in &self.turns[..cut] {
+            self.earlier.push(t.summary(), self.summary_cap());
+        }
+        Compaction { looks: self.turns.drain(..cut).map(|t| t.look).collect(), note: Some(note) }
+    }
+
+    /// Retire every turn but the newest, whatever the size: the user asked.
+    /// `focus` is what they want kept in particular. The newest stays, as
+    /// what comes of its call is still added to it. An Err says why nothing
+    /// changed: no brief notes stand in for a summary here. As with
+    /// `compact`, call it between turns.
+    pub fn compact_now(&mut self, client: &Client, system: &str, focus: Option<&str>, write: &mut Write) -> Result<Compaction, String> {
+        let cut = self.turns.len().saturating_sub(1);
+        if cut == 0 {
+            return Err("there is nothing to compact yet".into());
+        }
+        match self.summarize(client, system, cut, focus, write) {
+            Ok((text, whole)) => Ok(self.retire(cut, &text, whole)),
+            Err(NoSummary::Stopped(e) | NoSummary::Failed(e)) => Err(e),
+        }
+    }
+
+    /// The model's summary of the first `cut` turns, and whether it stands
+    /// for the summary before them too. Changes nothing.
+    fn summarize(&self, client: &Client, system: &str, cut: usize, focus: Option<&str>, write: &mut Write) -> Result<(String, bool), NoSummary> {
+        let retiring: u64 = self.turns[..cut].iter().map(Turn::tokens).sum();
         let previous = tokens(self.earlier.size());
         let whole = previous > 0 && previous >= self.limit / 5;
         let mut failed = String::new();
-        let mut summary = None;
         for whole in if whole { &[true, false][..] } else { &[false][..] } {
             let words = if *whole { (self.limit / 16).min(1_500) } else { (retiring / 20).clamp(60, 400) };
-            let ask = summary_prompt(*whole, words);
+            let ask = summary_prompt(*whole, words, focus);
             let mut messages = self.render(client, system, cut, None, &|_, _, jpeg| image_part(jpeg));
             messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
             let replaces = retiring + if *whole { previous } else { 0 };
             match write(&messages) {
                 Ok(text) if tokens(text.len()) >= replaces => failed = "The summary was too long.".into(),
-                Ok(text) => {
-                    summary = Some((text, *whole));
-                    break;
-                }
-                Err(_) if client.is_stopped() => return Compaction::default(),
+                Ok(text) => return Ok((text, *whole)),
+                Err(e) if client.is_stopped() => return Err(NoSummary::Stopped(e)),
                 Err(e) => failed = e,
             }
         }
-        let cap = usize::try_from(self.limit / 4 * CHARS_PER_TOKEN).unwrap_or(usize::MAX);
-        let note = match summary {
-            Some((text, whole)) => {
-                let text = text.trim().to_string();
-                let turns = cut + if whole { self.earlier.lines.drain(..).map(|l| l.turns).sum::<usize>() } else { 0 };
-                self.earlier.push(Line { text, user: false, turns }, cap);
-                "Summarized earlier activity".into()
-            }
-            None => {
-                for t in &self.turns[..cut] {
-                    self.earlier.push(t.summary(), cap);
-                }
-                format!("Kept brief notes on earlier activity. {failed}")
-            }
-        };
-        Compaction { looks: self.turns.drain(..cut).map(|t| t.look).collect(), note: Some(note) }
+        Err(NoSummary::Failed(failed))
+    }
+
+    /// Put `text` in place of the first `cut` turns, and with `whole` of the
+    /// summary before them.
+    fn retire(&mut self, cut: usize, text: &str, whole: bool) -> Compaction {
+        let turns = cut + if whole { self.earlier.lines.drain(..).map(|l| l.turns).sum::<usize>() } else { 0 };
+        self.earlier.push(Line { text: text.trim().to_string(), user: false, turns }, self.summary_cap());
+        Compaction { looks: self.turns.drain(..cut).map(|t| t.look).collect(), note: Some("Summarized earlier activity".into()) }
+    }
+
+    /// How long the summary may get, in characters.
+    fn summary_cap(&self) -> usize {
+        usize::try_from(self.limit / 4 * CHARS_PER_TOKEN).unwrap_or(usize::MAX)
     }
 
     /// Past `SHOTS_MAX` earlier screenshots, all but the newest `SHOTS_MIN` go.
@@ -908,11 +945,14 @@ mod tests {
     #[test]
     fn both_summary_modes_preserve_numbered_evidence() {
         for whole in [false, true] {
-            let ask = summary_prompt(whole, 250);
+            let ask = summary_prompt(whole, 250, None);
             assert!(ask.contains("look number") && ask.contains("what it showed"));
             assert!(ask.contains("No tool calls") && ask.contains("250 words"));
             assert_eq!(ask.contains("replacement summary"), whole);
             assert_eq!(ask.contains("next summary paragraph"), !whole);
+            // What the user wants kept comes on top.
+            let focused = summary_prompt(whole, 250, Some("the file names"));
+            assert!(focused.starts_with(&ask) && focused.ends_with("the file names"));
         }
     }
 
@@ -999,6 +1039,44 @@ mod tests {
             t.push(&c, Look { text: "x".repeat(9_000), ..look(n) }, &counted);
         }
         assert_eq!(t.compact(&c, "", &mut no_summary).looks.len(), 2);
+    }
+
+    /// Asked for, it works under the limit, and what isn't a better
+    /// conversation than before leaves the one there is.
+    #[test]
+    fn compacting_on_request_summarizes_all_but_the_newest_or_changes_nothing() {
+        let c = client("m");
+        let mut t = Transcript::new("Goal: g", Ttl::Short);
+        let mut unasked = |_: &[Value]| -> Result<String, String> { panic!("no request") };
+        assert!(t.compact_now(&c, "sys", None, &mut unasked).is_err());
+        // More screenshots than are kept: a failure doesn't drop them either.
+        for n in 1..=6 {
+            t.push(&c, look(n), &call("computer", &format!("c{n}"), ""));
+            t.note("x".repeat(300));
+            if n == 1 {
+                assert!(t.compact_now(&c, "sys", None, &mut unasked).is_err(), "only the newest");
+            }
+        }
+        assert!(t.tokens() < t.limit);
+        let (before, sent) = (t.checkpoint(), t.messages(&c, "sys", &look(7)));
+        let long = |_: &[Value]| Ok("z ".repeat(20_000));
+        assert_eq!(t.compact_now(&c, "sys", None, &mut { long }).unwrap_err(), "The summary was too long.");
+        assert_eq!(t.compact_now(&c, "sys", None, &mut no_summary).unwrap_err(), "off");
+        let stopped = client("m").with_abort(Arc::new(AtomicBool::new(true)));
+        assert_eq!(t.compact_now(&stopped, "sys", None, &mut |_| Err(crate::ABORTED.into())).unwrap_err(), crate::ABORTED);
+        assert_eq!((t.checkpoint(), t.messages(&c, "sys", &look(7))), (before, sent.clone()));
+        let mut asked = vec![];
+        let done = t.compact_now(&c, "sys", Some("the file names"), &mut |m| {
+            asked = m.to_vec();
+            Ok("Typed the title in notes.txt.".into())
+        });
+        assert_eq!(done.unwrap().looks.len(), 5);
+        // The request goes on from the cached one, up to the turns that go.
+        assert_eq!(asked[..1 + 5 * 3], sent[..1 + 5 * 3]);
+        assert!(asked.last().unwrap().to_string().contains("in particular: the file names"));
+        assert_eq!((t.turns.len(), t.earlier.lines[0].turns, t.earlier.lines[0].text.as_str()), (1, 5, "Typed the title in notes.txt."));
+        t.note("and this came of it");
+        assert!(t.messages(&c, "sys", &look(7))[3].to_string().contains("and this came of it"));
     }
 
     #[test]

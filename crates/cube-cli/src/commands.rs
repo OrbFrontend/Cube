@@ -5,6 +5,7 @@
 /// What a command does (`App::command`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
+    Compact,
     Clear,
     Resume,
     Model,
@@ -23,6 +24,7 @@ pub struct Entry {
 }
 
 pub const COMMANDS: &[Entry] = &[
+    Entry { command: Command::Compact, name: "compact", takes: Some("what to keep"), about: "Summarize the conversation now, to free up context" },
     Entry { command: Command::Clear, name: "clear", takes: None, about: "Start a new session" },
     Entry { command: Command::Resume, name: "resume", takes: None, about: "Open, rename or delete an older session" },
     Entry { command: Command::Model, name: "model", takes: None, about: "Choose the model" },
@@ -91,6 +93,8 @@ mod tests {
     fn a_message_is_told_from_a_command() {
         assert_eq!(parse("/clear"), Parsed::Command(Command::Clear, None));
         assert_eq!(parse("/clear \t"), Parsed::Command(Command::Clear, None));
+        assert_eq!(parse("/compact"), Parsed::Command(Command::Compact, None));
+        assert_eq!(parse("/compact  keep the file names "), Parsed::Command(Command::Compact, Some("keep the file names".into())));
         for wrong in ["/clear the table", "/claer", "/Clear", "/", "/ "] {
             let Parsed::Wrong(why) = parse(wrong) else { panic!("{wrong:?}: {:?}", parse(wrong)) };
             assert!(why.contains("start with a space"), "{why}");

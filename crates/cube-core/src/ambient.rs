@@ -79,7 +79,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cube_llm::Client;
-use cube_llm::transcript::{Image, Look, Transcript};
+use cube_llm::transcript::{Image, Look, Transcript, Write};
 use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
@@ -456,6 +456,9 @@ const OPENED: &str = "session opened";
 /// How a pause by a security rule's Stop is marked.
 pub const SECURITY_PAUSE: &str = "a security rule";
 
+/// Why nothing is compacted while paused: that takes a model call.
+pub const COMPACT_PAUSED: &str = "Resume Cube first, then /compact";
+
 /// What a model call answers when pausing ended it.
 const LOOK_PAUSED: &str = "Model request stopped: Cube was paused";
 
@@ -575,6 +578,8 @@ pub enum Cmd {
     New(u64),
     /// The same with the session of this id.
     Open(String, u64),
+    /// Summarize the conversation now, keeping this in particular.
+    Compact(Option<String>),
     /// Delete the session open now, for a new one; and where to move the
     /// files its commands left, to keep them.
     Delete { id: String, keep: Option<PathBuf>, asked: u64 },
@@ -783,6 +788,12 @@ impl Handle {
             format!("the choice must be one of {}", keys.join(", "))
         })?;
         self.send(Cmd::Answer(id, key))
+    }
+
+    /// Summarize the conversation now, not once it is too long; with `focus`,
+    /// keeping that in particular. The log says what came of it.
+    pub fn compact(&self, focus: Option<&str>) -> Result<(), String> {
+        self.send(Cmd::Compact(focus.map(str::to_string)))
     }
 
     /// Start a new session. The one open now is kept, if sessions are saved.
@@ -1191,7 +1202,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
             match link.rx.recv() {
                 Ok(Cmd::Config(c)) => break Some(*c),
                 Ok(Cmd::Quit) | Err(_) => break None,
-                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
+                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Compact(_) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(..)) => {}
             }
@@ -1890,6 +1901,7 @@ impl Engine<'_> {
                 Cmd::Run(text, at, images) => self.go(text, at, images),
                 Cmd::New(asked) => self.switch(None, asked),
                 Cmd::Open(id, asked) => self.switch(Some(&id), asked),
+                Cmd::Compact(focus) => self.compact_now(focus.as_deref()),
                 Cmd::Delete { id, keep, asked } => {
                     let root = self.link.store(|s| s.root());
                     if self.link.store(|s| s.id() == id) {
@@ -2254,6 +2266,56 @@ impl Engine<'_> {
     fn compact(&mut self) {
         // Spent: the oldest turns keep a line each instead.
         let spent = self.over_budget();
+        let done = self.summarize(|t, client, system, write| {
+            t.compact(client, system, &mut |m| if spent { Err("Hourly model budget reached.".into()) } else { write(m) })
+        });
+        match done.note {
+            Some(note) => {
+                self.link.log(Kind::Info, note);
+                self.retired(&done.looks);
+            }
+            None => self.publish_context(),
+        }
+    }
+
+    /// The user asked for a summary now (`Handle::compact`). If there can't be
+    /// one, the conversation stays as it is and the log says why.
+    fn compact_now(&mut self, focus: Option<&str>) {
+        let flips = self.link.pause.flips.load(Ordering::SeqCst);
+        // The TUI checked, but you may have paused since.
+        if self.link.pause.is_on() {
+            return self.link.log(Kind::Error, COMPACT_PAUSED);
+        }
+        if self.over_budget() {
+            return self.link.log(Kind::Error, "Not compacted: the hourly model budget is reached");
+        }
+        let shown = self.link.shared.lock().state.clone();
+        self.link.set_state(State::Thinking);
+        // Just opened, it is sized for the model in use. Whether it still has
+        // to shrink for it is seen before the next look (`catch_up`).
+        if self.refit {
+            let listed = self.client.context_tokens();
+            self.transcript.fit(&self.client, listed);
+        }
+        let before = self.transcript.tokens();
+        let done = self.summarize(|t, client, system, write| t.compact_now(client, system, focus, write));
+        match done {
+            Ok(done) => {
+                self.retired(&done.looks);
+                self.link.log(Kind::Info, format!("Compacted the conversation · {} → {} tokens", thousands(before), thousands(self.transcript.tokens())));
+            }
+            Err(_) if self.link.pause.flips.load(Ordering::SeqCst) != flips => self.link.log(Kind::Pause, "Cancelled compacting · the conversation is as it was"),
+            // Cube is quitting.
+            Err(_) if self.client.is_stopped() => {}
+            Err(e) => self.link.log(Kind::Error, format!("Could not compact the conversation: {e}")),
+        }
+        // A hold goes on, and is only shown when it changes.
+        self.link.set_state(shown);
+    }
+
+    /// Shorten the conversation with `how`, which has the model write the
+    /// summary with what it is given: the system prompt and a model call.
+    fn summarize<T>(&mut self, how: impl FnOnce(&mut Transcript, &Client, &str, &mut Write) -> T) -> T {
         let on = self.tools_on();
         let scope = self.scope();
         let who = self.character.as_ref();
@@ -2261,29 +2323,29 @@ impl Engine<'_> {
         // Most looks need no compaction. Build the schemas only for a summary request.
         let mut definitions = None;
         let (client, spending, work) = (&self.client, &mut self.spending, &self.work);
-        let done = self.transcript.compact(client, &system, &mut |m| {
-            if spent {
-                return Err("Hourly model budget reached.".into());
-            }
+        let done = how(&mut self.transcript, client, &system, &mut |m| {
             let p = client.prose(m, definitions.get_or_insert_with(|| tools(&on, scope, who, work)))?;
             spending.add(p.cost);
             Ok(p.text)
         });
-        let retired = done.note.is_some();
-        if let Some(note) = done.note {
-            self.link.log(Kind::Info, note);
+        // Also for a summary that couldn't be used.
+        if definitions.is_some() {
             let hour = self.spending.hour();
             let mut s = self.link.shared.lock();
             (s.spent_hour, s.spent_total) = (hour, self.spending.total);
         }
-        if keep_earlier(&mut self.earlier, &mut self.heard, &done.looks) {
+        done
+    }
+
+    /// The turns of these looks are in the summary now: keep what the user
+    /// said in them, and save the shorter conversation.
+    fn retired(&mut self, looks: &[Look]) {
+        if keep_earlier(&mut self.earlier, &mut self.heard, looks) {
             self.transcript.head = head(&self.earlier);
             self.publish_said();
         }
-        if retired {
-            let (whole, state) = (self.transcript.checkpoint(), self.state());
-            self.link.store(|s| s.checkpoint(&whole, state));
-        }
+        let (whole, state) = (self.transcript.checkpoint(), self.state());
+        self.link.store(|s| s.checkpoint(&whole, state));
         self.publish_context();
     }
 
@@ -3952,6 +4014,11 @@ fn from_user(said: &[(String, String)]) -> String {
     format!("FROM THE USER (new):\n{}", said.iter().map(|(at, m)| format!("[{at}] {m}")).collect::<Vec<_>>().join("\n"))
 }
 
+/// `n` as you read it: 340, 12k.
+fn thousands(n: u64) -> String {
+    if n < 1_000 { n.to_string() } else { format!("{}k", (n + 500) / 1_000) }
+}
+
 /// Move what the user said in looks dropped from the conversation to
 /// `earlier`, with the date (a look's id is its time) and keeping the newest
 /// `USER_KEPT` there. True if any moved.
@@ -4312,6 +4379,137 @@ mod tests {
         let (h, link) = started(&root, Session::Last);
         let e = engine(&link);
         assert!(e.transcript.tokens() < 8_000 && request(&e).contains("watch the log"));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A conversation of a few turns: "watch the log" was read in the first,
+    /// "and the mail" in the last.
+    fn talked(h: &Handle, e: &mut Engine) {
+        for text in ["watch the log", "how is it going?", "and the mail"] {
+            h.say(text).unwrap();
+            e.handle_cmds();
+            // A look's id is its time in ms.
+            std::thread::sleep(Duration::from_millis(2));
+            reads(e, "tell");
+            e.transcript.note("x".repeat(600));
+            e.transcript.finish();
+        }
+        e.save();
+    }
+
+    fn whole(e: &mut Engine) -> (Value, sessions::State) {
+        (e.transcript.checkpoint(), e.state())
+    }
+
+    #[test]
+    fn compacting_is_refused_or_fails_without_changing_anything() {
+        let root = temp("compact-refused");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        // It would say that it can't be reached, were it asked.
+        e.client = Client::new("http://127.0.0.1:9/v1", "", "m");
+        h.compact(None).unwrap();
+        e.handle_cmds();
+        assert!(texts(&h).last().unwrap().contains("nothing to compact yet"));
+        talked(&h, &mut e);
+        h.say("not read yet").unwrap();
+        e.handle_cmds();
+        let before = whole(&mut e);
+        link.set_state(State::Held(TERMINAL_IN_FRONT.into()));
+        link.pause.set(true, "test");
+        h.compact(Some("the names")).unwrap();
+        e.handle_cmds();
+        assert_eq!(texts(&h).last().unwrap(), COMPACT_PAUSED);
+        link.pause.set(false, "test");
+        e.cfg.budget_per_hour = 0.5;
+        e.spending.add(Some(1.0));
+        h.compact(None).unwrap();
+        e.handle_cmds();
+        assert!(texts(&h).last().unwrap().contains("budget"));
+        e.cfg.budget_per_hour = 0.0;
+        h.compact(None).unwrap();
+        e.handle_cmds();
+        assert!(texts(&h).last().unwrap().starts_with("Could not compact the conversation: "));
+        assert_eq!(whole(&mut e), before);
+        assert_eq!(h.shared.lock().state, State::Held(TERMINAL_IN_FRONT.into()));
+        assert_eq!(h.shared.lock().unread, 1);
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// What you said in the turns that went is still there, and the shorter
+    /// conversation is the one that opens again.
+    #[test]
+    fn a_compacted_conversation_keeps_what_you_said() {
+        let root = temp("compacted");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        talked(&h, &mut e);
+        let done = e.transcript.compact_now(&e.client, "sys", None, &mut |_| Ok("The log is quiet.".into())).unwrap();
+        e.retired(&done.looks);
+        assert_eq!((e.earlier.len(), e.heard.len(), h.shared.lock().said.len()), (2, 1, 3));
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let e = engine(&link);
+        let r = request(&e);
+        assert!(r.contains("The log is quiet.") && r.contains("Earlier, the user said:") && r.contains("watch the log") && r.contains("and the mail"), "{r}");
+        assert_eq!((e.transcript.looks().count(), h.shared.lock().said.len()), (1, 3));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn compacting_asks_the_model_and_pausing_cancels_it() {
+        use std::io::{Read, Write};
+        let root = temp("compact-asks");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        talked(&h, &mut e);
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cfg = Config { endpoint: format!("http://{}/v1", server.local_addr().unwrap()), ..no_model() };
+        e.client = link.client(&cfg);
+        e.client.model = "m".into();
+        let (pause, asked) = (link.pause.clone(), Arc::new(Mutex::new(String::new())));
+        let heard = asked.clone();
+        std::thread::spawn(move || {
+            let mut kept = vec![];
+            let mut hangs = true;
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                let (mut request, mut some) = (vec![], [0; 4096]);
+                while let Ok(n @ 1..) = socket.read(&mut some) {
+                    request.extend(&some[..n]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                if request.starts_with("POST") && std::mem::take(&mut hangs) {
+                    pause.set(true, "test");
+                    kept.push(socket);
+                    continue;
+                }
+                let body = json!({"choices":[{"message":{"role":"assistant","content":"The log is quiet."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"cost":0.25}}).to_string();
+                *heard.lock().unwrap() = request;
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let before = whole(&mut e);
+        h.compact(None).unwrap();
+        e.handle_cmds();
+        assert!(texts(&h).last().unwrap().contains("Cancelled compacting"), "{:?}", texts(&h));
+        assert_eq!(whole(&mut e), before);
+        link.pause.set(false, "test");
+        h.compact(Some("the file names")).unwrap();
+        e.handle_cmds();
+        let log = texts(&h);
+        assert!(log.last().unwrap().starts_with("Compacted the conversation · ") && log.last().unwrap().ends_with(" tokens"), "{log:?}");
+        assert!(asked.lock().unwrap().contains("the file names"));
+        assert_eq!((e.transcript.looks().count(), h.shared.lock().spent_hour), (1, 0.25));
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
