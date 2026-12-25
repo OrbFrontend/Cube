@@ -45,18 +45,17 @@ pub const GONE: &str = "(This look's screenshot and on-screen text are no longer
 const NO_RESULT: &str = "(no result)";
 const EARLIER: &str = "Earlier in this conversation (older turns, summarized):";
 const LINE_CHARS: usize = 400;
-/// Asked after the turns being retired. `{words}` is filled in.
-const SUMMARY: &str = "Cube is shortening this conversation: the turns above will be replaced by what you write now. \
-Do not call a tool. Write only the next paragraph of the summary of this session, covering the turns after the summary \
-at the start of the conversation (from the beginning if there is none), without repeating it. Keep what the rest of the \
-work needs: what the user asked or answered, what you did and what came of it, what worked and what didn't, where things \
-are and in which app or window, exact names, numbers and text read off the screen that are needed later, and what is \
-still to do. Plain prose in under {words} words. No headings, lists or preamble.";
-const CONSOLIDATE: &str = "Cube is shortening this conversation: the summary at its start and the turns above will be \
-replaced by what you write now. Do not call a tool. Rewrite them together as one summary of this session in under \
-{words} words. Keep what the rest of the work needs: what the user asked or answered, what you did and what came of it, \
-what worked and what didn't, where things are and in which app or window, exact names, numbers and text read off the \
-screen that are needed later, and what is still to do. Plain prose. No headings, lists or preamble.";
+/// A summary replaces either the retiring turns alone or the entire prefix.
+fn summary_prompt(whole: bool, words: u64) -> String {
+    let task = if whole {
+        "Combine the earlier summary and subsequent turns into one replacement summary."
+    } else {
+        "Write the next summary paragraph for the turns above, without repeating any earlier summary."
+    };
+    format!("Cube is shortening this conversation. {task} No tool calls. Use plain prose under {words} words, without headings or preamble. \
+             Keep user requests, answers and decisions, actions and results, failed approaches, app and window state, exact details needed later and remaining work. \
+             For each completed part, keep its look number and what it showed when available.")
+}
 
 fn tokens(chars: usize) -> u64 {
     (chars as u64).div_ceil(CHARS_PER_TOKEN)
@@ -492,7 +491,7 @@ impl Transcript {
         let mut summary = None;
         for whole in if whole { &[true, false][..] } else { &[false][..] } {
             let words = if *whole { (self.limit / 16).min(1_500) } else { (retiring / 20).clamp(60, 400) };
-            let ask = if *whole { CONSOLIDATE } else { SUMMARY }.replace("{words}", &words.to_string());
+            let ask = summary_prompt(*whole, words);
             let mut messages = self.render(client, system, cut, None, &|_, jpeg| image_part(jpeg));
             messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
             let replaces = retiring + if *whole { previous } else { 0 };
@@ -667,6 +666,17 @@ mod tests {
         assert_eq!(serde_json::to_vec(&second[..first.len()]).unwrap(), serde_json::to_vec(&first).unwrap());
         t.clear();
         assert_eq!(t.messages(&c, "sys", &look(4))[1]["content"][0]["text"], "Goal: g\n\nNow 12:00:04.\n\nt1 OK");
+    }
+
+    #[test]
+    fn both_summary_modes_preserve_numbered_evidence() {
+        for whole in [false, true] {
+            let ask = summary_prompt(whole, 250);
+            assert!(ask.contains("look number") && ask.contains("what it showed"));
+            assert!(ask.contains("No tool calls") && ask.contains("250 words"));
+            assert_eq!(ask.contains("replacement summary"), whole);
+            assert_eq!(ask.contains("next summary paragraph"), !whole);
+        }
     }
 
     #[test]

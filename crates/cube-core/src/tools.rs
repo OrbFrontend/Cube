@@ -171,9 +171,9 @@ pub fn schema() -> Value {
     let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
     let started = std::env::current_dir().map(|d| format!(" The user started Cube in {}.", d.display())).unwrap_or_default();
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a {} command. It starts in a new, empty folder unless the user chose another, and can read and write the user's files anywhere.{started} Network access enabled.{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr; a long one has its middle cut and names the file that has the rest.", shell().name),
+        "description":format!("Run a command in a fresh {} shell. Commands share a working directory, initially empty unless chosen by the user.{started} Can read and write user files anywhere and access the network.{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
-            "command":{"type":"string"},"timeout_s":{"type":"number","description":format!("default {TIMEOUT}, max {TIMEOUT_MAX}")}}}}})
+            "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}})
 }
 
 fn truncate(s: &str, max: usize) -> String {
