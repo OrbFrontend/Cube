@@ -2599,8 +2599,8 @@ impl App {
         let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
         let right = if s.cost_unknown { format!("{model} · spend unknown ") } else { format!("{model} · ${:.3}{budget} past hour ", s.spent_hour) };
         let mut left = vec![
-            Span::styled(format!(" {} Cube ", cube_core::os::LOGO), Style::new().bold()),
-            Span::styled(format!(" ● {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
+            Span::styled(" Cube ", Style::new().bold()),
+            Span::styled(format!(" {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
         ];
         let voice = match s.hearing {
             Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),

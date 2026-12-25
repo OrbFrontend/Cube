@@ -30,8 +30,7 @@ mod imp {
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
-    /// Marks: Cube itself, done or fine, not so, and a step of a plan.
-    pub const LOGO: &str = "◆";
+    /// Marks: done or fine, not so, and a step of a plan.
     pub const YES: &str = "✓";
     pub const NO: &str = "✗";
     pub const STEP: &str = "↳";
@@ -61,8 +60,7 @@ mod imp {
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). The titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Shift while dragging.";
-    /// Marks: Cube itself, done or fine, not so, and a step of a plan.
-    pub const LOGO: &str = "◆";
+    /// Marks: done or fine, not so, and a step of a plan.
     pub const YES: &str = "✓";
     pub const NO: &str = "✗";
     pub const STEP: &str = "↳";
@@ -93,10 +91,9 @@ mod imp {
     /// The TUI takes the mouse: how to select past the edges of a box. Shift works in
     /// Windows Terminal only.
     pub const SELECT_TEXT: &str = "Right-click pastes, like Ctrl+V. For the terminal’s own selection, hold Shift while dragging (Windows Terminal).";
-    /// Marks: Cube itself, done or fine, not so, and a step of a plan. The
+    /// Marks: done or fine, not so, and a step of a plan. The
     /// console draws only what its own font has, and its default, Consolas,
-    /// has no ◆ ✓ ✗ ↳.
-    pub const LOGO: &str = "♦";
+    /// has no ✓ ✗ ↳.
     pub const YES: &str = "√";
     pub const NO: &str = "×";
     pub const STEP: &str = "└";
