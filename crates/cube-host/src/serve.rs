@@ -15,7 +15,7 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cube_core::ambient::{self, Board, Entry, Frontend, Handle, Kind, Shared, State};
+use cube_core::ambient::{self, Board, Character, Entry, Frontend, Handle, Kind, Shared, State};
 use serde_json::{Value, json};
 
 use crate::sock::{self, BindError, Stream};
@@ -41,7 +41,7 @@ pub fn open(cube: Handle, voice: Voice) -> Option<Serving> {
         Ok(s) => (Some(s), format!("Apps can connect at {}", path().display())),
         Err(e) => (None, e),
     };
-    shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text });
+    shared.lock().push_log(Entry::new(ambient::clock(), Kind::Info, text));
     serving
 }
 
@@ -95,11 +95,48 @@ fn status(s: &Shared) -> Value {
         "unread": s.unread + s.sent.len(),
         "wake": s.wake.as_ref().map(|(at, check)| json!({"at": at, "check": check})),
         "voice": {"hearing": s.hearing.label(), "speaking": s.speaking},
+        "character": s.character,
     })
 }
 
 fn log_line(seq: u64, e: &Entry) -> Value {
-    json!({"type": "log", "seq": seq, "clock": e.clock, "kind": e.kind.label(), "text": e.text})
+    let mut line = json!({"type": "log", "seq": seq, "clock": e.clock, "kind": e.kind.label(), "text": e.text});
+    if let Some(face) = &e.expression {
+        line["expression"] = json!(face);
+    }
+    line
+}
+
+/// The longest persona, in characters: the model reads it again at every look.
+const PERSONA: usize = 8_000;
+/// The longest name or expression, and how many expressions.
+const NAME: usize = 40;
+const EXPRESSIONS: usize = 40;
+
+/// The character a `hello` brings, if it brings one.
+fn character(v: &Value) -> Result<Option<Character>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let text = |key: &str, most: usize| match v[key].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) if t.chars().count() <= most => Ok(t.to_string()),
+        Some(_) => Err(format!("the character's {key} is longer than {most} characters")),
+        None => Err(format!("a character needs a {key}")),
+    };
+    let mut expressions: Vec<String> = vec![];
+    if !v["expressions"].is_null() {
+        for e in v["expressions"].as_array().ok_or("the character's expressions must be a list of names")? {
+            let name = e.as_str().map(str::trim).filter(|e| !e.is_empty() && e.chars().count() <= NAME);
+            let name = name.ok_or_else(|| format!("{e} can't be an expression: it must be a name of at most {NAME} characters"))?;
+            if !expressions.iter().any(|x| x == name) {
+                expressions.push(name.into());
+            }
+        }
+    }
+    if expressions.len() > EXPRESSIONS {
+        return Err(format!("a character has at most {EXPRESSIONS} expressions"));
+    }
+    Ok(Some(Character { name: text("name", NAME)?, persona: text("persona", PERSONA)?, expressions }))
 }
 
 /// The notices a `hello` names.
@@ -139,12 +176,13 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
     match v["type"].as_str().unwrap_or("") {
         "hello" => {
             let shows = v["shows"].as_array().map_or(Ok(vec![]), |a| a.iter().map(|n| notice(n.as_str().unwrap_or(""))).collect())?;
+            let (character, speaks) = (character(&v["character"])?, v["speaks"].as_bool() == Some(true));
             let pid = v["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).or(peer.pid);
             let name = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
-            peer.name = name.map_or(NO_NAME.into(), |n| n.chars().take(40).collect());
+            peer.name = name.map_or(NO_NAME.into(), |n| n.chars().take(NAME).collect());
             let mut apps = cube.frontends.lock().unwrap();
             apps.retain(|f| f.id != peer.id);
-            apps.push(Frontend { id: peer.id, pid, shows });
+            apps.push(Frontend { id: peer.id, pid, shows, character, speaks });
             return Ok(Some(json!({"type": "welcome", "protocol": PROTOCOL, "id": peer.id})));
         }
         "say" if v["run"].as_bool() == Some(true) => {
@@ -269,7 +307,7 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
                 if e.to_string() != failing {
                     failing = e.to_string();
                     let text = format!("An app couldn't connect: {e}");
-                    reach.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Error, text });
+                    reach.cube.shared.lock().push_log(Entry::new(ambient::clock(), Kind::Error, text));
                 }
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -289,7 +327,7 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
                 return;
             }
             // Cube's own from now: before `hello`, or without one.
-            reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, shows: vec![] });
+            reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, ..Default::default() });
             let s = reach.cube.shared.lock();
             let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
             let now = status(&s).to_string() + "\n";
@@ -411,6 +449,43 @@ mod tests {
         assert_eq!(r.cube.frontends.lock().unwrap()[0].pid, Some(41), "without a pid, the socket's");
     }
 
+    /// A pet's character and voice come with its hello, and go with the next
+    /// one that has none. One Cube can't use is refused, and says why.
+    #[test]
+    fn hello_brings_a_character() {
+        let (r, _rx) = reach();
+        let mut peer = Peer { id: 1, pid: None, name: "an app".into() };
+        let mut hello = |more: Value| {
+            let mut v = json!({"type": "hello", "name": "Pet"});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            handle(&v.to_string(), &mut peer, &r)
+        };
+        let app = || r.cube.frontends.lock().unwrap()[0].clone();
+        hello(json!({"speaks": true, "character": {"name": " Rex ", "persona": "A dog.", "expressions": ["glad", "sad", "glad"]}})).unwrap();
+        assert_eq!(app().character, Some(Character { name: "Rex".into(), persona: "A dog.".into(), expressions: vec!["glad".into(), "sad".into()] }));
+        assert!(app().speaks && r.cube.app_speaks());
+        for bad in [json!({"name": "Rex"}), json!({"persona": "A dog."}), json!({"name": "Rex", "persona": "A dog.", "expressions": "glad"}), json!({"name": "Rex", "persona": "A dog.", "expressions": [""]}), json!("Rex")] {
+            assert!(hello(json!({"character": bad})).is_err(), "{bad}");
+        }
+        assert!(app().character.is_some(), "a refused hello changes nothing");
+        hello(json!({"character": {"name": "Rex", "persona": "A dog."}})).unwrap();
+        assert!(app().character.unwrap().expressions.is_empty());
+        hello(json!({})).unwrap();
+        assert!(app().character.is_none() && !r.cube.app_speaks());
+    }
+
+    /// Apps hear who is talking, and the face that goes with a reply.
+    #[test]
+    fn replies_carry_the_character() {
+        let mut s = Shared::default();
+        assert!(status(&s).as_object().unwrap()["character"].is_null(), "there, so that a pet can tell Cube knows characters");
+        s.character = Some("Rex".into());
+        assert_eq!(status(&s)["character"], "Rex");
+        let plain = Entry::new("14:00:00", Kind::Tell, "Done.");
+        assert!(log_line(1, &plain).get("expression").is_none());
+        assert_eq!(log_line(2, &Entry { expression: Some("glad".into()), ..plain })["expression"], "glad");
+    }
+
     #[test]
     fn commands_reach_the_engine() {
         use ambient::Cmd;
@@ -493,7 +568,7 @@ mod tests {
     fn greeted_first_and_closed_with_cube() {
         let path = a_path("greeted");
         let (r, _rx) = reach();
-        r.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Info, text: "before".into() });
+        r.cube.shared.lock().push_log(Entry::new(ambient::clock(), Kind::Info, "before"));
         let serving = start(&path, r.clone()).unwrap();
         assert!(start(&path, r.clone()).is_err_and(|e| e.starts_with("Another Cube")));
         let mut c = sock::connect(&path).unwrap();

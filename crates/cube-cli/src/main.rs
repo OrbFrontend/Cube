@@ -868,7 +868,7 @@ mod tests {
     #[test]
     fn headless_prints_each_thing_once() {
         use ambient::{Approval, ApprovalScope, Entry, Kind, Shared, State};
-        let entry = |text: &str| Entry { clock: "14:00:00".into(), kind: Kind::Tell, text: text.into() };
+        let entry = |text: &str| Entry::new("14:00:00", Kind::Tell, text);
         let mut s = Shared::default();
         let mut echo = Echo::default();
         s.push_log(entry("one"));

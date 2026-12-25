@@ -16,6 +16,9 @@ pub struct View {
     pub detail: Option<String>,
     /// What the pet says. Text, never HTML: the model wrote it.
     pub bubble: Option<String>,
+    /// The last thing Cube said to the user since the pet connected, a
+    /// question included. It stays when the bubble goes.
+    pub reply: Option<Reply>,
     pub buttons: Vec<Button>,
     /// What typed text is sent as: "say", or "reply" to an open question.
     pub typing: &'static str,
@@ -27,6 +30,16 @@ pub struct View {
     pub status: Value,
 }
 
+/// Something Cube said. A new `seq` is something new to say aloud, even if
+/// the text is the same.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Reply {
+    pub seq: u64,
+    pub text: String,
+    /// One of the pet's expressions, if the model picked one.
+    pub expression: Option<String>,
+}
+
 /// A button, and the line it sends to Cube.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Button {
@@ -36,7 +49,7 @@ pub struct Button {
 
 impl Default for View {
     fn default() -> Self {
-        View { pose: "offline", detail: None, bubble: None, buttons: vec![], typing: "say", paused: false, click_through: false, status: Value::Null }
+        View { pose: "offline", detail: None, bubble: None, reply: None, buttons: vec![], typing: "say", paused: false, click_through: false, status: Value::Null }
     }
 }
 
@@ -71,12 +84,21 @@ impl Fold {
             return Err(format!("Cube speaks protocol {p} and this pet speaks {PROTOCOL}: one of them needs an update"));
         }
         let text = v["text"].as_str();
+        if v["type"] == "log" && v["kind"] == "reply" && self.greeted {
+            self.view.reply = Some(Reply {
+                seq: v["seq"].as_u64().unwrap_or_default(),
+                text: text.unwrap_or_default().into(),
+                expression: v["expression"].as_str().map(String::from),
+            });
+        }
         match v["type"].as_str().unwrap_or_default() {
             "status" => self.view.status = v.clone(),
             "welcome" => self.greeted = true,
             // A question is logged as a reply too: it has its own bubble.
-            "log" if self.greeted && matches!(v["kind"].as_str(), Some("reply" | "error")) && self.question() != text => {
-                self.said = text.map(String::from);
+            "log" if self.greeted && matches!(v["kind"].as_str(), Some("reply" | "error")) => {
+                if self.question() != text {
+                    self.said = text.map(String::from);
+                }
             }
             // Cube couldn't use a line this pet sent.
             "error" => self.said = text.map(String::from),
@@ -127,6 +149,7 @@ impl Fold {
         self.view = View {
             pose,
             bubble: asked.or_else(|| self.said.clone()).or_else(|| detail.clone().filter(|_| state == "unavailable")),
+            reply: self.view.reply.take(),
             detail,
             buttons,
             typing: if state == "question" { "reply" } else { "say" },
@@ -166,6 +189,31 @@ mod tests {
         assert_eq!(f.view.bubble.as_deref(), Some("new"), "a status leaves it");
         f.dismiss();
         assert_eq!(f.view.bubble, None);
+    }
+
+    /// What a voice says: each reply since the pet connected, once, whatever
+    /// the bubble shows.
+    #[test]
+    fn each_reply_is_new_to_a_voice() {
+        let line = |seq: u64, kind: &str, text: &str| json!({"type": "log", "seq": seq, "kind": kind, "text": text});
+        let watching = status("watching", Value::Null, Value::Null);
+        let mut f = after(&[watching.clone(), line(1, "reply", "old"), json!({"type": "welcome", "protocol": 1, "id": 1})]);
+        assert_eq!(f.view.reply, None, "said before the pet came");
+        let mut happy = line(2, "reply", "Done.");
+        happy["expression"] = json!("happy");
+        f.take(&happy).unwrap();
+        assert_eq!(f.view.reply, Some(Reply { seq: 2, text: "Done.".into(), expression: Some("happy".into()) }));
+        f.dismiss();
+        f.take(&watching).unwrap();
+        f.take(&line(3, "error", "no")).unwrap();
+        assert_eq!(f.view.reply.as_ref().map(|r| r.seq), Some(2), "not said again, and an error isn't Cube talking");
+        f.take(&line(4, "reply", "Done.")).unwrap();
+        assert_eq!(f.view.reply.as_ref().map(|r| (r.seq, r.expression.clone())), Some((4, None)), "the same words are said again");
+        f.take(&status("question", json!("Which app?"), Value::Null)).unwrap();
+        f.take(&line(5, "reply", "Which app?")).unwrap();
+        assert_eq!(f.view.reply.as_ref().map(|r| r.text.as_str()), Some("Which app?"), "questions too");
+        f.offline(None);
+        assert_eq!(f.view.reply, None);
     }
 
     #[test]

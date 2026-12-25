@@ -5,7 +5,7 @@
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use cube_core::ambient::{self, Approval, ApprovalScope, Cmd, Entry, Handle, Kind, Notice, State};
+use cube_core::ambient::{self, Approval, ApprovalScope, Character, Cmd, Entry, Handle, Kind, Notice, State};
 use cube_host::{Voice, serve};
 use platform::{ax, input};
 
@@ -49,6 +49,7 @@ pub fn run() -> Result<(), String> {
     r.play(State::Replying, "replying", 2);
     r.say("This is a reply from Cube.");
     r.play(State::Watching, "a reply", 4);
+    r.faces();
 
     r.cube.shared.lock().pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send in Mail? (a rehearsal: nothing happens)".into() });
     r.start(State::Approval, "an approval · answer it on the pet, and leave the pointer there");
@@ -141,7 +142,25 @@ impl Rehearsal {
     }
 
     fn say(&self, text: &str) {
-        self.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind: Kind::Tell, text: text.into() });
+        self.cube.shared.lock().push_log(Entry::new(ambient::clock(), Kind::Tell, text));
+    }
+
+    /// Say who the app is, and a reply with each of its expressions: what a
+    /// model would pick from.
+    fn faces(&mut self) {
+        let found = self.cube.frontends.lock().unwrap().iter().rev().find_map(|f| f.character.clone().map(|c| (c, f.speaks)));
+        let Some((Character { name, persona, expressions }, speaks)) = found else {
+            println!("  no character in its hello: Cube talks as itself");
+            return;
+        };
+        let voice = if speaks { "speaks for itself" } else { "leaves speaking to Cube" };
+        println!("  its character: {name} · {} characters of persona · {} expressions · {voice}", persona.chars().count(), expressions.len());
+        self.cube.shared.lock().character = Some(name);
+        for face in expressions {
+            let reply = Entry::new(ambient::clock(), Kind::Tell, format!("This is my {face} face."));
+            self.cube.shared.lock().push_log(Entry { expression: Some(face.clone()), ..reply });
+            self.play(State::Watching, &format!("a reply, {face}"), 3);
+        }
     }
 
     fn start(&mut self, state: State, what: &str) {

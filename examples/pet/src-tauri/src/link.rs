@@ -34,6 +34,25 @@ async fn connect() -> io::Result<impl AsyncRead + AsyncWrite> {
     tokio::net::UnixStream::connect(dir.join("cube.sock")).await
 }
 
+/// What this pet says of itself, from `character/`. It shows replies,
+/// questions and approvals, so Cube sends no notification for them. With a
+/// persona, Cube talks as that character while the pet is connected.
+fn hello(about: &str, persona: &str) -> Result<Value, String> {
+    let about: Value = serde_json::from_str(about).map_err(|e| format!("character.json: {e}"))?;
+    let (name, persona) = (about["name"].as_str().unwrap_or_default().trim(), persona.trim());
+    if name.is_empty() && !persona.is_empty() {
+        return Err("character.json: a persona needs a \"name\"".into());
+    }
+    let mut hello = json!({"type": "hello", "name": if name.is_empty() { "Pet" } else { name }, "shows": ["reply", "question", "approval"], "speaks": about["speaks"] == true});
+    if !persona.is_empty() {
+        hello["character"] = json!({"name": name, "persona": persona, "expressions": about["expressions"]});
+    }
+    Ok(hello)
+}
+
+const ABOUT: &str = include_str!("../../character/character.json");
+const PERSONA: &str = include_str!("../../character/persona.md");
+
 pub async fn run(app: AppHandle, mut queued: UnboundedReceiver<Value>) {
     let mut wait = FIRST_WAIT;
     let mut shown = false;
@@ -65,8 +84,7 @@ async fn talk(app: &AppHandle, cube: impl AsyncRead + AsyncWrite, queued: &mut U
     let mut lines = BufReader::new(read).lines();
     // A click meant for the last connection isn't for this one.
     while queued.try_recv().is_ok() {}
-    // What this pet shows itself: Cube sends no notification for it.
-    let mut next = Some(json!({"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}));
+    let mut next = Some(hello(ABOUT, PERSONA)?);
     loop {
         if let Some(message) = next.take()
             && write.write_all(format!("{message}\n").as_bytes()).await.is_err()
@@ -83,5 +101,27 @@ async fn talk(app: &AppHandle, cube: impl AsyncRead + AsyncWrite, queued: &mut U
             }
             message = queued.recv() => next = message,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run after editing `character/`: Cube would turn the pet away otherwise.
+    #[test]
+    fn this_pets_character_can_be_sent() {
+        hello(ABOUT, PERSONA).unwrap();
+    }
+
+    #[test]
+    fn a_persona_makes_a_character() {
+        let about = r#"{"name": "Rex", "expressions": ["glad"], "speaks": true}"#;
+        let v = hello(about, "\nA dog.\n").unwrap();
+        assert_eq!((&v["name"], &v["speaks"]), (&json!("Rex"), &json!(true)));
+        assert_eq!(v["character"], json!({"name": "Rex", "persona": "A dog.", "expressions": ["glad"]}));
+        assert!(hello(about, " ").unwrap().get("character").is_none(), "without a persona Cube talks as itself");
+        assert!(hello("{}", "A dog.").is_err(), "nobody to be");
+        assert!(hello("{", "").is_err());
     }
 }

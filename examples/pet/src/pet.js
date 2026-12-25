@@ -15,6 +15,8 @@ function button(label, onclick) {
 onView((next) => {
   view = next;
   document.body.dataset.pose = view.pose;
+  // The face goes with the words: gone when the bubble says something else.
+  document.body.dataset.expression = (view.bubble === view.reply?.text && view.reply?.expression) || "";
   $("mark").textContent = MARKS[view.pose] ?? "";
   // textContent, never innerHTML: the model wrote this.
   $("text").textContent = view.bubble ?? "";

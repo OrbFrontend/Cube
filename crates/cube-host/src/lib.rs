@@ -26,7 +26,7 @@ pub struct Host {
 pub fn start(cfg: &Config) -> (Host, Link) {
     let (cube, rx) = ambient::channel();
     if let Err(e) = cube_core::config::make_private() {
-        cube.shared.lock().push_log(ambient::Entry { clock: ambient::clock(), kind: ambient::Kind::Error, text: format!("Could not close the settings folder to other users: {e}") });
+        cube.shared.lock().push_log(ambient::Entry::new(ambient::clock(), ambient::Kind::Error, format!("Could not close the settings folder to other users: {e}")));
     }
     let link = Link::new(&cube, rx);
     let voice = voice::start(cube.clone(), cfg);

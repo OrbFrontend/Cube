@@ -36,7 +36,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "approval": null,
  "said": [{"clock": "14:02:11", "text": "skip the tutorial"}], "unread": 0,
  "wake": {"at": "14:30:00", "check": "whether the download finished"},
- "voice": {"hearing": "off", "speaking": false}}
+ "voice": {"hearing": "off", "speaking": false},
+ "character": null}
 ```
 
 | `state` | `detail` | Meaning |
@@ -65,7 +66,9 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 
 `front` is the window Cube last followed. `target` is where a run goes (`say` with `run`): the last app the user was in that Cube may act on, or `""` if there is none yet.
 
-`voice.hearing` is `off`, `preparing` (loading Whisper, or downloading it the first time), `listening` or `transcribing`; `speaking` is true while a reply is being said aloud.
+`voice.hearing` is `off`, `preparing` (loading Whisper, or downloading it the first time), `listening` or `transcribing`; `speaking` is true while Cube says a reply aloud.
+
+`character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 
 `scope` is `actions` or `shell`. Shell approvals also offer `s`: allow shell for this session. No answer in two minutes means no.
 
@@ -74,6 +77,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 ```json
 {"type": "log", "seq": 118, "clock": "14:02:15", "kind": "reply", "text": "Skipped the tutorial."}
 ```
+
+A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
 `kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`.
 
@@ -87,7 +92,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 
 | Message | Does |
 |---|---|
-| `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are. All fields optional; a later hello replaces it. Answered by a `welcome` |
+| `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are, and can bring a `character` (below). All fields optional; a later hello replaces it. Answered by a `welcome` |
 | `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this |
 | `{"type": "say", "text": "skip the tutorial", "run": true}` | The same, to be done now, as Ctrl+R in the TUI: while your window or Cube's has focus, Cube doesn't answer there first; it brings `target` forward and looks at once. Empty text runs what the user said before (an `error` if they never said anything) |
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
@@ -102,6 +107,8 @@ What `hello` does:
 - **`pid`**: the process whose windows are yours, if it isn't the one connected (Cube asks the socket for that one). From the moment you connect, Cube treats those windows as its own, as it does its terminal: the model can't click them, and Cube holds while your app has focus. On macOS they're also left out of screenshots. On Windows your app can do that itself, with `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`). Linux can't, so there the model may see yours.
 - **`shows`**: what your app shows the user itself: `reply` (Cube's messages), `question`, `approval`. Cube sends no desktop notification for those while you're connected. It still notifies about the rest.
 - **`name`**: how pausing from your app is described.
+- **`character`**: who Cube is to the user while you're connected, `{"name": "Rex", "persona": "Rex is an old beagle…", "expressions": ["glad", "stern"]}`. Cube writes its messages and questions as them. What it does, when it looks and the words of approvals don't change, and the conversation goes on. `persona` (8,000 characters at most) is read by the model at every look, so keep it short. `expressions` is optional: the model picks one for each message, but may leave it out, so have a default face. Of several apps with a character, the last to say hello has the word; when it leaves, the one before does.
+- **`speaks`**: `true` if your app says Cube's replies aloud. Cube's own voice then stays quiet. Stop at once when `voice.hearing` isn't `off`, or the microphone hears you.
 
 ## For an always-on-top pet
 

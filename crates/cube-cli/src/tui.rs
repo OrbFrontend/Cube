@@ -3258,7 +3258,7 @@ mod tests {
                 (Kind::User, "next time pick the funniest reply instead"),
                 (Kind::Tell, "The guard accepted your offer."),
             ] {
-                s.push_log(ambient::Entry { clock: "14:02:11".into(), kind, text: text.into() });
+                s.push_log(ambient::Entry::new("14:02:11", kind, text));
             }
         }
         shared.lock().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
@@ -3513,8 +3513,8 @@ mod tests {
         let reply = "Here's what's been going on in the GATEWAY group while you were away:\n1. Someone shared a build link.\n2. The release moved to Friday, after the demo.";
         {
             let mut s = a.shared.lock();
-            s.push_log(ambient::Entry { clock: "14:19:22".into(), kind: Kind::Tell, text: reply.into() });
-            s.push_log(ambient::Entry { clock: "14:19:43".into(), kind: Kind::Hold, text: "Cube’s terminal has focus".into() });
+            s.push_log(ambient::Entry::new("14:19:22", Kind::Tell, reply));
+            s.push_log(ambient::Entry::new("14:19:43", Kind::Hold, "Cube’s terminal has focus"));
             // Older entries fell off: numbers, not positions, pick the entry.
             s.drop_oldest();
         }
@@ -3554,7 +3554,7 @@ mod tests {
     fn your_long_message_opens() {
         let mut a = app(Screen::Home);
         let said = "open SN360-4458 and rewrite its description: set up an Ubuntu 24 machine with every NGFW component, upgrade it to 26 LTS, rebuild openssl and squid, then run the regression suite";
-        a.shared.lock().push_log(ambient::Entry { clock: "14:05:00".into(), kind: Kind::User, text: said.into() });
+        a.shared.lock().push_log(ambient::Entry::new("14:05:00", Kind::User, said));
         let closed = render(&a);
         assert!(closed.contains("you     open SN360-4458") && closed.contains("…") && !closed.contains("regression suite"), "{closed}");
         assert!(closed.contains("actions click t5"), "{closed}");
@@ -3573,7 +3573,7 @@ mod tests {
         let kinds = [Kind::Info, Kind::Act, Kind::Step, Kind::Yield, Kind::Hold, Kind::Pause, Kind::Error];
         for (i, kind) in kinds.into_iter().enumerate() {
             let clock = format!("15:00:0{i}");
-            a.shared.lock().push_log(ambient::Entry { clock: clock.clone(), kind, text: text.clone() });
+            a.shared.lock().push_log(ambient::Entry::new(clock.clone(), kind, text.clone()));
             assert!(!render(&a).contains("last step"));
             tap(&mut a, &clock);
             assert_eq!(a.expanded, Some(first + i as u64));
@@ -3633,13 +3633,13 @@ mod tests {
     fn dragging_copies_text() {
         let mut a = app(Screen::Home);
         let said = format!("First {}line.\nSecond line.", "quite long ".repeat(12));
-        a.shared.lock().push_log(ambient::Entry { clock: "15:00:00".into(), kind: Kind::Tell, text: said.clone() });
+        a.shared.lock().push_log(ambient::Entry::new("15:00:00", Kind::Tell, said.clone()));
         press(&mut a, KeyCode::Up);
         let open = a.expanded;
         let (from, end) = (spot(&a, "First quite"), spot(&a, "Second line."));
         let to = (end.0 + 11, end.1);
         point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
-        a.shared.lock().push_log(ambient::Entry { clock: "15:00:01".into(), kind: Kind::Info, text: "newer".into() });
+        a.shared.lock().push_log(ambient::Entry::new("15:00:01", Kind::Info, "newer"));
         assert!(!render(&a).contains("newer"), "the screen stays");
         point(&mut a, MouseEventKind::Drag(MouseButton::Left), to);
         let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -4168,7 +4168,7 @@ mod tests {
         let size = (110, 20);
         let (w, h) = size;
         let mut a = app(Screen::Home);
-        let add = |a: &App, kind, text: &str| a.shared.lock().push_log(ambient::Entry { clock: "14:30:00".into(), kind, text: text.into() });
+        let add = |a: &App, kind, text: &str| a.shared.lock().push_log(ambient::Entry::new("14:30:00", kind, text));
         let newest = sized(&a, w, h);
         assert!(newest.contains("The guard accepted") && !newest.contains("Resumed via Esc"), "{newest}");
         for _ in 0..10 {

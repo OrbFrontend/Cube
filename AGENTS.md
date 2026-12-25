@@ -10,7 +10,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 - `cube-platform`: picks `cube-mac` / `cube-linux` / `cube-windows`; `contract.rs` is the interface, shared types are in `cube-frame`.
 - `cube-ocr`, `cube-voice` (on `cube-onnx`), `cube-dirs` (where files live). `lab/`: dated spike notes and throwaway probes, not product code.
 - Debug mode (`config::debug`) keeps the last 50 looks (screenshot, conversation, reply, timings) in `looks/` in the settings folder. On in builds from source, off in GitHub releases; `CUBE_DEBUG=1` or `0` overrides.
-- `examples/pet/`: a Tauri desktop pet that users copy and restyle with their own agents, outside the workspace (on Linux it needs WebKitGTK headers). `src-tauri/` is the Rust shell for window and socket rules, `src/` the page; `src/cube.js` is the page's API, documented in `examples/pet/AGENTS.md`, which is written for those agents.
+- `examples/pet/`: a Tauri desktop pet that users copy and restyle with their own agents, outside the workspace (on Linux it needs WebKitGTK headers). `src-tauri/` is the Rust shell for window and socket rules, `src/` the page, `character/` who the pet is; `src/cube.js` is the page's API, documented in `examples/pet/AGENTS.md`, which is written for those agents.
 
 ## Before you finish
 
@@ -22,5 +22,6 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 
 - A platform API change goes in `contract.rs` and in all three backends. A missing capability returns an empty answer (None, false, an Err that says why); don't remove it with `cfg`. Coordinates are global with a top-left origin; role names follow macOS AX.
 - Vision first: everything must work with no accessibility tree (games). The accessibility tree is only a shortcut.
+- A pet brings its character (persona, expressions) in its `hello` and makes its own voice. Nothing about a particular pet goes in Cube.
 - Socket protocol: keep `examples/README.md` in sync. Bump `PROTOCOL` only for breaking changes.
 - Never commit or print screen captures, saved looks, OCR listings, transcripts, audit logs, API keys or other PII.

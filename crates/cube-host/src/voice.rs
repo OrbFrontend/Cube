@@ -114,7 +114,7 @@ impl Voice {
     }
 
     fn log(&self, kind: Kind, text: String) {
-        self.0.cube.shared.lock().push_log(Entry { clock: ambient::clock(), kind, text });
+        self.0.cube.shared.lock().push_log(Entry::new(ambient::clock(), kind, text));
     }
 
     fn hearing(&self, h: Hearing) {
@@ -178,6 +178,13 @@ impl Voice {
         Ok(heard.text)
     }
 
+    /// How to say Cube's words aloud now, if they are to be: Speak is on, and
+    /// no connected app says them in a voice of its own.
+    fn aloud(&self) -> Option<Speech> {
+        let settings = self.0.settings.lock().unwrap();
+        (settings.speak && !self.0.cube.app_speaks()).then(|| settings.speech.clone())
+    }
+
     /// Say each new `tell` (Cube's messages and questions) while Speak is on,
     /// except over the microphone.
     fn mouth(&self) {
@@ -195,10 +202,7 @@ impl Voice {
                 seen = s.log_end();
                 said
             };
-            let settings = self.0.settings.lock().unwrap().clone();
-            if !settings.speak {
-                continue;
-            }
+            let Some(speech) = self.aloud() else { continue };
             for text in said {
                 if board.lock().hearing != Hearing::Off || self.0.stopped.load(Ordering::SeqCst) {
                     break;
@@ -209,7 +213,7 @@ impl Voice {
                     break;
                 }
                 board.lock().speaking = true;
-                let spoke = speak::speak(&text, &settings.speech, &|| self.0.hush.load(Ordering::SeqCst));
+                let spoke = speak::speak(&text, &speech, &|| self.0.hush.load(Ordering::SeqCst));
                 board.lock().speaking = false;
                 if let Err(e) = spoke {
                     self.log(Kind::Error, format!("Voice: {e}"));
@@ -223,6 +227,20 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pet with a voice of its own isn't talked over.
+    #[test]
+    fn quiet_while_an_app_speaks() {
+        let (cube, _rx) = ambient::channel();
+        let (voice, _asks) = Voice::new(cube.clone(), &Config { speak: true, ..Config::default() });
+        assert!(voice.aloud().is_some());
+        cube.frontends.lock().unwrap().push(ambient::Frontend { speaks: true, ..Default::default() });
+        assert!(voice.aloud().is_none());
+        cube.frontends.lock().unwrap().clear();
+        assert!(voice.aloud().is_some(), "Cube's own voice is back once it leaves");
+        voice.set(&Config::default());
+        assert!(voice.aloud().is_none(), "off in Settings");
+    }
 
     #[test]
     fn listen_starts_then_ends_the_recording() {

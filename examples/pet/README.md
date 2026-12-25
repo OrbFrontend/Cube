@@ -6,6 +6,10 @@ A small cube that sits on your desktop, shows what Cube is doing, and lets you a
 
 > Read AGENTS.md, then make me a pet that looks like a sleepy orange cat.
 
+It can also have a character and a voice of its own:
+
+> Read AGENTS.md, then make me a talking scientist dog, dry and a little vain, with a face for when it is proud and one for when it is embarrassed.
+
 [AGENTS.md](AGENTS.md) tells the agent all it needs: what Cube sends, the few rules that matter, and how to check the result.
 
 **Run it.** With Rust installed (on Linux, also [Tauri's packages](https://tauri.app/start/prerequisites/)):
