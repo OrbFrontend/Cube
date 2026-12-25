@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 /// A client that doesn't read for this long is dropped.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(2) };
 /// How long `accept` waits for a client before it says there is none.
 const ACCEPT_WAIT: Duration = Duration::from_millis(50);
 

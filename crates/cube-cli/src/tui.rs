@@ -1193,6 +1193,17 @@ fn redraw_tails(buf: &mut Buffer, wide: &mut Vec<Position>) {
     wide.extend(buf.area.positions().filter(|&p| is_wide(buf, p)));
 }
 
+/// Columns of a running command in the Now panel: a script can be pages long,
+/// and the panel takes its rows from the log.
+const COMMAND_SHOWN: usize = 240;
+
+/// A command for the Now panel, with a dot at each line break: run together,
+/// its lines would read as one other command.
+fn command_line(cmd: &str) -> String {
+    let lines: Vec<String> = cmd.lines().map(one_line).filter(|l| !l.is_empty()).collect();
+    ellipsize(&lines.join(" · "), COMMAND_SHOWN)
+}
+
 /// A state's badge, its colour, and what it means.
 fn state_shown(st: &State) -> (&'static str, Color, String) {
     match st {
@@ -1212,11 +1223,11 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         State::Watching => ("WATCHING", Color::Green, "Watching for screen changes.".into()),
         State::Yielding => ("WAITING FOR IDLE", Color::Cyan, "Waiting for you to finish typing or using the mouse.".into()),
         State::Looking(view) => ("LOOKING", Color::Magenta, format!("Looking at {view}.")),
-        State::Replying => ("REPLYING", Color::Magenta, "Replying.".into()),
+        State::Thinking => ("THINKING", Color::Magenta, "Thinking.".into()),
         State::Question(_) => ("WAITING FOR ANSWER", Color::LightYellow, "Waiting for your answer.".into()),
         State::Approval => ("WAITING FOR APPROVAL", Color::LightYellow, "Answer the request below.".into()),
         State::Acting => ("ACTING", Color::LightRed, "Taking desktop actions.".into()),
-        State::Running => ("ACTING", Color::LightRed, "Running a shell command.".into()),
+        State::Running(cmd) => ("RUNNING", Color::LightRed, format!("Running: {}", command_line(cmd))),
     }
 }
 
@@ -1224,7 +1235,7 @@ fn kind_style(k: Kind) -> Style {
     match k {
         Kind::Info | Kind::Idle | Kind::Files => Style::new().dark_gray(),
         Kind::Look => Style::new().magenta(),
-        Kind::Act => Style::new().light_red().bold(),
+        Kind::Act | Kind::Shell => Style::new().light_red().bold(),
         Kind::Step => Style::new().red(),
         Kind::Edit => Style::new().light_cyan().bold(),
         Kind::Tell => Style::new().light_yellow().bold(),
@@ -2490,12 +2501,15 @@ impl App {
     fn now(&self, s: &Shared) -> Vec<(&'static str, String, Style)> {
         let (_, color, state) = state_shown(&s.shown_state());
         let mut items = vec![("State", state, Style::new().fg(color))];
+        if let Some(cmd) = &s.background {
+            items.push(("Shell", format!("Still running: {}", command_line(cmd)), Style::new()));
+        }
         if let Some((at, check)) = &s.wake {
             items.push(("Wakes", if check.is_empty() { at.clone() } else { format!("{at} · {check}") }, Style::new()));
         }
         let k = |n: u64| format!("{}k", (n + 500) / 1000);
         let context = s.context.map_or("0".into(), |(used, most)| format!("{} / {}", k(used), k(most)));
-        let session = format!("Looks {} · Times acted {} · Context {context}", s.looks, s.action_batches);
+        let session = format!("Looks {} · Commands {} · Times acted {} · Context {context}", s.looks, s.commands, s.action_batches);
         items.push(("Session", session, Style::new()));
         items
     }
@@ -3063,8 +3077,6 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
 fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let step = format!("  {}", cube_core::os::STEP);
     let tag = match e.kind {
-        Kind::Act => "actions",
-        Kind::Edit => "edits",
         Kind::Step | Kind::Files => &step,
         _ => e.kind.label(),
     };
@@ -3180,8 +3192,6 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    /// The console keeps the second half of a double-width character that is
-    /// overwritten by its first cell only: both have to be drawn again.
     #[test]
     fn state_says_only_what_is_so_now() {
         let text = |st: State| state_shown(&st).2;
@@ -3192,9 +3202,11 @@ mod tests {
         let key = format!("No API key. Set one in Settings.{}https://example.com/keys.", cube_core::config::KEYS_PAGE);
         assert_eq!(text(State::Unavailable(key)), "No API key. Set one in Settings.");
         assert_eq!(text(State::Switching("Notes".into())), "Switching to Notes.");
-        assert_eq!(text(State::Running), "Running a shell command.");
+        assert!(text(State::Running("cd /tmp\n\n  ls -l".into())).contains("cd /tmp · ls -l"), "two commands, not one");
     }
 
+    /// The console keeps the second half of a double-width character that is
+    /// overwritten by its first cell only: both have to be drawn again.
     #[test]
     fn both_halves_of_a_gone_wide_character_are_redrawn() {
         let area = Rect::new(0, 0, 6, 1);
@@ -3311,6 +3323,18 @@ mod tests {
         let out = render(&a);
         assert!(out.contains("Wakes         00:11:30 · pick the next short sleep track"), "{out}");
         assert!(out.contains("Session"), "the Now panel grows by a row rather than losing one");
+    }
+
+    /// A command that goes on while Cube answers you isn't lost from sight.
+    #[test]
+    fn now_panel_shows_a_background_command() {
+        let a = app(Screen::Home);
+        a.shared.lock().state = State::Thinking;
+        a.shared.lock().background = Some("cargo test --workspace".into());
+        let out = render(&a);
+        assert!(out.contains("THINKING") && out.contains("cargo test --workspace"), "{out}");
+        a.shared.lock().background = None;
+        assert!(!render(&a).contains("cargo test"));
     }
 
     #[test]
@@ -3654,8 +3678,10 @@ mod tests {
         let buf = t.backend().buffer();
         for y in 0..buf.area.height {
             let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if let Some(x) = (0..row.len()).find(|&x| row[x..].concat().starts_with(text)) {
-                return (x as u16, y);
+            if let Some(at) = row.concat().find(text) {
+                // The cell that starts there: a character can be several bytes.
+                let x = row.iter().scan(0, |end, s| { let start = *end; *end += s.len(); Some(start) }).position(|start| start == at);
+                return (x.expect("text starts at a cell") as u16, y);
             }
         }
         panic!("{text:?} not on screen:\n{}", t.backend());
@@ -4311,32 +4337,37 @@ mod tests {
     /// Any size draws, and the selected row is on screen whenever its list is.
     #[test]
     fn every_size_draws() {
-        for height in [1, 4, 7, 8, 10, 13, 16, 20, 23, 30] {
-            for width in [1, 12, 30, 116] {
-                for sel in [0, 6, FIELDS.len() - 1] {
-                    let mut a = app(Screen::Settings { sel, edit: None });
-                    for code in [KeyCode::PageDown, KeyCode::Down, KeyCode::PageUp, KeyCode::Up] {
-                        let out = sized(&a, width, height);
-                        assert!(width < 30 || height < 8 || out.contains('▸'), "{width}×{height}:\n{out}");
-                        press(&mut a, code);
+        // A thread for each height: this is the slowest test here.
+        std::thread::scope(|s| {
+            for height in [1, 4, 7, 8, 10, 13, 16, 20, 23, 30] {
+                s.spawn(move || {
+                    for width in [1, 12, 30, 116] {
+                        for sel in [0, 6, FIELDS.len() - 1] {
+                            let mut a = app(Screen::Settings { sel, edit: None });
+                            for code in [KeyCode::PageDown, KeyCode::Down, KeyCode::PageUp, KeyCode::Up] {
+                                let out = sized(&a, width, height);
+                                assert!(width < 30 || height < 8 || out.contains('▸'), "{width}×{height}:\n{out}");
+                                press(&mut a, code);
+                            }
+                            a.opts = Some(OptsPanel { sel: sel.min(OPTS.len() - 1), edit: None });
+                            sized(&a, width, height);
+                            press(&mut a, KeyCode::PageDown);
+                            sized(&a, width, height);
+                        }
+                        let mut a = app(Screen::Home);
+                        for code in [KeyCode::PageUp, KeyCode::Up, KeyCode::PageUp, KeyCode::Up, KeyCode::PageDown, KeyCode::Down] {
+                            sized(&a, width, height);
+                            press(&mut a, code);
+                        }
+                        a.shared.lock().state = State::Question("Which file? ".repeat(30));
+                        sized(&a, width, height);
+                        press(&mut a, KeyCode::PageDown);
+                        sized(&a, width, height);
+                        sized(&app(Screen::Help), width, height);
                     }
-                    a.opts = Some(OptsPanel { sel: sel.min(OPTS.len() - 1), edit: None });
-                    sized(&a, width, height);
-                    press(&mut a, KeyCode::PageDown);
-                    sized(&a, width, height);
-                }
-                let mut a = app(Screen::Home);
-                for code in [KeyCode::PageUp, KeyCode::Up, KeyCode::PageUp, KeyCode::Up, KeyCode::PageDown, KeyCode::Down] {
-                    sized(&a, width, height);
-                    press(&mut a, code);
-                }
-                a.shared.lock().state = State::Question("Which file? ".repeat(30));
-                sized(&a, width, height);
-                press(&mut a, KeyCode::PageDown);
-                sized(&a, width, height);
-                sized(&app(Screen::Help), width, height);
+                });
             }
-        }
+        });
     }
 
     #[test]

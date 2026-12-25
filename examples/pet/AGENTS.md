@@ -22,9 +22,9 @@ Cube is a program that uses the computer for its user. This folder is a desktop 
 | `reply` | `{seq, text, spoken, expression}`: the last thing Cube said, questions included, or null. It outlives the bubble. `text` can be Markdown; `spoken` is its words alone, for a voice. `expression` is one of the pet's, or null |
 | `buttons` | `[{label, send}]`. On a click, call `send(button.send)` |
 | `typing` | `"reply"` while Cube waits for a typed answer, else `"say"`. `type()` opens the typing box either way |
-| `detail` | Why Cube is in this state, when it says |
+| `detail` | More about the state, when Cube says: why it holds, or the shell command it is running |
 | `paused` | The user paused Cube |
-| `clickThrough` | Cube is clicking. The shell already lets clicks through; you may also dim the pet |
+| `clickThrough` | Cube is clicking (not while it runs a shell command, though `pose` is `acting` then too). The shell already lets clicks through; you may also dim the pet |
 | `status` | Cube's whole last `status` message, null while offline. Fields: `examples/README.md` in Cube's repository |
 
 The other calls in `cube.js`: `send(message)`, `dismiss()`, `type()`, `quit()`, `solid(...elements)`, `draggable(element, onClick)`.

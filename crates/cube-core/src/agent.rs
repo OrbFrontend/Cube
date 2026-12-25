@@ -2543,7 +2543,15 @@ impl Task<'_> {
                     quiet.set(platform::watch::now());
                     choice
                 };
-                let (summary, mut result) = code.call(&call.args, &ask, &platform::watch::cancelled);
+                let (summary, mut result) = match code.approve(&call.args, &ask) {
+                    Ok(ready) => {
+                        // It can take minutes.
+                        say!(console, "turn {turn}: running {:?}", ready.name());
+                        let (summary, ran) = ready.run(&platform::watch::cancelled);
+                        (summary, Some(ran))
+                    }
+                    Err(not_run) => *not_run,
+                };
                 self.quiet_since = quiet.get();
                 say!(self.ctx.console, "turn {turn}: {summary}");
                 let entry = json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary});

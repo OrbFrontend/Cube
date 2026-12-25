@@ -183,6 +183,9 @@ pub fn schema() -> Value {
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}})
 }
 
+/// Bytes of a command in a log line.
+const NAMED: usize = 80;
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -269,21 +272,9 @@ impl Tools {
         }
     }
 
-    /// The log summary and what came of the command. None means approval
-    /// didn't come through. The command is stopped once `halt` holds (the
-    /// user cancelled, paused or quit), as it is at its timeout.
-    pub fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char, halt: &dyn Fn() -> bool) -> (String, Option<Ran>) {
-        match self.approve(args, ask) {
-            Ok(ready) => {
-                let (summary, ran) = ready.run(halt);
-                (summary, Some(ran))
-            }
-            Err(not_run) => *not_run,
-        }
-    }
-
-    /// The command of a call, approved and ready to run. Err: as `call`
-    /// returns it, for one that doesn't run.
+    /// The command of a call, approved and ready to run. Err: one that doesn't
+    /// run, as its log summary and why. None there means approval didn't come
+    /// through.
     pub fn approve(&mut self, args: &Value, ask: &dyn Fn(&str) -> char) -> Result<Ready, Box<(String, Option<Ran>)>> {
         let (cmd, timeout) = read_args(args).map_err(|e| Box::new(("Shell → not run, unusable arguments".to_string(), Some(Ran::said(e)))))?;
         // Not run elsewhere instead: a relative path means another file there.
@@ -378,6 +369,7 @@ impl Ready {
         if let Some(note) = &self.note {
             r.add(note);
         }
+        r.command = self.whole();
         (summary, r)
     }
 
@@ -398,7 +390,17 @@ impl Ready {
 
     /// The start of the command, for a log line.
     pub fn name(&self) -> String {
-        truncate(&self.cmd, 80)
+        truncate(&self.cmd, NAMED)
+    }
+
+    /// The whole command, as an approval shows it.
+    pub fn shown(&self) -> String {
+        visible(&self.cmd)
+    }
+
+    /// The same, for under a log line whose `name` leaves some out.
+    pub fn whole(&self) -> Option<String> {
+        (self.cmd.len() > NAMED).then(|| self.shown())
     }
 
     /// Everything allowed, and the mark that says whose command this is.
@@ -684,6 +686,8 @@ pub struct Ran {
     touched: Option<Result<Touched, String>>,
     /// The files it read and changed, for you: the model isn't shown them.
     pub files: Option<Files>,
+    /// The whole command, for you, when the log summary cuts it.
+    pub command: Option<String>,
 }
 
 impl Ran {
@@ -703,7 +707,7 @@ impl Ran {
 
     /// Nothing ran, and this is why.
     fn said(why: String) -> Self {
-        Self { status: why, output: None, started_in: None, ended_in: None, touched: None, files: None }
+        Self { status: why, output: None, started_in: None, ended_in: None, touched: None, files: None, command: None }
     }
 
     fn add(&mut self, line: &str) {
@@ -749,6 +753,18 @@ impl Ran {
 
 #[cfg(test)]
 impl Tools {
+    /// `approve`, then `Ready::run`: the command is stopped once `halt` holds (the
+    /// user cancelled, paused or quit), as it is at its timeout.
+    fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char, halt: &dyn Fn() -> bool) -> (String, Option<Ran>) {
+        match self.approve(args, ask) {
+            Ok(ready) => {
+                let (summary, ran) = ready.run(halt);
+                (summary, Some(ran))
+            }
+            Err(not_run) => *not_run,
+        }
+    }
+
     /// What runs commands in the work dir.
     fn runner(&self) -> Ready {
         self.ready("", TIMEOUT, None)
@@ -785,6 +801,18 @@ mod job_tests {
         let job = Job::start(until_halted, move || p.load(Ordering::SeqCst));
         paused.store(true, Ordering::SeqCst);
         assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), HALTED);
+    }
+
+    /// The log line cuts a long command, and what opens under it is all of it.
+    #[test]
+    fn a_cut_command_can_be_read_whole() {
+        let dir = std::env::temp_dir().join(format!("cube-whole-{}", std::process::id()));
+        let t = Tools::new(dir.clone(), true).unwrap();
+        let command = |cmd: &str| t.ready(cmd, TIMEOUT, None).run(&|| true).1.command;
+        let long = format!("cd /tmp\n{}ls", "echo hello; ".repeat(20));
+        assert_eq!(command(&long), Some(long.clone()));
+        assert_eq!(command("ls"), None, "the line has it all");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

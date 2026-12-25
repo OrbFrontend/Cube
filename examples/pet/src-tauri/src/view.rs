@@ -128,8 +128,8 @@ impl Fold {
         let pose = match state {
             "starting" | "unavailable" => "offline",
             "paused" | "pausing" | "held" | "yielding" | "waiting_for_app" | "ended" => "resting",
-            "looking" | "replying" => "thinking",
-            "acting" => "acting",
+            "looking" | "thinking" => "thinking",
+            "acting" | "running" => "acting",
             "approval" | "question" => "asking",
             // "watching", "resuming", and any state newer than this pet.
             _ => "watching",
@@ -245,6 +245,13 @@ mod tests {
         f.take(&status("acting", Value::Null, Value::Null)).unwrap();
         assert_eq!((f.view.bubble.as_deref(), f.view.typing), (None, "say"), "neither it nor the reply before it comes back");
         assert!(f.view.click_through);
+    }
+
+    /// Only desktop actions click: during a shell command the pet still can be.
+    #[test]
+    fn a_shell_command_leaves_the_pet_clickable() {
+        let f = after(&[status("running", json!("cargo test"), Value::Null)]);
+        assert_eq!((f.view.pose, f.view.click_through), ("acting", false));
     }
 
     #[test]

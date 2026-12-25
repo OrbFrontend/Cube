@@ -62,10 +62,11 @@ fn status(s: &Shared) -> Value {
         State::Watching => ("watching", None),
         State::Yielding => ("yielding", None),
         State::Looking(view) => ("looking", Some(view.to_string())),
-        State::Replying => ("replying", None),
+        State::Thinking => ("thinking", None),
         State::Approval => ("approval", None),
         State::Question(q) => ("question", Some(q)),
-        State::Acting | State::Running => ("acting", None),
+        State::Acting => ("acting", None),
+        State::Running(cmd) => ("running", Some(cmd)),
     };
     let approval = s.pending.as_ref().map(|a| {
         let scope = match a.scope {
@@ -89,6 +90,8 @@ fn status(s: &Shared) -> Value {
         "spent_total": s.spent_total,
         "cost_unknown": s.cost_unknown,
         "looks": s.looks,
+        "commands": s.commands,
+        "background": s.background,
         "action_batches": s.action_batches,
         "approval": approval,
         "said": said,
@@ -540,6 +543,14 @@ mod tests {
         assert_eq!(v["approval"]["scope"], "shell");
         assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow shell for this session"}));
     }
+    #[test]
+    fn a_running_command_is_named() {
+        let mut s = Shared::default();
+        s.state = State::Running("cargo test".into());
+        let v = status(&s);
+        assert_eq!((v["state"].as_str(), v["detail"].as_str()), (Some("running"), Some("cargo test")));
+    }
+
     #[test]
     fn an_ended_conversation_is_not_a_hold() {
         let mut s = Shared::default();

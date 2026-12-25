@@ -32,7 +32,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "front": "Safari · Inbox", "target": "Safari", "note": "",
  "model": "anthropic/claude-haiku-5.5",
  "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false,
- "looks": 14, "action_batches": 2,
+ "looks": 14, "commands": 3, "action_batches": 2,
+ "background": null,
  "approval": null,
  "said": [{"clock": "14:02:11", "text": "skip the tutorial"}], "unread": 0,
  "wake": {"at": "14:30:00", "check": "whether the download finished"},
@@ -51,8 +52,9 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `watching` | | Waiting for something worth a look |
 | `yielding` | | The user is busy; Cube waits for a quiet moment |
 | `looking` | what | A model call with a screenshot |
-| `replying` | | A model call without a screenshot, answering what the user wrote, or reading what a shell command gave, while Cube's window was in front |
-| `acting` | | Clicking and typing, or running a shell command. **Get out of the way** (see below) |
+| `thinking` | | A model call without a new screenshot, to read what the user wrote in Cube's window or what a shell command gave. What comes of it, a reply or another command, isn't known yet |
+| `acting` | | Clicking and typing. **Get out of the way** (see below) |
+| `running` | the command | Running a shell command |
 | `approval` | | Waiting on `approval` |
 | `question` | the question | Waiting for the user's answer |
 | `waiting_for_app` | app | Waiting for this app to be in front: the user switches back to it, or Cube is bringing it forward |
@@ -65,6 +67,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 ```
 
 `front` is the window Cube last followed. `target` is where a run goes (`say` with `run`): the last app the user was in that Cube may act on, or `""` if there is none yet.
+
+`background` is a shell command that goes on while Cube does what `state` says, because the user wrote while it ran, or null.
 
 `voice.hearing` is `off`, `preparing` (loading Whisper, or downloading it the first time), `listening` or `transcribing`; `speaking` is true while Cube says a reply aloud.
 
@@ -82,7 +86,7 @@ The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice 
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
-`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`. After a shell command (Linux): `edit` (what it changed in the project it worked in) and `files` (the other files it changed or read).
+`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended), `skip`, `hold`, `pause`, `info`, `error`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 
@@ -100,7 +104,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
 | `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
 | `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
-| `{"type": "forget"}` | Starts fresh, as Ctrl+L in the TUI: clears everything the user said, the activity log, `note`, `looks` and `action_batches`. Spending stays, and `seq` counts on. If your app shows the log, clear it when you send this |
+| `{"type": "forget"}` | Starts fresh, as Ctrl+L in the TUI: clears everything the user said, the activity log, `note`, `looks`, `commands` and `action_batches`. Spending stays, and `seq` counts on. If your app shows the log, clear it when you send this |
 | `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it. The first time, Whisper has to be downloaded (250 MB): until it is, `listen` gets an `error` unless it says `"download": true` |
 | `{"type": "hush"}` | Stop saying what's being said aloud |
 

@@ -87,8 +87,11 @@ pub enum Kind {
     Info,
     Look,
     Idle,
+    /// A batch of desktop actions.
     Act,
     Step,
+    /// A shell command.
+    Shell,
     /// What a shell command changed in the project it worked in.
     Edit,
     /// The other files it touched.
@@ -109,9 +112,10 @@ impl Kind {
         match self {
             Self::Info => "info",
             Self::Look | Self::Idle => "look",
-            Self::Act => "batch",
+            Self::Act => "actions",
             Self::Step => "step",
-            Self::Edit => "edit",
+            Self::Shell => "shell",
+            Self::Edit => "edits",
             Self::Files => "files",
             Self::Tell => "reply",
             Self::End => "ended",
@@ -168,15 +172,16 @@ pub enum State {
     /// A look: one model call with a screenshot of the view, as opposed to
     /// the small local captures that only check for changes.
     Looking(&'static str),
-    /// A chat: a model call without a screenshot, to answer what you wrote
-    /// (or read what a command gave) while Cube's own window is in front.
-    Replying,
+    /// A model call without a new screenshot, to read what you wrote in
+    /// Cube's own window or what a command gave. What comes of it, a reply
+    /// or another command, isn't known yet.
+    Thinking,
     Approval,
     Question(String),
     /// Taking desktop actions.
     Acting,
-    /// Running a shell command.
-    Running,
+    /// Running this shell command.
+    Running(String),
 }
 
 /// What Cube shows: the engine writes it, and the TUI, `cube ambient`'s
@@ -198,7 +203,13 @@ pub struct Shared {
     pub spent_total: f64,
     /// The last call's endpoint didn't report its cost.
     pub cost_unknown: bool,
+    /// Model calls with a screenshot.
     pub looks: usize,
+    /// Shell commands started.
+    pub commands: usize,
+    /// The shell command that goes on while Cube does what `state` says: you
+    /// wrote while it ran.
+    pub background: Option<String>,
     pub action_batches: usize,
     /// Tokens in the conversation now, and how many it may hold. None
     /// before the first look.
@@ -288,7 +299,7 @@ impl Shared {
         self.log.drain(..(kept - self.log_dropped) as usize);
         self.log_dropped = kept;
         self.note.clear();
-        (self.looks, self.action_batches, self.context) = (0, 0, None);
+        (self.looks, self.commands, self.action_batches, self.context) = (0, 0, 0, None);
     }
 
     /// The number the next log entry gets.
@@ -776,7 +787,7 @@ impl Link {
     /// The work the state names has ended: back to watching.
     fn settle_state(&self) {
         let mut s = self.shared.lock();
-        if matches!(s.state, State::Looking(_) | State::Replying | State::Acting | State::Running | State::Switching(_)) {
+        if matches!(s.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Switching(_)) {
             s.state = State::Watching;
         }
     }
@@ -1470,7 +1481,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         link.log(Kind::Info, format!("watching · model {}", e.client.model));
     }
     e.main_loop();
-    if let Some((_, job)) = e.job.take() {
+    if let Some((_, job)) = e.take_job() {
         job.stop("Cube quit");
     }
     e.ctx.release_cursor();
@@ -1614,7 +1625,7 @@ impl Engine<'_> {
             self.report_scope();
         }
         if !cfg.tool_on(crate::tools::NAME)
-            && let Some((at, job)) = self.job.take()
+            && let Some((at, job)) = self.take_job()
         {
             let ended = job.stop("the user turned the shell off");
             self.job_ended(&at, ended);
@@ -1733,7 +1744,7 @@ impl Engine<'_> {
 
     /// Start over: nothing said, nothing happened. Cube holds until you speak.
     fn forget(&mut self, asked: u64) {
-        if let Some((_, job)) = self.job.take() {
+        if let Some((_, job)) = self.take_job() {
             job.stop("the conversation was cleared");
         }
         self.folder = None;
@@ -1774,7 +1785,7 @@ impl Engine<'_> {
             self.link.log(Kind::Error, format!("Could not save that the conversation ended: {e}"));
         }
         let mut entry = crate::triage::Outcome::Finished.json(reason);
-        (entry["ts"], entry["mode"], entry["looks"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
+        (entry["ts"], entry["mode"], entry["turns"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
         agent::audit(entry);
         self.link.log(Kind::End, reason);
         if self.notify(Notice::Reply) {
@@ -2412,7 +2423,7 @@ impl Engine<'_> {
             if only_result {
                 // The look is still owed, once you pause.
                 self.relook_view(key);
-                self.link.set_state(State::Replying);
+                self.link.set_state(State::Thinking);
                 self.call(busy_look(), vec![], None, Instant::now())?;
                 self.compact();
                 return Ok(());
@@ -2551,7 +2562,7 @@ impl Engine<'_> {
     /// saw it: go on from `shot`, with no new screenshot or listing.
     fn same_look(&mut self, shot: Shot) -> Result<(), String> {
         self.follow_up = false;
-        self.link.set_state(State::Replying);
+        self.link.set_state(State::Thinking);
         let others = self.other_windows();
         self.call(same_look_of(&others), vec![], Some(shot), Instant::now())
     }
@@ -2562,7 +2573,7 @@ impl Engine<'_> {
     /// the screen waits for the next look, once you're back in an app.
     fn chat(&mut self, why: &str) -> Result<(), String> {
         self.follow_up = false;
-        self.link.set_state(State::Replying);
+        self.link.set_state(State::Thinking);
         let said = self.unread();
         let on = self.tools_on();
         let mut windows = None;
@@ -2659,6 +2670,7 @@ impl Engine<'_> {
         // Read: from now on it's in the conversation, with the look it came in.
         self.inbox.clear();
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
+        let looked = look.jpeg.is_some();
         self.transcript.push(&self.client, look, &call);
         self.transcript.fit(&self.client, context);
         self.publish_context();
@@ -2675,7 +2687,7 @@ impl Engine<'_> {
         {
             let mut s = self.link.shared.lock();
             s.cost_unknown = call.cost.is_none();
-            s.looks += 1;
+            s.looks += usize::from(looked);
             s.spent_hour = spent;
             s.spent_total = self.spending.total;
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
@@ -2775,8 +2787,6 @@ impl Engine<'_> {
                 let link = self.link;
                 let notify = self.notify(Notice::Approval);
                 let unanswered = std::cell::Cell::new(false);
-                // It can take minutes: shown as work, not as a look.
-                link.set_state(State::Running);
                 let approved = self.ctx.prepare_shell().approve(&call.args, &|q: &str| {
                     link.ask(ApprovalScope::ShellCommand, q, notify).unwrap_or_else(|| {
                         unanswered.set(true);
@@ -2834,11 +2844,14 @@ impl Engine<'_> {
     /// Run an approved command, the one from before stopped first. None: you
     /// wrote before it ended. It goes on (`job`) while the model reads that.
     fn run_shell(&mut self, ready: crate::tools::Ready) -> Option<(String, crate::tools::Ran)> {
-        if let Some((at, job)) = self.job.take() {
+        // It can take minutes: shown as work, not as a look.
+        self.link.set_state(State::Running(ready.shown()));
+        self.link.shared.lock().commands += 1;
+        if let Some((at, job)) = self.take_job() {
             let ended = job.stop("another shell call replaced it");
             self.job_ended(&at, ended);
         }
-        let (at, name) = (clock(), ready.name());
+        let (at, name, whole, shown) = (clock(), ready.name(), ready.whole(), ready.shown());
         // Pausing or quitting stops a command that is running.
         let (pause, abort) = (self.link.pause.clone(), self.link.abort.clone());
         let job = Job::start(move |halt| ready.run(halt), move || pause.is_on() || abort.load(Ordering::SeqCst));
@@ -2851,19 +2864,27 @@ impl Engine<'_> {
                 break;
             }
         }
-        self.link.log(Kind::Info, format!("Still running while Cube reads what you wrote · {name}"));
+        {
+            let mut s = self.link.shared.lock();
+            s.push_log(Entry { more: whole, ..Entry::new(clock(), Kind::Info, format!("Still running while Cube reads what you wrote · {name:?}")) });
+            s.background = Some(shown);
+        }
         self.transcript.note("Still running: the user wrote meanwhile, so read that first. Its result comes in a later turn, by itself. Another shell call stops it; to let it finish, use the other tools.");
         self.job = Some((at, job));
         self.follow_up = true;
         None
     }
 
-    /// A command's end in the audit log and the activity log, and under it
-    /// the files it touched, where Cube can tell.
-    fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut crate::tools::Ran>) {
+    /// A command's end in the audit log and the activity log, where it opens
+    /// to the whole command, and under it the files it touched, where Cube
+    /// can tell.
+    fn log_shell(&self, mut entry: Value, summary: &str, mut ran: Option<&mut crate::tools::Ran>) {
         entry["summary"] = summary.into();
+        let command = ran.as_mut().and_then(|r| r.command.take());
         let files = agent::audit_shell(entry, ran);
-        self.link.log(Kind::Act, summary);
+        // The tag says it was the shell.
+        let shown = summary.strip_prefix("Shell ").unwrap_or(summary);
+        self.link.shared.lock().push_log(Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) });
         for (kind, shown) in files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]) {
             if let Some(s) = shown {
                 self.link.shared.lock().push_log(Entry { more: s.list, ..Entry::new(clock(), kind, s.line) });
@@ -2871,10 +2892,17 @@ impl Engine<'_> {
         }
     }
 
+    /// The command that went on while you wrote, which is over or about to be.
+    fn take_job(&mut self) -> Option<(String, Job)> {
+        let job = self.job.take()?;
+        self.link.shared.lock().background = None;
+        Some(job)
+    }
+
     /// Take the result of a command that went on while you wrote, once it ends.
     fn collect_job(&mut self) {
         if let Some(ended) = self.job.as_ref().and_then(|(_, job)| job.wait(Duration::ZERO)) {
-            let (at, _) = self.job.take().expect("it just ended");
+            let (at, _) = self.take_job().expect("it just ended");
             self.job_ended(&at, ended);
             self.look_now(self.here_key());
         }
@@ -3590,14 +3618,14 @@ mod tests {
     #[test]
     fn clearing_starts_fresh() {
         let entry = |kind, text: &str| Entry::new(clock(), kind, text);
-        let mut s = Shared { looks: 3, action_batches: 1, note: "a page".into(), context: Some((9_000, 32_000)), spent_hour: 0.2, ..Shared::default() };
+        let mut s = Shared { looks: 3, commands: 2, action_batches: 1, note: "a page".into(), context: Some((9_000, 32_000)), spent_hour: 0.2, ..Shared::default() };
         s.push_log(entry(Kind::User, "old"));
         s.push_log(entry(Kind::Look, "a page"));
         let asked = s.log_end();
         s.push_log(entry(Kind::Look, "one that was under way"));
         s.clear(asked);
         assert_eq!((s.log().len(), s.log_end()), (0, 3), "numbers go on");
-        assert_eq!((s.looks, s.action_batches, s.note.as_str(), s.context, s.spent_hour), (0, 0, "", None, 0.2));
+        assert_eq!((s.looks, s.commands, s.action_batches, s.note.as_str(), s.context, s.spent_hour), (0, 0, 0, "", None, 0.2));
         let asked = s.log_end();
         s.push_log(entry(Kind::Look, "another"));
         s.push_log(entry(Kind::User, "new"));
