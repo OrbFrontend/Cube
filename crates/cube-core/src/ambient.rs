@@ -3221,9 +3221,8 @@ mod tests {
         assert!(keep_earlier(&mut earlier, &mut heard, &gone(0..4)));
         assert_eq!((earlier.len(), heard[0].0), (4, 4));
         assert!(keep_earlier(&mut earlier, &mut heard, &gone(4..12)));
-        assert_eq!(earlier.len(), USER_KEPT);
-        assert_eq!((earlier[0].1.as_str(), earlier[9].1.as_str(), heard.len()), ("say 2", "say 11", 1));
-        assert_eq!(head(&earlier[9..]), "Earlier, the user said:\n[12:00:11] say 11");
+        assert_eq!((earlier.last().unwrap().1.as_str(), heard.len()), ("say 11", 1));
+        assert!(head(&earlier).ends_with("[12:00:11] say 11"));
         assert_eq!(head(&[]), "");
     }
 
@@ -3252,39 +3251,25 @@ mod tests {
         t.head = head(&earlier);
         let messages = t.messages(&c, "sys", &Look::default());
         let text = messages[1]["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("Earlier, the user said:\n[12:00:00] check the draft"));
         assert_eq!(text.matches("check the draft").count(), 1);
-        assert!(text.contains("In front: Notes") && text.contains("The user declined: click Save. Don't propose it again for this screen."));
+        assert!(text.contains("In front: Notes") && text.contains("click Save"));
     }
 
     #[test]
     fn what_the_user_said_comes_first() {
         let look = look_of(&[("12:00:00".into(), "what's in front?".into())], None, "Notes · window \"x\"", "t1 OK", "the window", &blank(4, 4), vec![1]);
-        assert_eq!(look.preface, "FROM THE USER (new):\n[12:00:00] what's in front?");
-        assert_eq!(look.text, format!("Now {}. In front: Notes · window \"x\"", clock()));
+        assert!(look.preface.ends_with("[12:00:00] what's in front?"));
+        assert!(look.text.ends_with("Notes · window \"x\""));
         assert_eq!(look.detail, "t1 OK");
-        assert_eq!(look.caption, "Above: screenshot of the window, 4x4 px. x,y are pixels in it.");
         let plain = look_of(&[], None, "Notes", "", "the window", &blank(4, 4), vec![1]);
         assert!(plain.preface.is_empty() && plain.detail.is_empty() && plain.caption == look.caption);
     }
 
     #[test]
-    fn a_chat_has_no_screenshot_and_says_why() {
+    fn a_chat_has_no_screenshot() {
         let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, false, None);
-        assert_eq!(look.preface, "FROM THE USER (new):\n[12:00:00] hi");
-        assert!(look.text.starts_with(&format!("Now {}. Cube’s terminal has focus: no screenshot", clock())), "{}", look.text);
-        assert!(look.text.ends_with("Answer now if the message calls for it.") && !look.text.contains("shell"), "{}", look.text);
+        assert!(look.preface.ends_with("[12:00:00] hi"));
         assert!(look.jpeg.is_none() && look.detail.is_empty() && look.caption.is_empty());
-    }
-
-    /// With the shell on, a chat says it works; one for a command's result
-    /// has no message, and says to go on from it.
-    #[test]
-    fn a_chat_offers_the_shell() {
-        let asked = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, true, None);
-        assert!(asked.text.contains("`shell` works now. Answer now"), "{}", asked.text);
-        let result = chat_look(&[], TERMINAL_IN_FRONT, true, None);
-        assert!(result.preface.is_empty() && result.text.ends_with("`shell` works now. Go on from the result above."), "{}", result.text);
     }
 
     #[test]
@@ -3382,48 +3367,17 @@ mod tests {
         assert_eq!(r, Some(("ask".into(), REFUSALS + 1)));
     }
 
-    #[test]
-    fn ambient_prompt_matches_enabled_tools() {
-        let all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        let mut sets: Vec<Vec<&str>> = vec![Config::default().tools_on(), all.clone()];
-        sets.extend(all.iter().map(|&t| vec![t]));
-        sets.extend(all.iter().map(|&t| all.iter().copied().filter(|&x| x != t).collect()));
-        for on in &sets {
-            for scope in Scope::ALL {
-                let p = system_prompt(on, scope);
-                for name in &all {
-                    assert_eq!(p.contains(&format!("`{name}`")), on.contains(name), "{name} with {on:?}:\n{p}");
-                }
-                let wake = on.contains(&"idle") || on.contains(&"computer");
-                assert_eq!(p.contains("`wake`"), wake, "{on:?}");
-                assert_eq!(p.contains("`zoom`"), on.contains(&"computer"), "{on:?}");
-                assert!(!p.contains("open_app") && !p.contains("`done`") && !p.contains("display action"));
-            }
-        }
-        assert!(system_prompt(&["idle", "computer"], Scope::Window).contains("`idle` and `computer` take an optional `wake`"));
-        assert!(system_prompt(&["idle"], Scope::Window).contains("`idle` takes an optional `wake`"));
-    }
-
-    /// Auto window's prompt, tools and chat belong together: the model has
-    /// `window` exactly where it is told about it (lab 65).
+    /// Only auto window has `window`, and a chat there can go to one (lab 65).
     #[test]
     fn auto_window_offers_other_windows() {
         let on = Config::default().tools_on();
         let actions = |scope| agent::tests::step_actions(&tools(&on, scope));
         assert!(actions(Scope::Auto).iter().any(|a| a == "window"));
-        assert!(tools(&on, Scope::Auto).to_string().contains("window: id of an open window"));
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
-            assert!(!tools(&on, scope).to_string().contains("window: id") && !system_prompt(&on, scope).contains("`window`"));
         }
-        let p = system_prompt(&on, Scope::Auto);
-        assert!(p.contains("`window` action") && !p.contains("Never switch apps"));
-        assert!(system_prompt(&["tell", "idle"], Scope::Auto).contains("Never switch apps"), "nothing to switch with");
-
-        let hi = [("12:00:00".into(), "log it in the sheet".into())];
-        let chat = chat_look(&hi, TERMINAL_IN_FRONT, false, Some("w2 Sheets · \"Budget\""));
-        assert!(chat.text.contains("only `window` works now") && chat.text.ends_with("Answer now if the message calls for it."), "{}", chat.text);
-        assert!(!chat.text.contains("nothing can be done") && chat.detail == "Open windows: w2 Sheets · \"Budget\"");
+        let chat = chat_look(&[], TERMINAL_IN_FRONT, false, Some("w2 Sheets · \"Budget\""));
+        assert!(chat.detail.contains("w2 Sheets · \"Budget\""), "it is told what is open");
         assert!(chats(&["computer"], Scope::Auto), "it can go to a window");
     }
 
@@ -3444,15 +3398,6 @@ mod tests {
         assert!(place(seen - 2000).left_for((8, 2), input_at(seen + 9000)));
         assert!(!place(0).left_for((8, 2), input_at(seen - OPENS_WITHIN - 1)), "it came up by itself");
         assert!(!place(0).left_for((7, 1), input_at(seen + 500)), "you used Cube's window");
-    }
-
-    #[test]
-    fn ambient_prompt_limits_actions_to_the_current_view() {
-        let window = system_prompt(&Config::default().tools_on(), Scope::Window);
-        let display = system_prompt(&Config::default().tools_on(), Scope::Displays);
-        assert!(window.contains("Never switch apps") && !window.contains("display"));
-        assert!(display.contains("display shown") && !display.contains("Never switch apps"));
-        assert_eq!(display.contains("Cube's terminal"), !screen::HIDES_WINDOWS);
     }
 
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {

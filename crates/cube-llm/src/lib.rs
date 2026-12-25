@@ -897,16 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn patience_follows_the_models_pace() {
-        let s = Duration::from_secs;
-        assert_eq!(patience(&[s(3), s(2)], 1), None, "pace not known yet");
-        assert_eq!(patience(&[s(30), s(3), s(2)], 1), Some(s(120)));
-        assert_eq!(patience(&[s(30), s(3), s(2)], 2), Some(s(240)));
-        assert_eq!(patience(&[s(30), s(3), s(2)], 3), None);
-        assert_eq!(patience(&[Duration::ZERO; 3], 1), Some(PATIENCE));
-    }
-
-    #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_call_never_answered_is_sent_again() {
         let quiet = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

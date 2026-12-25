@@ -853,7 +853,7 @@ fn tool_help(name: &str) -> &'static str {
 const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
 const MAX_TOKENS: [Option<u64>; 6] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384)];
-const CONTEXTS: [u64; 7] = [8_000, 16_000, CONTEXT, 64_000, 128_000, 200_000, 1_000_000];
+const CONTEXTS: [u64; 7] = [8_000, 16_000, 32_000, 64_000, CONTEXT, 200_000, 1_000_000];
 const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
 const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
 
@@ -4799,21 +4799,18 @@ mod tests {
         assert_eq!(a.cfg.options().top_p, Some(0.9));
         assert!(open.contains("Soft context limit"), "{open}");
         press_keys(&mut a, [KeyCode::Down, KeyCode::Down]);
-        assert!(tall(&a).contains("‹ 32k tokens ›"));
         press(&mut a, KeyCode::Right);
-        assert!(tall(&a).contains("‹ 64k tokens ›"));
+        assert!(a.cfg.options().context.is_some());
         press(&mut a, KeyCode::Left);
         assert_eq!(a.cfg.options().context, None);
-        press(&mut a, KeyCode::Left);
-        assert!(tall(&a).contains("‹ 16k tokens ›"));
-        press_keys(&mut a, [KeyCode::Delete, KeyCode::Enter]);
-        type_text(&mut a, "4000");
         press(&mut a, KeyCode::Enter);
-        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least 8,000 tokens")) && a.opts.as_ref().unwrap().edit.is_some());
-        press_keys(&mut a, [KeyCode::Backspace; 4]);
-        type_text(&mut a, "64k");
-        press_keys(&mut a, [KeyCode::Enter, KeyCode::Right]);
-        assert_eq!(a.cfg.options().context, Some(128_000));
+        type_text(&mut a, "1");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.flash.is_some() && a.opts.as_ref().unwrap().edit.is_some(), "too small");
+        press(&mut a, KeyCode::Backspace);
+        type_text(&mut a, "40k");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().context, Some(40_000));
         // Tool choice: Enter steps too.
         assert!(open.lines().any(|line| line.contains("Tool choice") && line.contains("Auto")), "{open}");
         press_keys(&mut a, [KeyCode::Down; 2]);

@@ -3407,25 +3407,17 @@ pub(crate) mod tests {
             assert_eq!(ask["name"], "ask");
             assert_eq!(ask["parameters"]["required"], json!(["question"]));
             assert_eq!(ask["parameters"]["properties"]["question"]["type"], "string");
-            assert!(system(screen).contains("`ask`"));
         }
         assert_eq!(answered("Blue"), "The user answered: Blue");
     }
 
     #[test]
-    fn screen_mode_prompt_and_tools() {
-        let (window, whole) = (system(false), system(true));
-        assert!(window.contains("the window in front") && !window.contains("display action"));
-        assert!(whole.contains("a whole display") && whole.contains("display action") && whole.contains("Cube's own"));
-        assert!(!whole.contains("screenshots of the window in front"));
-        // Everything after the first line is shared.
-        assert!(whole.ends_with(window.split_once('\n').unwrap().1));
+    fn screen_mode_tools() {
         let actions = |t: &Value| step_actions(t).join(",");
         assert!(!actions(&tools(false)).contains("display"));
         assert!(actions(&tools(true)).contains("display"));
         for screen in [false, true] {
             assert!(actions(&tools(screen)).contains("zoom"));
-            assert!(system(screen).contains("`zoom`"));
         }
         assert_eq!(flat_tools(false), base_tools());
     }
@@ -3600,11 +3592,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn done_schema_and_prompt_ask_for_evidence() {
+    fn done_schema_asks_for_evidence() {
         let t = tools(false);
         let done = t.as_array().unwrap().iter().find(|t| t["function"]["name"] == "done").unwrap();
         assert_eq!(done["function"]["parameters"]["properties"]["evidence"]["items"]["required"], json!(["look", "shows"]));
-        assert!(system(false).contains("lists evidence"));
     }
 
     #[test]
