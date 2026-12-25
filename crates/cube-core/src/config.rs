@@ -1,7 +1,7 @@
 //! Settings for always-on mode, edited in the TUI and kept in config.json
 //! under `dir()`: ~/Library/Application Support/Cube on macOS,
-//! $XDG_CONFIG_HOME/cube (~/.config/cube) on Linux, %APPDATA%\\Cube on Windows. What you told Cube is
-//! kept next to it, in said.json: the engine writes that, the TUI this.
+//! $XDG_CONFIG_HOME/cube (~/.config/cube) on Linux, %APPDATA%\\Cube on Windows. The
+//! conversations are kept next to it (`sessions`): the engine writes those, the TUI this.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -67,6 +67,8 @@ pub struct Config {
     pub security_rules: Vec<crate::security::Rule>,
     /// Desktop notification for messages and approvals while you're elsewhere.
     pub notify: bool,
+    /// Keep the conversation on disk (`sessions`); off, it is in memory only.
+    pub save_sessions: bool,
     /// Say aloud what Cube tells you and asks.
     pub speak: bool,
     /// Where speech comes from: an OpenAI-compatible base URL (`…/v1`) that
@@ -110,6 +112,7 @@ impl Default for Config {
             security: BTreeMap::new(),
             security_rules: Vec::new(),
             notify: true,
+            save_sessions: true,
             speak: false,
             speech_url: String::new(),
             speech_key: String::new(),
@@ -398,38 +401,30 @@ impl Config {
 /// What you told Cube, oldest first: (HH:MM:SS, text). Kept across restarts.
 pub type Said = Vec<(String, String)>;
 
-fn said_path() -> PathBuf {
-    dir().join("said.json")
+/// What Cube kept before it had sessions: what you told it, why the model
+/// ended the conversation if it did, and when that was saved (ms since 1970).
+pub(crate) struct Older {
+    pub said: Said,
+    pub ended: Option<String>,
+    pub at: u64,
 }
 
-/// None when nothing was ever saved (not even an empty list).
-pub fn load_said() -> Option<Said> {
-    std::fs::read(said_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+fn older_paths(dir: &std::path::Path) -> [PathBuf; 2] {
+    ["said.json", "ended.json"].map(|f| dir.join(f))
 }
 
-pub fn save_said(said: &Said) -> Result<(), String> {
-    write(&said_path(), said)
+/// What is in `dir` from an older Cube: None when there is nothing, or no more.
+pub(crate) fn older(dir: &std::path::Path) -> Option<Older> {
+    let [said, ended] = older_paths(dir);
+    let at = std::fs::metadata(&said).and_then(|m| m.modified()).map(crate::clock::ms_of).ok()?;
+    let said = serde_json::from_slice(&std::fs::read(said).ok()?).ok()?;
+    let ended = std::fs::read(ended).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    Some(Older { said, ended, at })
 }
 
-fn ended_path() -> PathBuf {
-    dir().join("ended.json")
-}
-
-/// Why the model ended the always-on conversation, if it did and you haven't
-/// written since.
-pub fn load_ended() -> Option<String> {
-    std::fs::read(ended_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
-}
-
-/// `None`: the conversation goes on.
-pub fn save_ended(reason: Option<&str>) -> Result<(), String> {
-    match reason {
-        Some(r) => write(&ended_path(), &r),
-        None => match std::fs::remove_file(ended_path()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        },
-    }
+/// A session has it all now.
+pub(crate) fn remove_older(dir: &std::path::Path) {
+    older_paths(dir).iter().for_each(|p| _ = std::fs::remove_file(p));
 }
 
 /// Debug mode: what the model was shown and what it answered is kept after

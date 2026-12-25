@@ -7,9 +7,11 @@
 mod ahead;
 pub mod agent;
 pub mod ambient;
+pub mod clock;
 pub mod config;
 pub mod files;
 pub mod os;
 pub mod security;
+pub mod sessions;
 pub mod tools;
 pub mod triage;

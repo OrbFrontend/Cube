@@ -5,6 +5,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 ## Architecture
 
 - `cube-core`: the task loop (`agent`), always-on mode (`ambient`), settings, per-OS wording (`os.rs`). Frontends talk to it only through `ambient::Handle`.
+- `cube-core/src/sessions.rs`: the conversation on disk, one folder per session. `context.jsonl` is what the model needs, `history.jsonl` what the user saw. `Transcript` queues its own changes; `Engine::save` writes them, before a call runs and after it. Tests give `Start::root` a temporary folder, never the settings folder. A change that an older Cube would misread raises `VERSION` there.
 - `cube-cli`: the TUI and commands. `cube-host`: voice and the app socket (protocol in `examples/README.md`).
 - `cube-llm`: OpenAI-compatible and Anthropic requests, and the transcript.
 - `cube-platform`: picks `cube-mac` / `cube-linux` / `cube-windows`; `contract.rs` is the interface, shared types are in `cube-frame`.
@@ -24,4 +25,4 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 - Vision first: everything must work with no accessibility tree (games). The accessibility tree is only a shortcut.
 - A pet brings its character (persona, expressions) in its `hello` and makes its own voice. Nothing about a particular pet goes in Cube.
 - Socket protocol: keep `examples/README.md` in sync. Bump `PROTOCOL` only for breaking changes.
-- Never commit or print screen captures, saved looks, OCR listings, transcripts, audit logs, API keys or other PII.
+- Never commit or print screen captures, saved looks, OCR listings, transcripts, sessions, audit logs, API keys or other PII.

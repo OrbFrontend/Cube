@@ -35,6 +35,7 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, S
 use cube_core::ambient::Cmd;
 use cube_core::agent::{ApprovalPolicy, Scope};
 use cube_core::config::{Config, KeySource};
+use cube_core::{clock, sessions};
 
 use crate::markdown;
 use crate::select::{Join, Row, TextArea};
@@ -46,7 +47,8 @@ use cube_llm::transcript::CONTEXT;
 
 use cube_host::Voice;
 
-pub fn run() -> Result<(), String> {
+/// Open the TUI in `session`; with `choose`, on the list of sessions.
+pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
     let cfg = Config::load();
     // Now, while it is in front (macOS): an update may end behind another app.
     #[cfg(target_os = "macos")]
@@ -59,14 +61,14 @@ pub fn run() -> Result<(), String> {
         let (cube, voice, cfg) = (host.cube.clone(), host.voice.clone(), cfg.clone());
         // However the TUI ends (an error included), the engine ends with it.
         std::thread::spawn(move || {
-            let ended = ui_main(cube.clone(), voice, cfg, log_path, offered);
+            let ended = ui_main(cube.clone(), voice, cfg, log_path, offered, choose);
             cube.quit();
             ended
         })
     };
     // No engine (e.g. no API key) keeps the TUI up to show why; changed
     // settings may fix it, and the engine starts again with them.
-    ambient::run_until_quit(cfg, &link, true);
+    ambient::run_until_quit(cfg, &link, &ambient::Start { paused: true, session, ..Default::default() });
     drop(host);
     if let Some(exe) = ui.join().map_err(|_| "the TUI crashed".to_string())?? {
         restart(&exe);
@@ -337,12 +339,13 @@ enum Field {
     Security,
     Notify,
     Speak,
+    Sessions,
     Updates,
 }
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 16] = [
+const FIELDS: [(Field, &str, &str); 17] = [
     (Field::Endpoint, "Endpoint", "Choose a provider or enter an OpenAI-compatible or Anthropic server URL."),
     (Field::ApiKey, "  API key", "Cube saves a separate key for each endpoint. Leave blank to use an environment variable or connect without a key."),
     (Field::Model, "  Model", "Choose a model that can read screenshots, or enter its ID."),
@@ -358,14 +361,15 @@ const FIELDS: [(Field, &str, &str); 16] = [
     (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Read replies and questions aloud."),
+    (Field::Sessions, "Save sessions", "Keep conversations on this computer to continue them later. They include messages, replies, window titles and command output, but no screenshots."),
     (Field::Updates, "Check for updates", "Look for updates when Cube starts. You choose when to update."),
 ];
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Model and cost", 5), ("Safety", 3)], [("Looks and actions", 5), ("App", 3)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Model and cost", 5), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups.
-const COLUMN_ROWS: u16 = 11;
+const COLUMN_ROWS: u16 = 12;
 /// The right column's width, and the least the left one is worth having.
 const RIGHT: u16 = 56;
 const LEFT: u16 = 60;
@@ -440,6 +444,7 @@ impl Field {
             }
             Field::Notify => onoff(c.notify),
             Field::Speak => onoff(c.speak),
+            Field::Sessions => onoff(c.save_sessions),
             Field::Updates => onoff(c.check_updates),
         }
     }
@@ -463,6 +468,7 @@ impl Field {
             Field::Approval => c.approval_policy = step(&ApprovalPolicy::ALL, &c.approval_policy, way),
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
+            Field::Sessions => c.save_sessions = !c.save_sessions,
             Field::Updates => c.check_updates = !c.check_updates,
             Field::Quiet => c.quiet_secs = (c.quiet_secs + 0.5 * d).clamp(0.5, 10.0),
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
@@ -477,6 +483,7 @@ enum Screen {
     /// What you told Cube, what it does, and the input.
     Home,
     Settings { sel: usize, edit: Option<Editor> },
+    Sessions(SessionPicker),
     Help,
     /// A newer release, and whether to install it.
     Update,
@@ -568,8 +575,6 @@ struct App {
     reply: Editor,
     /// The question `reply` was typed for.
     reply_for: Option<String>,
-    /// ^l once arms forgetting; a second ^l forgets.
-    forget_armed: bool,
     /// Del was pressed once on an added endpoint or rule: again deletes it.
     delete_armed: bool,
     /// Quitting waits for you to say what happens to what commands left running.
@@ -752,6 +757,59 @@ impl Picker {
     fn selected(&self, matches: &[&String], current: &str) -> usize {
         self.sel.unwrap_or_else(|| matches.iter().position(|m| *m == current).unwrap_or(0)).min(matches.len().saturating_sub(1))
     }
+}
+
+/// The saved sessions: open, rename or delete one.
+struct SessionPicker {
+    filter: Editor,
+    sel: usize,
+    doing: Doing,
+    /// Read in the background: counting their files can take a moment.
+    list: Arc<Mutex<Option<Vec<sessions::Listed>>>>,
+}
+
+/// What the keys in the session list do.
+enum Doing {
+    Choosing,
+    Renaming(Editor),
+    /// Asked before it is done.
+    Deleting,
+}
+
+impl SessionPicker {
+    fn new(cube: &Handle) -> Self {
+        let p = Self { filter: Editor::default(), sel: 0, doing: Doing::Choosing, list: Default::default() };
+        p.load(cube);
+        p
+    }
+
+    fn load(&self, cube: &Handle) {
+        let (list, cube) = (self.list.clone(), cube.clone());
+        std::thread::spawn(move || {
+            let all = cube.sessions();
+            *list.lock().unwrap() = Some(all);
+            cube.shared.touch();
+        });
+    }
+
+    /// Sessions with every word of the filter in their title. None: not read yet.
+    fn matches(&self) -> Option<Vec<sessions::Listed>> {
+        let words: Vec<String> = self.filter.value().split_whitespace().map(str::to_lowercase).collect();
+        let list = self.list.lock().unwrap();
+        let all = list.as_ref()?.iter();
+        Some(all.filter(|s| words.iter().all(|w| s.title.to_lowercase().contains(w))).cloned().collect())
+    }
+
+    fn selected(&self) -> Option<sessions::Listed> {
+        let mut found = self.matches()?;
+        let at = self.sel.min(found.len().checked_sub(1)?);
+        Some(found.swap_remove(at))
+    }
+}
+
+/// A session as the list names it.
+fn title_shown(title: &str) -> &str {
+    if title.is_empty() { "(untitled)" } else { title }
 }
 
 /// The request options panel: a row selected, maybe one being typed.
@@ -1033,6 +1091,9 @@ enum Hit {
     Field(usize, i32),
     /// A model in the picker, by its place among the matches: choose it.
     Model(usize),
+    /// A saved session, by its place among the matches: select it; once
+    /// selected, open it.
+    Session(usize),
     /// A request option: select it; once selected, change it.
     Opt(usize),
     /// A tool: select it; once selected, turn it on or off.
@@ -1070,7 +1131,7 @@ fn one_line(text: &str) -> String {
 
 /// `offered`: a newer release, if the check at start finds one (`update::check`).
 /// Hands back the updated cube, if quitting was to restart into it.
-fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>) -> Result<Option<PathBuf>, String> {
+fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>, choose: bool) -> Result<Option<PathBuf>, String> {
     let mut term = ratatui::init();
     // ratatui's panic hook restores the terminal but not the mouse.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -1086,6 +1147,9 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         hook(info);
     }));
     let mut app = App::new(cube, voice, cfg, log_path);
+    if choose {
+        app.screen = Screen::Sessions(SessionPicker::new(&app.cube));
+    }
     if update::just_updated() {
         app.flash = Some((format!("Updated to {}", update::version()), Color::Green));
     }
@@ -1101,7 +1165,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             copying = None;
             app.flash = Some(copied(&text, set));
             // It may have replaced the warning that said so.
-            (app.forget_armed, app.delete_armed) = (false, false);
+            app.delete_armed = false;
             input = true;
         }
         if let Ok(r) = offered.try_recv() {
@@ -1353,7 +1417,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, forget_armed: false, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1649,7 +1713,6 @@ impl App {
         self.forget_stale_reply();
         self.flash = None;
         self.select = None;
-        let forget_armed = std::mem::take(&mut self.forget_armed);
         let delete_armed = std::mem::take(&mut self.delete_armed);
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             // Pressed again, it quits: they stop, as when Cube ends any other way.
@@ -1724,7 +1787,8 @@ impl App {
             return true;
         }
         match self.screen {
-            Screen::Home => self.home_key(k, forget_armed),
+            Screen::Home => self.home_key(k),
+            Screen::Sessions(_) => self.sessions_key(k),
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
             Screen::Settings { .. } if self.opts.is_some() => self.opts_key(k),
@@ -1836,7 +1900,6 @@ impl App {
         self.forget_stale_reply();
         self.flash = None;
         self.select = None;
-        self.forget_armed = false;
         self.delete_armed = false;
         let s = self.shared.lock();
         let (question, pending) = (self.reply_for.is_some(), s.pending.is_some());
@@ -1856,11 +1919,16 @@ impl App {
             Screen::Settings { .. } if let Some(SecurityPanel { edit: Some(edit), .. }) = &mut self.security => edit.ed.paste(text),
             Screen::Settings { edit: Some(ed), .. } => ed.paste(text),
             Screen::Home => self.input.paste(text),
+            Screen::Sessions(SessionPicker { doing: Doing::Renaming(ed), .. }) => ed.paste(text),
+            Screen::Sessions(p) if matches!(p.doing, Doing::Choosing) => {
+                p.filter.paste(text);
+                p.sel = 0;
+            }
             _ => {}
         }
     }
 
-    fn home_key(&mut self, k: KeyEvent, forget_armed: bool) {
+    fn home_key(&mut self, k: KeyEvent) {
         match k.code {
             // The switch itself, not a message: it takes effect while the
             // engine is busy, and the header shows it at once.
@@ -1902,14 +1970,79 @@ impl App {
                 }
             }
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                if forget_armed {
-                    let _ = self.cube.forget();
-                } else {
-                    self.forget_armed = true;
-                    self.flash = Some(("Press Ctrl+L again to clear everything and start fresh".into(), Color::Yellow));
+                let kept = self.cfg.save_sessions && !self.cube.session().1.is_empty();
+                self.flash = Some(match self.cube.new_session() {
+                    Ok(()) if kept => ("New session · Ctrl+S opens the one before".into(), Color::Green),
+                    Ok(()) => ("New session".into(), Color::Green),
+                    Err(e) => (e, Color::Red),
+                });
+            }
+            KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.screen = Screen::Sessions(SessionPicker::new(&self.cube)),
+            _ => self.input.key(k),
+        }
+    }
+
+    fn sessions_key(&mut self, k: KeyEvent) {
+        let Screen::Sessions(p) = &mut self.screen else { return };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let chosen = p.selected();
+        match (&mut p.doing, k.code) {
+            (Doing::Renaming(ed), KeyCode::Enter) => {
+                let title = ed.value();
+                p.doing = Doing::Choosing;
+                if let Some(s) = chosen {
+                    self.flash = self.cube.rename_session(&s.id, &title).err().map(|e| (e, Color::Red));
+                    p.load(&self.cube);
                 }
             }
-            _ => self.input.key(k),
+            (Doing::Renaming(_) | Doing::Deleting, KeyCode::Esc) => p.doing = Doing::Choosing,
+            (Doing::Renaming(ed), _) => ed.key(k),
+            (Doing::Deleting, KeyCode::Char(c @ ('d' | 'k'))) if !ctrl => {
+                p.doing = Doing::Choosing;
+                let Some(s) = chosen.filter(|s| c == 'd' || s.files > 0) else { return };
+                self.flash = Some(match self.cube.delete_session(&s.id, c == 'k') {
+                    Ok(Some(kept)) => (format!("Deleted · its files are in {}", kept.display()), Color::Green),
+                    Ok(None) => (format!("Deleted “{}”", title_shown(&s.title)), Color::Green),
+                    Err(e) => (format!("Could not delete it: {e}"), Color::Red),
+                });
+                // The one open goes once the engine is free: it leaves the list now.
+                if let Some(all) = p.list.lock().unwrap().as_mut() {
+                    all.retain(|o| o.id != s.id || matches!(self.flash, Some((_, Color::Red))));
+                }
+            }
+            (Doing::Deleting, _) => {}
+            (Doing::Choosing, KeyCode::Esc) => self.screen = Screen::Home,
+            (Doing::Choosing, KeyCode::Enter) => {
+                if let Some(s) = chosen {
+                    self.flash = self.cube.open_session(&s.id).err().map(|e| (e, Color::Red));
+                    self.log_view.get_mut().hold = None;
+                    self.screen = Screen::Home;
+                }
+            }
+            (Doing::Choosing, KeyCode::Char('r')) if ctrl => {
+                if let Some(s) = chosen {
+                    p.doing = Doing::Renaming(Editor::new(&s.title));
+                }
+            }
+            (Doing::Choosing, KeyCode::Delete) => {
+                if chosen.is_some() {
+                    p.doing = Doing::Deleting;
+                }
+            }
+            (Doing::Choosing, code) => {
+                let all = p.matches().map_or(0, |m| m.len());
+                let at = p.sel.min(all.saturating_sub(1));
+                match code {
+                    KeyCode::Up => p.sel = at.saturating_sub(1),
+                    KeyCode::Down => p.sel = (at + 1).min(all.saturating_sub(1)),
+                    KeyCode::PageUp => p.sel = at.saturating_sub(10),
+                    KeyCode::PageDown => p.sel = (at + 10).min(all.saturating_sub(1)),
+                    _ => {
+                        p.filter.key(k);
+                        p.sel = 0;
+                    }
+                }
+            }
         }
     }
 
@@ -2038,6 +2171,7 @@ impl App {
                 return if now.max() > 0 && now.area.contains(at) { _ = now.scroll(by) } else { self.scroll_log(by) };
             }
             Screen::Help => self.help.get_mut().max() > 0,
+            Screen::Sessions(p) => matches!(p.doing, Doing::Choosing),
             Screen::Update => {
                 self.update_view.get_mut().scroll(by);
                 return;
@@ -2090,6 +2224,14 @@ impl App {
                     p.sel = Some(i);
                     self.picker_key(KeyEvent::from(KeyCode::Enter));
                 }
+            }
+            Hit::Session(i) => {
+                let Screen::Sessions(p @ SessionPicker { doing: Doing::Choosing, .. }) = &mut self.screen else { return };
+                if p.sel != i {
+                    p.sel = i;
+                    return;
+                }
+                self.key(KeyEvent::from(KeyCode::Enter));
             }
             Hit::Opt(i) => {
                 let Some(p) = &mut self.opts else { return };
@@ -2218,9 +2360,27 @@ impl App {
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
-                ("Ctrl+L", "clear", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
+                ("Ctrl+L", "new", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
+                ("Ctrl+S", "sessions", Some((KeyCode::Char('s'), KeyModifiers::CONTROL))),
                 QUIT,
             ],
+            Screen::Sessions(p) => match p.doing {
+                Doing::Renaming(_) => &[SAVE, CANCEL],
+                Doing::Deleting if p.selected().is_some_and(|s| s.files > 0) => &[
+                    ("d", "delete everything", Some((KeyCode::Char('d'), NONE))),
+                    ("k", "delete but keep the files", Some((KeyCode::Char('k'), NONE))),
+                    CANCEL,
+                ],
+                Doing::Deleting => &[("d", "delete", Some((KeyCode::Char('d'), NONE))), CANCEL],
+                Doing::Choosing => &[
+                    ("Enter", "open", Some((KeyCode::Enter, NONE))),
+                    ("↑↓", "move", None),
+                    ("type", "search", None),
+                    ("Ctrl+R", "rename", Some((KeyCode::Char('r'), KeyModifiers::CONTROL))),
+                    ("Del", "delete", Some((KeyCode::Delete, NONE))),
+                    BACK,
+                ],
+            },
             Screen::Settings { .. } if self.picker.is_some() => &[
                 ("Enter", "choose", Some((KeyCode::Enter, NONE))),
                 ("↑↓", "move", None),
@@ -2377,6 +2537,7 @@ impl App {
         match &self.screen {
             Screen::Home => self.draw_home(f, body, &s),
             Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
+            Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
             Screen::Help => self.draw_help(f, body),
             Screen::Update => self.draw_update(f, body),
         }
@@ -2930,6 +3091,55 @@ impl App {
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(&title)), area);
     }
 
+    fn draw_sessions(&self, f: &mut Frame, area: Rect, p: &SessionPicker, s: &Shared) {
+        let dim = Style::new().dark_gray();
+        let chosen = p.selected();
+        let (title, ed) = match &p.doing {
+            Doing::Renaming(ed) => ("New title", ed),
+            _ => ("Search", &p.filter),
+        };
+        let (height, title, typed) = match (&p.doing, &chosen) {
+            (Doing::Deleting, Some(s)) => {
+                let files = match s.files {
+                    0 => String::new(),
+                    1 => " Its commands left 1 file.".into(),
+                    n => format!(" Its commands left {n} files."),
+                };
+                let rows = wrap_rows(&format!("Delete “{}”?{files}", title_shown(&s.title)), area.width.saturating_sub(4) as usize);
+                (rows.len() as u16 + 2, "Delete the session".into(), rows.into_iter().map(Row::from).collect())
+            }
+            _ => input_box(title, ed, area.width, 1),
+        };
+        let [list, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(height)]).areas(area);
+        let room = list.height.saturating_sub(2) as usize;
+        let inner = panel("").inner(list);
+        let all = p.list.lock().unwrap().as_ref().map(Vec::len);
+        let found = p.matches().unwrap_or_default();
+        let open = s.session().0;
+        let at = p.sel.min(found.len().saturating_sub(1));
+        let top = (at + 1).saturating_sub(room);
+        let mut rows: Vec<Row> = vec![];
+        for (i, s) in found.iter().enumerate().skip(top).take(room) {
+            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Session(i));
+            let mark = if s.id == open { cube_core::os::YES } else { " " };
+            let facts = format!("{mark} {}  {:>7}  ", clock::stamp(s.used), sessions::size(s.bytes));
+            let title = ellipsize(title_shown(&s.title), (inner.width as usize).saturating_sub(2 + facts.width()));
+            let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            rows.push(Line::from(Span::styled(facts + &title, style)).into());
+        }
+        let say = match all {
+            None => Some("Reading the sessions…"),
+            Some(0) if !self.cfg.save_sessions => Some("No saved sessions. Save sessions is off in Settings."),
+            Some(0) => Some("No saved sessions yet. One starts with your first message."),
+            Some(_) if found.is_empty() => Some("No title matches."),
+            _ => None,
+        };
+        rows.extend(say.map(|s| Line::styled(s, dim).into()));
+        let count = all.map_or("Sessions".into(), |all| if found.len() == all { format!("Sessions · {all}") } else { format!("Sessions · {} of {all}", found.len()) });
+        self.boxed(f, list, &count, rows);
+        self.boxed(f, input, &title, typed);
+    }
+
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
         let t = vec![
@@ -2939,7 +3149,8 @@ impl App {
             h("Messages"),
             Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act."),
             Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
-            Line::from("Cube remembers recent messages across restarts. Press Ctrl+L twice to clear them and the activity log, and start fresh."),
+            Line::from("Cube continues your last session when you reopen it, paused. Ctrl+L starts a new session. Ctrl+S opens, renames or deletes older ones."),
+            Line::from("Sessions are saved on this computer with your messages, replies, window titles and command output, but no screenshots. Turn Save sessions off to keep them in memory only."),
             Line::from(""),
             h("What the model sees"),
             Line::from("Cube checks for screen changes locally. Each look sends the model a screenshot, screen text, available controls and recent context."),
@@ -3080,7 +3291,8 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
             let rest = rest.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join(" ");
             wrapped.push((join, ellipsize(&rest, room.saturating_sub(queued.width())) + queued));
         }
-        let clocks = std::iter::once(at.as_str()).chain(std::iter::repeat(""));
+        // From another day it has a date, which the column has no room for.
+        let clocks = std::iter::once(at.rsplit(' ').next().unwrap_or(at)).chain(std::iter::repeat(""));
         rows.splice(0..0, clocks.zip(wrapped).map(|(c, l)| Row::from(l).style(style).after(Span::styled(format!("{c:<9}"), dim))));
         shown += 1;
     }
@@ -3538,7 +3750,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_goes_to_cube_and_forget_needs_two_presses() {
+    fn typing_goes_to_cube_and_a_new_session_needs_one_press() {
         let (mut a, rx) = app_with(Screen::Home);
         let k = |c, m| KeyEvent::new(c, m);
         for c in "q s".chars() {
@@ -3559,12 +3771,9 @@ mod tests {
         assert_eq!(a.input.value(), "", "sent, as with Enter");
         a.key(k(KeyCode::Esc, KeyModifiers::NONE));
         assert!(a.shared.lock().pause.is_on() && rx.try_recv().is_err(), "Esc flips the switch, no message");
-        a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
         a.key(k(KeyCode::Char('x'), KeyModifiers::NONE));
         a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
-        assert!(rx.try_recv().is_err(), "another key in between disarms");
-        a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget(_))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::New(_))));
         a.key(k(KeyCode::Tab, KeyModifiers::NONE));
         a.key(k(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(a.screen, Screen::Help));
@@ -3803,6 +4012,45 @@ mod tests {
         assert_eq!(a.copy.take(), Some(command));
     }
 
+    #[test]
+    fn the_session_list_opens_renames_and_deletes() {
+        let (mut a, rx) = app_with(Screen::Home);
+        let one = |id: &str, title: &str, files| sessions::Listed { id: id.into(), title: title.into(), used: 1_766_664_000_000, bytes: 12_345, files };
+        let all = vec![one("a", "Watch my mail", 0), one("b", "Tidy the desktop", 3), one("c", "", 0)];
+        let open = |a: &mut App| {
+            let list = Arc::new(Mutex::new(Some(all.clone())));
+            a.screen = Screen::Sessions(SessionPicker { filter: Editor::default(), sel: 0, doing: Doing::Choosing, list });
+        };
+        open(&mut a);
+        let out = render(&a);
+        assert!(out.contains("Sessions · 3") && out.contains("12 KB  Watch my mail") && out.contains("(untitled)"), "{out}");
+        // The first click selects, the next opens.
+        tap(&mut a, "Tidy the desktop");
+        assert!(rx.try_recv().is_err());
+        tap(&mut a, "Tidy the desktop");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Open(id, _)) if id == "b") && matches!(a.screen, Screen::Home));
+        // Typing searches; Enter opens what is left.
+        open(&mut a);
+        type_text(&mut a, "mail WATCH");
+        assert!(render(&a).contains("Sessions · 1 of 3"));
+        press_keys(&mut a, [KeyCode::Enter]);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Open(id, _)) if id == "a"));
+        // Deleting asks, and offers to keep files only where there are some.
+        open(&mut a);
+        press_keys(&mut a, [KeyCode::Delete]);
+        let out = render(&a);
+        assert!(out.contains("Delete “Watch my mail”?") && !out.contains("keep the files"), "{out}");
+        press_keys(&mut a, [KeyCode::Char('k'), KeyCode::Delete, KeyCode::Esc, KeyCode::Down, KeyCode::Delete]);
+        let out = render(&a);
+        assert!(out.contains("Its commands left 3 files.") && out.contains("k delete but keep the files"), "{out}");
+        press_keys(&mut a, [KeyCode::Esc]);
+        a.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        type_text(&mut a, "!");
+        assert!(render(&a).contains("New title") && render(&a).contains("Tidy the desktop!"));
+        press_keys(&mut a, [KeyCode::Esc, KeyCode::Esc]);
+        assert!(matches!(a.screen, Screen::Home) && rx.try_recv().is_err());
+    }
+
     /// Click where `text` is drawn.
     fn tap(a: &mut App, text: &str) {
         let at = spot(a, text);
@@ -3815,11 +4063,11 @@ mod tests {
     fn footer_wraps_when_narrow() {
         let (mut a, _rx) = app_with(Screen::Home);
         let size = (40, 24);
-        let rows: Vec<u16> = ["Enter send", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+L clear", "Ctrl+C quit"]
+        let rows: Vec<u16> = ["Enter send", "Ctrl+T talk", "pause", "Tab settings", "Ctrl+L new", "Ctrl+S sessions", "Ctrl+C quit"]
             .iter()
             .map(|key| spot_in(&a, key, size).1)
             .collect();
-        assert!(rows.windows(2).all(|r| r[0] <= r[1]) && rows[0] < rows[5] && rows[5] == size.1 - 1, "{rows:?}");
+        assert!(rows.windows(2).all(|r| r[0] <= r[1]) && rows[0] < rows[6] && rows[6] == size.1 - 1, "{rows:?}");
         let at = spot_in(&a, "Tab settings", size);
         click(&mut a, at);
         assert!(matches!(a.screen, Screen::Settings { .. }));
@@ -3862,16 +4110,14 @@ mod tests {
         tap(&mut a, "Stopped desktop actions");
         assert_eq!(a.expanded, None);
         // Footer keys press; quit and ↑↓ don't take clicks.
-        tap(&mut a, "pause   Tab");
+        tap(&mut a, "pause  Tab");
         assert!(a.shared.lock().pause.is_on());
         tap(&mut a, "Ctrl+C quit");
         tap(&mut a, "Ctrl+R to execute immediately");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(..))), "{:?}", rx.try_recv().map(|_| ()));
         while rx.try_recv().is_ok() {}
-        tap(&mut a, "Ctrl+L clear");
-        assert!(rx.try_recv().is_err(), "one click only asks");
-        tap(&mut a, "Ctrl+L clear");
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Forget(_))));
+        tap(&mut a, "Ctrl+L new");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::New(_))));
         tap(&mut a, "settings");
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }));
         // A setting: the first click chooses it, the next changes it.
@@ -3967,7 +4213,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 16") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 17") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -3977,16 +4223,16 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 10–16 of 16") && end.contains("▸ Check for updates") && !end.contains("Endpoint"), "{end}");
+        assert!(end.contains("lines 11–17 of 17") && end.contains("▸ Check for updates") && !end.contains("Endpoint"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 10–16 of 16"));
+        assert!(sized(&a, w, h).contains("lines 11–17 of 17"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
         press_keys(&mut a, [KeyCode::PageDown; 4]);
         let out = sized(&a, w, h);
-        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Speak replies"), "{out}");
+        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Save sessions"), "{out}");
         press_keys(&mut a, [KeyCode::PageUp; 4]);
         assert!(sized(&a, w, h).contains("Setup · lines 1–4 of "));
 

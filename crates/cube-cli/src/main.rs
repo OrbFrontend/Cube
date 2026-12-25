@@ -12,7 +12,7 @@ mod tui;
 mod update;
 mod voice;
 
-use cube_core::{agent, ambient, config, tools};
+use cube_core::{agent, ambient, clock, config, sessions, tools};
 #[cfg(not(target_os = "macos"))]
 use cube_core::os;
 use platform::ax::{self, Node, WalkOptions};
@@ -26,11 +26,15 @@ Getting started
   3. Type what you want done, or run one task: cube agent "rename the files on my Desktop by date"
 
 Usage
-  cube                       Open the terminal UI
+  cube                       Open the terminal UI and continue the last session
+  cube --new                 Start a new session instead
+  cube --resume [ID]         Continue the session ID, or choose one
+  cube sessions              List the saved sessions
   cube --version             Print Cube's version
   cube update [--check]      Update Cube, or only check for an update
-  cube ambient [--paused] [MESSAGE...]
+  cube ambient [--paused] [--new | --resume ID] [MESSAGE...]
                              Run the watcher with activity on stderr.
+                             It continues the last session, or the one you choose.
                              Send messages on stdin, one per line.
                              While a question or approval is open, stdin answers it.
                              --paused starts paused when saved messages exist.
@@ -235,12 +239,24 @@ fn print_tree(n: &Node, depth: usize) {
 
 fn run() -> Result<(), String> {
     let mut a = Args { rest: std::env::args().skip(1).collect() };
+    use std::io::IsTerminal;
     if a.rest.is_empty() {
-        use std::io::IsTerminal;
         if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
             return Err(usage());
         }
-        return tui::run();
+        return tui::run(ambient::Session::Last, false);
+    }
+    if matches!(a.rest[0].as_str(), "--new" | "--resume") {
+        let new = a.flag("--new");
+        let choose = a.rest == ["--resume"];
+        let session = if choose { ambient::Session::Last } else { session(new, &mut a)? };
+        if !choose {
+            a.no_options().and_then(|_| a.done())?;
+        }
+        if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+            return Err("Cube's terminal UI needs a terminal. Use cube ambient without one.".into());
+        }
+        return tui::run(session, choose);
     }
     let sub = a.rest.remove(0);
     if matches!(sub.as_str(), "--version" | "-V" | "version") {
@@ -260,6 +276,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "ambient" => ambient_cmd(a),
+        "sessions" => a.done().map(|_| list_sessions()),
         "agent" => agent_cmd(a),
         "click" => click(a),
         "menu" => menu(a),
@@ -318,9 +335,36 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// `cube ambient [--paused] [MESSAGE...]`: always-on mode without the TUI.
+/// The session `--new` or `--resume ID` names; one that can't be opened is an
+/// error here, before anything starts.
+fn session(new: bool, a: &mut Args) -> Result<ambient::Session, String> {
+    let id = a.opt("--resume")?;
+    match id {
+        Some(_) if new => Err("Use --new or --resume, not both".into()),
+        Some(id) if !sessions::root().join(&id).is_dir() => Err(format!("There is no session {id}. Run cube sessions to list them.")),
+        Some(id) => Ok(ambient::Session::Id(id)),
+        None if new => Ok(ambient::Session::New),
+        None => Ok(ambient::Session::Last),
+    }
+}
+
+/// `cube sessions`: the last used first.
+fn list_sessions() {
+    let all = sessions::list(&sessions::root());
+    if all.is_empty() {
+        println!("No saved sessions.");
+    }
+    for s in all {
+        println!("{:<24} {}  {:>8}  {}", s.id, clock::stamp(s.used), sessions::size(s.bytes), s.title);
+    }
+}
+
+/// `cube ambient [--paused] [--new | --resume ID] [MESSAGE...]`: always-on
+/// mode without the TUI.
 fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let paused = a.flag("--paused");
+    let new = a.flag("--new");
+    let session = session(new, &mut a)?;
     a.no_options()?;
     let cfg = config::Config::load();
     let (host, link) = cube_host::start(&cfg);
@@ -366,7 +410,7 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     });
     // stdin may close: `host` keeps the engine's commands open, so approvals
     // then wait out their two minutes.
-    let ran = ambient::run(cfg, &link, paused);
+    let ran = ambient::run(cfg, &link, &ambient::Start { paused, session, ..Default::default() });
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = printer.join();
     drop(host);
@@ -397,7 +441,7 @@ impl Echo {
     /// approval or a question that just opened.
     fn news(&mut self, s: &ambient::Shared) -> String {
         let mut out = String::new();
-        for (_, e) in s.entries_from(self.seen) {
+        for (_, e) in s.entries_from(self.seen).filter(|(_, e)| !e.restored) {
             out += &format!("{} {:<7} {}\n", e.clock, e.kind.label(), e.text);
         }
         self.seen = s.log_end();

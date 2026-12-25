@@ -76,7 +76,9 @@ fn status(s: &Shared) -> Value {
         let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
         json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices})
     });
-    let said: Vec<Value> = s.said.iter().chain(&s.sent).map(|(clock, text)| json!({"clock": clock, "text": text})).collect();
+    // One from another day has its date first; `clock` is the time alone.
+    let time = |clock: &str| clock.rsplit(' ').next().unwrap_or(clock).to_string();
+    let said: Vec<Value> = s.said.iter().chain(&s.sent).map(|(clock, text)| json!({"clock": time(clock), "text": text})).collect();
     json!({
         "type": "status",
         "protocol": PROTOCOL,
@@ -100,6 +102,12 @@ fn status(s: &Shared) -> Value {
         "voice": {"hearing": s.hearing.label(), "speaking": s.speaking},
         "character": s.character,
     })
+}
+
+/// Entries of a session opened again are no news: apps would say them, or
+/// act them out, as if they had just happened. Their numbers are skipped.
+fn news((_, e): &(u64, &Entry)) -> bool {
+    !e.restored
 }
 
 fn log_line(seq: u64, e: &Entry) -> Value {
@@ -208,7 +216,7 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         }
         "pause" => _ = cube.pause.set(true, &peer.name),
         "resume" => _ = cube.pause.set(false, &peer.name),
-        "forget" => cube.forget()?,
+        "forget" => cube.new_session()?,
         "listen" => {
             // The first time, listening downloads Whisper (250 MB): only when
             // the app says so. Missing files are turned down here; damaged
@@ -336,7 +344,7 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
             // Cube's own from now: before `hello`, or without one.
             reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, ..Default::default() });
             let s = reach.cube.shared.lock();
-            let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
+            let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).filter(news).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
             let now = status(&s).to_string() + "\n";
             let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone() };
             if c.send(now + &backlog) {
@@ -374,7 +382,7 @@ fn send_news(shared: &Board, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
         version = shared.version();
         let now = status(&s).to_string() + "\n";
         let from = cs.iter().map(|c| c.seen).min().unwrap_or(0);
-        let lines: Vec<(u64, String)> = s.entries_from(from).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
+        let lines: Vec<(u64, String)> = s.entries_from(from).filter(news).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
         let end = s.log_end();
         drop(s);
         cs.retain_mut(|c| {

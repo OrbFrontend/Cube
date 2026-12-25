@@ -40,7 +40,12 @@
 //! is the brief. The next look reads it first and makes a look due right
 //! away; afterwards it stays in the conversation, so an instruction keeps
 //! applying, and when its look is dropped it moves to the conversation's head.
-//! It is also kept across restarts (said.json) until `Cmd::Forget`.
+//!
+//! All of it is a session, kept on disk (`sessions`): the next start goes on
+//! where this one ended, paused, and older ones can be opened again. The
+//! engine saves when it takes in a message, after each model call and before
+//! what it calls for runs, and after that. A call Cube stopped during is
+//! never run again: the model hears that what it did is unknown.
 //!
 //! What the model decided before it read your message doesn't run: a call is
 //! held back, a batch stops before its next step. A shell command that is
@@ -62,11 +67,12 @@
 //! Only the model ends the conversation, by calling `end` with a reason once
 //! every request is finished and nothing is left to watch for. The reason
 //! is shown as a reply, and Cube looks and spends nothing until you write
-//! again (kept across restarts, in ended.json). Without it every change on screen would cost a
+//! again. Without it every change on screen would cost a
 //! look for good.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::Weak;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -78,11 +84,14 @@ use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
 
+use crate::sessions::{self, Loaded, Store};
 use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan, Scope};
+use crate::clock::{self, now_ms};
 use crate::config::Config;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Info,
     Look,
@@ -137,11 +146,14 @@ pub struct Entry {
     pub expression: Option<String>,
     /// What the TUI adds under the text once you open the entry.
     pub more: Option<String>,
+    /// From before this session was opened here: shown, but no news. It isn't
+    /// spoken or sent to apps.
+    pub restored: bool,
 }
 
 impl Entry {
     pub fn new(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
-        Self { clock: clock.into(), kind, text: text.into(), expression: None, more: None }
+        Self { clock: clock.into(), kind, text: text.into(), expression: None, more: None, restored: false }
     }
 }
 
@@ -236,6 +248,8 @@ pub struct Shared {
     /// Who the latest replies are from: a connected pet's character, by
     /// name. None: Cube itself.
     pub character: Option<String>,
+    /// The session open: it saves the log as it grows.
+    store: Arc<Mutex<Store>>,
 }
 
 /// What the microphone is doing.
@@ -265,7 +279,23 @@ impl Hearing {
 impl Shared {
     /// Add to the activity log, keeping the newest `LOG_KEPT` entries.
     pub fn push_log(&mut self, e: Entry) {
+        self.store().log(&e);
         self.log.push_back(e);
+        self.trim_log();
+    }
+
+    /// The session open. Never lock `Shared` while holding this.
+    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The id and title of the session open. The title is empty until you say something.
+    pub fn session(&self) -> (String, String) {
+        let store = self.store();
+        (store.id().into(), store.title().into())
+    }
+
+    fn trim_log(&mut self) {
         while self.log.len() > LOG_KEPT {
             self.log.pop_front();
             self.log_dropped += 1;
@@ -291,15 +321,24 @@ impl Shared {
         }
     }
 
-    /// Start over as if Cube had just started; what was spent still counts.
-    /// The log keeps what you sent from entry `asked` on, and what followed:
-    /// it came after you asked. Numbers go on, so readers miss nothing new.
-    fn clear(&mut self, asked: u64) {
-        let kept = self.entries_from(asked).find(|(_, e)| e.kind == Kind::User).map_or(self.log_end(), |(n, _)| n);
-        self.log.drain(..(kept - self.log_dropped) as usize);
-        self.log_dropped = kept;
+    /// Show another session: its log, `restored`, then the entries from `from`
+    /// on, which came after it was asked for. What was spent still counts.
+    /// Numbers only go up, so readers miss nothing new.
+    fn show_session(&mut self, restored: Vec<Entry>, from: u64) {
+        let from = from.max(self.log_dropped).min(self.log_end());
+        let kept = self.log.split_off((from - self.log_dropped) as usize);
+        // With nothing before them, the kept entries keep their numbers.
+        self.log_dropped = if restored.is_empty() { from } else { from + kept.len() as u64 };
+        self.log = restored.into_iter().chain(kept).collect();
+        self.trim_log();
         self.note.clear();
         (self.looks, self.commands, self.action_batches, self.context) = (0, 0, 0, None);
+    }
+
+    /// Where the entries of a session asked for at entry `asked` start: with
+    /// the first thing you sent since.
+    fn sent_since(&self, asked: u64) -> u64 {
+        self.entries_from(asked).find(|(_, e)| e.kind == Kind::User).map_or(self.log_end(), |(n, _)| n)
     }
 
     /// The number the next log entry gets.
@@ -326,7 +365,7 @@ impl Shared {
 }
 
 /// How many activity entries `Shared` keeps.
-const LOG_KEPT: usize = 500;
+pub(crate) const LOG_KEPT: usize = 500;
 
 /// `Shared` behind its lock, counting the changes made to it: every write
 /// through `lock` counts, so each reader (the TUI, the app socket, the
@@ -400,6 +439,8 @@ impl Drop for Guard<'_> {
 
 /// How Cube was paused when it starts paused.
 const STARTUP: &str = "startup";
+/// And when you open an older session.
+const OPENED: &str = "session opened";
 /// How a pause by a security rule's Stop is marked.
 pub const SECURITY_PAUSE: &str = "a security rule";
 
@@ -511,14 +552,19 @@ pub enum Cmd {
     Answer(u64, char),
     Reply(String),
     /// Something the user tells Cube: what to do, a correction, a question;
-    /// and when it was sent. Made by `Handle::say`, which logs it.
-    Say(String, Instant),
+    /// and when it was sent (ms since 1970). Made by `Handle::say`, which logs it.
+    Say(String, u64),
     /// Do it now (`Handle::run`): what the user wrote, if anything, and
     /// when; then back to the app they were in, and a look.
     Run(Option<String>, Instant),
-    /// Forget everything the user said, and what happened since; and the
-    /// number the next log entry had when asked.
-    Forget(u64),
+    /// Start a new session; and the number the next log entry had when
+    /// asked. What the user sent since is for the new one.
+    New(u64),
+    /// The same with the session of this id.
+    Open(String, u64),
+    /// Delete the session open now, for a new one; and where to move the
+    /// files its commands left, to keep them.
+    Delete { id: String, keep: Option<PathBuf>, asked: u64 },
 }
 
 /// What a connected app shows the user itself: Cube doesn't notify for it.
@@ -619,7 +665,7 @@ impl Handle {
             return Ok(false);
         }
         let at = self.show_sent(text);
-        self.send(Cmd::Say(text.into(), at))?;
+        self.send(Cmd::Say(text.into(), clock::ms_at(at)))?;
         Ok(true)
     }
 
@@ -649,6 +695,7 @@ impl Handle {
         let e = Entry::new(clock_at(at), Kind::User, text);
         let mut s = self.shared.lock();
         s.sent.push((e.clock.clone(), e.text.clone()));
+        s.store().sent(clock::ms_at(at), text);
         s.push_log(e);
         at
     }
@@ -691,10 +738,71 @@ impl Handle {
         self.send(Cmd::Answer(id, key))
     }
 
-    /// Forget everything you said, and what happened since.
-    pub fn forget(&self) -> Result<(), String> {
-        let asked = self.shared.lock().log_end();
-        self.send(Cmd::Forget(asked))
+    /// Start a new session. The one open now is kept, if sessions are saved.
+    pub fn new_session(&self) -> Result<(), String> {
+        let asked = self.leave();
+        self.send(Cmd::New(asked))
+    }
+
+    /// Open the session `id` instead of this one, paused. If it can't be
+    /// opened, Cube stays in this one and says why in the log.
+    pub fn open_session(&self, id: &str) -> Result<(), String> {
+        if self.session().0 == id {
+            return Ok(());
+        }
+        let asked = self.leave();
+        self.send(Cmd::Open(id.into(), asked))
+    }
+
+    /// What you send from now on is for another session.
+    fn leave(&self) -> u64 {
+        let s = self.shared.lock();
+        s.store().leave();
+        s.log_end()
+    }
+
+    /// See `Shared::session`.
+    pub fn session(&self) -> (String, String) {
+        self.shared.lock().session()
+    }
+
+    /// The saved sessions, last used first. It reads the disk.
+    pub fn sessions(&self) -> Vec<sessions::Listed> {
+        sessions::list(&self.sessions_root())
+    }
+
+    fn sessions_root(&self) -> PathBuf {
+        self.shared.lock().store().root()
+    }
+
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<(), String> {
+        if title.trim().is_empty() {
+            return Err("a session needs a title".into());
+        }
+        let root = {
+            let s = self.shared.lock();
+            let mut store = s.store();
+            if store.id() == id {
+                return store.rename(title);
+            }
+            store.root()
+        };
+        sessions::rename(&root, id, title)
+    }
+
+    /// Delete a session; the one open now gives way to a new one. With
+    /// `keep`, the files its shell commands left are moved, to the folder
+    /// this returns.
+    pub fn delete_session(&self, id: &str, keep: bool) -> Result<Option<PathBuf>, String> {
+        let root = self.sessions_root();
+        let keep = keep.then(|| root.with_file_name("work").join(id));
+        if self.session().0 == id {
+            let asked = self.leave();
+            self.send(Cmd::Delete { id: id.into(), keep: keep.clone(), asked })?;
+        } else {
+            sessions::delete(&root, id, keep.as_deref())?;
+        }
+        Ok(keep)
     }
 
     /// Changed settings, for the engine to take.
@@ -726,6 +834,63 @@ pub struct Link {
     frontends: Arc<Mutex<Vec<Frontend>>>,
     /// The last approval's id.
     asked: AtomicU64,
+    /// The open session's conversation while no engine has it.
+    parked: Mutex<Option<Parked>>,
+}
+
+/// A conversation between two engines: read from disk, or left by one that
+/// stopped for settings it can't run with.
+struct Parked {
+    transcript: Transcript,
+    state: sessions::State,
+}
+
+impl Parked {
+    /// One read from disk: what was going on when Cube stopped is over.
+    fn revive(l: Loaded) -> Self {
+        let Loaded { mut transcript, mut state, last, .. } = l;
+        // These may have done something; what else was called did nothing.
+        if let Some("computer" | "ask" | crate::tools::NAME) = transcript.unfinished() {
+            transcript.note(STOPPED_DURING);
+        }
+        transcript.finish();
+        if let Some(at) = state.job.take() {
+            transcript.note_next(format!("The shell command from {at} was still running when Cube stopped. What it did is unknown: check before repeating it."));
+        }
+        if !transcript.is_empty() || !state.earlier.is_empty() || !state.unread.is_empty() {
+            state.closed.get_or_insert(last);
+        }
+        Self { transcript, state }
+    }
+}
+
+/// The result of a call that hadn't ended when Cube did. It is never run again.
+const STOPPED_DURING: &str = "Cube stopped during this call. What it did is unknown: check before repeating it.";
+
+/// How a run starts.
+#[derive(Clone, Debug)]
+pub struct Start {
+    /// Paused, if there is anything to go on with.
+    pub paused: bool,
+    pub session: Session,
+    /// Where sessions are kept: `sessions` in the settings folder.
+    pub root: PathBuf,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Self { paused: false, session: Session::Last, root: sessions::root() }
+    }
+}
+
+/// The session to start in.
+#[derive(Clone, Debug, Default)]
+pub enum Session {
+    /// The last one, or a new one if there is none.
+    #[default]
+    Last,
+    New,
+    Id(String),
 }
 
 impl Link {
@@ -745,6 +910,93 @@ impl Link {
             pause: handle.pause.clone(),
             frontends: handle.frontends.clone(),
             asked: AtomicU64::new(0),
+            parked: Mutex::new(None),
+        }
+    }
+
+    /// Change the open session. Lock `shared` first if you need both.
+    fn store<T>(&self, change: impl FnOnce(&mut Store) -> T) -> T {
+        change(&mut self.shared.lock().store())
+    }
+
+    /// Open the session Cube starts in. Whatever goes wrong with a saved one,
+    /// there is one: a new one.
+    fn open(&self, cfg: &Config, start: &Start) {
+        let root = &start.root;
+        if cfg.save_sessions {
+            self.import_older(cfg, root);
+        }
+        let id = match &start.session {
+            Session::New => None,
+            Session::Id(id) => Some(id.clone()),
+            // With saving off a conversation is over once Cube quits.
+            Session::Last => sessions::last(root).filter(|_| cfg.save_sessions),
+        };
+        let opened = id.map(|id| Store::open(root, &id, cfg.save_sessions));
+        let (store, loaded, failed) = match opened {
+            Some(Ok((store, loaded))) => (store, Some(loaded), None),
+            Some(Err(e)) => (Store::new(root, cfg.save_sessions), None, Some(e)),
+            None => (Store::new(root, cfg.save_sessions), None, None),
+        };
+        let parked = self.enter(store, loaded, 0, |old| old.close(&Value::Null, Default::default()));
+        *self.parked.lock().unwrap() = Some(parked);
+        if let Some(e) = failed {
+            self.log(Kind::Error, format!("Could not open the session: {e}. This is a new one."));
+        }
+    }
+
+    /// Show `store` instead of the session open now, which `close` ends, and
+    /// give it the entries from `from` on and what was sent for it.
+    fn enter(&self, mut store: Store, loaded: Option<Loaded>, from: u64, close: impl FnOnce(&mut Store) -> Vec<(u64, String)>) -> Parked {
+        let mut loaded = loaded.unwrap_or_else(|| Loaded { transcript: Transcript::new("", cube_llm::Ttl::Hour), state: Default::default(), log: vec![], last: 0, damaged: None });
+        let (log, last, damaged) = (std::mem::take(&mut loaded.log), loaded.last, loaded.damaged.take());
+        let title = store.title().to_string();
+        {
+            let mut s = self.shared.lock();
+            s.show_session(log, from);
+            let mut now = s.store();
+            now.leave();
+            for (at, text) in close(&mut now) {
+                store.sent(at, &text);
+            }
+            s.log.iter().for_each(|e| store.log(e));
+            *now = store;
+        }
+        if last > 0 {
+            self.log(Kind::Info, format!("Session “{title}” · last used {}", clock::stamp(last)));
+        }
+        if let Some(why) = damaged {
+            self.log(Kind::Error, format!("Only part of the session could be read: {why}. The damaged file is kept in its folder."));
+        }
+        Parked::revive(loaded)
+    }
+
+    /// End the session: Cube quits.
+    fn close(&self) {
+        if let Some(mut p) = self.parked.lock().unwrap().take() {
+            let whole = p.transcript.checkpoint();
+            self.store(|s| s.close(&whole, p.state));
+        }
+    }
+
+    /// What Cube kept before it had sessions becomes one, once.
+    fn import_older(&self, cfg: &Config, root: &std::path::Path) {
+        // Beside the sessions: the settings folder.
+        let dir = root.parent().unwrap_or(root);
+        let mut older = match crate::config::older(dir) {
+            Some(o) => o,
+            None if sessions::last(root).is_some() => return,
+            // From an older config still: its brief is the first thing you said.
+            None => {
+                let said = cfg.legacy_brief.iter().filter(|b| !b.trim().is_empty()).map(|b| (clock(), b.trim().to_string())).collect();
+                crate::config::Older { said, ended: None, at: now_ms() }
+            }
+        };
+        older.said.drain(..older.said.len().saturating_sub(USER_KEPT));
+        let imported = if older.said.is_empty() { Ok(()) } else { sessions::import(root, &older.said, older.ended, older.at).map(drop) };
+        match imported {
+            Ok(()) => crate::config::remove_older(dir),
+            Err(e) => self.log(Kind::Error, format!("Could not make a session of your earlier messages: {e}. They stay in said.json.")),
         }
     }
 
@@ -772,7 +1024,10 @@ impl Link {
     /// A model client that ends its calls when Cube quits or pauses.
     fn client(&self, cfg: &Config) -> Client {
         let paused = self.pause.on.clone();
-        cfg.client().with_abort(self.abort.clone()).with_halt(move || paused.load(Ordering::SeqCst), LOOK_PAUSED)
+        let mut client = cfg.client().with_abort(self.abort.clone()).with_halt(move || paused.load(Ordering::SeqCst), LOOK_PAUSED);
+        // The provider that holds the session's cache is found by it again.
+        client.session = self.store(|s| s.route().to_string());
+        client
     }
 
     fn log(&self, kind: Kind, text: impl Into<String>) {
@@ -801,7 +1056,7 @@ impl Link {
 
     /// Show the choices for this request and return the answer: one of
     /// `scope`'s keys, 'n' for anything else. None: no answer within
-    /// `APPROVAL_TIMEOUT`, or you paused or quit instead.
+    /// `APPROVAL_TIMEOUT`, or you paused, quit or left the session instead.
     fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> Option<char> {
         let before = self.shared.lock().state.clone();
         let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -815,8 +1070,8 @@ impl Link {
         }
         let t = Instant::now();
         let answer = loop {
-            // Pausing or quitting while asked runs nothing.
-            if self.pause.is_on() || t.elapsed() >= APPROVAL_TIMEOUT {
+            // Pausing, quitting or leaving while asked runs nothing.
+            if self.pause.is_on() || self.leaving() || t.elapsed() >= APPROVAL_TIMEOUT {
                 break None;
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
@@ -838,10 +1093,15 @@ impl Link {
         answer
     }
 
-    /// You wrote something the engine hasn't taken in: what the model
-    /// decided is from before it.
+    /// You wrote something the engine hasn't taken in, or asked for another
+    /// session: what the model decided is from before it.
     fn wrote(&self) -> bool {
-        !self.shared.lock().sent.is_empty()
+        !self.shared.lock().sent.is_empty() || self.leaving()
+    }
+
+    /// You asked for another session.
+    fn leaving(&self) -> bool {
+        self.store(|s| s.leaving())
     }
 
     fn next_cmd(&self) -> Option<Cmd> {
@@ -863,9 +1123,10 @@ impl Link {
 /// key, say), show why and start again with the next settings; what the
 /// user says meanwhile waits for the engine, as `Handle::say` showed it
 /// would. Returns once the user quits or every `Handle` is gone.
-pub fn run_until_quit(mut cfg: Config, link: &Link, start_paused: bool) {
+pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
+    link.open(&cfg, start);
     let mut shown = String::new();
-    while let Err(e) = run(cfg.clone(), link, start_paused) {
+    while let Err(e) = run_engine(cfg.clone(), link, start.paused) {
         {
             let mut s = link.shared.lock();
             s.state = State::Unavailable(e.clone());
@@ -878,15 +1139,27 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start_paused: bool) {
             match link.rx.recv() {
                 Ok(Cmd::Config(c)) => break Some(*c),
                 Ok(Cmd::Quit) | Err(_) => break None,
-                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::Forget(_))) => link.deferred.lock().unwrap().push(c),
+                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(_)) => {}
             }
         };
-        let Some(c) = changed else { return };
+        let Some(c) = changed else { break };
+        if c.save_sessions != cfg.save_sessions {
+            link.store(|s| s.set_on(c.save_sessions));
+        }
         cfg = c;
         link.shared.lock().state = State::Starting;
     }
+    link.close();
+}
+
+/// Run the engine once: an Err says why it can't start or go on.
+pub fn run(cfg: Config, link: &Link, start: &Start) -> Result<(), String> {
+    link.open(&cfg, start);
+    let ran = run_engine(cfg, link, start.paused);
+    link.close();
+    ran
 }
 
 /// Local wall-clock time, HH:MM:SS.
@@ -896,43 +1169,7 @@ pub fn clock() -> String {
 
 /// Local wall-clock time of `at`, past or future, HH:MM:SS.
 pub fn clock_at(at: Instant) -> String {
-    let now = Instant::now();
-    clock_shifted(if at > now { (at - now).as_secs() as i64 } else { -((now - at).as_secs() as i64) })
-}
-
-/// Local wall-clock time `secs` from now (negative: ago), HH:MM:SS.
-#[cfg(unix)]
-fn clock_shifted(secs: i64) -> String {
-    let t = unsafe { libc::time(std::ptr::null_mut()) } + secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
-}
-
-/// Local wall-clock time `secs` from now (negative: ago), HH:MM:SS: the
-/// local time now, shifted (a DST change in between is off by its hour, once).
-#[cfg(windows)]
-fn clock_shifted(secs: i64) -> String {
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        weekday: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        ms: u16,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(t: *mut SystemTime);
-    }
-    let mut now = SystemTime::default();
-    unsafe { GetLocalTime(&mut now) };
-    let secs = (now.hour as i64 * 3600 + now.minute as i64 * 60 + now.second as i64 + secs).rem_euclid(86_400);
-    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    clock::time(clock::ms_at(at))
 }
 
 /// Always-on decisions use the current view and message history. The tool
@@ -1226,8 +1463,8 @@ struct Engine<'a> {
     earlier: Vec<(String, String)>,
     /// What the user said in looks still in the conversation, by look id.
     heard: Vec<(u128, String, String)>,
-    /// What the user said since the last look, and when.
-    inbox: Vec<(Instant, String)>,
+    /// What the user said since the last look, and when (ms since 1970).
+    inbox: Vec<(u64, String)>,
     /// Per view (`WINDOW`, or each display id in screen mode): what was seen and looked at.
     watches: std::collections::HashMap<u32, Watch>,
     /// Screen mode: the display your front window is on.
@@ -1266,7 +1503,14 @@ struct Engine<'a> {
     /// started (clock time). One at a time.
     job: Option<(String, Job)>,
     /// Where shell commands were when the shell was turned off.
-    folder: Option<std::path::PathBuf>,
+    folder: Option<PathBuf>,
+    /// The folder they start in: the session's.
+    work: PathBuf,
+    /// The session was closed then, and the model hasn't heard.
+    closed: Option<u64>,
+    /// The conversation is from disk: before its first request it is fitted
+    /// to the model in use.
+    refit: bool,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
     /// A wake that came due; the next successful look reads it.
@@ -1377,20 +1621,27 @@ fn chats(on: &[&str], scope: Scope) -> bool {
 
 /// A look the model asked for (`wake`).
 struct Wake {
-    due: Instant,
-    /// `due` as a clock time, as the model and the TUI see it.
-    at: String,
+    /// In ms since 1970: it holds while Cube is closed.
+    due: u64,
     check: String,
+    /// It came due while Cube was closed.
+    late: bool,
 }
 
 impl Wake {
     /// What the model reads once it is due.
     fn says(&self) -> String {
-        format!("Your wake for {} is due: {}", self.at, self.check)
+        let late = if self.late { "came due while Cube was closed, so it is late" } else { "is due" };
+        format!("Your wake for {} {late}: {}", self.at(), self.check)
+    }
+
+    /// `due` as a clock time, as the model and the TUI see it.
+    fn at(&self) -> String {
+        clock::time_or_date(self.due)
     }
 }
 
-pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
+fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     // Without a key or a model nothing would work: don't start capture (and
     // its screen-sharing dialog) for that.
     if let Some(e) = cfg.not_ready() {
@@ -1402,87 +1653,36 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         link.log(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
     }
     crate::ahead::warm();
-    let ctx = Ctx::new(home, options(&cfg)?, true, Arc::new(agent::Terminal { home }));
+    let Some(parked) = link.parked.lock().unwrap().take() else { return Err("no session is open".into()) };
     link.shared.lock().model = client.model.clone();
-    let said = crate::config::load_said().unwrap_or_else(|| {
-        // From an older config: its brief is the first thing you said.
-        let said = cfg.legacy_brief.iter().filter(|b| !b.trim().is_empty()).map(|b| (clock(), b.trim().to_string())).collect();
-        let _ = crate::config::save_said(&said);
-        said
-    });
-    let mut earlier = said.clone();
-    earlier.drain(..earlier.len().saturating_sub(USER_KEPT));
-    let transcript = Transcript::new(head(&earlier), cube_llm::Ttl::Hour);
-    // With nothing said yet there's nothing to pause: Cube holds until you speak.
-    if start_paused && !said.is_empty() {
-        link.pause.set(true, STARTUP);
-    }
-    let paused = link.pause.is_on();
-    let mut e = Engine {
-        cfg,
-        link,
-        ctx,
-        client,
-        paused,
-        paused_at: paused.then(|| (clock(), link.pause.how())),
-        quit: false,
-        stopped: None,
-        home,
-        held: None,
-        until: None,
-        secured: None,
-        transcript,
-        earlier,
-        heard: vec![],
-        inbox: vec![],
-        watches: Default::default(),
-        here: None,
-        last_view: None,
-        last_look: None,
-        follow_up: false,
-        after_batch: None,
-        since_batch: None,
-        refused: None,
-        next_check: Instant::now(),
-        every: CHECK_MIN,
-        spending: Spending::default(),
-        warned_cost: false,
-        dead: vec![],
-        turn: 0,
-        failed_looks: 0,
-        unread_result: false,
-        ran_at: None,
-        job: None,
-        folder: None,
-        wake: None,
-        woke: None,
-        settle: None,
-        ended: if said.is_empty() { None } else { crate::config::load_ended() },
-        target: None,
-        target_win: None,
-        run: None,
-        place: None,
-        character: None,
-    };
+    let mut e = Engine::new(cfg, link, client, home);
     if let Some(cmd) = session::capture_fix() {
         link.log(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
     }
-    e.publish_said();
+    e.install(parked);
+    // With nothing said yet there's nothing to pause: Cube holds until you speak.
+    let said = !e.said().is_empty();
+    if start_paused && said {
+        link.pause.set(true, STARTUP);
+    }
+    e.paused = link.pause.is_on();
+    e.paused_at = e.paused.then(|| (clock(), link.pause.how()));
     e.report_rules();
     e.report_scope();
-    if paused {
+    if e.paused {
         let how = link.pause.how();
         link.set_state(State::Paused(how.clone()));
         let resume = format!("Resume with {}", crate::os::PAUSE_SHORT);
         link.log(Kind::Pause, if how == STARTUP { format!("Started paused. {resume}.") } else { format!("paused ({how}). {resume}.") });
-    } else if said.is_empty() && !link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
+    } else if !said && !link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
         link.log(Kind::Info, "Send a message to start watching");
     } else {
         link.log(Kind::Info, format!("watching · model {}", e.client.model));
     }
     e.main_loop();
-    if let Some((_, job)) = e.take_job() {
-        job.stop("Cube quit");
+    if let Some((at, job)) = e.take_job() {
+        let ended = job.stop("Cube quit");
+        e.job_ended(&at, ended);
     }
     e.ctx.release_cursor();
     if let Some(g) = e.ctx.ghost.as_mut() {
@@ -1491,22 +1691,78 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     if e.stopped.is_some() {
         e.hand_back_unread();
     }
+    e.save();
+    let state = e.state();
+    *link.parked.lock().unwrap() = Some(Parked { transcript: e.transcript, state });
     e.stopped.map_or(Ok(()), Err)
 }
 
-fn options(cfg: &Config) -> Result<agent::Options, String> {
-    let code = if cfg.tool_on(crate::tools::NAME) {
-        let ts = agent::now_secs();
-        Some(crate::tools::Tools::new(crate::config::dir().join(format!("work/{ts}")), cfg.approval_policy == agent::ApprovalPolicy::Never)?)
-    } else {
-        None
-    };
-    Ok(agent::Options { code, ..options_without_shell(cfg) })
+/// The settings' options, with shell commands that start in `work`.
+fn options(cfg: &Config, work: &std::path::Path) -> agent::Options {
+    let code = cfg.tool_on(crate::tools::NAME).then(|| crate::tools::Tools::later(work.into(), cfg.approval_policy == agent::ApprovalPolicy::Never));
+    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
-/// The settings' options, with shell commands off.
-fn options_without_shell(cfg: &Config) -> agent::Options {
-    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code: None, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+/// The folder shell commands start in: the session's, or one of its own for
+/// a session that isn't saved.
+fn work_dir(link: &Link) -> PathBuf {
+    link.store(|s| s.work()).unwrap_or_else(|| crate::config::dir().join(format!("work/{}", now_ms())))
+}
+
+impl<'a> Engine<'a> {
+    fn new(cfg: Config, link: &'a Link, client: Client, home: Option<i32>) -> Self {
+        let work = work_dir(link);
+        let ctx = Ctx::new(home, options(&cfg, &work), true, Arc::new(agent::Terminal { home }));
+        Self {
+            cfg,
+            link,
+            ctx,
+            client,
+            paused: false,
+            paused_at: None,
+            quit: false,
+            stopped: None,
+            home,
+            held: None,
+            until: None,
+            secured: None,
+            transcript: Transcript::new("", cube_llm::Ttl::Hour),
+            earlier: vec![],
+            heard: vec![],
+            inbox: vec![],
+            watches: Default::default(),
+            here: None,
+            last_view: None,
+            last_look: None,
+            follow_up: false,
+            after_batch: None,
+            since_batch: None,
+            refused: None,
+            next_check: Instant::now(),
+            every: CHECK_MIN,
+            spending: Spending::default(),
+            warned_cost: false,
+            dead: vec![],
+            turn: 0,
+            failed_looks: 0,
+            unread_result: false,
+            ran_at: None,
+            job: None,
+            folder: None,
+            work,
+            closed: None,
+            refit: false,
+            wake: None,
+            woke: None,
+            settle: None,
+            ended: None,
+            target: None,
+            target_win: None,
+            run: None,
+            place: None,
+            character: None,
+        }
+    }
 }
 
 impl Engine<'_> {
@@ -1516,6 +1772,7 @@ impl Engine<'_> {
             if self.quit {
                 break;
             }
+            self.report_trouble();
             self.collect_job();
             let now = Instant::now();
             if self.sync_pause() {
@@ -1562,7 +1819,20 @@ impl Engine<'_> {
                 }
                 Cmd::Say(text, at) => self.hear(text, at),
                 Cmd::Run(text, at) => self.go(text, at),
-                Cmd::Forget(asked) => self.forget(asked),
+                Cmd::New(asked) => self.switch(None, asked),
+                Cmd::Open(id, asked) => self.switch(Some(&id), asked),
+                Cmd::Delete { id, keep, asked } => {
+                    let root = self.link.store(|s| s.root());
+                    if self.link.store(|s| s.id() == id) {
+                        self.switch(None, asked);
+                    }
+                    // One never saved has nothing to delete.
+                    if root.join(&id).exists()
+                        && let Err(e) = sessions::delete(&root, &id, keep.as_deref())
+                    {
+                        self.link.log(Kind::Error, format!("Could not delete the session: {e}"));
+                    }
+                }
             }
         }
     }
@@ -1576,15 +1846,7 @@ impl Engine<'_> {
             return;
         }
         let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.scope != self.cfg.scope;
-        // What the settings say always applies, the approval policy first;
-        // shell commands that can't get their folder stay off, and say so.
-        let mut failed = None;
-        let opts = changed.then(|| {
-            options(&cfg).unwrap_or_else(|e| {
-                failed = Some(e);
-                agent::Options { code: None, ..options_without_shell(&cfg) }
-            })
-        });
+        let opts = changed.then(|| options(&cfg, &self.work));
         if !cfg.same_endpoint(&self.cfg) {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
@@ -1599,6 +1861,7 @@ impl Engine<'_> {
             self.link.shared.lock().model = self.client.model.clone();
         }
         self.client.options = cfg.options();
+        self.link.store(|s| s.set_model(&self.client.model));
         if let Some(mut o) = opts {
             // The conversation goes on, and the model takes commands to start
             // where the last one ended, also once the shell is back on.
@@ -1633,16 +1896,17 @@ impl Engine<'_> {
         if cfg.tools != self.cfg.tools {
             self.refused = None;
         }
-        self.cfg = cfg;
-        match failed {
-            Some(e) => self.link.log(Kind::Error, format!("Settings applied, but shell commands stay off: {e}. Turn them off and on again to retry.")),
-            None => self.link.log(Kind::Info, "settings applied"),
+        if cfg.save_sessions != self.cfg.save_sessions {
+            self.link.store(|s| s.set_on(cfg.save_sessions));
+            self.save();
         }
+        self.cfg = cfg;
+        self.link.log(Kind::Info, "settings applied");
     }
 
     /// Queue a message for the next look, and make that look due now.
     /// `say` logged it when it was sent, at `at`.
-    fn hear(&mut self, text: String, at: Instant) {
+    fn hear(&mut self, text: String, at: u64) {
         // A message to answer: a run before it doesn't hold the chat back.
         self.run = None;
         self.refused = None;
@@ -1655,8 +1919,10 @@ impl Engine<'_> {
             if !s.sent.is_empty() {
                 s.sent.remove(0);
             }
+            s.store().took();
         }
-        self.save_said();
+        self.publish_said();
+        self.save();
         self.look_now(self.here_key());
     }
 
@@ -1669,9 +1935,12 @@ impl Engine<'_> {
         if inbox.is_empty() {
             return;
         }
-        self.save_said();
         self.publish_said();
-        self.link.shared.lock().sent.splice(0..0, shown);
+        {
+            let mut s = self.link.shared.lock();
+            s.sent.splice(0..0, shown);
+            s.store().hand_back(inbox.iter().cloned());
+        }
         self.link.deferred.lock().unwrap().splice(0..0, inbox.into_iter().map(|(t, m)| Cmd::Say(m, t)));
     }
 
@@ -1679,10 +1948,11 @@ impl Engine<'_> {
     /// you were in and look (`Run`). Asked at `at`.
     fn go(&mut self, text: Option<String>, at: Instant) {
         match text {
-            Some(t) => self.hear(t, at),
+            Some(t) => self.hear(t, clock::ms_at(at)),
             None => {
                 self.refused = None;
                 self.reopen();
+                self.save();
                 self.look_now(self.here_key());
             }
         }
@@ -1742,35 +2012,125 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Start over: nothing said, nothing happened. Cube holds until you speak.
-    fn forget(&mut self, asked: u64) {
-        if let Some((_, job)) = self.take_job() {
-            job.stop("the conversation was cleared");
+    /// Go to another session, `id` or a new one. What the user sent since the
+    /// log entry `asked` is for that one. If it can't be opened, stay here.
+    fn switch(&mut self, id: Option<&str>, asked: u64) {
+        if id.is_some_and(|id| self.link.store(|s| s.id() == id)) {
+            self.link.store(|s| s.stay());
+            return self.save();
         }
-        self.folder = None;
-        if let Some(t) = &mut self.ctx.opts.code {
-            t.go_back();
+        self.link.store(|s| s.leave());
+        let (root, on) = (self.link.store(|s| s.root()), self.cfg.save_sessions);
+        let opened = match id {
+            None => Ok((Store::new(&root, on), None)),
+            Some(id) => Store::open(&root, id, on).map(|(s, l)| (s, Some(l))),
+        };
+        let (store, loaded) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                self.link.store(|s| s.stay());
+                self.save();
+                self.link.log(Kind::Error, format!("Could not open the session: {e}"));
+                return;
+            }
+        };
+        if let Some((at, job)) = self.take_job() {
+            let ended = job.stop("the user left this session");
+            self.job_ended(&at, ended);
         }
+        self.save();
+        let (whole, state) = (self.transcript.checkpoint(), self.state());
+        let from = self.link.shared.lock().sent_since(asked);
+        // Paused before it shows: an old request never acts on today's screen by itself.
+        if loaded.is_some() {
+            self.link.pause.set(true, OPENED);
+        }
+        let parked = self.link.enter(store, loaded, from, |old| old.close(&whole, state));
+        self.install(parked);
+    }
+
+    /// Go on with this conversation, and with nothing from the one before.
+    fn install(&mut self, p: Parked) {
+        let Parked { transcript, state } = p;
         self.refused = None;
         self.follow_up = false;
         self.failed_looks = 0;
         self.unread_result = false;
         self.ran_at = None;
-        self.inbox.clear();
-        self.ctx.leave_zoom("the conversation was cleared");
+        self.ctx.leave_zoom("another session was opened");
         self.dead.clear();
-        self.transcript.clear();
-        self.earlier.clear();
-        self.heard.clear();
-        self.transcript.head.clear();
-        (self.wake, self.woke) = (None, None);
         self.settle = None;
         self.run = None;
-        self.reopen();
+        self.woke = None;
+        self.transcript = transcript;
+        self.transcript.keep_changes();
+        self.transcript.head = head(&state.earlier);
+        self.refit = !self.transcript.is_empty();
+        self.earlier = state.earlier;
+        self.heard = state.heard.into_iter().map(|(id, at, m)| (id.into(), at, m)).collect();
+        self.inbox = state.unread;
+        self.ended = state.ended;
+        self.closed = state.closed;
+        self.wake = state.wake.map(|w| Wake { late: w.due < now_ms(), due: w.due, check: w.check });
+        // Its own folder, and no approval from another session.
+        self.work = work_dir(self.link);
+        self.ctx.opts = options(&self.cfg, &self.work);
+        self.folder = state.folder.map(PathBuf::from);
+        if let Some(t) = &mut self.ctx.opts.code
+            && let Some(folder) = self.folder.take()
+        {
+            t.go_to(folder);
+        }
+        self.client.session = self.link.store(|s| {
+            s.set_model(&self.client.model);
+            s.route().to_string()
+        });
+        self.settle_in();
         self.publish_wake();
-        self.save_said();
+        self.publish_said();
+        if self.refit {
+            self.publish_context();
+        }
+        self.save();
         self.relook();
-        self.link.shared.lock().clear(asked);
+    }
+
+    /// What a session keeps besides the transcript.
+    fn state(&self) -> sessions::State {
+        let folder = match &self.ctx.opts.code {
+            Some(t) => t.moved().then(|| t.folder()),
+            None => self.folder.as_deref(),
+        };
+        sessions::State {
+            earlier: self.earlier.clone(),
+            heard: self.heard.iter().map(|(id, at, m)| (*id as u64, at.clone(), m.clone())).collect(),
+            unread: self.inbox.clone(),
+            sent: vec![],
+            wake: self.woke.as_ref().or(self.wake.as_ref()).map(|w| sessions::Wake { due: w.due, check: w.check.clone() }),
+            folder: folder.map(|f| f.to_string_lossy().into_owned()),
+            ended: self.ended.clone(),
+            job: self.job.as_ref().map(|(at, _)| at.clone()),
+            closed: self.closed,
+        }
+    }
+
+    /// Save what changed since the last time.
+    fn save(&mut self) {
+        let state = self.state();
+        if self.link.store(|s| s.wants_checkpoint()) {
+            let whole = self.transcript.checkpoint();
+            self.link.store(|s| s.checkpoint(&whole, state));
+        } else {
+            let changes = self.transcript.take_changes();
+            self.link.store(|s| s.save(changes, state));
+        }
+    }
+
+    /// Saving failed: said once, and Cube goes on in memory.
+    fn report_trouble(&self) {
+        if let Some(e) = self.link.store(|s| s.trouble()) {
+            self.link.log(Kind::Error, format!("Could not save the session: {e}. It goes on in memory."));
+        }
     }
 
     /// The model calls `end`: no more looks, wakes or settle looks until you
@@ -1781,9 +2141,6 @@ impl Engine<'_> {
         (self.wake, self.woke, self.settle) = (None, None, None);
         self.publish_wake();
         self.ended = Some(reason.to_string());
-        if let Err(e) = crate::config::save_ended(self.ended.as_deref()) {
-            self.link.log(Kind::Error, format!("Could not save that the conversation ended: {e}"));
-        }
         let mut entry = crate::triage::Outcome::Finished.json(reason);
         (entry["ts"], entry["mode"], entry["turns"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
         agent::audit(entry);
@@ -1794,14 +2151,10 @@ impl Engine<'_> {
         self.transcript.note("Ended. Cube looks again only when the user writes.");
     }
 
-    /// You wrote, or cleared the conversation: an ended one goes on.
+    /// You wrote: an ended conversation goes on.
     fn reopen(&mut self) {
         self.settle_in();
-        if self.ended.take().is_some()
-            && let Err(e) = crate::config::save_ended(None)
-        {
-            self.link.log(Kind::Error, format!("Could not save that the conversation goes on: {e}"));
-        }
+        self.ended = None;
     }
 
     /// What the user said that Cube still keeps: read (at the head, then in
@@ -1814,7 +2167,7 @@ impl Engine<'_> {
 
     /// What the user said since the last look, with its clock time.
     fn unread(&self) -> Vec<(String, String)> {
-        self.inbox.iter().map(|(t, m)| (clock_at(*t), m.clone())).collect()
+        self.inbox.iter().map(|(t, m)| (clock::time_or_date(*t), m.clone())).collect()
     }
 
     /// After a look and what it led to, so a summary never comes between
@@ -1838,6 +2191,7 @@ impl Engine<'_> {
             spending.add(p.cost);
             Ok(p.text)
         });
+        let retired = done.note.is_some();
         if let Some(note) = done.note {
             self.link.log(Kind::Info, note);
             let hour = self.spending.hour();
@@ -1847,6 +2201,10 @@ impl Engine<'_> {
         if keep_earlier(&mut self.earlier, &mut self.heard, &done.looks) {
             self.transcript.head = head(&self.earlier);
             self.publish_said();
+        }
+        if retired {
+            let (whole, state) = (self.transcript.checkpoint(), self.state());
+            self.link.store(|s| s.checkpoint(&whole, state));
         }
         self.publish_context();
     }
@@ -1867,17 +2225,17 @@ impl Engine<'_> {
         let Some(minutes) = wake["minutes"].as_f64().filter(|m| m.is_finite()) else { return };
         let minutes = minutes.clamp(WAKE_MIN, 120.0);
         let check = wake["check"].as_str().unwrap_or("").trim().to_string();
-        let due = Instant::now() + Duration::from_secs_f64(minutes * 60.0);
-        let at = clock_at(due);
+        let wake = Wake { due: now_ms() + (minutes * 60_000.0) as u64, check, late: false };
+        let (at, check) = (wake.at(), &wake.check);
         self.link.log(Kind::Info, if check.is_empty() { format!("wake at {at}") } else { format!("wake at {at} · {check}") });
         self.transcript.note(format!("Wake set for {at}: {check}"));
-        self.wake = Some(Wake { due, at, check });
+        self.wake = Some(wake);
         self.publish_wake();
     }
 
     /// Whether the wake came due just now: the next look or chat reads it.
     fn wake_due(&mut self) -> bool {
-        if self.wake.as_ref().is_none_or(|w| Instant::now() < w.due) {
+        if self.wake.as_ref().is_none_or(|w| now_ms() < w.due) {
             return false;
         }
         self.woke = self.wake.take();
@@ -1888,15 +2246,7 @@ impl Engine<'_> {
     /// Show the pending wake in the TUI.
     fn publish_wake(&self) {
         let mut s = self.link.shared.lock();
-        s.wake = self.wake.as_ref().map(|w| (w.at.clone(), w.check.clone()));
-    }
-
-    /// Show what the user said after a change, and keep it for next time.
-    fn save_said(&self) {
-        self.publish_said();
-        if let Err(e) = crate::config::save_said(&self.said()) {
-            self.link.log(Kind::Error, format!("Could not save conversation context: {e}"));
-        }
+        s.wake = self.wake.as_ref().map(|w| (clock::time(w.due), w.check.clone()));
     }
 
     /// Catch up with the pause switch: say what changed, once. True while paused.
@@ -1920,6 +2270,7 @@ impl Engine<'_> {
         } else {
             if let Some((at, by)) = self.paused_at.take()
                 && by != STARTUP
+                && by != OPENED
             {
                 self.transcript.note_next(if by.starts_with(SECURITY_PAUSE) {
                     format!("Cube paused itself at {at}, as text matching a security rule was on screen; the user resumed it at {}.", clock())
@@ -2602,12 +2953,41 @@ impl Engine<'_> {
 
     /// Send `look`, which reads `said`, and carry out the model's call. A
     /// chat (no `shot`) runs nothing on screen.
-    fn call(&mut self, mut look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
+    fn call(&mut self, look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
+        let done = self.ask_model(look, said, shot, started);
+        // Until here is saved, a call Cube stops during has no known end.
+        self.transcript.finish();
+        self.save();
+        done
+    }
+
+    /// A conversation from disk: say how long it was closed, and make it fit
+    /// the model in use, which may hold less than the one before.
+    fn catch_up(&mut self) {
+        if let Some(at) = self.closed.take() {
+            self.transcript.note_next(format!("Cube was closed on {} and this conversation resumed on {}. Windows and what is on screen may have changed.", clock::stamp(at), clock::stamp(now_ms())));
+        }
+        if std::mem::take(&mut self.refit) {
+            let listed = self.client.context_tokens();
+            self.transcript.fit(&self.client, listed);
+            self.compact();
+            // Pausing ends a summary: it is due again.
+            self.refit = self.link.pause.is_on();
+        }
+    }
+
+    /// The model call of `call`, and what it leads to.
+    fn ask_model(&mut self, mut look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         self.turn += 1;
         self.ran_at = None;
         let turn = self.turn;
         let view = shot.as_ref().map_or(self.here_key(), |s| s.view);
         // Paused during the capture or the listing: send nothing.
+        if self.sync_pause() {
+            self.relook_view(view);
+            return Ok(());
+        }
+        self.catch_up();
         if self.sync_pause() {
             self.relook_view(view);
             return Ok(());
@@ -2675,6 +3055,8 @@ impl Engine<'_> {
         self.transcript.fit(&self.client, context);
         self.publish_context();
         self.publish_said();
+        // Before anything it calls for runs.
+        self.save();
         if call.dropped > 0 {
             self.transcript.note(agent::dropped(&call));
         }
@@ -2812,7 +3194,7 @@ impl Engine<'_> {
                     self.unread_result = true;
                 } else if result.is_none() && unanswered.get() {
                     self.transcript.note(summary);
-                    not_approved(&mut self.transcript, None, "the shell command");
+                    self.not_approved(None, "the shell command");
                 } else {
                     // Output doesn't change the screen: without a turn of its
                     // own, the model might never read it. That is a look if
@@ -2915,6 +3297,7 @@ impl Engine<'_> {
         let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
         self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
         self.unread_result = true;
+        self.save();
     }
 
     /// The model's answer in a chat is to act on screen, with no screenshot
@@ -2947,7 +3330,7 @@ impl Engine<'_> {
                     self.transcript.note(PAUSED_BEFORE);
                 } else {
                     self.link.log(Kind::Yield, format!("Skipped desktop actions · switch to {name}"));
-                    not_approved(&mut self.transcript, answer, &format!("switch to {name}"));
+                    self.not_approved(answer, &format!("switch to {name}"));
                 }
                 return;
             }
@@ -2982,6 +3365,15 @@ impl Engine<'_> {
         }
     }
 
+    /// An approval that didn't come: you quit or left, or see `not_approved`.
+    fn not_approved(&mut self, answer: Option<char>, steps: &str) {
+        if answer.is_none() && (self.link.abort.load(Ordering::SeqCst) || self.link.leaving()) {
+            self.transcript.note(format!("Not done: the user closed this session before approving: {steps}."));
+        } else {
+            not_approved(&mut self.transcript, answer, steps);
+        }
+    }
+
     /// Wait for your answer to the model's question: the result of its `ask`.
     fn put_question(&mut self, q: &str, expression: Option<String>, view: u32) {
         let since = watch::now();
@@ -2996,6 +3388,10 @@ impl Engine<'_> {
                 paused = true;
                 break None;
             }
+            if self.link.leaving() {
+                self.transcript.note("Not answered: the user closed this session.");
+                return;
+            }
             if watch::esc_since(since) {
                 break Some(String::new());
             }
@@ -3003,6 +3399,7 @@ impl Engine<'_> {
                 Ok(Cmd::Reply(line)) => break Some(line.trim().to_string()),
                 Ok(Cmd::Quit) => {
                     self.quit = true;
+                    self.transcript.note("Not answered: the user closed Cube.");
                     return;
                 }
                 Ok(c) => self.link.deferred.lock().unwrap().push(c),
@@ -3098,7 +3495,7 @@ impl Engine<'_> {
         }));
         if !approved {
             self.link.log(Kind::Yield, format!("Skipped desktop actions · {steps}"));
-            not_approved(&mut self.transcript, answer, &steps);
+            self.not_approved(answer, &steps);
             return Ok(());
         }
         // Answering an approval means switching to Cube: allow longer to come back.
@@ -3383,13 +3780,15 @@ fn from_user(said: &[(String, String)]) -> String {
 }
 
 /// Move what the user said in looks dropped from the conversation to
-/// `earlier`, keeping the newest `USER_KEPT` there. True if any moved.
+/// `earlier`, with the date (a look's id is its time) and keeping the newest
+/// `USER_KEPT` there. True if any moved.
 fn keep_earlier(earlier: &mut Vec<(String, String)>, heard: &mut Vec<(u128, String, String)>, gone: &[Look]) -> bool {
     let before = heard.len();
     heard.retain(|(id, at, m)| {
         let dropped = gone.iter().any(|l| l.id == *id);
         if dropped {
-            earlier.push((at.clone(), m.clone()));
+            let at = if at.contains(' ') { at.clone() } else { format!("{} {at}", clock::date(*id as u64)) };
+            earlier.push((at, m.clone()));
         }
         !dropped
     });
@@ -3409,6 +3808,304 @@ fn head(earlier: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder of its own for a test's sessions.
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cube-ambient-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("sessions")
+    }
+
+    /// A Cube on `root` as it starts, with an engine that makes no model calls.
+    fn started(root: &std::path::Path, session: Session) -> (Handle, Link) {
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        link.open(&no_model(), &Start { paused: true, session, root: root.into() });
+        (h, link)
+    }
+
+    fn no_model() -> Config {
+        Config { settings_only: true, ..Config::default() }
+    }
+
+    fn engine(link: &Link) -> Engine<'_> {
+        let mut e = Engine::new(no_model(), link, link.client(&no_model()), None);
+        let parked = link.parked.lock().unwrap().take().unwrap();
+        e.install(parked);
+        e
+    }
+
+    /// The model reads what was said, and calls `name`; nothing runs yet.
+    fn reads(e: &mut Engine, name: &str) {
+        let said = e.unread();
+        let look = chat_look(&said, None, TERMINAL_IN_FRONT, true, None);
+        e.inbox.clear();
+        e.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
+        let mut call = said_call(name);
+        call.message = json!({"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":name,"arguments":"{}"}}]});
+        e.transcript.push(&e.client, look, &call);
+        e.save();
+    }
+
+    fn said_call(name: &str) -> cube_llm::ToolCall {
+        said(name, json!({}), "")
+    }
+
+    fn texts(h: &Handle) -> Vec<String> {
+        h.shared.lock().log().iter().map(|e| e.text.clone()).collect()
+    }
+
+    fn request(e: &Engine) -> String {
+        serde_json::to_string(&e.transcript.messages(&e.client, "sys", &Look::default())).unwrap()
+    }
+
+    /// Cube is killed at each point of a request, and started again.
+    #[test]
+    fn a_crash_loses_nothing_and_repeats_nothing() {
+        let root = temp("crash");
+        // Sent, while the engine was busy.
+        let (h, link) = started(&root, Session::Last);
+        let first = engine(&link);
+        h.say("tidy my desktop").unwrap();
+        drop(first);
+        drop((h, link));
+        // Taken in, but not read.
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert_eq!((e.inbox.len(), e.said().len(), h.shared.lock().unread), (1, 1, 1));
+        assert_eq!(h.session().1, "tidy my desktop");
+        h.say("and hurry").unwrap();
+        e.handle_cmds();
+        drop(e);
+        drop((h, link));
+        // Read, and its command running.
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert_eq!(e.inbox.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["tidy my desktop", "and hurry"]);
+        let closed = e.closed;
+        assert!(closed.is_some());
+        reads(&mut e, crate::tools::NAME);
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert!(e.inbox.is_empty() && e.said().len() == 2 && e.refit);
+        assert_eq!(e.closed, closed, "the model hasn't heard yet of the first time");
+        let r = request(&e);
+        assert_eq!(r.matches(STOPPED_DURING).count(), 1, "{r}");
+        assert!(r.contains("FROM THE USER") && !e.unread_result);
+        // Done: the next crash says nothing of it again.
+        reads(&mut e, "computer");
+        e.transcript.note("clicked");
+        e.transcript.finish();
+        e.save();
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let e = engine(&link);
+        let r = request(&e);
+        assert!(r.matches(STOPPED_DURING).count() == 1 && r.contains("clicked"), "{r}");
+        assert!(h.shared.lock().log().iter().filter(|e| e.kind == Kind::User).all(|e| e.restored));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_session_opens_with_what_it_left() {
+        let root = temp("left");
+        let (h, link) = started(&root, Session::New);
+        let mut e = engine(&link);
+        h.say("remind me").unwrap();
+        e.handle_cmds();
+        reads(&mut e, "idle");
+        e.set_wake(&json!({"minutes": 5, "check": "the call"}));
+        e.wake.as_mut().unwrap().due = now_ms() - 60_000;
+        let gone = root.join("gone");
+        e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), false));
+        e.ctx.opts.code.as_mut().unwrap().go_to(gone.clone());
+        e.transcript.finish();
+        e.save();
+        assert!(e.work.starts_with(&root) && !e.work.exists(), "made by the first command");
+        let state = e.state();
+        *link.parked.lock().unwrap() = Some(Parked { transcript: std::mem::replace(&mut e.transcript, Transcript::new("", cube_llm::Ttl::Hour)), state });
+        drop(e);
+        link.close();
+        assert_eq!(h.session().0, "", "let go");
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        // The shell is off now: the folder waits for it.
+        assert!(e.ctx.opts.code.is_none() && e.folder == Some(gone.clone()));
+        assert!(e.wake_due() && !e.wake_due(), "once");
+        assert!(e.woke.as_ref().unwrap().says().contains("while Cube was closed"));
+        let mut cfg = e.cfg.clone();
+        cfg.set_tool(crate::tools::NAME, true);
+        cfg.api_keys.insert(cfg.endpoint(), "k".into());
+        e.apply(cfg);
+        let shell = e.ctx.opts.code.as_mut().unwrap();
+        assert_eq!(shell.folder(), gone);
+        let Err(why) = shell.approve(&json!({"command": "ls"}), &|_| 'y') else { panic!("the folder is gone") };
+        assert!(why.0.contains("working directory is gone"), "{}", why.0);
+        assert!(e.work.is_dir());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn sessions_are_switched_without_mixing_them() {
+        let root = temp("switch");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        h.say("first").unwrap();
+        e.handle_cmds();
+        let (a, route) = (h.session().0, e.client.session.clone());
+        reads(&mut e, "tell");
+        h.shared.lock().push_log(Entry::new(clock(), Kind::Tell, "done with first"));
+        // A new one: what is sent after asking is for it, though the engine is busy.
+        h.new_session().unwrap();
+        assert!(link.wrote(), "holds back what the model decided");
+        h.say("second").unwrap();
+        e.handle_cmds();
+        let b = h.session();
+        assert!(b.0 != a && b.1 == "second" && e.client.session != route);
+        assert_eq!((texts(&h), e.said().len(), request(&e).contains("first")), (vec!["second".to_string()], 1, false));
+        assert!(!link.pause.is_on(), "nothing old to go on with");
+        // One that isn't there: Cube stays.
+        h.open_session("nope").unwrap();
+        h.say("still second").unwrap();
+        e.handle_cmds();
+        assert_eq!((h.session().0.as_str(), e.said().len()), (b.0.as_str(), 2));
+        assert!(texts(&h).last().unwrap().contains("no session"));
+        // Back to the first, which starts paused.
+        let from = h.shared.lock().log_end();
+        h.open_session(&a).unwrap();
+        e.handle_cmds();
+        assert!(link.pause.is_on() && e.client.session == route);
+        assert_eq!(e.said().iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["first"]);
+        assert!(!request(&e).contains(STOPPED_DURING), "telling does nothing that could be repeated");
+        {
+            let s = h.shared.lock();
+            let news: Vec<_> = s.entries_from(from).filter(|(_, e)| !e.restored).map(|(_, e)| e.text.clone()).collect();
+            assert!(news.len() == 1 && news[0].contains("“first” · last used"), "{news:?}");
+            assert!(s.log().iter().any(|e| e.restored && e.kind == Kind::Tell));
+        }
+        assert_eq!(h.sessions().len(), 2);
+        h.rename_session(&b.0, "Two").unwrap();
+        h.rename_session(&a, "One").unwrap();
+        assert!(h.rename_session(&a, "  ").is_err());
+        let mut titles: Vec<_> = h.sessions().into_iter().map(|s| s.title).collect();
+        titles.sort();
+        assert_eq!(titles, ["One", "Two"]);
+        // Deleting the one open leaves a new one; the other goes at once.
+        h.delete_session(&b.0, false).unwrap();
+        assert_eq!(h.sessions().len(), 1);
+        h.delete_session(&a, true).unwrap();
+        e.handle_cmds();
+        assert!(h.sessions().is_empty() && e.said().is_empty() && h.session().0 != a);
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The model in use now may hold less than the one before: the
+    /// conversation is made to fit before the first request, not after.
+    #[test]
+    fn a_smaller_model_gets_a_shorter_conversation() {
+        let root = temp("smaller");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        h.say("watch the log").unwrap();
+        e.handle_cmds();
+        for _ in 0..12 {
+            reads(&mut e, "idle");
+            e.transcript.note("x".repeat(3_000));
+            e.transcript.finish();
+        }
+        e.save();
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        link.pause.set(false, "test");
+        // Nothing answers there: brief notes stand in for the summary.
+        e.client = Client::new("http://127.0.0.1:9/v1", "", "small");
+        e.client.options.context = Some(8_000);
+        let before = e.transcript.tokens();
+        e.catch_up();
+        assert!(before > 8_000 && e.transcript.tokens() < 8_000 && !e.refit, "{before} → {}", e.transcript.tokens());
+        let r = request(&e);
+        assert!(r.contains("Earlier, the user said:") && r.contains("watch the log") && r.contains("Cube was closed on"));
+        // The shorter one is what is saved.
+        e.save();
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let e = engine(&link);
+        assert!(e.transcript.tokens() < 8_000 && request(&e).contains("watch the log"));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_second_cube_gets_a_session_of_its_own() {
+        let root = temp("two");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        h.say("mine").unwrap();
+        e.handle_cmds();
+        let (h2, link2) = started(&root, Session::Last);
+        assert_ne!(h.session().0, h2.session().0);
+        assert!(texts(&h2).iter().any(|t| t.contains("another Cube has it open")));
+        assert!(engine(&link2).said().is_empty());
+        drop(e);
+        drop((h, link, h2, link2));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn an_older_cubes_files_go_once_they_are_a_session() {
+        let root = temp("older");
+        let dir = root.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("said.json"), r#"[["14:02:11","watch my mail"]]"#).unwrap();
+        std::fs::write(dir.join("ended.json"), r#""all read""#).unwrap();
+        let (h, link) = started(&root, Session::Last);
+        let e = engine(&link);
+        assert_eq!((e.ended.as_deref(), e.said().len(), e.transcript.head.as_str()), (Some("all read"), 1, "Earlier, the user said:\n[14:02:11] watch my mail"));
+        assert!(!dir.join("said.json").exists() && !dir.join("ended.json").exists());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsaved_sessions_leave_nothing_until_saving_is_on() {
+        let root = temp("off");
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        let off = Config { save_sessions: false, ..no_model() };
+        link.open(&off, &Start { paused: true, session: Session::Last, root: root.clone() });
+        let mut e = engine(&link);
+        e.cfg = off.clone();
+        h.say("private").unwrap();
+        e.handle_cmds();
+        reads(&mut e, "tell");
+        assert!(!root.exists());
+        let mut on = Config { save_sessions: true, ..off };
+        on.api_keys.insert(on.endpoint(), "k".into());
+        e.apply(on);
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let e = engine(&link);
+        assert!(request(&e).contains("private") && e.said().len() == 1);
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
 
     /// An answer names its approval: one for an approval that has closed
     /// (answered in another app, or timed out) never answers the next.
@@ -3461,10 +4158,13 @@ mod tests {
 
     #[test]
     fn a_wake_is_read_in_a_chat() {
-        let wake = Wake { due: Instant::now(), at: "12:05:00".into(), check: "remind them of the call".into() };
+        let mut wake = Wake { due: now_ms(), check: "remind them of the call".into(), late: false };
+        let at = wake.at();
         let look = chat_look(&[], Some(&wake.says()), TERMINAL_IN_FRONT, true, None);
-        assert!(look.text.contains("Your wake for 12:05:00 is due: remind them of the call."), "{}", look.text);
+        assert!(look.text.contains(&format!("Your wake for {at} is due: remind them of the call.")), "{}", look.text);
         assert!(!look.text.contains("result above") && look.jpeg.is_none());
+        wake.late = true;
+        assert!(wake.says().contains("late: remind them of the call"));
     }
 
     /// What you do in an app while a command runs isn't shown for its result.
@@ -3564,14 +4264,16 @@ mod tests {
         let link = Link::without_gesture(&h, rx);
         h.say("open my mail").unwrap();
         h.run("now").unwrap();
-        h.forget().unwrap();
+        h.new_session().unwrap();
         h.quit();
         let cfg = Config { settings_only: true, ..Config::default() };
-        run_until_quit(cfg, &link, true);
+        let root = temp("waits");
+        run_until_quit(cfg, &link, &Start { paused: true, session: Session::Last, root: root.clone() });
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
         assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
         assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, _)) if t == "open my mail"));
         assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), _)) if t == "now"));
-        assert!(matches!(link.next_cmd(), Some(Cmd::Forget(_))));
+        assert!(matches!(link.next_cmd(), Some(Cmd::New(_))));
         assert!(link.next_cmd().is_none());
     }
 
@@ -3623,14 +4325,19 @@ mod tests {
         s.push_log(entry(Kind::Look, "a page"));
         let asked = s.log_end();
         s.push_log(entry(Kind::Look, "one that was under way"));
-        s.clear(asked);
+        s.show_session(vec![], s.sent_since(asked));
         assert_eq!((s.log().len(), s.log_end()), (0, 3), "numbers go on");
         assert_eq!((s.looks, s.commands, s.action_batches, s.note.as_str(), s.context, s.spent_hour), (0, 0, 0, "", None, 0.2));
         let asked = s.log_end();
         s.push_log(entry(Kind::Look, "another"));
         s.push_log(entry(Kind::User, "new"));
-        s.clear(asked);
-        assert_eq!(s.entries_from(0).map(|(n, e)| (n, e.text.as_str())).collect::<Vec<_>>(), [(4, "new")]);
+        s.show_session(vec![], s.sent_since(asked));
+        let shown = |s: &Shared| s.entries_from(0).map(|(n, e)| (n, e.text.clone())).collect::<Vec<_>>();
+        assert_eq!(shown(&s), [(4, "new".to_string())]);
+        // An older session's log comes before it, under numbers no reader has seen.
+        let old = Entry { restored: true, ..entry(Kind::Tell, "from last week") };
+        s.show_session(vec![old], s.sent_since(asked));
+        assert_eq!(shown(&s), [(5, "from last week".to_string()), (6, "new".to_string())]);
     }
 
     /// Notifications skip what a connected app shows; its pid is Cube's own.
@@ -3808,7 +4515,8 @@ mod tests {
         assert_eq!((earlier.len(), heard[0].0), (4, 4));
         assert!(keep_earlier(&mut earlier, &mut heard, &gone(4..12)));
         assert_eq!((earlier.last().unwrap().1.as_str(), heard.len()), ("say 11", 1));
-        assert!(head(&earlier).ends_with("[12:00:11] say 11"));
+        assert!(head(&earlier).ends_with(" 12:00:11] say 11"));
+        assert_eq!(earlier[0].0, format!("{} 12:00:02", clock::date(2)), "with its date");
         assert_eq!(head(&[]), "");
     }
 

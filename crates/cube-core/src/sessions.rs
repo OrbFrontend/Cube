@@ -1,0 +1,1018 @@
+//! Sessions on disk: a conversation goes on after Cube quits or crashes,
+//! and older ones can be opened again.
+//!
+//! ```text
+//! sessions/<id>/
+//!   meta.json      title, times, model, provider session id
+//!   context.jsonl  what the model needs: a checkpoint, then the changes since
+//!   history.jsonl  what you saw: activity entries, only ever added to
+//!   lock           held while a Cube has the session open
+//!   work/          the shell's working folder, made by its first command
+//! ```
+//!
+//! `context.jsonl` is replaced by a new checkpoint after each compaction and
+//! whenever the changes outgrow it, so its size stays bounded by the model's
+//! context. Every line has a version and the time in ms. A last line cut
+//! short by a crash is dropped. A damaged one elsewhere ends the loading
+//! there, and the file is kept as it was beside the new one.
+//!
+//! No screenshots or listings are saved, in debug mode either. Saving never
+//! stops a run: after a failure the session goes on in memory (`trouble`).
+
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use cube_llm::Ttl;
+use cube_llm::transcript::Transcript;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::ambient::{Entry, Kind, LOG_KEPT};
+use crate::clock;
+use crate::config::Said;
+
+/// The version of these files. A Cube opens no newer one.
+const VERSION: u64 = 1;
+const CONTEXT: &str = "context.jsonl";
+const HISTORY: &str = "history.jsonl";
+/// The changes may grow to this many bytes, or twice their checkpoint, before
+/// a new checkpoint replaces them.
+const CHANGES: u64 = 1 << 20;
+/// The longest title, in characters.
+const TITLE: usize = 80;
+/// Files counted in a session's folder at most.
+const COUNTED: usize = 20_000;
+
+/// Where sessions are kept.
+pub fn root() -> PathBuf {
+    crate::config::dir().join("sessions")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Meta {
+    v: u64,
+    title: String,
+    created: u64,
+    used: u64,
+    model: String,
+    /// The id the provider knows the session by (`Client::session`).
+    route: String,
+}
+
+/// What the engine keeps besides the transcript. Times are ms since 1970.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct State {
+    /// What the user said in looks no longer kept.
+    pub earlier: Said,
+    /// What the user said in looks still kept, by look id.
+    pub heard: Vec<(u64, String, String)>,
+    /// What no look has read.
+    pub unread: Vec<(u64, String)>,
+    /// And what the engine hadn't taken in yet: `Store` keeps this one.
+    pub sent: Vec<(u64, String)>,
+    pub wake: Option<Wake>,
+    /// Where the next shell command starts.
+    pub folder: Option<String>,
+    /// Why the model ended the conversation.
+    pub ended: Option<String>,
+    /// A shell command that goes on while the model does something else: when
+    /// it started, as the model knows it.
+    pub job: Option<String>,
+    /// When Cube closed, until the model has been told.
+    pub closed: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Wake {
+    pub due: u64,
+    pub check: String,
+}
+
+/// A session read back.
+pub(crate) struct Loaded {
+    pub transcript: Transcript,
+    /// `sent` is empty: it follows `unread`.
+    pub state: State,
+    /// The newest activity, marked as restored.
+    pub log: Vec<Entry>,
+    /// When something was last saved.
+    pub last: u64,
+    /// What couldn't be read, to tell the user.
+    pub damaged: Option<String>,
+}
+
+/// A session in the list.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub id: String,
+    pub title: String,
+    /// ms since 1970.
+    pub used: u64,
+    pub bytes: u64,
+    /// How many files its shell commands left in `work/`.
+    pub files: usize,
+}
+
+fn ids(root: &Path) -> Vec<(String, u64)> {
+    let dirs = fs::read_dir(root).into_iter().flatten().flatten();
+    let mut all: Vec<(String, u64)> = dirs
+        .filter_map(|e| {
+            let id = e.file_name().into_string().ok().filter(|id| valid(id))?;
+            let dir = e.path();
+            // Renaming a session writes only its meta.json: that isn't using it.
+            let saved = [CONTEXT, "meta.json"].iter().find_map(|f| fs::metadata(dir.join(f)).ok()?.modified().ok()).map(clock::ms_of)?;
+            Some((id, saved))
+        })
+        .collect();
+    all.sort_by(|a, b| (b.1, &b.0).cmp(&(a.1, &a.0)));
+    all
+}
+
+/// `bytes` as you read it: 340 B, 12 KB, 3.4 MB.
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{} KB", bytes / 1_000),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
+    }
+}
+
+/// The sessions in `root`, last used first.
+pub fn list(root: &Path) -> Vec<Listed> {
+    let ids = ids(root).into_iter();
+    ids.map(|(id, saved)| {
+        let dir = root.join(&id);
+        let meta = read_meta(&dir);
+        let (files, _) = measure(&dir.join("work"));
+        Listed { title: meta.title, used: meta.used.max(saved), bytes: measure(&dir).1, files, id }
+    })
+    .collect()
+}
+
+/// The session used last.
+pub(crate) fn last(root: &Path) -> Option<String> {
+    ids(root).into_iter().next().map(|(id, _)| id)
+}
+
+/// How many files are in `dir` and what's under it, and their bytes, links not followed.
+fn measure(dir: &Path) -> (usize, u64) {
+    let (mut files, mut bytes) = (0, 0);
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => dirs.push(e.path()),
+                Ok(m) => (files, bytes) = (files + 1, bytes + m.len()),
+                Err(_) => {}
+            }
+            if files >= COUNTED {
+                return (files, bytes);
+            }
+        }
+    }
+    (files, bytes)
+}
+
+/// An id names a folder in `root` and nothing else.
+fn valid(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn folder(root: &Path, id: &str) -> Result<PathBuf, String> {
+    let dir = root.join(id);
+    if valid(id) && dir.is_dir() { Ok(dir) } else { Err(format!("there is no session {id:?}")) }
+}
+
+fn read_meta(dir: &Path) -> Meta {
+    fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+const NEWER: &str = "a newer version of Cube saved it. Update Cube to open it";
+
+/// Hold the session: Err while another Cube does.
+fn hold(dir: &Path) -> Result<File, String> {
+    let f = private().create(true).append(true).open(dir.join("lock")).map_err(|e| e.to_string())?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(TryLockError::WouldBlock) => Err("another Cube has it open".into()),
+        // A disk without locks: better unguarded than not saved.
+        Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(f),
+        Err(TryLockError::Error(e)) => Err(e.to_string()),
+    }
+}
+
+/// Open files readable only by you.
+fn private() -> fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// Replace `path` at once, or not at all.
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut f = crate::config::create_private(&tmp)?;
+    f.write_all(bytes)?;
+    // Else a power cut could leave the new name on an empty file.
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)
+}
+
+/// A title: the start of a message, on one line.
+fn title_of(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= TITLE { line } else { line.chars().take(TITLE - 1).chain(['…']).collect() }
+}
+
+/// `value` as a line of a session file.
+fn line(mut value: Value, at: u64) -> Vec<u8> {
+    (value["v"], value["at"]) = (VERSION.into(), at.into());
+    let mut line = value.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+/// An activity entry as saved. Its clock comes from the line's time.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    at: u64,
+    kind: Kind,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    more: Option<String>,
+}
+
+/// The session a Cube has open: it takes what changes, and saves it. The
+/// folder is made once you say something, so an unused session leaves none.
+#[derive(Default)]
+pub struct Store {
+    id: String,
+    /// None: nowhere to save (tests, or until the engine starts).
+    dir: Option<PathBuf>,
+    meta: Meta,
+    /// The folder is there, and ours.
+    made: bool,
+    /// "Save sessions" is on.
+    on: bool,
+    /// Saving failed: the rest stays in memory.
+    failed: bool,
+    trouble: Option<String>,
+    lock: Option<File>,
+    context: Option<File>,
+    history: Option<File>,
+    /// The engine's state as last saved, by field.
+    state: Map<String, Value>,
+    /// What you sent that the engine hasn't taken in.
+    sent: Vec<(u64, String)>,
+    /// Activity from before there was a folder.
+    waiting: Vec<Vec<u8>>,
+    /// You asked for another session: what you send from now on is for that one.
+    leaving: bool,
+    /// And what came since, should Cube stay after all.
+    later: Vec<(u64, Entry)>,
+    /// The context file is damaged: kept beside the next checkpoint.
+    damaged: bool,
+    /// Bytes in the checkpoint, and in the changes after it.
+    base: u64,
+    added: u64,
+}
+
+impl Store {
+    /// A new session, on disk once you say something.
+    pub(crate) fn new(root: &Path, on: bool) -> Self {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let now = clock::now_ms();
+        let digits = |s: String| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        let id = format!("{}-{}-{}-{}", digits(clock::date(now)), digits(clock::time(now)), std::process::id(), MADE.fetch_add(1, Ordering::SeqCst));
+        let meta = Meta { v: VERSION, created: now, used: now, route: cube_llm::new_session(), ..Meta::default() };
+        Self { dir: Some(root.join(&id)), id, meta, on, ..Self::default() }
+    }
+
+    /// Open a session, taking its lock. An Err leaves it as it was.
+    pub(crate) fn open(root: &Path, id: &str, on: bool) -> Result<(Self, Loaded), String> {
+        let dir = folder(root, id)?;
+        // Before the lock too: a newer Cube's session isn't touched.
+        if read_meta(&dir).v > VERSION {
+            return Err(NEWER.into());
+        }
+        let lock = hold(&dir)?;
+        let mut meta = read_meta(&dir);
+        let mut loaded = load(&dir)?;
+        meta.v = VERSION;
+        if meta.route.is_empty() {
+            meta.route = cube_llm::new_session();
+        }
+        loaded.log = tail(&dir.join(HISTORY)).unwrap_or_default();
+        let store = Self { id: id.into(), dir: Some(dir), meta, made: true, on, lock: Some(lock), damaged: loaded.damaged.is_some(), ..Self::default() };
+        Ok((store, loaded))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.meta.title
+    }
+
+    /// The folder of every session.
+    pub(crate) fn root(&self) -> PathBuf {
+        self.dir.as_ref().and_then(|d| d.parent()).map_or_else(root, Path::to_path_buf)
+    }
+
+    pub(crate) fn route(&self) -> &str {
+        &self.meta.route
+    }
+
+    /// The shell's folder in this session; None when it isn't saved.
+    pub(crate) fn work(&self) -> Option<PathBuf> {
+        self.dir.as_ref().filter(|_| self.on && !self.failed).map(|d| d.join("work"))
+    }
+
+    pub(crate) fn set_model(&mut self, model: &str) {
+        self.meta.model = model.into();
+    }
+
+    /// Why saving stopped, once.
+    pub(crate) fn trouble(&mut self) -> Option<String> {
+        self.trouble.take()
+    }
+
+    fn saves(&self) -> bool {
+        self.on && self.made && !self.failed
+    }
+
+    fn did(&mut self, result: io::Result<()>) {
+        if let Err(e) = result
+            && !std::mem::replace(&mut self.failed, true)
+        {
+            self.trouble = Some(e.to_string());
+        }
+    }
+
+    /// You said the first thing: from now on there is something to keep.
+    fn make(&mut self) {
+        if self.made || !self.on || self.failed || self.leaving {
+            return;
+        }
+        let made = self.try_make();
+        self.did(made);
+    }
+
+    fn try_make(&mut self) -> io::Result<()> {
+        let Some(dir) = self.dir.clone() else { return Ok(()) };
+        cube_dirs::make_private(dir.parent().unwrap_or(&dir))?;
+        fs::create_dir(&dir)?;
+        cube_dirs::make_private(&dir)?;
+        self.lock = Some(hold(&dir).map_err(io::Error::other)?);
+        self.made = true;
+        self.write_meta()?;
+        let waiting = std::mem::take(&mut self.waiting).concat();
+        self.add_history(&waiting)
+    }
+
+    fn write_meta(&mut self) -> io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        self.meta.used = clock::now_ms();
+        replace(&dir.join("meta.json"), &serde_json::to_vec_pretty(&self.meta)?)
+    }
+
+    fn add_history(&mut self, lines: &[u8]) -> io::Result<()> {
+        if self.history.is_none() {
+            self.history = self.dir.as_ref().map(|d| open_lines(&d.join(HISTORY))).transpose()?;
+        }
+        self.history.as_mut().map_or(Ok(()), |f| f.write_all(lines))
+    }
+
+    fn add_context(&mut self, lines: &[u8]) -> io::Result<()> {
+        if self.context.is_none() {
+            self.context = self.dir.as_ref().map(|d| open_lines(&d.join(CONTEXT))).transpose()?;
+        }
+        self.added += lines.len() as u64;
+        self.context.as_mut().map_or(Ok(()), |f| f.write_all(lines))
+    }
+
+    /// An activity entry, as it is shown.
+    pub(crate) fn log(&mut self, e: &Entry) {
+        self.log_at(e, clock::now_ms());
+    }
+
+    fn log_at(&mut self, e: &Entry, at: u64) {
+        if e.restored || !self.on || self.failed || self.dir.is_none() {
+            return;
+        }
+        if self.leaving && (e.kind == Kind::User || !self.later.is_empty()) {
+            return self.later.push((at, e.clone()));
+        }
+        let saved = Saved { at, kind: e.kind, text: e.text.clone(), expression: e.expression.clone(), more: e.more.clone() };
+        let line = line(serde_json::to_value(saved).expect("plain data"), at);
+        if self.made {
+            let added = self.add_history(&line);
+            return self.did(added);
+        }
+        self.waiting.push(line);
+        if self.waiting.len() > LOG_KEPT {
+            self.waiting.remove(0);
+        }
+    }
+
+    /// You sent this: saved before the engine is free to take it in.
+    pub(crate) fn sent(&mut self, at: u64, text: &str) {
+        self.sent.push((at, text.into()));
+        if self.leaving {
+            return;
+        }
+        if self.meta.title.is_empty() {
+            self.meta.title = title_of(text);
+        }
+        self.make();
+        if self.saves() {
+            let added = self.add_context(&line(json!({"t": "sent", "text": text}), at));
+            self.did(added);
+            // Saved, so that taking it in is a change.
+            self.state.insert("sent".into(), json!(self.sent));
+        }
+    }
+
+    /// The engine took in the oldest of what you sent; its next `save` says so.
+    pub(crate) fn took(&mut self) {
+        if !self.sent.is_empty() {
+            self.sent.remove(0);
+        }
+    }
+
+    /// The engine gives back what no look has read, to take it in again.
+    pub(crate) fn hand_back(&mut self, unread: impl IntoIterator<Item = (u64, String)>) {
+        self.sent.splice(0..0, unread);
+    }
+
+    fn fields(&self, state: State) -> Map<String, Value> {
+        // While leaving, what you send is for the other session.
+        let sent = if self.leaving { vec![] } else { self.sent.clone() };
+        match serde_json::to_value(State { sent, ..state }) {
+            Ok(Value::Object(fields)) => fields,
+            _ => unreachable!("a struct with named fields"),
+        }
+    }
+
+    /// Save what changed: the transcript's changes, and what differs in `state`.
+    pub(crate) fn save(&mut self, changes: Vec<Value>, state: State) {
+        if !self.saves() {
+            return;
+        }
+        let fields = self.fields(state);
+        let mut news = fields.clone();
+        news.retain(|k, v| self.state.get(k) != Some(v));
+        let now = clock::now_ms();
+        let mut lines: Vec<u8> = changes.into_iter().flat_map(|c| line(c, now)).collect();
+        if !news.is_empty() {
+            lines.extend(line(json!({"t": "state", "state": news}), now));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let added = self.add_context(&lines);
+        self.did(added);
+        self.state = fields;
+    }
+
+    /// The next save must be a checkpoint: there is none yet, or the changes
+    /// have outgrown it.
+    pub(crate) fn wants_checkpoint(&self) -> bool {
+        self.saves() && (self.base == 0 || self.added > CHANGES.max(2 * self.base))
+    }
+
+    /// Replace the saved context with this one.
+    pub(crate) fn checkpoint(&mut self, transcript: &Value, state: State) {
+        if self.saves() {
+            let replaced = self.try_checkpoint(transcript, state);
+            self.did(replaced);
+        }
+    }
+
+    fn try_checkpoint(&mut self, transcript: &Value, state: State) -> io::Result<()> {
+        let Some(dir) = self.dir.clone() else { return Ok(()) };
+        let path = dir.join(CONTEXT);
+        if self.damaged {
+            fs::copy(&path, dir.join(format!("context-damaged-{}.jsonl", clock::now_ms())))?;
+            self.damaged = false;
+        }
+        let fields = self.fields(state);
+        let whole = line(json!({"t": "checkpoint", "transcript": transcript, "state": fields}), clock::now_ms());
+        // Windows doesn't replace an open file on every disk.
+        self.context = None;
+        replace(&path, &whole)?;
+        (self.state, self.base, self.added) = (fields, whole.len() as u64, 0);
+        Ok(())
+    }
+
+    /// Turn saving on or off. Turned on, the next save is a checkpoint: what
+    /// happened meanwhile was in memory only.
+    pub(crate) fn set_on(&mut self, on: bool) {
+        self.on = on;
+        self.base = 0;
+        if on && !self.meta.title.is_empty() {
+            self.make();
+        }
+    }
+
+    /// Give the session another name.
+    pub(crate) fn rename(&mut self, title: &str) -> Result<(), String> {
+        self.meta.title = title_of(title);
+        if self.saves() { self.write_meta().map_err(|e| e.to_string()) } else { Ok(()) }
+    }
+
+    /// You asked for another session, which the engine opens once it is free.
+    pub(crate) fn leave(&mut self) {
+        self.leaving = true;
+    }
+
+    pub(crate) fn leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// That one can't be opened: what you sent meanwhile is for this one.
+    pub(crate) fn stay(&mut self) {
+        self.leaving = false;
+        if let Some((_, first)) = self.sent.first() {
+            if self.meta.title.is_empty() {
+                self.meta.title = title_of(first);
+            }
+            self.make();
+        }
+        for (at, e) in std::mem::take(&mut self.later) {
+            self.log_at(&e, at);
+        }
+    }
+
+    /// The end of the session here: everything saved, the lock let go. What
+    /// was sent for another session is handed back.
+    pub(crate) fn close(&mut self, transcript: &Value, state: State) -> Vec<(u64, String)> {
+        let sent = if self.leaving { std::mem::take(&mut self.sent) } else { vec![] };
+        if self.on && self.made {
+            // The disk may have room again: a whole checkpoint makes up for what is missing.
+            let closed = if self.failed {
+                self.try_checkpoint(transcript, state)
+            } else {
+                self.save(vec![], state);
+                Ok(())
+            };
+            let closed = closed.and_then(|()| self.add_context(&line(json!({"t": "closed"}), clock::now_ms()))).and_then(|()| self.write_meta());
+            if let Err(e) = closed {
+                eprintln!("Could not save the session: {e}");
+            }
+        }
+        // Dropping the files lets the lock go. What is logged after this is nowhere.
+        *self = Self::default();
+        sent
+    }
+}
+
+/// Open a file of lines to add to, past a last line cut short.
+fn open_lines(path: &Path) -> io::Result<File> {
+    let mut f = private().create(true).read(true).append(true).open(path)?;
+    if f.metadata()?.len() > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        f.read_exact(&mut last)?;
+        if last != *b"\n" {
+            f.write_all(b"\n")?;
+        }
+    }
+    Ok(f)
+}
+
+/// Read the context file: the checkpoint, and the changes since made again.
+fn load(dir: &Path) -> Result<Loaded, String> {
+    let bytes = match fs::read(dir.join(CONTEXT)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut transcript = Transcript::new("", Ttl::Hour);
+    let mut state = State::default();
+    let (mut last, mut damaged) = (0, None);
+    for (n, text) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        let read = match serde_json::from_slice::<Value>(text) {
+            Ok(v) if v["v"].as_u64().is_some_and(|v| v > VERSION) => return Err(NEWER.into()),
+            Ok(v) => replay(&v, &mut transcript, &mut state).map(|()| last = v["at"].as_u64().unwrap_or(last)),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = read {
+            // Cube stopped while it wrote this. The first line is never
+            // written in place, so there it is damage.
+            if n > 0 && !text.ends_with(b"\n") {
+                break;
+            }
+            damaged = Some(format!("line {} of {CONTEXT} is damaged ({e})", n + 1));
+            break;
+        }
+    }
+    if last == 0 {
+        last = fs::metadata(dir.join(CONTEXT)).and_then(|m| m.modified()).map_or_else(|_| read_meta(dir).used, clock::ms_of);
+    }
+    let sent = std::mem::take(&mut state.sent);
+    state.unread.extend(sent);
+    Ok(Loaded { transcript, state, log: vec![], last, damaged })
+}
+
+/// Do again what one line says; an Err changes nothing.
+fn replay(v: &Value, transcript: &mut Transcript, state: &mut State) -> Result<(), String> {
+    let read = |v: &Value| State::deserialize(v).map_err(|e| e.to_string());
+    match v["t"].as_str().unwrap_or("") {
+        "checkpoint" => (*transcript, *state) = (Transcript::restore(&v["transcript"], Ttl::Hour)?, read(&v["state"])?),
+        "state" => {
+            let mut all = serde_json::to_value(&*state).map_err(|e| e.to_string())?;
+            for (k, new) in v["state"].as_object().ok_or("no state")? {
+                all[k] = new.clone();
+            }
+            *state = read(&all)?;
+        }
+        "sent" => state.sent.push((v["at"].as_u64().unwrap_or(0), v["text"].as_str().ok_or("no text")?.into())),
+        "closed" => {}
+        _ => transcript.apply(v)?,
+    }
+    Ok(())
+}
+
+/// The newest `LOG_KEPT` entries of the history, with a line where the day
+/// changes. Lines that can't be read are left out: the file only grows, so
+/// nothing after them is lost.
+fn tail(path: &Path) -> io::Result<Vec<Entry>> {
+    const CHUNK: u64 = 1 << 16;
+    let mut f = File::open(path)?;
+    let mut at = f.metadata()?.len();
+    let mut chunks: Vec<Vec<u8>> = vec![];
+    let mut lines = 0;
+    // One more than kept: the first may be half a line.
+    while at > 0 && lines <= LOG_KEPT {
+        let size = at.min(CHUNK);
+        at -= size;
+        f.seek(SeekFrom::Start(at))?;
+        let mut chunk = vec![0; size as usize];
+        f.read_exact(&mut chunk)?;
+        lines += chunk.iter().filter(|b| **b == b'\n').count();
+        chunks.push(chunk);
+    }
+    chunks.reverse();
+    let bytes = chunks.concat();
+    let saved: Vec<Saved> = bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
+    let mut day = clock::date(clock::now_ms());
+    let mut log = vec![];
+    for s in saved.into_iter().rev().take(LOG_KEPT).collect::<Vec<_>>().into_iter().rev() {
+        let on = clock::date(s.at);
+        if on != day {
+            log.push(Entry { restored: true, ..Entry::new(clock::time(s.at), Kind::Info, on.clone()) });
+            day = on;
+        }
+        log.push(Entry { expression: s.expression, more: s.more, restored: true, ..Entry::new(clock::time(s.at), s.kind, s.text) });
+    }
+    Ok(log)
+}
+
+/// Name a session no Cube has open.
+pub(crate) fn rename(root: &Path, id: &str, title: &str) -> Result<(), String> {
+    let dir = folder(root, id)?;
+    let mut meta = read_meta(&dir);
+    if meta.v > VERSION {
+        return Err(NEWER.into());
+    }
+    let _lock = hold(&dir)?;
+    meta.title = title_of(title);
+    replace(&dir.join("meta.json"), &serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+/// Delete a session no Cube has open. The files its shell commands left go
+/// to `keep`, if given.
+pub(crate) fn delete(root: &Path, id: &str, keep: Option<&Path>) -> Result<(), String> {
+    let dir = folder(root, id)?;
+    let lock = hold(&dir)?;
+    let work = dir.join("work");
+    if let Some(keep) = keep.filter(|_| work.is_dir()) {
+        cube_dirs::make_private(keep.parent().unwrap_or(keep)).map_err(|e| e.to_string())?;
+        fs::rename(&work, keep).map_err(|e| format!("its files couldn't be moved to {}: {e}", keep.display()))?;
+    }
+    // Windows deletes no open file.
+    drop(lock);
+    fs::remove_dir_all(&dir).map_err(|e| e.to_string())
+}
+
+/// Make a session of what an older Cube kept: the messages, and why the
+/// conversation ended. Its id, once it has been read back.
+pub(crate) fn import(root: &Path, said: &Said, ended: Option<String>, at: u64) -> Result<String, String> {
+    let mut store = Store::new(root, true);
+    let id = store.id.clone();
+    let first = said.first().map_or("", |(_, text)| text);
+    store.meta.title = title_of(first);
+    store.make();
+    let state = State { earlier: said.clone(), ended, closed: Some(at), ..State::default() };
+    store.checkpoint(&Transcript::new("", Ttl::Hour).checkpoint(), state.clone());
+    let trouble = store.trouble();
+    drop(store);
+    let back = trouble.map_or_else(|| load(&root.join(&id)), Err);
+    match back {
+        Ok(l) if l.damaged.is_none() && l.state == state => Ok(id),
+        r => {
+            let _ = fs::remove_dir_all(root.join(&id));
+            Err(r.err().unwrap_or_else(|| "it didn't read back the same".into()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new folder for a test's sessions, gone at the end.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("cube-sessions-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for Temp {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unread(text: &str) -> State {
+        State { unread: vec![(5, text.into())], ..State::default() }
+    }
+
+    fn note(text: &str) -> Value {
+        json!({"t": "next", "text": text})
+    }
+
+    fn whole(t: &mut Transcript) -> String {
+        t.checkpoint().to_string()
+    }
+
+    /// A session with a checkpoint and two changes, closed as by a crash.
+    fn crashed(root: &Path) -> (String, PathBuf) {
+        let mut s = Store::new(root, true);
+        s.sent(5, "tidy my desktop");
+        s.took();
+        assert!(s.wants_checkpoint());
+        s.checkpoint(&Transcript::new("", Ttl::Hour).checkpoint(), unread("tidy my desktop"));
+        assert!(!s.wants_checkpoint());
+        s.save(vec![note("one")], unread("tidy my desktop"));
+        s.save(vec![note("two")], State { ended: Some("done".into()), ..unread("tidy my desktop") });
+        assert_eq!(s.trouble(), None);
+        (s.id.clone(), root.join(&s.id))
+    }
+
+    #[test]
+    fn an_unused_session_leaves_nothing() {
+        let root = Temp::new("unused");
+        let mut s = Store::new(&root, true);
+        s.log(&Entry::new("", Kind::Info, "Send a message to start watching"));
+        s.save(vec![note("x")], State::default());
+        assert!(s.close(&Value::Null, State::default()).is_empty());
+        assert!(!root.exists());
+        // Nor does one that isn't to be saved.
+        let mut s = Store::new(&root, false);
+        s.sent(5, "hello");
+        s.log(&Entry::new("", Kind::User, "hello"));
+        assert!(s.work().is_none() && !root.exists());
+        // Turned on, it is.
+        s.set_on(true);
+        assert!(s.wants_checkpoint() && list(&root)[0].title == "hello");
+    }
+
+    #[test]
+    fn a_message_is_kept_from_the_moment_it_is_sent() {
+        let root = Temp::new("sent");
+        let mut s = Store::new(&root, true);
+        s.log(&Entry::new("", Kind::Info, "before"));
+        s.sent(5, "one\n  two");
+        let id = s.id.clone();
+        drop(s);
+        let (mut s, l) = Store::open(&root, &id, true).unwrap();
+        assert_eq!((l.state, s.title()), (unread("one\n  two"), "one two"));
+        assert_eq!(l.log.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["before"]);
+        // The engine reads it back as unread, and saves; another comes and is taken in.
+        s.checkpoint(&Transcript::new("", Ttl::Hour).checkpoint(), unread("one"));
+        s.sent(6, "three");
+        s.took();
+        let both = State { unread: vec![(5, "one".into()), (6, "three".into())], ..State::default() };
+        s.save(vec![], both.clone());
+        drop(s);
+        assert_eq!(Store::open(&root, &id, true).unwrap().1.state, both, "each once");
+    }
+
+    #[test]
+    fn a_line_cut_short_anywhere_still_loads() {
+        let root = Temp::new("torn");
+        let (_, dir) = crashed(&root);
+        let path = dir.join(CONTEXT);
+        let bytes = fs::read(&path).unwrap();
+        let start = bytes[..bytes.len() - 1].iter().rposition(|b| *b == b'\n').unwrap() + 1;
+        for cut in start..bytes.len() {
+            fs::write(&path, &bytes[..cut]).unwrap();
+            let mut l = load(&dir).unwrap();
+            assert_eq!(l.damaged, None, "cut at {cut}");
+            let saved = whole(&mut l.transcript);
+            assert!(saved.contains("one") && saved.contains("two"), "cut at {cut}: {saved}");
+            assert!(l.state.unread.len() == 1 && l.last > 0);
+            // Whole but for its newline, it counts.
+            assert_eq!(l.state.ended.is_some(), cut == bytes.len() - 1, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_line_ends_the_loading_and_stays_on_disk() {
+        let root = Temp::new("damaged");
+        let (id, dir) = crashed(&root);
+        let path = dir.join(CONTEXT);
+        let text = fs::read_to_string(&path).unwrap().replace("\"two\"", "\"two");
+        fs::write(&path, &text).unwrap();
+        let (mut s, mut l) = Store::open(&root, &id, true).unwrap();
+        let why = l.damaged.unwrap();
+        assert!(why.contains("line 3 of"), "{why}");
+        let saved = whole(&mut l.transcript);
+        assert!(saved.contains("one") && !saved.contains("two"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text, "untouched");
+        assert!(s.wants_checkpoint());
+        s.checkpoint(&l.transcript.checkpoint(), l.state);
+        assert_eq!(s.trouble(), None);
+        let kept = fs::read_dir(&dir).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("context-damaged")).unwrap();
+        assert_eq!(fs::read_to_string(kept.path()).unwrap(), text);
+        assert!(load(&dir).unwrap().damaged.is_none());
+    }
+
+    #[test]
+    fn a_checkpoint_that_was_being_written_changes_nothing() {
+        let root = Temp::new("replaced");
+        let (id, dir) = crashed(&root);
+        fs::write(dir.join("context.tmp"), "{\"v\":1,\"t\":\"checkpo").unwrap();
+        let (mut s, l) = Store::open(&root, &id, true).unwrap();
+        assert_eq!((l.damaged, l.state.ended), (None, Some("done".into())));
+        s.checkpoint(&Transcript::new("later", Ttl::Hour).checkpoint(), State::default());
+        assert_eq!((s.trouble(), load(&dir).unwrap().transcript.head.as_str()), (None, "later"));
+    }
+
+    #[test]
+    fn a_newer_session_is_refused_and_left_alone() {
+        let root = Temp::new("newer");
+        let (id, dir) = crashed(&root);
+        let path = dir.join(CONTEXT);
+        let old = fs::read_to_string(&path).unwrap();
+        let newer = old.clone() + "{\"v\":2,\"at\":1,\"t\":\"hologram\"}\n";
+        fs::write(&path, &newer).unwrap();
+        assert!(Store::open(&root, &id, true).err().unwrap().contains("newer"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+        fs::write(&path, &old).unwrap();
+        let _ = fs::remove_file(dir.join("lock"));
+        fs::write(dir.join("meta.json"), r#"{"v":2,"title":"t"}"#).unwrap();
+        assert!(Store::open(&root, &id, true).err().unwrap().contains("newer"));
+        assert!(rename(&root, &id, "x").is_err() && !dir.join("lock").exists());
+    }
+
+    #[test]
+    fn one_cube_at_a_time_has_a_session() {
+        let root = Temp::new("lock");
+        let (id, _) = crashed(&root);
+        let (mut s, l) = Store::open(&root, &id, true).unwrap();
+        assert!(Store::open(&root, &id, true).err().unwrap().contains("another Cube"));
+        assert!(delete(&root, &id, None).is_err() && rename(&root, &id, "x").is_err());
+        s.rename("Desktop").unwrap();
+        s.close(&Value::Null, l.state);
+        rename(&root, &id, " My   desktop ").unwrap();
+        assert_eq!(Store::open(&root, &id, true).unwrap().0.title(), "My desktop");
+        for bad in ["", "..", "../x", "a/b", "nope"] {
+            assert!(Store::open(&root, bad, true).is_err() && delete(&root, bad, None).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn deleting_can_keep_the_files() {
+        let root = Temp::new("delete");
+        let (id, dir) = crashed(&root);
+        fs::create_dir_all(dir.join("work/sub")).unwrap();
+        fs::write(dir.join("work/sub/notes.txt"), "hi").unwrap();
+        let listed = list(&root);
+        assert_eq!((listed.len(), listed[0].files, listed[0].title.as_str()), (1, 1, "tidy my desktop"));
+        assert!(listed[0].bytes > 2 && listed[0].used > 0);
+        let keep = root.join("kept/files");
+        delete(&root, &id, Some(&keep)).unwrap();
+        assert_eq!(fs::read_to_string(keep.join("sub/notes.txt")).unwrap(), "hi");
+        assert!(!dir.exists() && list(&root).is_empty());
+    }
+
+    #[test]
+    fn a_full_disk_is_told_once() {
+        let root = Temp::new("full");
+        // A file where the folder should be.
+        fs::write(&*root, "").unwrap();
+        let mut s = Store::new(&root, true);
+        s.sent(5, "hello");
+        s.log(&Entry::new("", Kind::User, "hello"));
+        s.save(vec![note("x")], unread("hello"));
+        assert!(s.trouble().is_some());
+        s.sent(6, "more");
+        assert_eq!((s.trouble(), s.work()), (None, None));
+        s.close(&Value::Null, State::default());
+        fs::remove_file(&*root).unwrap();
+    }
+
+    #[test]
+    fn what_you_send_while_leaving_is_for_the_other_session() {
+        let root = Temp::new("leaving");
+        let mut s = Store::new(&root, true);
+        s.sent(5, "first");
+        s.took();
+        s.save(vec![], unread("first"));
+        s.leave();
+        s.log(&Entry::new("", Kind::Look, "still here"));
+        s.sent(6, "second");
+        s.log(&Entry::new("", Kind::User, "second"));
+        let dir = root.join(&s.id);
+        let texts = |dir: &Path| tail(&dir.join(HISTORY)).unwrap().into_iter().map(|e| e.text).collect::<Vec<_>>();
+        assert_eq!(texts(&dir), ["still here"]);
+        // It can't be opened after all.
+        s.stay();
+        s.save(vec![], unread("first"));
+        assert_eq!(texts(&dir), ["still here", "second"]);
+        assert_eq!(load(&dir).unwrap().state.unread, [(5, "first".to_string()), (6, "second".to_string())]);
+        s.leave();
+        s.sent(7, "third");
+        assert_eq!(s.close(&Value::Null, unread("first")), [(6, "second".to_string()), (7, "third".to_string())]);
+        assert_eq!(load(&dir).unwrap().state, unread("first"));
+    }
+
+    #[test]
+    fn the_newest_history_comes_back_marked() {
+        let root = Temp::new("history");
+        fs::create_dir_all(&*root).unwrap();
+        let path = root.join(HISTORY);
+        let now = clock::now_ms();
+        let entry = |n: u64, at: u64| line(json!({"kind": "tell", "text": format!("{n} {}", "x".repeat(300))}), at);
+        let mut bytes: Vec<u8> = (0..700).flat_map(|n| entry(n, now - 3 * 86_400_000)).collect();
+        bytes.extend(b"{\"v\":1,\"at\":3,\"ki\n");
+        bytes.extend(entry(700, now));
+        bytes.extend(b"{\"v\":1,\"at\"");
+        fs::write(&path, bytes).unwrap();
+        let log = tail(&path).unwrap();
+        assert_eq!(log.len(), LOG_KEPT + 2, "and a line for each of two days");
+        assert!(log.iter().all(|e| e.restored));
+        assert_eq!((log[0].kind, log[0].text.as_str()), (Kind::Info, clock::date(now - 3 * 86_400_000).as_str()));
+        assert!(log[1].text.starts_with("201 ") && log.last().unwrap().text.starts_with("700 "));
+        // What is added next starts on a line of its own.
+        let mut f = open_lines(&path).unwrap();
+        f.write_all(&entry(701, now)).unwrap();
+        assert!(tail(&path).unwrap().last().unwrap().text.starts_with("701 "));
+        assert!(tail(&root.join("none")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_you_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Temp::new("private");
+        let (id, dir) = crashed(&root);
+        Store::open(&root, &id, true).unwrap().0.log(&Entry::new("", Kind::Tell, "x"));
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&dir)), (0o700, 0o700));
+        for f in [CONTEXT, HISTORY, "meta.json", "lock"] {
+            assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
+        }
+    }
+
+    #[test]
+    fn an_older_cubes_messages_become_a_session() {
+        let root = Temp::new("import");
+        let said = vec![("14:02:11".to_string(), "watch my mail".to_string()), ("14:03:00".into(), "and be brief".into())];
+        let id = import(&root, &said, Some("done".into()), 1_766_000_000_000).unwrap();
+        let (s, l) = Store::open(&root, &id, true).unwrap();
+        assert_eq!((s.title(), l.state.earlier, l.state.ended, l.state.closed), ("watch my mail", said.clone(), Some("done".into()), Some(1_766_000_000_000)));
+        drop(s);
+        assert_eq!(last(&root), Some(id));
+        let blocked = root.join("file");
+        fs::write(&blocked, "").unwrap();
+        assert!(import(&blocked, &said, None, 0).is_err());
+    }
+}

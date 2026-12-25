@@ -198,7 +198,7 @@ impl Voice {
             let said: Vec<String> = {
                 let s = board.lock();
                 version = board.version();
-                let said = s.entries_from(seen).filter(|(_, e)| e.kind == Kind::Tell).map(|(_, e)| e.text.clone()).collect();
+                let said = s.entries_from(seen).filter(|(_, e)| e.kind == Kind::Tell && !e.restored).map(|(_, e)| e.text.clone()).collect();
                 seen = s.log_end();
                 said
             };

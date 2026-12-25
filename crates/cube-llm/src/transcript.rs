@@ -17,6 +17,7 @@
 //! by its pixels as the model's family tokenizes images (`Vision`). Without a
 //! count from the provider everything is estimated.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::route::Dialect;
@@ -160,7 +161,7 @@ pub struct Look {
 }
 
 /// A line or paragraph of the summary, and how many turns it stands for.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Line {
     text: String,
     user: bool,
@@ -194,6 +195,84 @@ struct Turn {
     call: String,
     /// What came of the call, a line at a time, until the next look.
     result: Vec<Line>,
+    /// Nothing more comes of the call by itself (`finish`).
+    done: bool,
+}
+
+/// A turn as saved: without its screenshot and listing.
+#[derive(Serialize, Deserialize)]
+struct SavedTurn {
+    id: u64,
+    preface: String,
+    text: String,
+    #[serde(default)]
+    zoomed: bool,
+    #[serde(default)]
+    number: Option<usize>,
+    /// It had a screenshot or a listing: `GONE` stands in for them.
+    #[serde(default)]
+    gone: bool,
+    reply: Value,
+    reply_chars: usize,
+    by: (String, String),
+    call_id: String,
+    call: String,
+    #[serde(default)]
+    result: Vec<Line>,
+    #[serde(default)]
+    done: bool,
+}
+
+impl SavedTurn {
+    fn of(t: &Turn) -> Self {
+        let l = &t.look;
+        Self {
+            // Milliseconds since 1970: it fits.
+            id: u64::try_from(l.id).unwrap_or(u64::MAX),
+            preface: l.preface.clone(),
+            text: l.text.clone(),
+            zoomed: l.zoomed,
+            number: l.number,
+            gone: l.jpeg.is_some() || !l.detail.is_empty(),
+            reply: t.reply.clone(),
+            reply_chars: t.reply_chars,
+            by: t.by.clone(),
+            call_id: t.id.clone(),
+            call: t.call.clone(),
+            result: t.result.clone(),
+            done: t.done,
+        }
+    }
+
+    fn turn(self) -> Turn {
+        let detail = if self.gone { GONE.into() } else { String::new() };
+        let look = Look { preface: self.preface, text: self.text, zoomed: self.zoomed, number: self.number, detail, id: self.id.into(), ..Look::default() };
+        Turn { look, shot: 0, reply: self.reply, reply_chars: self.reply_chars, by: self.by, id: self.call_id, call: self.call, result: self.result, done: self.done }
+    }
+}
+
+/// The conversation as saved (`Transcript::checkpoint`).
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    head: String,
+    earlier: Earlier,
+    turns: Vec<SavedTurn>,
+    next: Vec<String>,
+    calls: usize,
+}
+
+/// One change since the checkpoint (`Transcript::take_changes`).
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Change {
+    /// A look and the call it led to. The lines waiting for it went with it.
+    Turn(Box<SavedTurn>),
+    /// Something that came of the last call.
+    Result(Line),
+    /// A line for the next look.
+    Next { text: String },
+    /// The last call is over.
+    Done,
 }
 
 impl Turn {
@@ -232,7 +311,7 @@ impl Turn {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Earlier {
     lines: Vec<Line>,
     /// Turns whose summary was dropped to stay small.
@@ -308,6 +387,8 @@ pub struct Transcript {
     /// The provider's count of the last request, and Cube's estimate of the
     /// conversation as it was then.
     counted: Option<(u64, u64)>,
+    /// Changes not saved yet, for one that is (`keep_changes`).
+    changes: Option<Vec<Value>>,
 }
 
 /// The reasoning fields Cube replays, all of them.
@@ -342,7 +423,7 @@ fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option
 
 impl Transcript {
     pub fn new(head: impl Into<String>, ttl: Ttl) -> Self {
-        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, context: CONTEXT, counted: None }
+        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, context: CONTEXT, counted: None, changes: None }
     }
 
     /// Size the conversation for the context set in the client's Request
@@ -432,7 +513,8 @@ impl Transcript {
         }
         let shot = look.jpeg.as_deref().map_or(0, |j| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h)));
         let by = (client.endpoint.clone(), client.model.clone());
-        self.turns.push(Turn { look, shot, reply, reply_chars, by, id, call: one_line(&description, LINE_CHARS), result: vec![] });
+        self.turns.push(Turn { look, shot, reply, reply_chars, by, id, call: one_line(&description, LINE_CHARS), result: vec![], done: false });
+        self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
             self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
         }
@@ -452,14 +534,94 @@ impl Transcript {
 
     fn result(&mut self, text: String, user: bool) {
         match self.turns.last_mut() {
-            Some(t) => t.result.push(Line { text, user, turns: 1 }),
-            None => self.next.push(text),
+            Some(t) => {
+                t.result.push(Line { text, user, turns: 1 });
+                self.changed(|t| Change::Result(t.turns.last().and_then(|t| t.result.last()).expect("just added").clone()));
+            }
+            None => self.note_next(text),
         }
     }
 
     /// Something the next look says, ahead of what it shows.
     pub fn note_next(&mut self, line: impl Into<String>) {
         self.next.push(line.into());
+        self.changed(|t| Change::Next { text: t.next.last().expect("just added").clone() });
+    }
+
+    /// The last call is over: what it did is in its result.
+    pub fn finish(&mut self) {
+        if let Some(t) = self.turns.last_mut().filter(|t| !t.done) {
+            t.done = true;
+            self.changed(|_| Change::Done);
+        }
+    }
+
+    /// The tool of the last call, if it never finished: Cube stopped during it.
+    pub fn unfinished(&self) -> Option<&str> {
+        let t = self.turns.last().filter(|t| !t.done)?;
+        t.reply["tool_calls"][0]["function"]["name"].as_str()
+    }
+
+    /// No turns, no summary: nothing the model did is in it.
+    pub fn is_empty(&self) -> bool {
+        self.turns.is_empty() && self.earlier.lines.is_empty() && self.earlier.omitted == 0
+    }
+
+    /// Queue what changes from now on for `take_changes`: every method that
+    /// adds to the conversation does so itself, so none can be missed.
+    /// `compact`, `clear` and `head` replace what is there: after those,
+    /// save a `checkpoint`.
+    pub fn keep_changes(&mut self) {
+        self.changes.get_or_insert_default();
+    }
+
+    fn changed(&mut self, change: impl FnOnce(&Self) -> Change) {
+        if self.changes.is_some() {
+            let v = serde_json::to_value(change(self)).expect("plain data");
+            self.changes.get_or_insert_default().push(v);
+        }
+    }
+
+    /// What changed since the last time, oldest first, each for `apply`.
+    pub fn take_changes(&mut self) -> Vec<Value> {
+        self.changes.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The whole conversation as saved, without its screenshots and listings,
+    /// the system prompt and tools, or the provider's token count. The changes
+    /// queued so far are in it.
+    pub fn checkpoint(&mut self) -> Value {
+        self.take_changes();
+        let saved = Checkpoint {
+            head: self.head.clone(),
+            earlier: self.earlier.clone(),
+            turns: self.turns.iter().map(SavedTurn::of).collect(),
+            next: self.next.clone(),
+            calls: self.calls,
+        };
+        serde_json::to_value(saved).expect("plain data")
+    }
+
+    /// The conversation of a `checkpoint`. Size it (`fit`) before its next request.
+    pub fn restore(saved: &Value, ttl: Ttl) -> Result<Self, String> {
+        let c = Checkpoint::deserialize(saved).map_err(|e| e.to_string())?;
+        let turns = c.turns.into_iter().map(SavedTurn::turn).collect();
+        Ok(Self { earlier: c.earlier, turns, next: c.next, calls: c.calls, ..Self::new(c.head, ttl) })
+    }
+
+    /// Make a saved change again. Err: it isn't one, and nothing changed.
+    pub fn apply(&mut self, change: &Value) -> Result<(), String> {
+        match Change::deserialize(change).map_err(|e| e.to_string())? {
+            Change::Turn(t) => {
+                self.calls += 1;
+                self.next.clear();
+                self.turns.push(t.turn());
+            }
+            Change::Result(line) => self.turns.last_mut().ok_or("a result without a call")?.result.push(line),
+            Change::Next { text } => self.next.push(text),
+            Change::Done => self.turns.last_mut().ok_or("an end without a call")?.done = true,
+        }
+        Ok(())
     }
 
     /// Keep the next request under the limit, in batches so the cache breaks
@@ -876,6 +1038,91 @@ mod tests {
         assert_eq!(of("https://generativelanguage.googleapis.com/v1beta/openai", "x"), Vision::Gemini);
         assert_eq!(of("http://localhost:5000/v1", "qwen3-vl"), Vision::Patches);
         assert_eq!(of("http://localhost:5000/v1", "ollama"), Vision::Patches, "o, then no digit");
+    }
+    /// `m` without screenshots, listings and captions: what isn't saved.
+    fn unseen(m: &[Value]) -> Vec<Value> {
+        let mut m = m.to_vec();
+        for v in &mut m {
+            if v["role"] == "user" {
+                let text = v["content"][0]["text"].as_str().unwrap().replace("\n\nt1 OK", &format!("\n\n{GONE}"));
+                v["content"] = json!([{"type":"text","text":text}]);
+            }
+        }
+        m
+    }
+    /// Its checkpoint and changes, read back from text.
+    fn reread(checkpoint: &Value, changes: &[Value]) -> Transcript {
+        let read = |v: &Value| serde_json::from_str::<Value>(&v.to_string()).unwrap();
+        let mut t = Transcript::restore(&read(checkpoint), Ttl::Short).unwrap();
+        for c in changes {
+            t.apply(&read(c)).unwrap();
+        }
+        t
+    }
+    #[test]
+    fn a_restored_conversation_asks_the_same() {
+        let c = client("m");
+        let mut t = Transcript::new("Goal: g", Ttl::Short);
+        t.keep_changes();
+        let empty = t.checkpoint();
+        t.note("before any call");
+        t.push(&c, Look { id: 1_766_000_000_000, ..look(1) }, &call("shell", "same", "thinking"));
+        t.note("ran");
+        t.note_user("The user answered: yes");
+        t.finish();
+        t.note_next("paused for a while");
+        // A repeated id, thinking blocks with signatures, and a turn without a screenshot.
+        let mut second = call("tell", "same", "");
+        second.message[ANTHROPIC_THINKING] = json!([{"type":"thinking","thinking":"hm","signature":"s=="}]);
+        t.push(&c, Look { preface: "FROM THE USER (new):\n[12:00:02] hé".into(), text: "Now 12:00:02.".into(), id: 2, ..Look::default() }, &second);
+        t.note_next("for later");
+        let changes = t.take_changes();
+        assert!(t.take_changes().is_empty(), "each is taken once");
+        let now = Look { text: "Now 13:00:00.".into(), ..Look::default() };
+        let want = unseen(&t.messages(&c, "sys", &now));
+        let from_changes = reread(&empty, &changes);
+        assert_eq!(unseen(&from_changes.messages(&c, "sys", &now)), want);
+        assert!(want[1]["content"][0]["text"].as_str().unwrap().ends_with(GONE), "{want:?}");
+        assert!(!want[4]["content"][0]["text"].as_str().unwrap().contains(GONE), "a chat had no listing");
+        assert!(want[5].to_string().contains("s==") && want[2].to_string().contains("thinking"));
+        let whole = reread(&t.checkpoint(), &[]);
+        assert_eq!(unseen(&whole.messages(&c, "sys", &now)), want);
+        // The numbering of calls goes on too: a third repeat gets the same id in each.
+        let next = |mut t: Transcript| {
+            t.push(&c, look(3), &call("idle", "same", ""));
+            t.turns.last().unwrap().id.clone()
+        };
+        assert_eq!(next(from_changes), next(whole));
+        // Another model gets none of the reasoning, as before.
+        assert!(!reread(&empty, &changes).messages(&client("other"), "sys", &now).iter().any(|m| m.to_string().contains("s==")));
+    }
+    #[test]
+    fn a_restored_summary_and_its_answers_stay() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.limit = 300;
+        for n in 1..9 {
+            t.push(&c, look(n), &call("idle", &format!("id{n}"), &"x".repeat(300)));
+            t.note("ok");
+            t.note_user(format!("answer {n}"));
+        }
+        assert!(t.compact(&c, "sys", &mut no_summary).note.is_some());
+        let r = reread(&t.checkpoint(), &[]);
+        let now = Look { text: "Now.".into(), ..Look::default() };
+        assert_eq!(unseen(&r.messages(&c, "sys", &now)), unseen(&t.messages(&c, "sys", &now)));
+        assert!(r.earlier.lines.iter().any(|l| l.user) && !r.is_empty());
+    }
+    #[test]
+    fn a_call_cube_stopped_during_is_unfinished() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        assert_eq!(t.unfinished(), None);
+        t.push(&c, look(1), &call("shell", "a", ""));
+        assert_eq!(reread(&t.checkpoint(), &[]).unfinished(), Some("shell"));
+        t.finish();
+        assert_eq!(reread(&t.checkpoint(), &[]).unfinished(), None);
+        assert!(t.take_changes().is_empty(), "nothing is queued unless asked");
+        assert!(t.apply(&json!({"t":"unheard of"})).is_err());
     }
     #[test]
     fn the_record_names_screenshots() {

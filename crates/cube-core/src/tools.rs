@@ -235,12 +235,32 @@ pub(crate) fn visible(cmd: &str) -> String {
 
 impl Tools {
     pub fn new(workdir: PathBuf, session_approved: bool) -> Result<Self, String> {
-        std::fs::create_dir_all(&workdir).map_err(|e| format!("Could not create the shell working directory {}: {e}", workdir.display()))?;
-        let workdir = workdir.canonicalize().map_err(|e| e.to_string())?;
+        let mut t = Self::later(workdir, session_approved);
+        t.make_workdir()?;
+        Ok(t)
+    }
+
+    /// The same, but the working directory is made by the first command.
+    pub(crate) fn later(workdir: PathBuf, session_approved: bool) -> Self {
+        Self { folder: workdir.clone(), workdir, session_approved, saved: Saved::default() }
+    }
+
+    fn make_workdir(&mut self) -> Result<(), String> {
+        std::fs::create_dir_all(&self.workdir).map_err(|e| format!("Could not create the shell working directory {}: {e}", self.workdir.display()))?;
+        let made = self.workdir.canonicalize().map_err(|e| e.to_string())?;
         // Without the `\\?\` that canonicalize adds: approvals show this path.
         #[cfg(windows)]
-        let workdir = platform::shell::plain_path(&workdir);
-        Ok(Self { folder: workdir.clone(), workdir, session_approved, saved: Saved::default() })
+        let made = platform::shell::plain_path(&made);
+        if self.folder == self.workdir {
+            self.folder.clone_from(&made);
+        }
+        self.workdir = made;
+        Ok(())
+    }
+
+    /// Whether commands start somewhere else than in the working directory.
+    pub(crate) fn moved(&self) -> bool {
+        self.folder != self.workdir
     }
 
     /// Where the next command starts.
@@ -252,11 +272,6 @@ impl Tools {
     /// new `Tools`.
     pub(crate) fn go_to(&mut self, folder: PathBuf) {
         self.folder = folder;
-    }
-
-    /// The conversation starts over, and so does the folder.
-    pub(crate) fn go_back(&mut self) {
-        self.folder.clone_from(&self.workdir);
     }
 
     /// A command ended in `folder`, or None when it couldn't say. What the
@@ -277,6 +292,9 @@ impl Tools {
     /// through.
     pub fn approve(&mut self, args: &Value, ask: &dyn Fn(&str) -> char) -> Result<Ready, Box<(String, Option<Ran>)>> {
         let (cmd, timeout) = read_args(args).map_err(|e| Box::new(("Shell → not run, unusable arguments".to_string(), Some(Ran::said(e)))))?;
+        if !self.workdir.is_dir() {
+            self.make_workdir().map_err(|e| Box::new(("Shell → not run, no working directory".to_string(), Some(Ran::said(format!("Not run. {e}"))))))?;
+        }
         // Not run elsewhere instead: a relative path means another file there.
         if !can_enter(&self.folder) {
             let gone = std::mem::replace(&mut self.folder, self.workdir.clone());

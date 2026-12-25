@@ -34,6 +34,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 7. **Ghost cursor**: on macOS and Windows you see where Cube is pointing without losing your own cursor
 8. **Your own frontend**: a desktop pet, a voice assistant or a script can watch and steer Cube over a local socket ([example](examples/README.md)). [`examples/pet`](examples/pet/README.md) is a desktop pet your coding agent can restyle
 9. **Local OCR and speech recognition**: reading the screen and hearing you happen on your machine
+10. **Sessions**: quit Cube, or let it crash, and the next start continues the conversation, paused. Ctrl+L starts a new session and Ctrl+S opens older ones (or `cube --new`, `cube --resume`, `cube sessions`)
 
 ## Design Principles
 
@@ -45,7 +46,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 ## Drawbacks
 
 1. **Speed**: every step is a screenshot plus a model call, so a step takes seconds
-2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you
+2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you. Sessions stay on your computer, in the `sessions` folder of Cube's settings folder, readable only by your user. They hold your messages, window titles, the model's replies and reasoning, and the output of shell commands, which can contain secrets: security rules don't catch everything. They hold no screenshots. Delete sessions in the Ctrl+S list, or turn off **Save sessions** in Settings to keep conversations in memory only
 3. **Cost**: cheap with a small model, but always-on mode looks at the screen many times an hour
 4. **Not every app listens**: some ignore background input, so Cube needs to borrow your cursor, which you have to allow
 
