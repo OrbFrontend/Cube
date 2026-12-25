@@ -1293,6 +1293,9 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
         crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
+    if on.contains(&crate::tools::NAME) {
+        out.push(crate::tools::view_schema());
+    }
     // A timer the model sets on its own call (lab 24: as a separate tool
     // it lost to `idle`; as a field Haiku set it whenever it mattered).
     let wake = json!({"type":"object","required":["minutes","check"],
@@ -1520,8 +1523,8 @@ struct Engine<'a> {
     heard: Vec<(u128, String, String)>,
     /// What the user said since the last look, and when (ms since 1970).
     inbox: Vec<(u64, String)>,
-    /// Images in answers to questions, for the next look: a call's result
-    /// holds only text.
+    /// Images in answers to questions, and those the model opened, for the
+    /// next look: a call's result holds only text.
     answered: Vec<u32>,
     /// Per view (`WINDOW`, or each display id in screen mode): what was seen and looked at.
     watches: std::collections::HashMap<u32, Watch>,
@@ -2137,7 +2140,7 @@ impl Engine<'_> {
         self.earlier = state.earlier;
         self.heard = state.heard.into_iter().map(|(id, at, m)| (id.into(), at, m)).collect();
         self.inbox = state.unread;
-        self.answered.clear();
+        self.answered = state.images;
         self.ended = state.ended;
         self.closed = state.closed;
         self.wake = state.wake.map(|w| Wake { late: w.due < now_ms(), due: w.due, check: w.check });
@@ -2175,6 +2178,7 @@ impl Engine<'_> {
             heard: self.heard.iter().map(|(id, at, m)| (*id as u64, at.clone(), m.clone())).collect(),
             unread: self.inbox.clone(),
             sent: vec![],
+            images: self.answered.clone(),
             wake: self.woke.as_ref().or(self.wake.as_ref()).map(|w| sessions::Wake { due: w.due, check: w.check.clone() }),
             folder: folder.map(|f| f.to_string_lossy().into_owned()),
             ended: self.ended.clone(),
@@ -3056,8 +3060,8 @@ impl Engine<'_> {
         }
     }
 
-    /// The images in what the user said and answered since the last look. One
-    /// the conversation still shows isn't sent again.
+    /// The images in what the user said and answered since the last look, and
+    /// those the model opened. One the conversation still shows isn't sent again.
     fn pasted(&self, said: &[(String, String)]) -> Vec<Image> {
         let mut numbers = self.answered.clone();
         numbers.extend(said.iter().flat_map(|(_, m)| images::mentioned(m)));
@@ -3167,7 +3171,7 @@ impl Engine<'_> {
             s.spent_total = self.spending.total;
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
-        let acts = matches!(call.name.as_str(), "computer" | "ask") || call.name == crate::tools::NAME;
+        let acts = matches!(call.name.as_str(), "computer" | "ask") || crate::tools::with_shell(&call.name);
         let expression = self.character.as_ref().and_then(|c| c.expression(&call.args));
         // What the model wrote outside its tools was said to you too.
         if let Some(text) = prose_to_show(&call) {
@@ -3188,9 +3192,10 @@ impl Engine<'_> {
             return Ok(());
         }
         // Only the tools it was given: one that's off is refused, and it hears why.
-        if !on.contains(&call.name.as_str()) {
-            let why = if crate::config::TOOLS.iter().any(|t| t.0 == call.name) {
-                format!("The user turned the {} tool off in settings: it was not run. Use only the tools you have.", call.name)
+        let setting = if call.name == crate::tools::VIEW { crate::tools::NAME } else { &call.name };
+        if !on.contains(&setting) {
+            let why = if crate::config::TOOLS.iter().any(|t| t.0 == setting) {
+                format!("The user turned the {setting} tool off in settings: {} was not run. Use only the tools you have.", call.name)
             } else {
                 format!("unknown tool {}", call.name)
             };
@@ -3214,7 +3219,7 @@ impl Engine<'_> {
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {} call", call.name));
             self.transcript.note(PAUSED_BEFORE);
-            self.unread_result = call.name == crate::tools::NAME;
+            self.unread_result = crate::tools::with_shell(&call.name);
             return Ok(());
         }
         // You wrote while the model thought: its answer is from before that.
@@ -3289,31 +3294,73 @@ impl Engine<'_> {
                     self.transcript.note(summary);
                     self.not_approved(None, "the shell command");
                 } else {
-                    // Output doesn't change the screen: without a turn of its
-                    // own, the model might never read it. That is a look if
-                    // the view changed, else `same_look` (or a chat, in
-                    // Cube's window), at once (`result_due`).
                     let ran = result.is_some();
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                     if ran {
-                        self.unread_result = true;
-                        match shot {
-                            // The baseline stays: the check tells if it changed.
-                            Some(shot) => {
-                                self.ran_at = Some(shot);
-                                self.next_check = Instant::now();
-                            }
-                            None => self.look_now(view),
-                        }
+                        self.read_result(shot, view);
                     }
                 }
             }
+            name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(&call.args, shot, view),
             other => {
                 self.link.log(Kind::Error, format!("model called unknown tool {other}"));
                 self.transcript.note(format!("unknown tool {other}"));
             }
         }
         Ok(())
+    }
+
+    /// Output doesn't change the screen: without a turn of its own, the model
+    /// might never read it. That is a look if the view changed, else
+    /// `same_look` (or a chat, in Cube's window), at once (`result_due`).
+    fn read_result(&mut self, shot: Option<Shot>, view: u32) {
+        self.unread_result = true;
+        match shot {
+            // The baseline stays: the check tells if it changed.
+            Some(shot) => {
+                self.ran_at = Some(shot);
+                self.next_check = Instant::now();
+            }
+            None => self.look_now(view),
+        }
+    }
+
+    /// Show the model an image file, in a turn that follows at once.
+    fn view_image(&mut self, args: &Value, shot: Option<Shot>, view: u32) {
+        let link = self.link;
+        let notify = self.notify(Notice::Approval);
+        let unanswered = std::cell::Cell::new(false);
+        let viewed = self.ctx.prepare_shell().view(args, &|q: &str| {
+            link.ask(ApprovalScope::ShellCommand, q, notify).unwrap_or_else(|| {
+                unanswered.set(true);
+                'n'
+            })
+        });
+        let entry = json!({"tool": crate::tools::VIEW, "args": args});
+        if let Err(crate::tools::NotShown::Declined(path)) = &viewed
+            && unanswered.get()
+        {
+            self.log_shell(entry, &format!("Image {path} → skipped"), None);
+            if self.sync_pause() {
+                // Pausing closed the approval: not a decline.
+                self.transcript.note(PAUSED_BEFORE);
+                self.unread_result = true;
+            } else {
+                self.not_approved(None, &format!("showing you {path}"));
+            }
+            return;
+        }
+        let declined = matches!(viewed, Err(crate::tools::NotShown::Declined(_)));
+        let viewed = viewed.map(|(path, jpeg)| {
+            let number = self.link.store(|s| s.add_image(jpeg));
+            self.answered.push(number);
+            (path, number)
+        });
+        let summary = agent::note_view(&mut self.transcript, viewed);
+        self.log_shell(entry, &summary, None);
+        if !declined {
+            self.read_result(shot, view);
+        }
     }
 
     /// Run an approved command, the one from before stopped first. None: you
@@ -4000,13 +4047,42 @@ mod tests {
         drop((h, link));
         let (h, link) = started(&root, Session::Last);
         let mut e = engine(&link);
-        assert!(request(&e).contains("Image 1, pasted by the user"));
+        assert!(request(&e).contains("Image 1:"));
         // Sent on the way to a new session: it is that one's.
         h.new_session().unwrap();
         h.say_with("and [Image 2]", &[(2, jpeg.clone())]).unwrap();
         e.handle_cmds();
         assert_eq!(e.pasted(&e.unread()).len(), 1);
-        assert!(!request(&e).contains("Image 1, pasted"));
+        assert!(!request(&e).contains("Image 1:"));
+    }
+
+    /// An image the model opened is in its next turn, also when Cube stops
+    /// before that, and only there.
+    #[test]
+    fn an_opened_image_is_in_the_next_turn() {
+        let root = temp("opened");
+        let file = root.join("a.png");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&file, include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        h.say("what is in a.png?").unwrap();
+        e.handle_cmds();
+        reads(&mut e, crate::tools::VIEW);
+        e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
+        e.view_image(&json!({"path": file}), None, 0);
+        assert!(e.unread_result && request(&e).contains("a.png → Image 1"));
+        assert_eq!(h.next_image(), 2);
+        e.transcript.finish();
+        e.save();
+        drop(e);
+        drop((h, link));
+        let (_h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let images = e.pasted(&[]);
+        assert!(images.len() == 1 && images[0].number == 1 && images[0].jpeg.starts_with(&[0xFF, 0xD8]));
+        e.transcript.push(&e.client, Look { images, ..Look::default() }, &said_call("idle"));
+        assert!(e.pasted(&[]).is_empty() && request(&e).contains("Image 1:"));
     }
 
     /// Cube is killed at each point of a request, and started again.
@@ -4851,7 +4927,7 @@ mod tests {
         assert!(!has_wake(1) && !has_wake(3) && !has_wake(4), "ask, tell and end don't");
         assert_eq!(t[4]["function"]["name"], "end");
         assert_eq!(t[4]["function"]["parameters"]["required"], json!(["reason"]), "ending always says why");
-        assert!(!s.contains("\"done\"") && !s.contains("\"shell\""));
+        assert!(!s.contains("\"done\"") && !s.contains("\"shell\"") && !s.contains(crate::tools::VIEW));
         assert_eq!(t[1], agent::ask_tool());
         assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref()).to_string());
     }
@@ -4860,10 +4936,12 @@ mod tests {
     #[test]
     fn ambient_tools_are_those_turned_on() {
         let names = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref()).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        let all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        assert_eq!(names(&all), all);
+        let mut all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
+        let given = names(&all);
+        all.push(crate::tools::VIEW);
+        assert_eq!(given, all);
         assert_eq!(names(&["tell", "computer"]), ["computer", "tell"]);
-        assert_eq!(names(&[crate::tools::NAME]), [crate::tools::NAME]);
+        assert_eq!(names(&[crate::tools::NAME]), [crate::tools::NAME, crate::tools::VIEW], "one comes with the other");
         assert!(names(&[]).is_empty());
     }
 

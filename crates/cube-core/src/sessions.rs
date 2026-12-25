@@ -6,7 +6,7 @@
 //!   meta.json      title, times, model, provider session id
 //!   context.jsonl  what the model needs: a checkpoint, then the changes since
 //!   history.jsonl  what you saw: activity entries, only ever added to
-//!   images/        what you pasted, by its number in the session
+//!   images/        what you pasted and the model opened, by its number in the session
 //!   lock           held while a Cube has the session open
 //!   work/          for the shell's temporary files, made by its first command
 //! ```
@@ -79,6 +79,8 @@ pub(crate) struct State {
     pub unread: Vec<(u64, String)>,
     /// And what the engine hadn't taken in yet: `Store` keeps this one.
     pub sent: Vec<(u64, String)>,
+    /// Images for the next look, besides those `unread` mentions.
+    pub images: Vec<u32>,
     pub wake: Option<Wake>,
     /// Where the next shell command starts.
     pub folder: Option<String>,
@@ -483,6 +485,15 @@ impl Store {
         }
         self.save_images();
         text
+    }
+
+    /// Keep an image the model opened. Returns its number.
+    pub(crate) fn add_image(&mut self, jpeg: Arc<[u8]>) -> u32 {
+        let number = self.next_image();
+        self.last_image = number;
+        self.images.insert(number, jpeg);
+        self.save_images();
+        number
     }
 
     pub(crate) fn image(&self, n: u32) -> Option<Arc<[u8]>> {

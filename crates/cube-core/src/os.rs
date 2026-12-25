@@ -24,7 +24,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input Monitoring · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Grant access to this terminal app in System Settings › Privacy & Security, then restart Cube.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Enable commands in zsh. Approve one command or the current shell session. Approval Off skips these prompts.";
+    pub const CODE_HELP: &str = "Enable commands in zsh, and opening image files. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
@@ -54,7 +54,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input monitoring · Detect desktop activity";
     pub const PERM_NOTE: &str = "Run cube setup to enable accessibility, request desktop access, and configure the pause shortcut.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as desktop notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Enable commands in Bash (or sh if Bash is unavailable) with bubblewrap. Approve one command or the current shell session. Approval Off skips these prompts.";
+    pub const CODE_HELP: &str = "Enable commands in Bash (or sh if Bash is unavailable) with bubblewrap, and opening image files. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
     pub const WINDOW_HELP: &str = "Cube captures one app window. Some Wayland desktops supply the shared display instead.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). The titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
@@ -84,7 +84,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input hooks · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Run cube setup to check what Cube can reach. Apps running as administrator don't accept Cube's input unless Cube runs as administrator too.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Enable commands in Windows PowerShell. Approve one command or the current shell session. Approval Off skips these prompts.";
+    pub const CODE_HELP: &str = "Enable commands in Windows PowerShell, and opening image files. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";

@@ -142,10 +142,10 @@ fn jpeg_size(jpeg: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
-/// An image the user pasted into a message.
+/// An image the user pasted into a message, or the model opened.
 #[derive(Clone, Debug)]
 pub struct Image {
-    /// The message says where it goes by this number.
+    /// The message, or the result of the call, names it by this number.
     pub number: u32,
     /// Empty in a conversation from disk until `load_images`.
     pub jpeg: Arc<[u8]>,
@@ -167,7 +167,7 @@ pub struct Look {
     pub detail: String,
     pub caption: String,
     pub jpeg: Option<Vec<u8>>,
-    /// What the user pasted. Unlike the screenshot, kept as long as the look.
+    /// What the user pasted or the model opened. Unlike the screenshot, kept as long as the look.
     pub images: Vec<Image>,
     /// Names this look: its saved copy, and what a caller keeps about it.
     pub id: u128,
@@ -436,7 +436,7 @@ fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option
     let mut content = vec![];
     // Ahead of the text, which can then take the breakpoint.
     for i in look.images.iter().filter(|i| !i.jpeg.is_empty()) {
-        content.push(json!({"type":"text","text":format!("Image {}, pasted by the user into a message:", i.number)}));
+        content.push(json!({"type":"text","text":format!("Image {}:", i.number)}));
         content.push(image(look, Some(i.number), &i.jpeg));
     }
     content.push(json!({"type":"text","text":text.join("\n\n")}));
@@ -820,7 +820,7 @@ mod tests {
         let pasted = Look { text: "Like [Image 3].".into(), images: vec![Image { number: 3, jpeg: Arc::from([255, 216, 3]) }], ..Default::default() };
         let first = t.messages(&c, "sys", &pasted);
         assert_eq!(first[1]["content"], json!([
-            {"type":"text","text":"Image 3, pasted by the user into a message:"},
+            {"type":"text","text":"Image 3:"},
             image_part(&[255, 216, 3]),
             {"type":"text","text":"Like [Image 3].","cache_control":cache_control(Ttl::Short)}
         ]));

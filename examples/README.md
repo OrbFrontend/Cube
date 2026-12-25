@@ -74,7 +74,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 
 `character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 
-`scope` is `actions` or `shell`. Shell approvals also offer `s`: allow shell for this session. No answer in two minutes means no.
+`scope` is `actions` or `shell` (a command, or an image file to show the model). Shell approvals also offer `s`: allow shell for this session. No answer in two minutes means no.
 
 **`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
 
@@ -86,7 +86,7 @@ The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice 
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
-`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended), `skip`, `hold`, `pause`, `info`, `error`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
+`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `info`, `error`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 

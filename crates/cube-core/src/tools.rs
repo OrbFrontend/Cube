@@ -113,6 +113,15 @@ impl Drop for Saved {
 /// The tool's name, as the model calls it.
 pub const NAME: &str = "shell";
 
+/// The tool that shows the model an image file. It comes with the shell and
+/// isn't a setting: without one, nothing leads the model to files.
+pub const VIEW: &str = "view_image";
+
+/// Whether `name` is a tool that is there while the shell is on.
+pub fn with_shell(name: &str) -> bool {
+    name == NAME || name == VIEW
+}
+
 /// Seconds a command gets, and the most it can ask for.
 const TIMEOUT: f64 = 30.0;
 const TIMEOUT_MAX: f64 = 600.0;
@@ -196,6 +205,23 @@ pub fn schema(start: &Path, scratch: &Path) -> Value {
         "description":format!("Run a command in a fresh {} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. {folders} Can read and write user files anywhere and access the network.{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}})
+}
+
+pub fn view_schema() -> Value {
+    let kinds = if cfg!(target_os = "macos") { "an image file" } else { "a PNG or JPEG file (convert others first)" };
+    json!({"type":"function","function":{"name":VIEW,
+        "description":format!("See {kinds}, which `{NAME}` can't show you. The image comes with your next turn."),
+        "parameters":{"type":"object","required":["path"],"properties":{
+            "path":{"type":"string","minLength":1,"description":format!("Absolute, or relative to where the next `{NAME}` command starts")}}}}})
+}
+
+/// Why `Tools::view` has no image.
+#[derive(Debug, PartialEq)]
+pub enum NotShown {
+    /// The file can't be shown, and why.
+    Failed(String),
+    /// Approval didn't come through for this path.
+    Declined(String),
 }
 
 /// Bytes of a command in a log line.
@@ -337,6 +363,42 @@ impl Tools {
             }
         }
         Ok(self.ready(cmd, timeout, unknown_args(args)))
+    }
+
+    /// The image file a `view_image` call names, approved as a command is and
+    /// fit for the model, with its path as shown to you. The security rules
+    /// can't redact what is in it.
+    pub fn view(&mut self, args: &Value, ask: &dyn Fn(&str) -> char) -> Result<(String, Arc<[u8]>), NotShown> {
+        let named = args["path"].as_str().unwrap_or("");
+        if named.trim().is_empty() {
+            return Err(NotShown::Failed(format!("Not shown: `path` is missing. `{VIEW}` takes `path` (string).")));
+        }
+        let path = self.path_of(named);
+        let shown = visible(&path.to_string_lossy());
+        // Before you are asked: there is nothing to approve.
+        if !path.is_file() {
+            return Err(NotShown::Failed(format!("Not shown: there is no file {shown}")));
+        }
+        if !self.session_approved {
+            match ask(&format!("Show this image to the model?\n\n{shown}")) {
+                'y' => {}
+                's' => self.session_approved = true,
+                _ => return Err(NotShown::Declined(shown)),
+            }
+        }
+        match crate::images::read(&path) {
+            Ok(jpeg) => Ok((shown, jpeg)),
+            Err(e) => Err(NotShown::Failed(format!("Not shown: {shown}: {e}"))),
+        }
+    }
+
+    /// A path as the shell would take it: from its folder, `~` as home.
+    fn path_of(&self, named: &str) -> PathBuf {
+        let named = Path::new(named);
+        match (named.strip_prefix("~"), std::env::home_dir()) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => self.folder.join(named),
+        }
     }
 
     fn ready(&self, cmd: &str, timeout: f64, note: Option<String>) -> Ready {
@@ -812,6 +874,44 @@ impl Tools {
     /// What runs commands in the work dir.
     fn runner(&self) -> Ready {
         self.ready("", TIMEOUT, None)
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn an_image_is_shown_once_approved() {
+        let dir = std::env::temp_dir().join(format!("cube-view-{}", std::process::id()));
+        let mut t = Tools::new(dir.clone(), false).unwrap();
+        std::fs::write(dir.join("a.png"), include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "text").unwrap();
+        let named = |p: &str| json!({ "path": p });
+        let never = |q: &str| -> char { panic!("asked: {q}") };
+
+        for args in [json!({}), named(" "), named("no.png"), named(".")] {
+            assert!(matches!(t.view(&args, &never), Err(NotShown::Failed(_))), "{args}: nothing to approve");
+        }
+        let whole = t.folder().join("a.png").to_string_lossy().into_owned();
+        assert_eq!(t.view(&named("a.png"), &|_| 'n'), Err(NotShown::Declined(whole.clone())));
+        let (path, jpeg) = t.view(&named("a.png"), &|q| if q.contains(&whole) { 'y' } else { 'n' }).unwrap();
+        assert!(path == whole && jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(!t.session_approved);
+        assert!(t.view(&named(&whole), &|_| 's').is_ok() && t.session_approved);
+        assert!(t.view(&named("a.png"), &never).is_ok());
+        assert!(matches!(t.view(&named("notes.txt"), &never), Err(NotShown::Failed(why)) if why.contains("notes.txt")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn paths_are_the_shells() {
+        let t = Tools::later("/scratch".into(), true).starting_in(Some("/project".into()));
+        assert_eq!(t.path_of("a b.png"), Path::new("/project").join("a b.png"));
+        if let Some(home) = std::env::home_dir() {
+            assert_eq!(t.path_of("~/a.png"), home.join("a.png"));
+        }
+        assert_eq!(t.path_of("~a.png"), Path::new("/project").join("~a.png"));
     }
 }
 

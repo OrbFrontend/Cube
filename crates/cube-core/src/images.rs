@@ -1,4 +1,5 @@
-//! Images you paste into a message. The text says where each one goes with a
+//! Images you paste into a message, and image files the model opens
+//! (`tools::VIEW`), which share their numbers. The text says where each one goes with a
 //! marker, `[Image 2]`, so it stays plain text wherever it is kept; the look
 //! that reads it brings the images (`sessions::Store` keeps them).
 
@@ -97,7 +98,12 @@ fn from_url(url: &str) -> Option<String> {
 
 /// Read an image file, fit for the model.
 pub fn read(path: &Path) -> Result<Arc<[u8]>, String> {
-    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > FILE {
+    let file = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    // Reading a pipe or a device may never end.
+    if !file.is_file() {
+        return Err("it isn't a file".into());
+    }
+    if file.len() > FILE {
         return Err(format!("the file is over {} MB", FILE >> 20));
     }
     encode(&platform::clipboard::decode(&std::fs::read(path).map_err(|e| e.to_string())?)?)

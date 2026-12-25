@@ -389,6 +389,24 @@ pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::G
     }
 }
 
+/// Tell the model what came of `view_image`: the file's path and its number
+/// among the images. Returns the log summary.
+pub(crate) fn note_view(transcript: &mut Transcript, viewed: Result<(String, u32), crate::tools::NotShown>) -> String {
+    use crate::tools::NotShown;
+    let summary = match viewed {
+        Ok((path, n)) => format!("{path} → Image {n}"),
+        Err(NotShown::Failed(why)) => why,
+        Err(NotShown::Declined(path)) => {
+            let summary = format!("Image {path} → skipped");
+            transcript.note(&*summary);
+            transcript.note_user("Approval did not come through. Do not ask for this image again.");
+            return summary;
+        }
+    };
+    transcript.note(&*summary);
+    summary
+}
+
 /// What the model reads of a command that ran.
 pub(crate) fn shell_lines(guard: &crate::security::Guard, summary: String, ran: crate::tools::Ran, tools: Option<&mut crate::tools::Tools>) -> Vec<String> {
     let mut hit: Vec<String> = vec![];
@@ -2297,6 +2315,9 @@ struct Task<'a> {
     /// false: you stopped it).
     end: Option<(triage::Outcome, String)>,
     usage: Usage,
+    /// Images the model opened, for the next look, and how many so far.
+    images: Vec<cube_llm::transcript::Image>,
+    viewed: u32,
 }
 
 /// What the model calls of a run cost, for the closing line.
@@ -2367,12 +2388,12 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     if let Some(t) = &ctx.opts.code {
         system.push('\n');
         system.push_str(SHELL);
-        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir));
+        tools.as_array_mut().expect("a list of tools").extend([crate::tools::schema(t.folder(), &t.workdir), crate::tools::view_schema()]);
     }
     let frame = ctx.capture()?;
     let mut t = Task {
         goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(format!("Goal: {goal}"), cube_llm::Ttl::Short), frame, look_sample: None, look_focus: None, dead: vec![], repeats: Repeats::default(), looping: false, quiet_since,
-        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(),
+        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(), images: vec![], viewed: 0,
     };
     let mut result = Ok(());
     let mut last = 0;
@@ -2540,7 +2561,7 @@ impl Task<'_> {
             detail: guard.scrub(&std::mem::take(&mut seen.listing)).0,
             caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING } + &hidden,
             jpeg: Some(jpeg),
-            images: vec![],
+            images: std::mem::take(&mut self.images),
             id: look_id(),
         };
         let messages = self.transcript.messages(&self.client, &self.system, &look);
@@ -2561,6 +2582,7 @@ impl Task<'_> {
             // costs a turn, not the run. The look it answered isn't kept.
             Err(e) if self.bad_replies < 2 => {
                 self.bad_replies += 1;
+                self.images = look.images;
                 let short: String = e.chars().take(200).collect();
                 say!(self.ctx.console, "turn {turn}: model reply unusable ({short}); trying again");
                 self.transcript.note_next(format!("Your last reply could not be used ({short}). Reply with exactly one available tool call."));
@@ -2660,6 +2682,27 @@ impl Task<'_> {
                     say!(self.ctx.console, "turn {turn}: {} {}", crate::os::STEP, files.line);
                 }
                 note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
+                self.frame = self.ctx.capture()?;
+                self.stalled = 0;
+                return Ok(true);
+            }
+            name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
+                let console = self.ctx.console.clone();
+                let quiet = std::cell::Cell::new(self.quiet_since);
+                let viewed = self.ctx.prepare_shell().view(&call.args, &|q: &str| {
+                    let choice = console.choose(q, crate::ambient::ApprovalScope::ShellCommand.choices());
+                    quiet.set(platform::watch::now());
+                    choice
+                });
+                self.quiet_since = quiet.get();
+                let viewed = viewed.map(|(path, jpeg)| {
+                    self.viewed += 1;
+                    self.images.push(cube_llm::transcript::Image { number: self.viewed, jpeg });
+                    (path, self.viewed)
+                });
+                let summary = note_view(&mut self.transcript, viewed);
+                say!(self.ctx.console, "turn {turn}: {summary}");
+                audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
                 self.frame = self.ctx.capture()?;
                 self.stalled = 0;
                 return Ok(true);
