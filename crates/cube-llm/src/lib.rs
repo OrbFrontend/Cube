@@ -118,6 +118,17 @@ fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
 
+/// What the retry says to a reply without a call. One that reached its length
+/// limit hears so, or it would think as long again under the same limit.
+fn nudge(reply: &Reply) -> String {
+    if !reply.cut_off {
+        return NUDGE.into();
+    }
+    let at = if reply.output_tokens > 0 { format!(" ({} tokens, reasoning included)", reply.output_tokens) } else { String::new() };
+    let lost = if reply.text.trim().is_empty() { ", and nothing of it was kept" } else { "" };
+    format!("Your last reply reached its length limit{at} before it called a tool{lost}. Think briefly this time. {NUDGE}")
+}
+
 /// A stop flag's test, as `with_halt` takes it.
 type Halt = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -534,16 +545,18 @@ impl Client {
         let mut reply = parse(&v, protocol)?;
         if reply.call.is_none() {
             eprintln!("{} answered without a tool call; asking again.", self.model);
+            let nudge = nudge(&reply);
             let mut again = messages.to_vec();
-            // A reply with reasoning but no text (cut off by max_tokens) is
-            // no turn a provider takes back: only the nudge goes.
+            // Reasoning without text (mostly a reply cut off in it) isn't
+            // sent back. Messages accepts it before a user turn, but its docs
+            // don't say the model goes on from it; others may refuse it.
             if !reply.text.trim().is_empty() {
                 if self.options.drop_reasoning {
                     transcript::strip_reasoning(&mut reply.message);
                 }
                 again.push(reply.message);
             }
-            again.push(json!({"role":"user","content":NUDGE}));
+            again.push(json!({"role":"user","content":nudge}));
             let (v, protocol, sent) = self.request(&again, tools, false)?;
             sent_bytes += sent;
             let mut second = parse(&v, protocol)?;
@@ -1048,6 +1061,25 @@ mod tests {
         // Both requests count: what was written and what went up.
         assert_eq!(got.output_tokens, 42);
         assert_eq!(got.sent_bytes, seen.iter().map(|s| s.2.to_string().len()).sum::<usize>());
+    }
+
+    /// Asked the same way again, it would run into the same limit.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_reply_cut_off_before_its_call_hears_so() {
+        let cut = |text: &str| json!({"choices":[{"message":{"content":text,"reasoning_content":"First, the"},"finish_reason":"length"}],"usage":{"completion_tokens":30}}).to_string();
+        for (text, kept) in [("", false), ("I'll open", true)] {
+            let (addr, server) = serve(vec![(200, cut(text)), (200, tool("idle"))]);
+            let c = test_client(format!("{addr}/v1"));
+            let got = c.one_tool_call(&turn(), &json!([])).unwrap();
+            assert_eq!((got.name.as_str(), got.cut_off), ("idle", false));
+            let seen = server.join().unwrap();
+            let sent = seen[1].2["messages"].as_array().unwrap();
+            assert_eq!(sent.iter().any(|m| m["role"] == "assistant"), kept, "reasoning alone isn't sent back");
+            let last = sent.last().unwrap();
+            assert_eq!(last["role"], "user");
+            assert_ne!(last["content"], NUDGE);
+        }
     }
 
     #[test]
