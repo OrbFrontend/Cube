@@ -1231,11 +1231,13 @@ pub fn clock_at(at: Instant) -> String {
 fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> String {
     let has = |t: &str| on.contains(&t);
     let mut lines = vec![format!("You are Cube on the user's {}.", crate::os::COMPUTER)];
-    lines.push(match scope {
-        Scope::Displays => format!("Work on the display shown. Click another app only to reach a requested target. Keys, typing and menus go to the front app, which changes on click. {}", agent::display_view()),
-        Scope::Auto if has("computer") => "Work in the front window. Use window to switch to a listed window, even in a chat without a screenshot. You'll see it on the next look.".into(),
-        Scope::Auto | Scope::Window => "Stay in the front window. Never switch apps.".into(),
-    });
+    if has("computer") {
+        lines.push(match scope {
+            Scope::Displays => format!("Work on the display shown. Click another app only to reach a requested target. Keys, typing and menus go to the front app, which changes on click. {}", agent::display_view()),
+            Scope::Auto => "Work in the front window. Use window to switch to a listed window, even in a chat without a screenshot. You'll see it on the next look.".into(),
+            Scope::Window => "Stay in the front window. Never switch apps.".into(),
+        });
+    }
     lines.push("Read FROM THE USER first. Follow earlier requests until changed. Don't repeat replies or actions for the same event.".into());
     lines.push(agent::RULES.into());
     if has("tell") {
@@ -1959,6 +1961,9 @@ impl Engine<'_> {
         {
             let ended = job.stop("the user turned the shell off");
             self.job_ended(&at, ended);
+        }
+        if !cfg.tool_on("computer") {
+            self.ctx.leave_zoom("the user turned the computer tool off");
         }
         if cfg.tools != self.cfg.tools {
             self.refused = None;
@@ -2859,7 +2864,7 @@ impl Engine<'_> {
                 // The look is still owed, once you pause.
                 self.relook_view(key);
                 self.link.set_state(State::Thinking);
-                self.call(busy_look(), vec![], None, Instant::now())?;
+                self.call(busy_look(self.cfg.tool_on("computer")), vec![], None, Instant::now())?;
                 self.compact();
                 return Ok(());
             }
@@ -2947,7 +2952,8 @@ impl Engine<'_> {
             self.dead.clear();
         }
         let guard = self.ctx.opts.guard.clone();
-        let (jpeg, mut seen) = self.ctx.read_look(&frame)?;
+        let acts = self.cfg.tool_on("computer");
+        let (jpeg, mut seen) = self.ctx.read_look(&frame, if acts { agent::MarkUse::Prompt } else { agent::MarkUse::Read })?;
         // Before anything is read from the inbox: a held look keeps what you wrote for the next.
         let (jpeg, hidden) = match agent::gate(&guard, &frame, &seen) {
             agent::Gate::Send(shown, hidden) => (if hidden.is_empty() { jpeg } else { screen::jpeg(&shown)? }, hidden),
@@ -2973,7 +2979,8 @@ impl Engine<'_> {
         let window = guard.scrub(&self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false)).0;
         let woke = self.woke.as_ref().map(Wake::says);
         let said = self.unread();
-        let mut look = look_of(&said, woke.as_deref(), &window, &listing, self.ctx.shot_of(), &frame, jpeg);
+        let caption = agent::shot_caption(self.ctx.shot_of(), &frame, acts);
+        let mut look = look_of(&said, woke.as_deref(), &window, &listing, &caption, &frame, jpeg);
         if !settled {
             look.caption.push_str(agent::STILL_CHANGING);
         }
@@ -2999,7 +3006,7 @@ impl Engine<'_> {
         self.follow_up = false;
         self.link.set_state(State::Thinking);
         let others = self.other_windows();
-        self.call(same_look_of(&others), vec![], Some(shot), Instant::now())
+        self.call(same_look_of(&others, self.cfg.tool_on("computer")), vec![], Some(shot), Instant::now())
     }
 
     /// You wrote, or a command gave its result, while Cube's own window is in
@@ -3017,7 +3024,7 @@ impl Engine<'_> {
             windows = Some(if self.ctx.stay { String::new() } else { self.ctx.window_list(false) }).filter(|l| !l.is_empty());
         }
         let woke = self.woke.as_ref().map(Wake::says);
-        let look = chat_look(&said, woke.as_deref(), why, on.contains(&crate::tools::NAME), windows.as_deref());
+        let look = chat_look(&said, woke.as_deref(), why, &on, windows.as_deref());
         self.call(look, said, None, Instant::now())
     }
 
@@ -3870,24 +3877,26 @@ fn not_approved(transcript: &mut Transcript, answer: Option<char>, steps: &str) 
 
 /// A look: anything new from the user (first), the time, a wake that came
 /// due and what is in front; then the listing and the screenshot.
-fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing: &str, of: &str, frame: &Frame, jpeg: Vec<u8>) -> Look {
+fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing: &str, caption: &str, frame: &Frame, jpeg: Vec<u8>) -> Look {
     Look {
         zoomed: frame.zoom.is_some(),
         number: None,
         preface: from_user(said),
         text: format!("Now {}.{} In front: {window}", clock(), woke.map(|w| format!(" {w}.")).unwrap_or_default()),
         detail: listing.into(),
-        caption: agent::shot_caption(of, frame),
+        caption: caption.into(),
         jpeg: Some(jpeg),
         images: vec![],
         id: agent::look_id(),
     }
 }
 
-/// The turn after a shell command that left the view as it was.
-fn same_look_of(others: &str) -> Look {
+/// The turn after a shell command that left the view as it was. `acts`, here
+/// and below: the model has `computer`.
+fn same_look_of(others: &str, acts: bool) -> Look {
+    let holds = if acts { ": it and its ids still hold" } else { "" };
     Look {
-        text: format!("Now {}. The screen hasn't changed so far since your last screenshot: it and its ids still hold. Go on from the result above.", clock()),
+        text: format!("Now {}. The screen hasn't changed so far since your last screenshot{holds}. Go on from the result above.", clock()),
         detail: others.into(),
         id: agent::look_id(),
         ..Look::default()
@@ -3896,10 +3905,10 @@ fn same_look_of(others: &str) -> Look {
 
 /// A chat: what the user said, if anything (else it is for a command's
 /// result), why there is no screenshot (`why`: Cube's own window is in
-/// front), whether the `shell` is there to use, and in Auto window the open
+/// front), what the tools in `on` can do now, and in Auto window the open
 /// `windows` the model can go to.
-fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, shell: bool, windows: Option<&str>) -> Look {
-    let works = if shell { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
+fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&str], windows: Option<&str>) -> Look {
+    let works = if on.contains(&crate::tools::NAME) { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
     let then = if !said.is_empty() {
         "Answer now if the message calls for it."
     } else if woke.is_some() {
@@ -3908,14 +3917,16 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, shell: bo
         "Go on from the result above."
     };
     let woke = woke.map(|w| format!(" {w}.")).unwrap_or_default();
-    let screen = if windows.is_some() {
-        "no screenshot. The only available desktop action is window."
+    let desktop = if windows.is_some() {
+        " The only available desktop action is window."
+    } else if on.contains(&"computer") {
+        " Desktop actions must wait until the user returns to an app."
     } else {
-        "no screenshot. Desktop actions must wait until the user returns to an app."
+        ""
     };
     Look {
         preface: from_user(said),
-        text: format!("Now {}.{woke} {why}: {screen}{works} {then}", clock()),
+        text: format!("Now {}.{woke} {why}: no screenshot.{desktop}{works} {then}", clock()),
         detail: windows.map(|w| format!("Open windows: {w}")).unwrap_or_default(),
         id: agent::look_id(),
         ..Default::default()
@@ -3924,9 +3935,10 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, shell: bo
 
 /// The turn after a shell command while the user is busy in an app: what they
 /// do there is not shown.
-fn busy_look() -> Look {
+fn busy_look(acts: bool) -> Look {
+    let desktop = if acts { " Desktop actions must wait until they pause, and earlier ids no longer hold." } else { "" };
     Look {
-        text: format!("Now {}. The user is busy in the front app: no screenshot. Desktop actions must wait until they pause, and earlier ids no longer hold. `{}` works now. Go on from the result above.", clock(), crate::tools::NAME),
+        text: format!("Now {}. The user is busy in the front app: no screenshot.{desktop} `{}` works now. Go on from the result above.", clock(), crate::tools::NAME),
         id: agent::look_id(),
         ..Look::default()
     }
@@ -3999,7 +4011,7 @@ mod tests {
     /// The model reads what was said, and calls `name`; nothing runs yet.
     fn reads(e: &mut Engine, name: &str) {
         let said = e.unread();
-        let look = chat_look(&said, None, TERMINAL_IN_FRONT, true, None);
+        let look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
         e.inbox.clear();
         e.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let mut call = said_call(name);
@@ -4036,7 +4048,7 @@ mod tests {
         let mut e = engine(&link);
         assert_eq!(h.next_image(), 2);
         let said = e.unread();
-        let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, true, None);
+        let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
         look.images = e.pasted(&said);
         assert_eq!(look.images.iter().map(|i| (i.number, i.jpeg.clone())).collect::<Vec<_>>(), [(1, jpeg.clone())]);
         e.transcript.push(&e.client, look, &said_call("idle"));
@@ -4416,7 +4428,7 @@ mod tests {
     fn a_wake_is_read_in_a_chat() {
         let mut wake = Wake { due: now_ms(), check: "remind them of the call".into(), late: false };
         let at = wake.at();
-        let look = chat_look(&[], Some(&wake.says()), TERMINAL_IN_FRONT, true, None);
+        let look = chat_look(&[], Some(&wake.says()), TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
         assert!(look.text.contains(&format!("Your wake for {at} is due: remind them of the call.")), "{}", look.text);
         assert!(!look.text.contains("result above") && look.jpeg.is_none());
         wake.late = true;
@@ -4426,7 +4438,7 @@ mod tests {
     /// What you do in an app while a command runs isn't shown for its result.
     #[test]
     fn a_result_read_while_you_are_busy_brings_no_screenshot() {
-        let look = busy_look();
+        let look = busy_look(true);
         assert!(look.jpeg.is_none() && look.detail.is_empty());
         assert!(look.text.contains("Go on from the result above."));
     }
@@ -4817,7 +4829,7 @@ mod tests {
 
     #[test]
     fn a_command_that_changed_nothing_brings_no_screenshot() {
-        let look = same_look_of("Other open windows: w2 Files");
+        let look = same_look_of("Other open windows: w2 Files", true);
         assert!(look.jpeg.is_none() && look.preface.is_empty() && look.caption.is_empty());
         assert!(look.text.contains("hasn't changed") && look.text.contains("ids still hold"), "{}", look.text);
         assert_eq!(look.detail, "Other open windows: w2 Files");
@@ -4825,7 +4837,7 @@ mod tests {
 
     #[test]
     fn a_chat_has_no_screenshot() {
-        let look = chat_look(&[("12:00:00".into(), "hi".into())], None, TERMINAL_IN_FRONT, false, None);
+        let look = chat_look(&[("12:00:00".into(), "hi".into())], None, TERMINAL_IN_FRONT, &["computer"], None);
         assert!(look.preface.ends_with("[12:00:00] hi"));
         assert!(look.jpeg.is_none() && look.detail.is_empty() && look.caption.is_empty());
     }
@@ -4898,6 +4910,22 @@ mod tests {
             let schema = tools(&["computer"], scope, None, "/scratch".as_ref()).to_string();
             assert_eq!(schema.contains("window ID"), scope == Scope::Auto);
             assert!(!schema.contains("app name") && !schema.contains("display number"));
+        }
+    }
+
+    /// With `computer` off nothing the model reads speaks of acting on screen.
+    #[test]
+    fn nothing_is_said_of_a_computer_tool_that_is_off() {
+        let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).filter(|t| *t != "computer").collect();
+        let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(false).text, same_look_of("", false).text];
+        for scope in Scope::ALL {
+            sent.push(system_prompt(&on, scope, None));
+            sent.push(tools(&on, scope, None, "/scratch".as_ref()).to_string());
+        }
+        for s in sent {
+            for word in ["computer tool", "Use computer", "On computer", "esktop action", "click", "typing", "Pointer", "pixels", "zoom", " ids", "IDs", "switch"] {
+                assert!(!s.contains(word), "{word:?} in {s}");
+            }
         }
     }
 
@@ -4985,7 +5013,7 @@ mod tests {
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
         }
-        let chat = chat_look(&[], None, TERMINAL_IN_FRONT, false, Some("w2 Sheets · \"Budget\""));
+        let chat = chat_look(&[], None, TERMINAL_IN_FRONT, &["computer"], Some("w2 Sheets · \"Budget\""));
         assert!(chat.detail.contains("w2 Sheets · \"Budget\""), "it is told what is open");
         assert!(chats(&["computer"], Scope::Auto), "it can go to a window");
     }
