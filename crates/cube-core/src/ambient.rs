@@ -89,6 +89,10 @@ pub enum Kind {
     Idle,
     Act,
     Step,
+    /// What a shell command changed in the project it worked in.
+    Edit,
+    /// The other files it touched.
+    Files,
     Tell,
     /// Why the model ended the conversation.
     End,
@@ -107,6 +111,8 @@ impl Kind {
             Self::Look | Self::Idle => "look",
             Self::Act => "batch",
             Self::Step => "step",
+            Self::Edit => "edit",
+            Self::Files => "files",
             Self::Tell => "reply",
             Self::End => "ended",
             Self::Yield => "skip",
@@ -125,11 +131,13 @@ pub struct Entry {
     pub text: String,
     /// The face the character makes while saying it: one its pet listed.
     pub expression: Option<String>,
+    /// What the TUI adds under the text once you open the entry.
+    pub more: Option<String>,
 }
 
 impl Entry {
     pub fn new(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
-        Self { clock: clock.into(), kind, text: text.into(), expression: None }
+        Self { clock: clock.into(), kind, text: text.into(), expression: None, more: None }
     }
 }
 
@@ -1246,6 +1254,8 @@ struct Engine<'a> {
     /// A command still running since you wrote during it, and when it
     /// started (clock time). One at a time.
     job: Option<(String, Job)>,
+    /// Where shell commands were when the shell was turned off.
+    folder: Option<std::path::PathBuf>,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
     /// A wake that came due; the next successful look reads it.
@@ -1432,6 +1442,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         unread_result: false,
         ran_at: None,
         job: None,
+        folder: None,
         wake: None,
         woke: None,
         settle: None,
@@ -1577,7 +1588,15 @@ impl Engine<'_> {
             self.link.shared.lock().model = self.client.model.clone();
         }
         self.client.options = cfg.options();
-        if let Some(o) = opts {
+        if let Some(mut o) = opts {
+            // The conversation goes on, and the model takes commands to start
+            // where the last one ended, also once the shell is back on.
+            if let Some(t) = &self.ctx.opts.code {
+                self.folder = Some(t.folder().to_path_buf());
+            }
+            if let Some(t) = &mut o.code && let Some(folder) = self.folder.take() {
+                t.go_to(folder);
+            }
             self.ctx.opts = o;
         }
         if cfg.rules() != self.cfg.rules() {
@@ -1716,6 +1735,10 @@ impl Engine<'_> {
     fn forget(&mut self, asked: u64) {
         if let Some((_, job)) = self.job.take() {
             job.stop("the conversation was cleared");
+        }
+        self.folder = None;
+        if let Some(t) = &mut self.ctx.opts.code {
+            t.go_back();
         }
         self.refused = None;
         self.follow_up = false;
@@ -2760,7 +2783,7 @@ impl Engine<'_> {
                         'n'
                     })
                 });
-                let (summary, result) = match approved {
+                let (summary, mut result) = match approved {
                     Ok(ready) => match self.run_shell(ready) {
                         Some((summary, ran)) => (summary, Some(ran)),
                         // You wrote: read that first.
@@ -2771,8 +2794,7 @@ impl Engine<'_> {
                     },
                     Err(not_run) => *not_run,
                 };
-                audit(json!({"tool": name, "args": call.args, "summary": summary}));
-                self.link.log(Kind::Act, summary.clone());
+                self.log_shell(json!({"tool": name, "args": call.args}), &summary, result.as_mut());
                 if result.is_none() && self.sync_pause() {
                     // Pausing closed the approval: not a decline.
                     self.transcript.note(summary);
@@ -2836,6 +2858,19 @@ impl Engine<'_> {
         None
     }
 
+    /// A command's end in the audit log and the activity log, and under it
+    /// the files it touched, where Cube can tell.
+    fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut crate::tools::Ran>) {
+        entry["summary"] = summary.into();
+        let files = agent::audit_shell(entry, ran);
+        self.link.log(Kind::Act, summary);
+        for (kind, shown) in files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]) {
+            if let Some(s) = shown {
+                self.link.shared.lock().push_log(Entry { more: s.list, ..Entry::new(clock(), kind, s.line) });
+            }
+        }
+    }
+
     /// Take the result of a command that went on while you wrote, once it ends.
     fn collect_job(&mut self) {
         if let Some(ended) = self.job.as_ref().and_then(|(_, job)| job.wait(Duration::ZERO)) {
@@ -2847,9 +2882,8 @@ impl Engine<'_> {
 
     /// The next turn reads what came of the command started at `at`: its own
     /// call was answered long ago.
-    fn job_ended(&mut self, at: &str, (summary, ran): (String, crate::tools::Ran)) {
-        audit(json!({"tool": crate::tools::NAME, "started": at, "summary": summary}));
-        self.link.log(Kind::Act, summary.clone());
+    fn job_ended(&mut self, at: &str, (summary, mut ran): (String, crate::tools::Ran)) {
+        self.log_shell(json!({"tool": crate::tools::NAME, "started": at}), &summary, Some(&mut ran));
         let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
         self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
         self.unread_result = true;

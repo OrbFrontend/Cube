@@ -190,6 +190,9 @@ fn contract() {
     // ---- command output -----------------------------------------------------
     // What a shell command prints, in bounded memory, then as text.
     let _: fn(crate::output::Output) -> crate::output::Text = crate::output::Output::into_text;
+    // Which files it read and changed. Only Linux can tell (`files::Trace`):
+    // elsewhere nothing fills this in.
+    let _: Option<crate::files::Touched> = None;
 
     let _ = (wins, Duration::ZERO);
 
@@ -220,5 +223,8 @@ fn contract() {
         let _: fn() -> Vec<(bool, String, String)> = session::setup;
         let _: fn(bool) -> Result<String, String> = session::grant_capture;
         let _: fn() -> bool = screen::kwin_capture_allowed;
+        let _: fn(&mut std::process::Command) -> crate::files::Trace = crate::files::Trace::on;
+        let _: fn(crate::files::Trace) -> crate::files::Watch = crate::files::Trace::start;
+        let _: fn(crate::files::Watch) -> Result<crate::files::Touched, String> = crate::files::Watch::finish;
     }
 }

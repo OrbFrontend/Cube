@@ -6,7 +6,7 @@ pub mod clipboard;
 pub mod input;
 pub mod left;
 pub use cube_ocr as ocr;
-pub use cube_frame::output;
+pub use cube_frame::{files, output};
 pub mod overlay;
 pub mod screen;
 pub mod session;

@@ -82,7 +82,7 @@ The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice 
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
-`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`.
+`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `batch`, `step`, `skip`, `hold`, `pause`, `info`, `error`. After a shell command (Linux): `edit` (what it changed in the project it worked in) and `files` (the other files it changed or read).
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 

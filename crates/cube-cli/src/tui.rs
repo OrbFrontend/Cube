@@ -1033,9 +1033,10 @@ const QUIT_GRACE: Duration = Duration::from_millis(1500);
 const CLICK_GUARD: Duration = Duration::from_millis(600);
 
 /// Whether ↑↓ or a click opens this entry in full: replies, looks and your
-/// messages always, any other where its line is cut at `width`.
+/// messages always, any other where it has more to show or its line is cut at
+/// `width`.
 fn expands(e: &ambient::Entry, width: usize) -> bool {
-    matches!(e.kind, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User) || one_line(&e.text).width() > entry_room(width)
+    e.more.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User) || one_line(&e.text).width() > entry_room(width)
 }
 
 /// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
@@ -1221,10 +1222,11 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
 
 fn kind_style(k: Kind) -> Style {
     match k {
-        Kind::Info | Kind::Idle => Style::new().dark_gray(),
+        Kind::Info | Kind::Idle | Kind::Files => Style::new().dark_gray(),
         Kind::Look => Style::new().magenta(),
         Kind::Act => Style::new().light_red().bold(),
         Kind::Step => Style::new().red(),
+        Kind::Edit => Style::new().light_cyan().bold(),
         Kind::Tell => Style::new().light_yellow().bold(),
         Kind::End => Style::new().yellow(),
         Kind::Yield => Style::new().cyan(),
@@ -1867,7 +1869,7 @@ impl App {
                 let s = self.shared.lock();
                 let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize));
                 match open {
-                    Some(e) => self.copy = Some(e.text.clone()),
+                    Some(e) => self.copy = Some(e.more.iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
                     None => self.flash = Some(("Open an activity entry with ↑ to copy it".into(), Color::Yellow)),
                 }
             }
@@ -3062,11 +3064,12 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let step = format!("  {}", cube_core::os::STEP);
     let tag = match e.kind {
         Kind::Act => "actions",
-        Kind::Step => &step,
+        Kind::Edit => "edits",
+        Kind::Step | Kind::Files => &step,
         _ => e.kind.label(),
     };
     let text_style = match e.kind {
-        Kind::Idle | Kind::Info => Style::new().dark_gray(),
+        Kind::Idle | Kind::Info | Kind::Files => Style::new().dark_gray(),
         Kind::User => Style::new().green(),
         _ => Style::new(),
     };
@@ -3076,7 +3079,7 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let prose = matches!(e.kind, Kind::Tell | Kind::End);
     let body: Vec<Row> = match (open, prose) {
         (true, true) => markdown::rows(&e.text, room),
-        (true, false) => e.text.lines().flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
+        (true, false) => e.text.lines().chain(e.more.iter().flat_map(|m| m.lines())).flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
         (false, _) => {
             let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&e.text) };
             vec![(Join::Break, ellipsize(&text, room)).into()]

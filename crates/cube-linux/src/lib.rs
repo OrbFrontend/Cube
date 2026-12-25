@@ -9,6 +9,7 @@ mod bus;
 mod cast;
 pub mod clipboard;
 mod desk;
+pub mod files;
 mod generic;
 mod hypr;
 pub mod input;

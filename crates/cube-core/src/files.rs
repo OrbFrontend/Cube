@@ -1,0 +1,334 @@
+//! What you are shown of the files a shell command read and changed: a line
+//! for the edits in the project it worked in, one for all else (temporary
+//! files, build output, reads), and the paths in the audit log. A build
+//! touches hundreds, so a few are named and the rest counted by folder; a
+//! line opens to the list. A file that was only read is left out of the line
+//! when the command names it: you have just read that.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use platform::files::Touched;
+use serde_json::{Value, json};
+
+use crate::tools::visible;
+
+/// Names or folders in a row, for each thing done.
+const SHOWN: usize = 3;
+/// Paths in the opened entry, for each thing done.
+const LISTED: usize = 200;
+/// Paths in the audit log, for each thing done: it holds 1 MB.
+const LOGGED: usize = 50;
+
+#[derive(Debug)]
+pub struct Files {
+    /// What it changed in the project. None when that is nothing.
+    pub edits: Option<Shown>,
+    /// All else it touched.
+    pub rest: Option<Shown>,
+    /// For the audit log.
+    pub log: Value,
+}
+
+#[derive(Debug)]
+pub struct Shown {
+    pub line: String,
+    /// Every file, a line each, when `line` leaves some out.
+    pub list: Option<String>,
+}
+
+/// What a `Shown` is made from.
+#[derive(Default)]
+struct Draft {
+    parts: Vec<String>,
+    list: Vec<String>,
+    left_out: bool,
+}
+
+impl Draft {
+    /// `what` was done to `items`; `cmd` is given when they were only read.
+    fn add(&mut self, what: &str, items: Vec<Item>, cmd: Option<&str>, short: &dyn Fn(&Path) -> String) {
+        self.list.extend(items.iter().take(LISTED).map(|i| format!("{what} {}{}", short(&i.0), lines(&[i]))));
+        if items.len() > LISTED {
+            self.list.push(format!("{what} {} more", items.len() - LISTED));
+        }
+        let all = items.len();
+        let items: Vec<Item> = items.into_iter().filter(|(p, _)| !cmd.is_some_and(|c| names(c, p))).collect();
+        self.left_out |= items.len() < all || items.len() > SHOWN;
+        if !items.is_empty() {
+            self.parts.push(format!("{what} {}", places(&items, short)));
+        }
+    }
+
+    fn shown(self) -> Option<Shown> {
+        let line = Some(self.parts.join(" · ")).filter(|l| !l.is_empty())?;
+        Some(Shown { line, list: self.left_out.then(|| self.list.join("\n")) })
+    }
+}
+
+/// A file, and the lines added and removed if they were counted.
+type Item = (PathBuf, Option<(usize, usize)>);
+
+impl Files {
+    /// `touched` by `cmd`, with paths as seen from `folder`, where it worked.
+    pub fn new(touched: Result<Touched, String>, cmd: &str, folder: &Path) -> Self {
+        let home = std::env::home_dir().filter(|h| h.parent().is_some());
+        Self::of(touched, cmd, folder, home.as_deref())
+    }
+
+    fn of(touched: Result<Touched, String>, cmd: &str, folder: &Path, home: Option<&Path>) -> Self {
+        let t = match touched {
+            Ok(t) => t,
+            Err(why) => {
+                let rest = Some(Shown { line: format!("files not recorded · {why}"), list: None });
+                return Self { edits: None, rest, log: json!({"not_recorded": why}) };
+            }
+        };
+        let changes = t.changed.iter().map(|(p, _)| p).chain(&t.created).chain(&t.deleted);
+        let project = Project::of(folder, &changes.filter(|p| !is_quiet(p, home)).collect::<Vec<_>>());
+        let short = |p: &Path| short(p, folder, home);
+        let bare = |paths: Vec<PathBuf>| paths.into_iter().map(|p| (p, None)).collect::<Vec<Item>>();
+        let (mut edits, mut rest, mut log) = (Draft::default(), Draft::default(), serde_json::Map::new());
+        let (mut quiet_changes, mut unlisted) = (0, t.missed);
+        for (what, items) in [("changed", t.changed), ("created", bare(t.created)), ("deleted", bare(t.deleted)), ("read", bare(t.read))] {
+            let read = what == "read";
+            let (quiet, items): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|(p, _)| is_quiet(p, home) || read && is_git_config(p, home));
+            if !read {
+                quiet_changes += quiet.len();
+            }
+            unlisted += quiet.len() + items.len().saturating_sub(LOGGED);
+            if items.is_empty() {
+                continue;
+            }
+            let (ours, others): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|(p, _)| !read && project.has(p));
+            // Edits first: the audit log takes only so many.
+            let paths: Vec<String> = ours.iter().chain(&others).take(LOGGED).map(|(p, _)| p.display().to_string()).collect();
+            log.insert(what.into(), json!(paths));
+            edits.add(what, ours, None, &short);
+            rest.add(what, others, read.then_some(cmd), &short);
+        }
+        if quiet_changes > 0 {
+            rest.parts.push(format!("{quiet_changes} changed in .git and caches"));
+        }
+        if t.missed > 0 {
+            rest.parts.push(format!("{} more not followed", t.missed));
+        }
+        if unlisted > 0 {
+            log.insert("unlisted".into(), json!(unlisted));
+        }
+        Self { edits: edits.shown(), rest: rest.shown(), log: Value::Object(log) }
+    }
+}
+
+/// Where a change is an edit you'd want to see: the repository the command
+/// worked in, but for what git ignores there (build output, mostly). Without
+/// a repository, or in a folder that is ignored itself, just that folder.
+struct Project<'a> {
+    root: &'a Path,
+    ignored: HashSet<Vec<u8>>,
+}
+
+impl<'a> Project<'a> {
+    /// The one `folder` is in, of which `changes` may be a part.
+    fn of(folder: &'a Path, changes: &[&PathBuf]) -> Self {
+        let alone = Self { root: folder, ignored: HashSet::new() };
+        let Some(root) = folder.ancestors().find(|d| d.join(".git").exists()) else { return alone };
+        let inside: Vec<&Path> = changes.iter().map(|p| p.as_path()).filter(|p| p.starts_with(root)).collect();
+        if inside.is_empty() {
+            return alone;
+        }
+        let ignored = ignored(root, &[&[folder], &inside[..]].concat()).unwrap_or_default();
+        if ignored.contains(folder.as_os_str().as_encoded_bytes()) { alone } else { Self { root, ignored } }
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        path.starts_with(self.root) && !self.ignored.contains(path.as_os_str().as_encoded_bytes())
+    }
+}
+
+/// Those of `paths` that the repository at `root` tells git to ignore. None
+/// where git isn't installed.
+fn ignored(root: &Path, paths: &[&Path]) -> Option<HashSet<Vec<u8>>> {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(root).args(["check-ignore", "--no-index", "--stdin", "-z"]);
+    let mut git = git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let (mut to, mut from, mut out) = (git.stdin.take()?, git.stdout.take()?, vec![]);
+    let asked = paths.iter().flat_map(|p| [p.as_os_str().as_encoded_bytes(), b"\0"]).collect::<Vec<_>>().concat();
+    // At once: it answers while it reads, and either pipe can fill up.
+    std::thread::scope(|s| {
+        s.spawn(move || to.write_all(&asked));
+        from.read_to_end(&mut out)
+    })
+    .ok()?;
+    let _ = git.wait();
+    Some(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
+/// Whether `cmd` has the file's name in it, as a word of its own.
+fn names(cmd: &str, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    cmd.match_indices(name).any(|(i, _)| !cmd[..i].ends_with(part) && !cmd[i + name.len()..].starts_with(part))
+}
+
+/// Read by every git command: its settings and what it ignores, the
+/// repository's hooks and config included.
+fn is_git_config(path: &Path, home: Option<&Path>) -> bool {
+    path.iter().any(|c| c == ".git")
+        || path.file_name().is_some_and(|n| [".gitconfig", ".gitignore", ".gitattributes"].iter().any(|c| n == *c))
+        || home.and_then(|h| path.strip_prefix(h).ok()).is_some_and(|p| p.starts_with(".config/git"))
+}
+
+/// What git and package managers keep for themselves. Not git's hooks and
+/// config: those decide what runs.
+fn is_quiet(path: &Path, home: Option<&Path>) -> bool {
+    let mut parts = path.iter().skip_while(|c| *c != ".git");
+    if parts.next().is_some() {
+        return !parts.next().is_some_and(|c| c == "hooks" || c == "config");
+    }
+    path.iter().any(|c| c == "__pycache__")
+        || home.and_then(|h| path.strip_prefix(h).ok()).is_some_and(|p| [".cache", ".cargo", ".rustup", ".npm", ".nvm", "go/pkg"].iter().any(|d| p.starts_with(d)))
+}
+
+/// `path` from `folder`, or from home. A folder keeps its slash.
+fn short(path: &Path, folder: &Path, home: Option<&Path>) -> String {
+    let mut s = match (path.strip_prefix(folder), home.map(|h| path.strip_prefix(h))) {
+        (Ok(p), _) => Path::new(if p.iter().next().is_none() { "." } else { "" }).join(p).display().to_string(),
+        (_, Some(Ok(p))) => Path::new("~").join(p).display().to_string(),
+        _ => path.display().to_string(),
+    };
+    if path.as_os_str().as_encoded_bytes().ends_with(b"/") && !s.ends_with('/') {
+        s.push('/');
+    }
+    visible(&s).replace('\n', "\\n").replace('\t', "\\t")
+}
+
+/// The lines added to and removed from all of them, if they were counted.
+fn lines(of: &[&Item]) -> String {
+    let sum = of.iter().try_fold((0, 0), |sum, (_, n)| n.map(|n| (sum.0 + n.0, sum.1 + n.1)));
+    sum.map_or(String::new(), |(added, removed)| format!(" +{added} -{removed}"))
+}
+
+/// The deepest folder that holds all of them.
+fn holds(items: &[&Item]) -> PathBuf {
+    let mut dir = items.first().and_then(|i| i.0.parent()).unwrap_or(Path::new("")).to_path_buf();
+    for (p, _) in items {
+        while !p.starts_with(&dir) && dir.pop() {}
+    }
+    dir
+}
+
+/// A few by name. More: by the folders just under the one they share (each
+/// told by the deepest folder that holds its files), or if those are many
+/// too, by that one.
+fn places(items: &[Item], short: &dyn Fn(&Path) -> String) -> String {
+    let one = |i: &Item| format!("{}{}", short(&i.0), lines(&[i]));
+    if items.len() <= SHOWN {
+        return items.iter().map(one).collect::<Vec<_>>().join(", ");
+    }
+    let all: Vec<&Item> = items.iter().collect();
+    let shared = holds(&all);
+    let mut under: BTreeMap<Option<&OsStr>, Vec<&Item>> = BTreeMap::new();
+    for i in items {
+        under.entry(i.0.strip_prefix(&shared).ok().and_then(|p| p.iter().next())).or_default().push(i);
+    }
+    let many = |of: &[&Item]| format!("{} in {}{}", of.len(), short(&holds(of).join("")), lines(of));
+    if under.len() > SHOWN {
+        return many(&all);
+    }
+    under.values().map(|of| if let [i] = of[..] { one(i) } else { many(of) }).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn paths(p: &[&str]) -> Vec<PathBuf> {
+        p.iter().map(PathBuf::from).collect()
+    }
+
+    fn files(t: Touched) -> Files {
+        Files::of(Ok(t), "cd ~/work; cat a.rs $(ls x*)", Path::new("/h/me/work"), Some(Path::new("/h/me")))
+    }
+
+    fn line(s: &Option<Shown>) -> &str {
+        s.as_ref().map_or("", |s| &s.line)
+    }
+
+    #[test]
+    fn a_few_files_are_named_from_the_nearest_place() {
+        let f = files(Touched {
+            changed: vec![("/h/me/work/old".into(), Some((1, 2))), ("/h/me/bin".into(), None)],
+            created: paths(&["/srv/a\nb", "/h/me/work/new/"]),
+            ..Touched::default()
+        });
+        assert_eq!((line(&f.edits), line(&f.rest)), ("changed old +1 -2 · created new/", "changed ~/bin · created /srv/a\\nb"));
+        assert!(f.edits.unwrap().list.is_none(), "the line says it all");
+        assert_eq!(f.log, json!({"changed": ["/h/me/work/old", "/h/me/bin"], "created": ["/h/me/work/new/", "/srv/a\nb"]}));
+    }
+
+    #[test]
+    fn many_files_are_counted_by_folder_and_a_lone_one_keeps_its_name() {
+        let mut created: Vec<PathBuf> = (0..60).map(|i| format!("/h/me/repo/target/d{i}/o").into()).collect();
+        created.push("/h/me/repo/src/new.rs".into());
+        // Far apart: two places, not everything under the root.
+        let read = (0..5).map(|i| format!("/h/me/repo/c{i}/lib.rs").into()).chain((0..5).map(|i| format!("/srv/x/{i}").into())).collect();
+        let changed = (0..4).map(|i| (format!("/h/me/repo/src/{i}.rs").into(), Some((2, 1)))).collect();
+        let f = files(Touched { changed, created, read, ..Touched::default() });
+        assert_eq!(line(&f.rest), "changed 4 in ~/repo/src/ +8 -4 · created ~/repo/src/new.rs, 60 in ~/repo/target/ · read 5 in ~/repo/, 5 in /srv/x/");
+        let list = f.rest.unwrap().list.unwrap();
+        assert_eq!(list.lines().count(), 75, "every file, when opened");
+        assert!(list.contains("changed ~/repo/src/2.rs +2 -1\n") && list.contains("read /srv/x/4"), "{list}");
+        assert_eq!(f.log["created"].as_array().unwrap().len() + f.log["unlisted"].as_u64().unwrap() as usize, 61, "none left out unsaid");
+    }
+
+    #[test]
+    fn what_git_and_caches_change_is_counted_but_not_a_hook() {
+        let f = files(Touched {
+            created: paths(&["/h/me/repo/.git/objects/ab/c", "/h/me/repo/.git/hooks/pre-commit", "/h/me/.cache/x"]),
+            read: paths(&["/h/me/.cargo/registry/y"]),
+            ..Touched::default()
+        });
+        assert_eq!(line(&f.rest), "created ~/repo/.git/hooks/pre-commit · 2 changed in .git and caches");
+        assert_eq!(f.log["unlisted"], 3);
+        let f = files(Touched::default());
+        assert!(f.edits.is_none() && f.rest.is_none(), "nothing touched, nothing shown");
+    }
+
+    /// Named reads are news to nobody, but a named file that changed is.
+    #[test]
+    fn a_read_the_command_names_is_left_out_of_the_line() {
+        let f = files(Touched { changed: vec![("/h/me/work/ls".into(), None)], read: paths(&["/h/me/work/a.rs", "/h/me/work/xa.rs"]), ..Touched::default() });
+        assert_eq!((line(&f.edits), line(&f.rest)), ("changed ls", "read xa.rs"));
+        assert_eq!(f.rest.unwrap().list.unwrap(), "read a.rs\nread xa.rs");
+        let f = files(Touched { read: paths(&["/h/me/work/a.rs", "/h/me/.gitconfig", "/h/me/work/.git/config"]), ..Touched::default() });
+        assert!(f.rest.is_none());
+        assert_eq!(f.log, json!({"read": ["/h/me/work/a.rs"], "unlisted": 2}), "the audit log has it all the same");
+        let f = files(Touched { changed: vec![("/h/me/.gitconfig".into(), None)], ..Touched::default() });
+        assert_eq!(line(&f.rest), "changed ~/.gitconfig");
+    }
+
+    /// Edits to the code aren't lost among what a build and its temporary
+    /// files bring, wherever in the repository the command worked.
+    #[test]
+    fn edits_in_the_repository_stand_apart() {
+        let repo = std::env::temp_dir().join(format!("cube-edits-{}", std::process::id()));
+        for d in [".git/refs", ".git/objects", "src", "target/x"] {
+            std::fs::create_dir_all(repo.join(d)).unwrap();
+        }
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        let build = || (0..60).map(|i| repo.join(format!("target/x/{i}"))).chain(["/elsewhere/t".into()]);
+        let touched = || Touched { changed: vec![(repo.join("zoo.md"), Some((3, 1)))], created: build().chain([repo.join("src/new.rs")]).collect(), ..Touched::default() };
+        let seen = |from: &str| Files::of(Ok(touched()), "make", &repo.join(from), None);
+        let f = seen("");
+        assert_eq!((line(&f.edits), line(&f.rest)), ("changed zoo.md +3 -1 · created src/new.rs", "created /elsewhere/t, 60 in target/x/"));
+        assert_eq!(f.log["created"][0], json!(repo.join("src/new.rs")), "kept in the audit log");
+        assert_eq!(line(&seen("src").edits), format!("changed {} +3 -1 · created new.rs", repo.join("zoo.md").display()));
+        assert_eq!(line(&seen("target/x").edits), "created 60 in ./", "it worked there");
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+}

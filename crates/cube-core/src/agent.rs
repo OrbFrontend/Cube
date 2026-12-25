@@ -402,6 +402,22 @@ pub(crate) fn shell_lines(guard: &crate::security::Guard, summary: String, ran: 
     lines
 }
 
+/// Audit a shell call, with the folder it ran in and the files it touched,
+/// where Cube can tell: those are returned, to be shown to you.
+pub(crate) fn audit_shell(mut entry: Value, ran: Option<&mut crate::tools::Ran>) -> Option<crate::files::Files> {
+    let files = ran.and_then(|r| {
+        if let Some(dir) = &r.started_in {
+            entry["dir"] = json!(dir.to_string_lossy());
+        }
+        r.files.take()
+    });
+    if let Some(f) = &files {
+        entry["files"] = f.log.clone();
+    }
+    audit(entry);
+    files
+}
+
 /// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`,
 /// capped by `config::open_log`).
 pub(crate) fn audit(entry: Value) {
@@ -2527,10 +2543,13 @@ impl Task<'_> {
                     quiet.set(platform::watch::now());
                     choice
                 };
-                let (summary, result) = code.call(&call.args, &ask, &platform::watch::cancelled);
+                let (summary, mut result) = code.call(&call.args, &ask, &platform::watch::cancelled);
                 self.quiet_since = quiet.get();
                 say!(self.ctx.console, "turn {turn}: {summary}");
-                audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
+                let entry = json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary});
+                for files in audit_shell(entry, result.as_mut()).into_iter().flat_map(|f| [f.edits, f.rest]).flatten() {
+                    say!(self.ctx.console, "turn {turn}: {} {}", crate::os::STEP, files.line);
+                }
                 note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                 self.frame = self.ctx.capture()?;
                 self.stalled = 0;

@@ -13,7 +13,7 @@ pub mod clipboard;
 mod dup;
 pub mod input;
 pub mod ocr;
-pub use cube_frame::output;
+pub use cube_frame::{files, output};
 pub mod overlay;
 pub mod screen;
 pub mod session;

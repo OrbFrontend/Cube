@@ -4,7 +4,9 @@
 //! shown and approved (once / this session, or trusted for full auto), and
 //! audited by the caller.
 //!
-//! Commands start in the work dir and read and write whatever the user can:
+//! The first command starts in the work dir, each later one in the folder the
+//! last one ended in: its shell writes that to a file as it exits (lab 72).
+//! Nothing else carries over. Commands read and write whatever the user can:
 //! approval is the guard (lab 56; writes used to stop at the work dir, and
 //! models asked to write elsewhere couldn't). They have the user's network
 //! too: it used to be blocked, and models couldn't reach even a server on this
@@ -25,6 +27,9 @@
 //! no terminal, so one that prompts (sudo, ssh) fails at once instead of
 //! waiting for its timeout (lab 62).
 //!
+//! On Linux you see which files a command read and changed, in the activity
+//! log and the audit log (`files`, lab 71). The model isn't told.
+//!
 //! What a command starts ends with Cube, however Cube ends, SIGKILL included:
 //! the job on Windows, a lifeline in the namespace on Linux, `platform::left`
 //! on macOS, where a process that detaches itself also outlives its command
@@ -42,20 +47,25 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 #[cfg(unix)]
 use std::time::Instant;
 use std::time::Duration;
 
+use platform::files::Touched;
 use platform::output::Text;
 #[cfg(unix)]
 use platform::output::{Output, settle_lines};
 use serde_json::{Value, json};
 
+use crate::files::Files;
+
 pub struct Tools {
     pub workdir: PathBuf,
+    /// Where the next command starts. The model is told when it changes.
+    folder: PathBuf,
     /// Approved for the whole run (full auto, or "s" at a prompt).
     pub session_approved: bool,
     saved: Saved,
@@ -168,7 +178,7 @@ pub fn schema() -> Value {
     let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
     let started = std::env::current_dir().map(|d| format!(" The user started Cube in {}.", d.display())).unwrap_or_default();
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a command in a fresh {} shell. Commands share a working directory, initially empty unless chosen by the user.{started} Can read and write user files anywhere and access the network.{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name),
+        "description":format!("Run a command in a fresh {} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. The first starts in an empty directory unless the user chose one.{started} Can read and write user files anywhere and access the network.{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}})
 }
@@ -208,7 +218,7 @@ fn unknown_args(args: &Value) -> Option<String> {
 
 /// The command as an approval shows it. Characters a terminal would act on or
 /// hide are written out, so what you read is what runs.
-fn visible(cmd: &str) -> String {
+pub(crate) fn visible(cmd: &str) -> String {
     let hidden = |c: char| {
         (c.is_control() && !matches!(c, '\n' | '\t'))
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
@@ -227,7 +237,36 @@ impl Tools {
         // Without the `\\?\` that canonicalize adds: approvals show this path.
         #[cfg(windows)]
         let workdir = platform::shell::plain_path(&workdir);
-        Ok(Self { workdir, session_approved, saved: Saved::default() })
+        Ok(Self { folder: workdir.clone(), workdir, session_approved, saved: Saved::default() })
+    }
+
+    /// Where the next command starts.
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Start the next command in `folder`: the conversation goes on with a
+    /// new `Tools`.
+    pub(crate) fn go_to(&mut self, folder: PathBuf) {
+        self.folder = folder;
+    }
+
+    /// The conversation starts over, and so does the folder.
+    pub(crate) fn go_back(&mut self) {
+        self.folder.clone_from(&self.workdir);
+    }
+
+    /// A command ended in `folder`, or None when it couldn't say. What the
+    /// model should know about where the next one starts.
+    fn follow(&mut self, folder: Option<PathBuf>) -> Option<String> {
+        match folder {
+            Some(f) if f == self.folder => None,
+            Some(f) => {
+                self.folder = f;
+                Some(format!("The next command starts in {}", self.folder.display()))
+            }
+            None => Some(format!("The next command starts in {}: this one ended without saying where it was", self.folder.display())),
+        }
     }
 
     /// The log summary and what came of the command. None means approval
@@ -247,16 +286,29 @@ impl Tools {
     /// returns it, for one that doesn't run.
     pub fn approve(&mut self, args: &Value, ask: &dyn Fn(&str) -> char) -> Result<Ready, Box<(String, Option<Ran>)>> {
         let (cmd, timeout) = read_args(args).map_err(|e| Box::new(("Shell → not run, unusable arguments".to_string(), Some(Ran::said(e)))))?;
+        // Not run elsewhere instead: a relative path means another file there.
+        if !can_enter(&self.folder) {
+            let gone = std::mem::replace(&mut self.folder, self.workdir.clone());
+            let why = format!("Not run: the working directory, {}, is gone. The next command starts in {}", gone.display(), self.folder.display());
+            return Err(Box::new(("Shell → not run, its working directory is gone".into(), Some(Ran::said(why)))));
+        }
         if !self.session_approved {
             let limit = if timeout > TIMEOUT { format!("\nTime limit · {timeout:.0} s") } else { String::new() };
-            let q = format!("Run this shell command?\nWorking directory · {}{limit}\n\n{}", self.workdir.display(), visible(cmd));
+            let q = format!("Run this shell command?\nWorking directory · {}{limit}\n\n{}", self.folder.display(), visible(cmd));
             match ask(&q) {
                 'y' => {}
                 's' => self.session_approved = true,
                 _ => return Err(Box::new((format!("Shell {cmd:?} → skipped"), None))),
             }
         }
-        Ok(Ready { cmd: cmd.into(), timeout, workdir: self.workdir.clone(), note: unknown_args(args) })
+        Ok(self.ready(cmd, timeout, unknown_args(args)))
+    }
+
+    fn ready(&self, cmd: &str, timeout: f64, note: Option<String>) -> Ready {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let told = self.workdir.join(format!(".cube-folder-{}-{n}", std::process::id()));
+        Ready { cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note }
     }
 }
 
@@ -265,9 +317,56 @@ impl Tools {
 pub struct Ready {
     cmd: String,
     timeout: f64,
-    workdir: PathBuf,
+    /// Where it starts.
+    folder: PathBuf,
+    /// The file its shell writes where it ended to.
+    told: PathBuf,
     /// What the model should know about its arguments.
     note: Option<String>,
+}
+
+/// Whether a command can start in `folder`.
+fn can_enter(folder: &Path) -> bool {
+    #[cfg(unix)]
+    let allowed = {
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: `p` is a C string that outlives the call.
+        std::ffi::CString::new(folder.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
+    };
+    #[cfg(windows)]
+    let allowed = true;
+    allowed && folder.is_dir()
+}
+
+/// `cmd`, after which its shell writes the folder it is in to `to`. Its
+/// output, errors and exit code stay as they are: hence the same line, which
+/// keeps the line numbers in errors. A command that replaces its shell
+/// (`exec`), is killed, or sets an EXIT trap of its own says nothing.
+#[cfg(unix)]
+fn telling(cmd: &str, to: &Path) -> String {
+    let quoted = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let tell = format!("{{ set +x; pwd -P >|{} || :; }} 2>/dev/null", quoted(&to.to_string_lossy()));
+    format!("trap {} EXIT; {cmd}", quoted(&tell))
+}
+
+/// As on Unix, but in PowerShell the last statement's success is the exit
+/// code, so it is kept; `exit` and an uncaught `throw` say nothing.
+#[cfg(windows)]
+fn telling(cmd: &str, to: &Path) -> String {
+    let to = to.to_string_lossy().replace('\'', "''");
+    format!("{cmd}\n$CubeOk = $?\n[IO.File]::WriteAllText('{to}', (Get-Location -PSProvider FileSystem).ProviderPath)\nif (-not $CubeOk) {{ exit 1 }}")
+}
+
+/// Read what `telling` wrote, once.
+fn told(at: &Path) -> Option<PathBuf> {
+    let text = std::fs::read(at).ok()?;
+    let _ = std::fs::remove_file(at);
+    #[cfg(unix)]
+    let folder = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(text.strip_suffix(b"\n").unwrap_or(&text)));
+    #[cfg(windows)]
+    let folder = PathBuf::from(String::from_utf8(text).ok()?);
+    // It may have been removed while the shell was in it.
+    (folder.is_absolute() && can_enter(&folder)).then_some(folder)
 }
 
 impl Ready {
@@ -280,6 +379,21 @@ impl Ready {
             r.add(note);
         }
         (summary, r)
+    }
+
+    /// What came of the command, with where it ended and the files it touched.
+    fn ended(&self, cmd: &str, mut ran: Ran) -> Ran {
+        ran.ended_in = told(&self.told);
+        if let Some(touched) = ran.touched.take() {
+            // Not the command's own: the note it left for Cube.
+            let touched = touched.map(|mut t| {
+                t.created.retain(|p| *p != self.told);
+                t
+            });
+            ran.files = Some(Files::new(touched, cmd, ran.ended_in.as_deref().unwrap_or(&self.folder)));
+        }
+        ran.started_in = Some(self.folder.clone());
+        ran
     }
 
     /// The start of the command, for a log line.
@@ -295,16 +409,16 @@ impl Ready {
 
     #[cfg(unix)]
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
-        match self.command(cmd) {
-            Ok(mut c) => run(&mut c, timeout, halt),
+        match self.command(&telling(cmd, &self.told)) {
+            Ok(mut c) => self.ended(cmd, run(&mut c, timeout, halt)),
             Err(e) => Ran::said(e),
         }
     }
 
     #[cfg(windows)]
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
-        match platform::shell::run(cmd, &self.workdir, Duration::from_secs_f64(timeout), halt) {
-            Ok(o) => Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr),
+        match platform::shell::run(&telling(cmd, &self.told), &self.folder, Duration::from_secs_f64(timeout), halt) {
+            Ok(o) => self.ended(cmd, Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr)),
             Err(e) => Ran::said(e),
         }
     }
@@ -314,7 +428,7 @@ impl Ready {
     fn command(&self, cmd: &str) -> Result<Command, String> {
         let sh = shell();
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.args(["-p", &self.profile()]).arg(&sh.path).args(sh.args).arg(cmd).current_dir(&self.workdir);
+        c.args(["-p", &self.profile()]).arg(&sh.path).args(sh.args).arg(cmd).current_dir(&self.folder);
         Ok(c)
     }
 
@@ -323,10 +437,9 @@ impl Ready {
     /// TIOCSTI into our tty).
     #[cfg(target_os = "linux")]
     fn sandbox_args(&self) -> Vec<String> {
-        let w = self.workdir.display().to_string();
         [
             "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--chdir", &w, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1",
+            "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1",
         ].iter().map(|s| s.to_string()).collect()
     }
 
@@ -354,8 +467,8 @@ impl Ready {
             kill -0 -1 2>/dev/null && printf x >&3
             exit "$status"
         "#;
-        c.args(self.sandbox_args()).arg("--").arg(&sh.path).args(sh.args).arg(init).arg(&sh.path).args(sh.args).arg(cmd);
-        c.current_dir(&self.workdir).env_remove("BASH_ENV").env_remove("ENV");
+        c.args(self.sandbox_args()).arg("--chdir").arg(&self.folder).arg("--").arg(&sh.path).args(sh.args).arg(init).arg(&sh.path).args(sh.args).arg(cmd);
+        c.current_dir(&self.folder).env_remove("BASH_ENV").env_remove("ENV");
         Ok(c)
     }
 }
@@ -395,6 +508,8 @@ fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     // over Cube's screen and waiting. On Linux bwrap's --new-session does that.
     #[cfg(target_os = "linux")]
     cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    let trace = platform::files::Trace::on(cmd);
     #[cfg(target_os = "macos")]
     if let Err(e) = platform::left::guard() {
         eprintln!("If Cube is killed, what this command started keeps running: {e}");
@@ -405,6 +520,13 @@ fn run(cmd: &mut Command, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
         cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
     match cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        #[cfg(target_os = "linux")]
+        Ok(child) => {
+            let watch = trace.start();
+            let ran = collect(child, timeout, halt, leftovers);
+            Ran { touched: Some(watch.finish()), ..ran }
+        }
+        #[cfg(target_os = "macos")]
         Ok(child) => collect(child, timeout, halt, leftovers),
         Err(e) => Ran::said(format!("Could not start the shell command: {e}")),
     }
@@ -554,6 +676,14 @@ pub struct Ran {
     status: String,
     /// stdout and stderr; None when nothing ran.
     output: Option<(Text, Text)>,
+    /// None when nothing ran.
+    pub started_in: Option<PathBuf>,
+    /// None when its shell didn't say.
+    ended_in: Option<PathBuf>,
+    /// None where Cube can't tell (macOS, Windows), or nothing ran.
+    touched: Option<Result<Touched, String>>,
+    /// The files it read and changed, for you: the model isn't shown them.
+    pub files: Option<Files>,
 }
 
 impl Ran {
@@ -568,12 +698,12 @@ impl Ran {
             None if timeout < TIMEOUT_MAX => format!("Command stopped after the {timeout:.0} s timeout; `timeout_s` can be up to {TIMEOUT_MAX}\n{lost}"),
             None => format!("Command stopped after the {timeout:.0} s timeout, the longest there is\n{lost}"),
         };
-        Self { status, output: Some((stdout, stderr)) }
+        Self { output: Some((stdout, stderr)), ..Self::said(status) }
     }
 
     /// Nothing ran, and this is why.
     fn said(why: String) -> Self {
-        Self { status: why, output: None }
+        Self { status: why, output: None, started_in: None, ended_in: None, touched: None, files: None }
     }
 
     fn add(&mut self, line: &str) {
@@ -585,6 +715,9 @@ impl Ran {
     /// always has a third. One that is cut is saved, scrubbed, by `tools`.
     pub fn show(self, mut tools: Option<&mut Tools>, mut scrub: impl FnMut(&str) -> String) -> String {
         let mut r = self.status;
+        if self.started_in.is_some() && let Some(line) = tools.as_mut().and_then(|t| t.follow(self.ended_in)) {
+            r += &format!("\n{line}");
+        }
         let Some((o, e)) = self.output else { return r };
         if o.is_empty() && e.is_empty() {
             return r + "\n(no output)";
@@ -617,8 +750,8 @@ impl Ran {
 #[cfg(test)]
 impl Tools {
     /// What runs commands in the work dir.
-    fn ready(&self) -> Ready {
-        Ready { cmd: String::new(), timeout: TIMEOUT, workdir: self.workdir.clone(), note: None }
+    fn runner(&self) -> Ready {
+        self.ready("", TIMEOUT, None)
     }
 }
 
@@ -674,7 +807,7 @@ mod process_tests {
         let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false).unwrap();
         let start = Instant::now();
-        let out = t.ready().run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
+        let out = t.runner().run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
         let elapsed = start.elapsed();
         let _ = std::fs::remove_dir_all(dir);
         (out, elapsed)
@@ -734,13 +867,13 @@ mod process_tests {
         if let Ok(ends) = std::env::var("CUBE_TEST_ENDS") {
             let t = Tools::new(std::env::temp_dir().join(format!("cube-ends-{}", std::process::id())), false).unwrap();
             let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
-            t.ready().run_shell(&detach(&left), 10.0, &|| false);
+            t.runner().run_shell(&detach(&left), 10.0, &|| false);
             println!("left {:?}", platform::session::left_running());
             if ends.starts_with('3') {
                 platform::session::leave_running();
                 std::process::exit(0);
             }
-            t.ready().run_shell(&format!("sleep {running}"), 40.0, &|| false);
+            t.runner().run_shell(&format!("sleep {running}"), 40.0, &|| false);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -841,6 +974,22 @@ mod process_tests {
         assert!(elapsed < Duration::from_secs(3) && out.contains("stdout:\nnone\n"), "{elapsed:?} {out}");
     }
 
+    /// A command that can't say where it ended leaves the folder as it was.
+    /// What the shell is asked to do at its end shows in nothing it prints.
+    pub(super) fn telling_the_folder() {
+        let dir = std::env::temp_dir().join(format!("cube-telling-{}", std::process::id()));
+        let mut t = Tools::new(dir.clone(), true).unwrap();
+        let mut sh = |cmd: &str| t.call(&json!({"command": cmd, "timeout_s": 1}), &|_| 'y', &|| false).1.unwrap().show(Some(&mut t), str::to_string);
+        for cmd in ["cd /; exec true", "cd /; kill -9 $$", "cd /; sleep 36.5", "mkdir x; cd x; rmdir ../x"] {
+            let out = sh(cmd);
+            assert!(out.contains(&format!("starts in {}", dir.canonicalize().unwrap().display())), "{cmd}: {out}");
+        }
+        assert_eq!(sh("set -ex; (cd /; exit 3)").lines().next(), Some("exit 3"));
+        assert_eq!(sh("set -x; true"), "exit 0\nstderr:\n+ true\n".replace("+ true", if cfg!(target_os = "macos") { "+zsh:1> true" } else { "+ true" }));
+        assert!(sh("nosuch-command").contains(if cfg!(target_os = "macos") { "zsh:1:" } else { "line 1:" }), "line numbers are the command's");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Writes land outside the work dir: in home, and in the real temp dir.
     pub(super) fn writes_anywhere() {
         let probe = |dir: PathBuf| dir.join(format!(".cube-shell-write-{}", std::process::id()));
@@ -916,16 +1065,82 @@ mod linux_tests {
     }
 
     #[test]
-    fn starts_in_the_work_dir() {
+    fn a_folder_that_is_not_told_stays() {
         if find("bwrap").is_none() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cube-workdir-{}", std::process::id()));
+        process_tests::telling_the_folder();
+    }
+}
+
+/// The files a command touched, through the same bwrap as every command.
+#[cfg(all(test, target_os = "linux"))]
+mod files_tests {
+    use super::*;
+
+    /// Run `cmd` in a folder where `setup` ran first: what the audit log gets
+    /// of that folder's files, and what the model reads. Files elsewhere vary:
+    /// a program on PATH can be a script, which is read.
+    fn touched(name: &str, setup: &str, cmd: &str) -> Option<(Value, String)> {
+        find("bwrap")?;
+        let dir = std::env::temp_dir().join(format!("cube-files-{name}-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false).unwrap();
-        let out = t.ready().run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false).text();
-        assert!(out.contains("hi"), "{out}");
-        assert!(dir.join("inside.txt").exists());
+        assert!(Command::new("sh").args(["-c", setup]).current_dir(&t.workdir).status().unwrap().success());
+        let mut ran = t.runner().run_shell(cmd, 10.0, &|| false);
+        let mut log = ran.files.take().unwrap().log;
+        let here = format!("{}/", t.workdir.display());
+        for paths in log.as_object_mut().unwrap().values_mut().filter_map(Value::as_array_mut) {
+            *paths = paths.iter().filter_map(|p| p.as_str()?.strip_prefix(&here).map(Value::from)).collect();
+        }
+        log.as_object_mut().unwrap().retain(|_, v| v != &json!([]));
         let _ = std::fs::remove_dir_all(dir);
+        Some((log, ran.text()))
+    }
+
+    #[test]
+    fn a_file_is_listed_by_what_came_of_it() {
+        let setup = "mkdir -p d/in real; ln -s real link; for f in in old over gone d/in/f real/x same; do echo a >$f; done";
+        let cmd = "cat in >new; sed -i s/a/b/ old; echo c >over; rm gone; mv d e; echo b >>link/x; echo tmp >t; rm t; : >>same; cat missing; (cd real && echo 1 >'ü 1')";
+        let Some((log, _)) = touched("kinds", setup, cmd) else { return };
+        assert_eq!(log, json!({
+            "changed": ["old", "over", "real/x"],
+            "created": ["e/", "new", "real/ü 1"],
+            "deleted": ["d/", "gone"],
+            "read": ["in"],
+        }));
+    }
+
+    /// Whatever opens the file: a script in another language, many at once, or
+    /// a process that is stopped with the command.
+    #[test]
+    fn what_a_command_starts_is_followed_too() {
+        let cmd = "perl -e 'open F, \">\", \"by-perl\"'; seq 40 | xargs -P8 -I{} sh -c 'echo {} >t{}; rm t{}'; sh -c 'echo x >late; exec sleep 41.75' & while ! [ -s late ]; do sleep 0.01; done";
+        let Some((log, out)) = touched("started", "true", cmd) else { return };
+        assert_eq!(log, json!({"created": ["by-perl", "late"]}));
+        assert!(out.starts_with("exit 0\nBackground processes"), "{out}");
+    }
+
+    /// io_uring would open files unseen, so programs are told it isn't there.
+    #[test]
+    fn io_uring_is_off() {
+        let call = platform::files::IO_URING_SETUP;
+        let Some((_, out)) = touched("uring", "true", &format!("perl -e '$b = \"\\0\" x 120; print syscall({call}, 4, $b), \" \", $!{{ENOSYS}} ? \"none\" : \"other\"'")) else { return };
+        assert!(out.contains("stdout:\n-1 none"), "{out}");
+    }
+
+    /// A command runs whether or not it can be followed: one in a command that
+    /// is followed can't be (its filter takes no second listener).
+    #[test]
+    fn a_command_that_cannot_be_followed_still_runs() {
+        if std::env::var_os("CUBE_TEST_FOLLOWED").is_some() {
+            let mut ran = run(Command::new("sh").args(["-c", "echo ran"]), 10.0, &|| false);
+            println!("inner {:?} {}", ran.touched.take().unwrap(), ran.text());
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        let cmd = format!("CUBE_TEST_FOLLOWED=1 '{}' --exact tools::files_tests::a_command_that_cannot_be_followed_still_runs --nocapture", me.display());
+        let Some((_, out)) = touched("nested", "true", &cmd) else { return };
+        assert!(out.contains("inner Err(") && out.contains("exit 0\nstdout:\nran\n"), "{out}");
     }
 }
 
@@ -941,7 +1156,7 @@ mod linux_shell_tests {
         }
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false).unwrap();
-        let mut c = t.ready().command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
+        let mut c = t.runner().command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
         let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
         let _ = std::fs::remove_dir_all(dir);
@@ -989,13 +1204,18 @@ mod macos_tests {
     }
 
     #[test]
+    fn a_folder_that_is_not_told_stays() {
+        process_tests::telling_the_folder();
+    }
+
+    #[test]
     fn user_zsh_startup_files_are_skipped() {
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
         let zdot = dir.join("zdot");
         std::fs::create_dir_all(&zdot).unwrap();
         std::fs::write(zdot.join(".zshenv"), "echo LOADED_ZSHENV\n").unwrap();
         let t = Tools::new(dir.join("work"), false).unwrap();
-        let mut c = t.ready().command("echo ran").unwrap();
+        let mut c = t.runner().command("echo ran").unwrap();
         c.env("ZDOTDIR", &zdot);
         let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
@@ -1024,9 +1244,49 @@ mod tests {
         } else {
             format!("perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(\"127.0.0.1:{port}\") ? \"True\" : \"failed: $@\"'")
         };
-        let out = t.ready().run_shell(&connect, 20.0, &|| false).text();
+        let out = t.runner().run_shell(&connect, 20.0, &|| false).text();
         let _ = std::fs::remove_dir_all(dir);
         assert!(out.starts_with("exit 0") && out.contains("True"), "{out}");
+    }
+
+    /// `cd` lasts, approvals show where a command would run, and the model
+    /// hears of each move.
+    #[test]
+    fn a_command_starts_where_the_last_one_ended() {
+        #[cfg(target_os = "linux")]
+        if find("bwrap").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cube-folder's {}", std::process::id()));
+        let mut t = Tools::new(dir.clone(), false).unwrap();
+        let (work, sub) = (t.workdir.clone(), t.workdir.join("a b"));
+        let asked = std::cell::RefCell::new(String::new());
+        let sh = |t: &mut Tools, cmd: &str| {
+            let ask = |q: &str| { *asked.borrow_mut() = q.into(); 'y' };
+            let ran = t.call(&json!({"command": cmd}), &ask, &|| false).1.unwrap();
+            (ran.show(Some(t), str::to_string).replace('\r', ""), asked.borrow().clone())
+        };
+        let moved = |to: &Path| format!("The next command starts in {}", to.display());
+
+        let (out, asked_in) = sh(&mut t, if cfg!(windows) { "mkdir 'a b' | Out-Null; cd 'a b'" } else { "mkdir 'a b'; cd 'a b'" });
+        assert!(out.starts_with("exit 0") && out.contains(&moved(&sub)), "{out}");
+        assert!(asked_in.contains(&format!("Working directory · {}\n", work.display())), "{asked_in}");
+        let (out, asked_in) = sh(&mut t, "echo hi > here.txt");
+        assert!(sub.join("here.txt").exists() && !out.contains("next command"), "stays, and says nothing: {out}");
+        assert!(asked_in.contains(&format!("Working directory · {}\n", sub.display())), "{asked_in}");
+        // A failed command moves too, and its exit code is its own.
+        let (out, _) = sh(&mut t, "cd ..; ls nowhere");
+        assert!(!out.starts_with("exit 0") && out.contains(&moved(&work)), "{out}");
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 1, "nothing of Cube's stays behind");
+
+        // Its folder is gone: not run in another one.
+        sh(&mut t, "cd 'a b'");
+        std::fs::remove_dir_all(&sub).unwrap();
+        let (out, _) = sh(&mut t, "echo hi > elsewhere.txt");
+        assert!(out.starts_with("Not run") && out.contains(&moved(&work)) && !work.join("elsewhere.txt").exists(), "{out}");
+        let (out, _) = sh(&mut t, "echo hi > elsewhere.txt");
+        assert!(out.starts_with("exit 0") && work.join("elsewhere.txt").exists(), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

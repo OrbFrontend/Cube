@@ -8,6 +8,7 @@ mod ahead;
 pub mod agent;
 pub mod ambient;
 pub mod config;
+pub mod files;
 pub mod os;
 pub mod security;
 pub mod tools;
