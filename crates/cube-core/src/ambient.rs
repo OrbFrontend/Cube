@@ -17,7 +17,8 @@
 //!   (you're talking to it) is answered at once, without a screenshot and
 //!   without acting on screen (a chat). Shell commands need no screen: with
 //!   the tool on, a chat runs them as a look does, and another chat reads
-//!   what they gave. Anything on screen waits for the next look, once
+//!   what they gave. A wake that comes due is a chat there too. Anything on
+//!   screen waits for the next look, once
 //!   you're back in an app.
 //! - **Pause** (only you, until you resume): Esc in the TUI, a double tap
 //!   of right Option anywhere, or Esc *while Cube is acting* (any other Esc
@@ -40,6 +41,10 @@
 //! away; afterwards it stays in the conversation, so an instruction keeps
 //! applying, and when its look is dropped it moves to the conversation's head.
 //! It is also kept across restarts (said.json) until `Cmd::Forget`.
+//!
+//! What the model decided before it read your message doesn't run: a call is
+//! held back, a batch stops before its next step. A shell command that is
+//! running goes on (`Engine::job`) while the model answers you (lab 70).
 //!
 //! To have something done now rather than answered, you *run* it
 //! (`Handle::run`, Ctrl+R in the TUI): Cube skips the chat, brings back the
@@ -73,6 +78,7 @@ use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
 
+use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan, Scope};
 use crate::config::Config;
 
@@ -778,7 +784,8 @@ impl Link {
     /// Show the choices for this request and return the answer: one of
     /// `scope`'s keys, 'n' for anything else. Waits up to two minutes, then
     /// declines.
-    fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> char {
+    /// None: no answer in time, or you paused or quit instead.
+    fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> Option<char> {
         let before = self.shared.lock().state.clone();
         let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         {
@@ -791,20 +798,20 @@ impl Link {
         }
         let t = Instant::now();
         let answer = loop {
-            // Pausing or quitting while asked means no.
+            // Pausing or quitting while asked runs nothing.
             if self.pause.is_on() || t.elapsed() >= APPROVAL_TIMEOUT {
-                break 'n';
+                break None;
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Answer(to, c)) if to == id => break scope.key(c).unwrap_or('n'),
+                Ok(Cmd::Answer(to, c)) if to == id => break Some(scope.key(c).unwrap_or('n')),
                 // For one that has closed.
                 Ok(Cmd::Answer(..)) => {}
                 Ok(c @ Cmd::Quit) => {
                     self.deferred.lock().unwrap().push(c);
-                    break 'n';
+                    break None;
                 }
                 Ok(c) => self.deferred.lock().unwrap().push(c),
-                Err(RecvTimeoutError::Disconnected) => break 'n',
+                Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) => overlay::pump(0.01),
             }
         };
@@ -812,6 +819,12 @@ impl Link {
         s.pending = None;
         s.state = before;
         answer
+    }
+
+    /// You wrote something the engine hasn't taken in: what the model
+    /// decided is from before it.
+    fn wrote(&self) -> bool {
+        !self.shared.lock().sent.is_empty()
     }
 
     fn next_cmd(&self) -> Option<Cmd> {
@@ -1209,6 +1222,9 @@ struct Engine<'a> {
     /// What the model saw when it ran that command: while the view stays
     /// so, it reads the result without a new screenshot (lab 68).
     ran_at: Option<Shot>,
+    /// A command still running since you wrote during it, and when it
+    /// started (clock time). One at a time.
+    job: Option<(String, Job)>,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
     /// A wake that came due; the next successful look reads it.
@@ -1325,6 +1341,13 @@ struct Wake {
     check: String,
 }
 
+impl Wake {
+    /// What the model reads once it is due.
+    fn says(&self) -> String {
+        format!("Your wake for {} is due: {}", self.at, self.check)
+    }
+}
+
 pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
     // Without a key or a model nothing would work: don't start capture (and
     // its screen-sharing dialog) for that.
@@ -1388,6 +1411,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         failed_looks: 0,
         unread_result: false,
         ran_at: None,
+        job: None,
         wake: None,
         woke: None,
         settle: None,
@@ -1415,6 +1439,9 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         link.log(Kind::Info, format!("watching · model {}", e.client.model));
     }
     e.main_loop();
+    if let Some((_, job)) = e.job.take() {
+        job.stop("Cube quit");
+    }
     e.ctx.release_cursor();
     if let Some(g) = e.ctx.ghost.as_mut() {
         g.hide();
@@ -1447,6 +1474,7 @@ impl Engine<'_> {
             if self.quit {
                 break;
             }
+            self.collect_job();
             let now = Instant::now();
             if self.sync_pause() {
                 // Still note the app and window you're in (no capture), so
@@ -1545,6 +1573,12 @@ impl Engine<'_> {
             self.ctx.pid = 0;
             self.settle_in();
             self.report_scope();
+        }
+        if !cfg.tool_on(crate::tools::NAME)
+            && let Some((at, job)) = self.job.take()
+        {
+            let ended = job.stop("the user turned the shell off");
+            self.job_ended(&at, ended);
         }
         if cfg.tools != self.cfg.tools {
             self.refused = None;
@@ -1651,6 +1685,8 @@ impl Engine<'_> {
 
     /// A planned batch doesn't run: say so, and tell the model why.
     fn skip(&mut self, shown: impl Into<String>, why: impl Into<String>) -> Result<(), String> {
+        let shown = shown.into();
+        agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": self.turn, "skipped": shown}));
         self.link.log(Kind::Yield, shown);
         self.transcript.note(why);
         Ok(())
@@ -1658,6 +1694,9 @@ impl Engine<'_> {
 
     /// Start over: nothing said, nothing happened. Cube holds until you speak.
     fn forget(&mut self, asked: u64) {
+        if let Some((_, job)) = self.job.take() {
+            job.stop("the conversation was cleared");
+        }
         self.refused = None;
         self.follow_up = false;
         self.failed_looks = 0;
@@ -1782,6 +1821,16 @@ impl Engine<'_> {
         self.transcript.note(format!("Wake set for {at}: {check}"));
         self.wake = Some(Wake { due, at, check });
         self.publish_wake();
+    }
+
+    /// Whether the wake came due just now: the next look or chat reads it.
+    fn wake_due(&mut self) -> bool {
+        if self.wake.as_ref().is_none_or(|w| Instant::now() < w.due) {
+            return false;
+        }
+        self.woke = self.wake.take();
+        self.publish_wake();
+        true
     }
 
     /// Show the pending wake in the TUI.
@@ -2163,8 +2212,14 @@ impl Engine<'_> {
             // You wrote to Cube in its own window, or a command's result
             // waits to be read: a chat there and then, unless you ran it
             // (it all waits for that look).
+            // So does a wake: you may stay here for long, and what it is for
+            // (a reminder, a command to run) may need no screen.
+            if own && self.run.is_none() {
+                self.wake_due();
+            }
             let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
-            let due = may_look(!self.inbox.is_empty() || self.unread_result, since, self.cfg.min_look_secs, self.result_due()) && self.failed_looks <= FAILED_LOOK_RETRIES;
+            let asked = !self.inbox.is_empty() || self.unread_result || self.woke.is_some();
+            let due = may_look(asked, since, self.cfg.min_look_secs, self.result_due() || self.follow_up) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && chats(&self.tools_on(), self.scope()) {
                 // An app's typing box closes as it sends: focus may still be
                 // on its way back to the app you were in.
@@ -2192,9 +2247,7 @@ impl Engine<'_> {
         let since = self.last_look.map(|t| t.elapsed().as_secs_f64()).unwrap_or(f64::INFINITY);
         let busy_ok = self.cfg.busy_look_secs > 0.0 && since >= self.cfg.busy_look_secs;
         // The model's wake came due: look again, changed or not.
-        if self.wake.as_ref().is_some_and(|w| Instant::now() >= w.due) {
-            self.woke = self.wake.take();
-            self.publish_wake();
+        if self.wake_due() {
             self.relook();
         }
         // The view stopped changing after a look in a stretch of change.
@@ -2207,6 +2260,10 @@ impl Engine<'_> {
         // between looks either.
         let at_once = self.run.is_some() || self.result_due();
         let asked = !self.inbox.is_empty() || self.woke.is_some() || at_once;
+        // You're busy, and only a command's result makes a look due: it is
+        // read without a picture of what you're doing (unless nothing changed
+        // since the model's last look, see `ran_at`).
+        let only_result = !quiet && !busy_ok && self.inbox.is_empty() && self.woke.is_none() && self.run.is_none() && !self.follow_up && self.after_batch.is_none();
         // Too soon after a look, or you're busy and no look is due: no
         // capture could lead to a look, so don't capture.
         if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up || at_once) {
@@ -2311,6 +2368,14 @@ impl Engine<'_> {
         if let Some((key, frame)) = found {
             self.settle = None;
             self.ran_at = None;
+            if only_result {
+                // The look is still owed, once you pause.
+                self.relook_view(key);
+                self.link.set_state(State::Replying);
+                self.call(busy_look(), vec![], None, Instant::now())?;
+                self.compact();
+                return Ok(());
+            }
             let (frame, settled) = match self.after_batch.take() {
                 Some((changed, _)) if key == self.here_key() => {
                     let (frame, settled) = match self.ctx.settled(&frame, changed) {
@@ -2419,7 +2484,7 @@ impl Engine<'_> {
             listing = format!("{others}\n\n{listing}").trim_end().to_string();
         }
         let window = guard.scrub(&self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false)).0;
-        let woke = self.woke.as_ref().map(|w| format!("Your wake for {} is due: {}", w.at, w.check));
+        let woke = self.woke.as_ref().map(Wake::says);
         let said = self.unread();
         let mut look = look_of(&said, woke.as_deref(), &window, &listing, self.ctx.shot_of(), &frame, jpeg);
         if !settled {
@@ -2455,6 +2520,7 @@ impl Engine<'_> {
     /// it's on, but with no screenshot and no actions on screen. What needs
     /// the screen waits for the next look, once you're back in an app.
     fn chat(&mut self, why: &str) -> Result<(), String> {
+        self.follow_up = false;
         self.link.set_state(State::Replying);
         let said = self.unread();
         let on = self.tools_on();
@@ -2463,7 +2529,8 @@ impl Engine<'_> {
             self.ctx.hidden = self.own_pids();
             windows = Some(if self.ctx.stay { String::new() } else { self.ctx.window_list(false) }).filter(|l| !l.is_empty());
         }
-        let look = chat_look(&said, why, on.contains(&crate::tools::NAME), windows.as_deref());
+        let woke = self.woke.as_ref().map(Wake::says);
+        let look = chat_look(&said, woke.as_deref(), why, on.contains(&crate::tools::NAME), windows.as_deref());
         self.call(look, said, None, Instant::now())
     }
 
@@ -2483,7 +2550,7 @@ impl Engine<'_> {
 
     /// Send `look`, which reads `said`, and carry out the model's call. A
     /// chat (no `shot`) runs nothing on screen.
-    fn call(&mut self, look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
+    fn call(&mut self, mut look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         self.turn += 1;
         self.ran_at = None;
         let turn = self.turn;
@@ -2497,6 +2564,9 @@ impl Engine<'_> {
         // A chat sends the same system prompt and tools, so the cache holds.
         let on = self.tools_on();
         let scope = self.scope();
+        if let Some((at, _)) = &self.job {
+            look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
+        }
         self.meet_character();
         let system = system_prompt(&on, scope, self.character.as_ref());
         self.ctx.note_zoom_exit(&mut self.transcript);
@@ -2543,10 +2613,8 @@ impl Engine<'_> {
         let call = result?;
         self.failed_looks = 0;
         self.unread_result = false;
-        // A chat didn't look: a wake that came due still waits for a look.
-        if shot.is_some() {
-            self.woke = None;
-        }
+        // Read, in a look or in a chat.
+        self.woke = None;
         // Read: from now on it's in the conversation, with the look it came in.
         self.inbox.clear();
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
@@ -2554,6 +2622,9 @@ impl Engine<'_> {
         self.transcript.fit(&self.client, context);
         self.publish_context();
         self.publish_said();
+        if call.dropped > 0 {
+            self.transcript.note(agent::dropped(&call));
+        }
         let cost = call.cost.unwrap_or(0.0);
         self.spend.push_back((Instant::now(), cost));
         self.total += cost;
@@ -2620,6 +2691,11 @@ impl Engine<'_> {
             self.unread_result = call.name == crate::tools::NAME;
             return Ok(());
         }
+        // You wrote while the model thought: its answer is from before that.
+        if acts && self.link.wrote() {
+            self.follow_up = true;
+            return self.skip(format!("Held back the model’s {} call (you wrote meanwhile)", call.name), WROTE_BEFORE);
+        }
         if matches!(call.name.as_str(), "idle" | "tell" | "end") {
             self.ctx.release_cursor();
             self.ctx.leave_zoom("you handed control back");
@@ -2640,6 +2716,8 @@ impl Engine<'_> {
                 }
                 self.transcript.note(if notify { "Shown to the user, and as a notification." } else { "Shown to the user." });
             }
+            // Its result would never be read.
+            "end" if self.job.is_some() => self.transcript.note("Not ended: a shell command is still running. Cube goes on when it ends."),
             "end" => self.end(call.args["reason"].as_str().unwrap_or("")),
             "ask" => {
                 self.ctx.release_cursor();
@@ -2657,12 +2735,26 @@ impl Engine<'_> {
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let link = self.link;
                 let notify = self.notify(Notice::Approval);
-                let code = self.ctx.prepare_shell();
-                // Pausing or quitting stops a command that is running.
-                let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst);
+                let unanswered = std::cell::Cell::new(false);
                 // It can take minutes: shown as work, not as a look.
                 link.set_state(State::Running);
-                let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify), &halt);
+                let approved = self.ctx.prepare_shell().approve(&call.args, &|q: &str| {
+                    link.ask(ApprovalScope::ShellCommand, q, notify).unwrap_or_else(|| {
+                        unanswered.set(true);
+                        'n'
+                    })
+                });
+                let (summary, result) = match approved {
+                    Ok(ready) => match self.run_shell(ready) {
+                        Some((summary, ran)) => (summary, Some(ran)),
+                        // You wrote: read that first.
+                        None => {
+                            agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": "still running"}));
+                            return Ok(());
+                        }
+                    },
+                    Err(not_run) => *not_run,
+                };
                 agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": summary}));
                 self.link.log(Kind::Act, summary.clone());
                 if result.is_none() && self.sync_pause() {
@@ -2670,6 +2762,9 @@ impl Engine<'_> {
                     self.transcript.note(summary);
                     self.transcript.note(PAUSED_BEFORE);
                     self.unread_result = true;
+                } else if result.is_none() && unanswered.get() {
+                    self.transcript.note(summary);
+                    not_approved(&mut self.transcript, None, "the shell command");
                 } else {
                     // Output doesn't change the screen: without a turn of its
                     // own, the model might never read it. That is a look if
@@ -2698,6 +2793,52 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// Run an approved command, the one from before stopped first. None: you
+    /// wrote before it ended. It goes on (`job`) while the model reads that.
+    fn run_shell(&mut self, ready: crate::tools::Ready) -> Option<(String, crate::tools::Ran)> {
+        if let Some((at, job)) = self.job.take() {
+            let ended = job.stop("another shell call replaced it");
+            self.job_ended(&at, ended);
+        }
+        let (at, name) = (clock(), ready.name());
+        // Pausing or quitting stops a command that is running.
+        let (pause, abort) = (self.link.pause.clone(), self.link.abort.clone());
+        let job = Job::start(move |halt| ready.run(halt), move || pause.is_on() || abort.load(Ordering::SeqCst));
+        loop {
+            if let Some(ended) = job.wait(Duration::from_millis(50)) {
+                return Some(ended);
+            }
+            // Paused or quitting, it ends by itself, at once.
+            if self.link.wrote() && !self.link.pause.is_on() && !self.link.abort.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        self.link.log(Kind::Info, format!("Still running while Cube reads what you wrote · {name}"));
+        self.transcript.note("Still running: the user wrote meanwhile, so read that first. Its result comes in a later turn, by itself. Another shell call stops it; to let it finish, use the other tools.");
+        self.job = Some((at, job));
+        self.follow_up = true;
+        None
+    }
+
+    /// Take the result of a command that went on while you wrote, once it ends.
+    fn collect_job(&mut self) {
+        if let Some(ended) = self.job.as_ref().and_then(|(_, job)| job.wait(Duration::ZERO)) {
+            let (at, _) = self.job.take().expect("it just ended");
+            self.job_ended(&at, ended);
+            self.look_now(self.here_key());
+        }
+    }
+
+    /// The next turn reads what came of the command started at `at`: its own
+    /// call was answered long ago.
+    fn job_ended(&mut self, at: &str, (summary, ran): (String, crate::tools::Ran)) {
+        agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": crate::tools::NAME, "started": at, "summary": summary}));
+        self.link.log(Kind::Act, summary.clone());
+        let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
+        self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
+        self.unread_result = true;
+    }
+
     /// The model's answer in a chat is to act on screen, with no screenshot
     /// to act on: bring back the app you were in, or the window the model
     /// chose (Auto window), and look there, unless you're typing.
@@ -2720,14 +2861,15 @@ impl Engine<'_> {
             };
             let name = self.ctx.window_name(&win);
             let needs_ok = self.cfg.approval_policy.requires_approval(&[]);
-            let approved = !needs_ok || self.link.ask(ApprovalScope::ActionBatch, &format!("Bring this window to the front?\n{name}"), self.notify(Notice::Approval)) == 'y';
+            let answer = if needs_ok { self.link.ask(ApprovalScope::ActionBatch, &format!("Bring this window to the front?\n{name}"), self.notify(Notice::Approval)) } else { Some('y') };
+            let approved = answer == Some('y');
             agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step], "approval_needed": needs_ok, "approved": approved}));
             if !approved {
                 if self.sync_pause() {
                     self.transcript.note(PAUSED_BEFORE);
                 } else {
                     self.link.log(Kind::Yield, format!("Skipped desktop actions · switch to {name}"));
-                    declined(&mut self.transcript, &format!("switch to {name}"));
+                    not_approved(&mut self.transcript, answer, &format!("switch to {name}"));
                 }
                 return;
             }
@@ -2750,8 +2892,14 @@ impl Engine<'_> {
                 self.transcript.note(format!("Not run: there was no screenshot. Cube brings {app} forward and looks again."));
             }
             _ => {
-                self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
-                self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks again once the user is back in an app.");
+                if ax::frontmost_pid().is_ok_and(|p| self.own(p).is_none()) {
+                    self.link.log(Kind::Yield, "Held back the model’s computer call until you pause");
+                    self.transcript.note("Not run: there was no screenshot, and the user is busy in the front app. Cube looks again once they pause.");
+                    self.relook();
+                } else {
+                    self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
+                    self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks again once the user is back in an app.");
+                }
             }
         }
     }
@@ -2852,12 +3000,15 @@ impl Engine<'_> {
         if self.ctx.stay && plan.steps.iter().any(|st| st["action"] == "window") {
             return self.skip(format!("Skipped {steps} ({MOVED})"), format!("Not done. {STAY}"));
         }
-        let approved = !plan.needs_ok || {
+        let answer = if plan.needs_ok {
             self.ctx.release_cursor();
             let front = self.link.shared.lock().front.clone();
             let q = plan.question(&format!(" in {front}"), args["note"].as_str().unwrap_or(""));
-            self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval)) == 'y'
+            self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval))
+        } else {
+            Some('y')
         };
+        let approved = answer == Some('y');
         // Pausing closed the approval: not a decline.
         if !approved && self.sync_pause() {
             self.transcript.note(PAUSED_BEFORE);
@@ -2869,7 +3020,7 @@ impl Engine<'_> {
         }));
         if !approved {
             self.link.log(Kind::Yield, format!("Skipped desktop actions · {steps}"));
-            declined(&mut self.transcript, &steps);
+            not_approved(&mut self.transcript, answer, &steps);
             return Ok(());
         }
         // Answering an approval means switching to Cube: allow longer to come back.
@@ -2879,11 +3030,21 @@ impl Engine<'_> {
                 self.transcript.note(PAUSED_BEFORE);
                 return Ok(());
             }
-            Err(Some(why)) => return self.skip(format!("Skipped {steps} ({why})"), format!("Not done: {why}. Look again.")),
+            Err(Some(why)) => {
+                // Moving the mouse changes no pixels: without this, no look would come.
+                self.relook_view(view);
+                return self.skip(format!("Skipped {steps} ({why})"), format!("Not done: {why}. Look again."));
+            }
+        }
+        // You wrote while the plan was made or waited: it is from before that.
+        if !self.inbox.is_empty() {
+            self.follow_up = true;
+            return self.skip(format!("Skipped {steps} (you wrote meanwhile)"), WROTE_BEFORE);
         }
         // The settings may have changed while Cube waited: a batch they now
         // want approved, and nobody approved, doesn't run.
         if !plan.needs_ok && plan.needs_ok_under(self.cfg.approval_policy) {
+            self.relook_view(view);
             return self.skip(format!("Skipped {steps} (the approval setting changed)"), "Not done: the user changed when desktop actions need approval. Look again.");
         }
         // Re-check holds and the window before spending another capture.
@@ -2946,7 +3107,7 @@ impl Engine<'_> {
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
         let link = self.link;
         let seen = agent::Seen { frame: planned.clone(), sample: Some((planned.clone(), before)) };
-        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on }, &mut acting);
+        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, wrote: &|| link.wrote() }, &mut acting);
         // Named before you get your app back below: then it's another view.
         let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
         if !matches!(end, Ok(BatchEnd::Finished(_))) {
@@ -2982,6 +3143,9 @@ impl Engine<'_> {
         match end? {
             BatchEnd::Interrupted(why) => {
                 self.link.log(Kind::Yield, format!("Stopped desktop actions · {why}"));
+                agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "interrupted": why.to_string()}));
+                // What you wrote is read at once, not after the time between looks.
+                self.follow_up = why == agent::Interruption::Message;
                 if why == agent::Interruption::Escape {
                     self.link.pause.set(true, "Esc during desktop actions");
                 }
@@ -3048,8 +3212,16 @@ fn seen_view(ctx: &Ctx) -> (i32, u32, Option<u32>) {
 /// The model's call didn't run because you paused.
 const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Look again after they resume.";
 
-fn declined(transcript: &mut Transcript, steps: &str) {
-    transcript.note_user(format!("The user declined: {steps}. Don't propose it again for this screen."));
+/// The model's call didn't run because you wrote after it was asked.
+const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their message first.";
+
+/// An approval that didn't come: you said no, or (`answer` None) nothing.
+fn not_approved(transcript: &mut Transcript, answer: Option<char>, steps: &str) {
+    if answer.is_some() {
+        transcript.note_user(format!("The user declined: {steps}. Don't propose it again for this screen."));
+    } else {
+        transcript.note(format!("Not done: the approval request got no answer in {} s: {steps}. The user didn't decline and may be away.", APPROVAL_TIMEOUT.as_secs()));
+    }
 }
 
 /// A look: anything new from the user (first), the time, a wake that came
@@ -3081,9 +3253,16 @@ fn same_look_of(others: &str) -> Look {
 /// result), why there is no screenshot (`why`: Cube's own window is in
 /// front), whether the `shell` is there to use, and in Auto window the open
 /// `windows` the model can go to.
-fn chat_look(said: &[(String, String)], why: &str, shell: bool, windows: Option<&str>) -> Look {
+fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, shell: bool, windows: Option<&str>) -> Look {
     let works = if shell { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
-    let then = if said.is_empty() { "Go on from the result above." } else { "Answer now if the message calls for it." };
+    let then = if !said.is_empty() {
+        "Answer now if the message calls for it."
+    } else if woke.is_some() {
+        "Do now what needs no screenshot."
+    } else {
+        "Go on from the result above."
+    };
+    let woke = woke.map(|w| format!(" {w}.")).unwrap_or_default();
     let screen = if windows.is_some() {
         "no screenshot. The only available desktop action is window."
     } else {
@@ -3091,10 +3270,20 @@ fn chat_look(said: &[(String, String)], why: &str, shell: bool, windows: Option<
     };
     Look {
         preface: from_user(said),
-        text: format!("Now {}. {why}: {screen}{works} {then}", clock()),
+        text: format!("Now {}.{woke} {why}: {screen}{works} {then}", clock()),
         detail: windows.map(|w| format!("Open windows: {w}")).unwrap_or_default(),
         id: agent::look_id(),
         ..Default::default()
+    }
+}
+
+/// The turn after a shell command while the user is busy in an app: what they
+/// do there is not shown.
+fn busy_look() -> Look {
+    Look {
+        text: format!("Now {}. The user is busy in the front app: no screenshot. Desktop actions must wait until they pause, and earlier ids no longer hold. `{}` works now. Go on from the result above.", clock(), crate::tools::NAME),
+        id: agent::look_id(),
+        ..Look::default()
     }
 }
 
@@ -3142,13 +3331,61 @@ mod tests {
         let (h, _rx) = channel();
         let link = Link::without_gesture(&h, rx);
         tx.send(Cmd::Answer(1, 'y')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "first?", false), 'y');
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "first?", false), Some('y'));
         assert!(link.shared.lock().pending.is_none());
         // A second app's late answer to the first, then the answer to the second.
         tx.send(Cmd::Answer(1, 'y')).unwrap();
         tx.send(Cmd::Answer(2, 'n')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "second?", false), 'n');
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "second?", false), Some('n'));
         assert!(link.next_cmd().is_none(), "the stale answer isn't kept for later");
+    }
+
+    /// Pausing closes an approval with no answer, and that isn't a decline.
+    #[test]
+    fn no_answer_is_not_a_decline() {
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        link.pause.set(true, "test");
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "click?", false), None);
+        let c = Client::new("http://localhost:5000/v1", "", "m");
+        let heard = |answer| {
+            let mut t = Transcript::new("", cube_llm::Ttl::Hour);
+            t.push(&c, Look::default(), &said("computer", json!({}), ""));
+            not_approved(&mut t, answer, "click Save");
+            json!(t.messages(&c, "sys", &Look::default())).to_string()
+        };
+        assert!(heard(Some('n')).contains("The user declined: click Save"));
+        let none = heard(None);
+        assert!(none.contains("got no answer") && !none.contains("The user declined"), "{none}");
+    }
+
+    /// What you write is seen before the engine takes it in: that is what
+    /// stops a plan made before it.
+    #[test]
+    fn a_message_is_seen_while_the_engine_is_busy() {
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        assert!(!link.wrote());
+        h.run("").unwrap();
+        assert!(!link.wrote(), "a run says nothing new");
+        h.say("not that one").unwrap();
+        assert!(link.wrote());
+    }
+
+    #[test]
+    fn a_wake_is_read_in_a_chat() {
+        let wake = Wake { due: Instant::now(), at: "12:05:00".into(), check: "remind them of the call".into() };
+        let look = chat_look(&[], Some(&wake.says()), TERMINAL_IN_FRONT, true, None);
+        assert!(look.text.contains("Your wake for 12:05:00 is due: remind them of the call."), "{}", look.text);
+        assert!(!look.text.contains("result above") && look.jpeg.is_none());
+    }
+
+    /// What you do in an app while a command runs isn't shown for its result.
+    #[test]
+    fn a_result_read_while_you_are_busy_brings_no_screenshot() {
+        let look = busy_look();
+        assert!(look.jpeg.is_none() && look.detail.is_empty());
+        assert!(look.text.contains("Go on from the result above."));
     }
 
     /// Whoever sends it, an answer is one of the approval's keys or no.
@@ -3158,11 +3395,11 @@ mod tests {
         let (h, _rx) = channel();
         let link = Link::without_gesture(&h, rx);
         tx.send(Cmd::Answer(1, 's')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), 'n', "s is for shell commands only");
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), Some('n'), "s is for shell commands only");
         tx.send(Cmd::Answer(2, 'S')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), 's');
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('s'));
         tx.send(Cmd::Answer(3, 'Y')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), 'y');
+        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), Some('y'));
     }
 
     /// A message from a connected app gets a look if focus leaves the app's
@@ -3503,10 +3740,10 @@ mod tests {
         let mut earlier = vec![];
         let call = cube_llm::ToolCall {
             name: "computer".into(), args: json!({"note":"save draft","steps":[]}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
-            message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(), cut_off: false,
+            message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(), dropped: 0, cut_off: false,
         };
         t.push(&c, look, &call);
-        declined(&mut t, "click Save");
+        not_approved(&mut t, Some('n'), "click Save");
         t.push(&c, Look { jpeg: Some(vec![2]), ..Default::default() }, &call);
         let done = t.compact(&c, "sys", &mut |_| Err("off".into()));
         assert!(keep_earlier(&mut earlier, &mut heard, &done.looks));
@@ -3537,7 +3774,7 @@ mod tests {
 
     #[test]
     fn a_chat_has_no_screenshot() {
-        let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, false, None);
+        let look = chat_look(&[("12:00:00".into(), "hi".into())], None, TERMINAL_IN_FRONT, false, None);
         assert!(look.preface.ends_with("[12:00:00] hi"));
         assert!(look.jpeg.is_none() && look.detail.is_empty() && look.caption.is_empty());
     }
@@ -3675,7 +3912,7 @@ mod tests {
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
         }
-        let chat = chat_look(&[], TERMINAL_IN_FRONT, false, Some("w2 Sheets · \"Budget\""));
+        let chat = chat_look(&[], None, TERMINAL_IN_FRONT, false, Some("w2 Sheets · \"Budget\""));
         assert!(chat.detail.contains("w2 Sheets · \"Budget\""), "it is told what is open");
         assert!(chats(&["computer"], Scope::Auto), "it can go to a window");
     }
@@ -3702,7 +3939,7 @@ mod tests {
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {
         cube_llm::ToolCall {
             name: name.into(), args, cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
-            message: json!({"role":"assistant"}), reasoning: String::new(), text: text.into(), cut_off: false,
+            message: json!({"role":"assistant"}), reasoning: String::new(), text: text.into(), dropped: 0, cut_off: false,
         }
     }
 

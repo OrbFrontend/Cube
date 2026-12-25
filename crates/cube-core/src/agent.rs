@@ -362,30 +362,41 @@ pub(crate) fn cut_off(call: &cube_llm::ToolCall) -> String {
     format!("Not run: your reply reached its length limit{at} before the `{}` call was complete. A shorter call fits, or several that each do a part.", call.name)
 }
 
+/// What the model hears when its reply had more calls than the one Cube runs.
+pub(crate) fn dropped(call: &cube_llm::ToolCall) -> String {
+    format!("Only this first call of your reply counts; {} more not run. Make one call per turn.", call.dropped)
+}
+
 /// Keep a refused command's result with the user's other decisions.
 /// Shell output goes through the security rules: what they match is
 /// [redacted], and the model is told which rules hid it.
 pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::Guard, summary: String, result: Option<crate::tools::Ran>, tools: Option<&mut crate::tools::Tools>) {
-    transcript.note(summary);
     match result {
-        Some(ran) => {
-            let mut hit: Vec<String> = vec![];
-            let output = ran.show(tools, |s| {
-                let (s, names) = guard.scrub(s);
-                for n in names {
-                    if !hit.contains(&n) {
-                        hit.push(n);
-                    }
-                }
-                s
-            });
-            transcript.note(output);
-            if !hit.is_empty() {
-                transcript.note(format!("[redacted] marks output hidden by the user's security rules ({}). Leave it hidden.", hit.join(", ")));
+        Some(ran) => shell_lines(guard, summary, ran, tools).into_iter().for_each(|l| transcript.note(l)),
+        None => {
+            transcript.note(summary);
+            transcript.note_user("Approval did not come through. Do not retry this command.");
+        }
+    }
+}
+
+/// What the model reads of a command that ran.
+pub(crate) fn shell_lines(guard: &crate::security::Guard, summary: String, ran: crate::tools::Ran, tools: Option<&mut crate::tools::Tools>) -> Vec<String> {
+    let mut hit: Vec<String> = vec![];
+    let output = ran.show(tools, |s| {
+        let (s, names) = guard.scrub(s);
+        for n in names {
+            if !hit.contains(&n) {
+                hit.push(n);
             }
         }
-        None => transcript.note_user("Approval did not come through. Do not retry this command."),
+        s
+    });
+    let mut lines = vec![summary, output];
+    if !hit.is_empty() {
+        lines.push(format!("[redacted] marks output hidden by the user's security rules ({}). Leave it hidden.", hit.join(", ")));
     }
+    lines
 }
 
 /// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`,
@@ -2432,6 +2443,9 @@ impl Task<'_> {
             }
         };
         self.transcript.push(&self.client, look, &call);
+        if call.dropped > 0 {
+            self.transcript.note(dropped(&call));
+        }
         self.shown.push(turn);
         self.transcript.fit(&self.client, context);
         let model_ms = t0.elapsed().as_millis();
@@ -3003,7 +3017,9 @@ pub(crate) enum OnInput<'a> {
     Ask,
     /// Always-on mode: any click, key, Esc or pausing (the gesture, or Esc
     /// in Cube: `paused` is set) drops the rest of the batch.
-    Abort { paused: &'a std::sync::atomic::AtomicBool },
+    /// So does a message the user writes or says (`wrote`): the plan is from
+    /// before it.
+    Abort { paused: &'a std::sync::atomic::AtomicBool, wrote: &'a dyn Fn() -> bool },
 }
 
 const NUDGE_AFTER: usize = 1;
@@ -3024,6 +3040,8 @@ pub(crate) enum Interruption {
     Paused,
     Mouse,
     Keyboard,
+    /// The user wrote to Cube.
+    Message,
     /// The screen locked or went to sleep: input can't reach apps then.
     ScreenLocked,
 }
@@ -3036,6 +3054,7 @@ impl std::fmt::Display for Interruption {
             Self::Mouse if cfg!(target_os = "linux") => "Mouse or keyboard input detected",
             Self::Mouse => "Mouse click detected",
             Self::Keyboard => "Key press detected",
+            Self::Message => "New message from the user",
             Self::ScreenLocked => "Screen locked or asleep",
         })
     }
@@ -3108,7 +3127,7 @@ pub(crate) fn run_batch(
 ) -> Result<BatchEnd, String> {
     let task = matches!(on_input, OnInput::Ask);
     let took_over = |since: u64| match on_input {
-        OnInput::Abort { paused } => user_took_over(since, paused),
+        OnInput::Abort { paused, wrote } => user_took_over(since, paused).or_else(|| wrote().then_some(Interruption::Message)),
         OnInput::Ask => None,
     };
     let mut changed = false;

@@ -167,6 +167,7 @@ pub(crate) fn reply(v: &Value) -> Reply {
         output_tokens: n("output_tokens"),
         message,
         reasoning: reasoning.join("\n\n"),
+        dropped: content.iter().filter(|b| b["type"] == "tool_use").count().saturating_sub(1),
         cut_off: cut_off(v),
     }
 }

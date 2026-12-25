@@ -42,7 +42,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 #[cfg(unix)]
 use std::time::Instant;
 use std::time::Duration;
@@ -237,25 +239,57 @@ impl Tools {
     /// didn't come through. The command is stopped once `halt` holds (the
     /// user cancelled, paused or quit), as it is at its timeout.
     pub fn call(&mut self, args: &Value, ask: &dyn Fn(&str) -> char, halt: &dyn Fn() -> bool) -> (String, Option<Ran>) {
-        let (cmd, timeout) = match read_args(args) {
-            Ok(a) => a,
-            Err(e) => return ("Shell → not run, unusable arguments".into(), Some(Ran::said(e))),
-        };
+        match self.approve(args, ask) {
+            Ok(ready) => {
+                let (summary, ran) = ready.run(halt);
+                (summary, Some(ran))
+            }
+            Err(not_run) => *not_run,
+        }
+    }
+
+    /// The command of a call, approved and ready to run. Err: as `call`
+    /// returns it, for one that doesn't run.
+    pub fn approve(&mut self, args: &Value, ask: &dyn Fn(&str) -> char) -> Result<Ready, Box<(String, Option<Ran>)>> {
+        let (cmd, timeout) = read_args(args).map_err(|e| Box::new(("Shell → not run, unusable arguments".to_string(), Some(Ran::said(e)))))?;
         if !self.session_approved {
             let limit = if timeout > TIMEOUT { format!("\nTime limit · {timeout:.0} s") } else { String::new() };
             let q = format!("Run this shell command?\nWorking directory · {}{limit}\n\n{}", self.workdir.display(), visible(cmd));
             match ask(&q) {
                 'y' => {}
                 's' => self.session_approved = true,
-                _ => return (format!("Shell {cmd:?} → skipped"), None),
+                _ => return Err(Box::new((format!("Shell {cmd:?} → skipped"), None))),
             }
         }
-        let mut r = if halt() { Ran::said(format!("{HALTED}: it was not run")) } else { self.run_shell(cmd, timeout, halt) };
-        let summary = format!("Shell {:?} → {}", truncate(cmd, 80), r.status.lines().next().unwrap_or(""));
-        if let Some(note) = unknown_args(args) {
-            r.add(&note);
+        Ok(Ready { cmd: cmd.into(), timeout, workdir: self.workdir.clone(), note: unknown_args(args) })
+    }
+}
+
+/// An approved command. It needs nothing of `Tools`, so it can run on a
+/// thread of its own (`Job`).
+pub struct Ready {
+    cmd: String,
+    timeout: f64,
+    workdir: PathBuf,
+    /// What the model should know about its arguments.
+    note: Option<String>,
+}
+
+impl Ready {
+    /// Run it: the log summary and what came of it. It is stopped once
+    /// `halt` holds, as it is at its timeout.
+    pub fn run(&self, halt: &dyn Fn() -> bool) -> (String, Ran) {
+        let mut r = if halt() { Ran::said(format!("{HALTED}: it was not run")) } else { self.run_shell(&self.cmd, self.timeout, halt) };
+        let summary = format!("Shell {:?} → {}", self.name(), r.status.lines().next().unwrap_or(""));
+        if let Some(note) = &self.note {
+            r.add(note);
         }
-        (summary, Some(r))
+        (summary, r)
+    }
+
+    /// The start of the command, for a log line.
+    pub fn name(&self) -> String {
+        truncate(&self.cmd, 80)
     }
 
     /// Everything allowed, and the mark that says whose command this is.
@@ -469,6 +503,51 @@ fn stop_namespace(bwrap: libc::pid_t) {
     }
 }
 
+/// A command running on its own thread, so that what the user writes
+/// meanwhile can be answered.
+pub struct Job {
+    done: Receiver<(String, Ran)>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// Start `run` (`Ready::run`), which stops once its argument holds:
+    /// `halt`, or `Job::stop`. The thread outlives the command: on Linux the
+    /// command ends with the thread that started it.
+    pub fn start(run: impl FnOnce(&dyn Fn() -> bool) -> (String, Ran) + Send + 'static, halt: impl Fn() -> bool + Send + 'static) -> Self {
+        let (tx, done) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run(&|| cancelled.load(Ordering::SeqCst) || halt()));
+        });
+        Self { done, cancel }
+    }
+
+    /// The log summary and what came of it, if it ends within `time`. Once.
+    pub fn wait(&self, time: Duration) -> Option<(String, Ran)> {
+        match self.done.recv_timeout(time) {
+            Ok(r) => Some(r),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Self::failed()),
+        }
+    }
+
+    /// Stop it, and wait until its processes are gone. The model hears that
+    /// it was stopped for `why`, unless it had already ended.
+    pub fn stop(self, why: &str) -> (String, Ran) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let (summary, mut ran) = self.done.recv().unwrap_or_else(|_| Self::failed());
+        let why = format!("Command stopped: {why}");
+        ran.status = ran.status.replacen(HALTED, &why, 1);
+        (summary.replacen(HALTED, &why, 1), ran)
+    }
+
+    fn failed() -> (String, Ran) {
+        ("Shell → failed".into(), Ran::said("The command failed inside Cube: what it did is unknown.".into()))
+    }
+}
+
 /// What the model hears when the user stopped a command.
 const HALTED: &str = "Command stopped: the user stopped Cube";
 
@@ -540,6 +619,53 @@ impl Ran {
     }
 }
 
+#[cfg(test)]
+impl Tools {
+    /// What runs commands in the work dir.
+    fn ready(&self) -> Ready {
+        Ready { cmd: String::new(), timeout: TIMEOUT, workdir: self.workdir.clone(), note: None }
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    fn until_halted(halt: &dyn Fn() -> bool) -> (String, Ran) {
+        while !halt() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (format!("Shell \"x\" → {HALTED}"), Ran::said(HALTED.into()))
+    }
+
+    #[test]
+    fn a_job_ends_by_itself_or_is_stopped() {
+        let job = Job::start(|_| ("done".into(), Ran::said("exit 0".into())), || false);
+        assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), "exit 0");
+
+        let job = Job::start(until_halted, || false);
+        assert!(job.wait(Duration::from_millis(30)).is_none(), "it goes on");
+        let (summary, ran) = job.stop("another shell call replaced it");
+        assert_eq!(ran.text(), "Command stopped: another shell call replaced it");
+        assert!(!summary.contains(HALTED), "{summary}");
+    }
+
+    #[test]
+    fn pausing_stops_a_job() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let p = paused.clone();
+        let job = Job::start(until_halted, move || p.load(Ordering::SeqCst));
+        paused.store(true, Ordering::SeqCst);
+        assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), HALTED);
+    }
+
+    #[test]
+    fn a_job_whose_thread_fails_says_so() {
+        let job = Job::start(|_| panic!("on purpose"), || false);
+        assert!(job.wait(Duration::from_secs(5)).unwrap().1.text().contains("failed inside Cube"));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod process_tests {
     use super::*;
@@ -553,10 +679,21 @@ mod process_tests {
         let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false).unwrap();
         let start = Instant::now();
-        let out = t.run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
+        let out = t.ready().run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
         let elapsed = start.elapsed();
         let _ = std::fs::remove_dir_all(dir);
         (out, elapsed)
+    }
+
+    #[test]
+    fn stopping_a_job_ends_its_processes() {
+        let job = Job::start(|halt| ("sleep".into(), run(Command::new("sleep").arg("38.25"), 30.0, halt)), || false);
+        assert!(job.wait(Duration::from_millis(300)).is_none(), "it goes on");
+        let start = Instant::now();
+        let out = job.stop("another shell call replaced it").1.text();
+        assert!(out.starts_with("Command stopped: another shell call replaced it"), "{out}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_sleep_gone("38.25");
     }
 
     fn assert_sleep_gone(duration: &str) {
@@ -602,13 +739,13 @@ mod process_tests {
         if let Ok(ends) = std::env::var("CUBE_TEST_ENDS") {
             let t = Tools::new(std::env::temp_dir().join(format!("cube-ends-{}", std::process::id())), false).unwrap();
             let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
-            t.run_shell(&detach(&left), 10.0, &|| false);
+            t.ready().run_shell(&detach(&left), 10.0, &|| false);
             println!("left {:?}", platform::session::left_running());
             if ends.starts_with('3') {
                 platform::session::leave_running();
                 std::process::exit(0);
             }
-            t.run_shell(&format!("sleep {running}"), 40.0, &|| false);
+            t.ready().run_shell(&format!("sleep {running}"), 40.0, &|| false);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -790,7 +927,7 @@ mod linux_tests {
         }
         let dir = std::env::temp_dir().join(format!("cube-workdir-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false).unwrap();
-        let out = t.run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false).text();
+        let out = t.ready().run_shell("echo hi > inside.txt && cat inside.txt", 10.0, &|| false).text();
         assert!(out.contains("hi"), "{out}");
         assert!(dir.join("inside.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -809,7 +946,7 @@ mod linux_shell_tests {
         }
         let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
         let t = Tools::new(dir.clone(), false).unwrap();
-        let mut c = t.command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
+        let mut c = t.ready().command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
         let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
         let _ = std::fs::remove_dir_all(dir);
@@ -863,7 +1000,7 @@ mod macos_tests {
         std::fs::create_dir_all(&zdot).unwrap();
         std::fs::write(zdot.join(".zshenv"), "echo LOADED_ZSHENV\n").unwrap();
         let t = Tools::new(dir.join("work"), false).unwrap();
-        let mut c = t.command("echo ran").unwrap();
+        let mut c = t.ready().command("echo ran").unwrap();
         c.env("ZDOTDIR", &zdot);
         let out = run(&mut c, 10.0, &|| false).text();
         assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
@@ -892,7 +1029,7 @@ mod tests {
         } else {
             format!("perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(\"127.0.0.1:{port}\") ? \"True\" : \"failed: $@\"'")
         };
-        let out = t.run_shell(&connect, 20.0, &|| false).text();
+        let out = t.ready().run_shell(&connect, 20.0, &|| false).text();
         let _ = std::fs::remove_dir_all(dir);
         assert!(out.starts_with("exit 0") && out.contains("True"), "{out}");
     }

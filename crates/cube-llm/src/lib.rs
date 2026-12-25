@@ -180,6 +180,9 @@ pub struct ToolCall {
     /// What the model wrote outside the call: text beside it, and the prose
     /// of an answer that came without one.
     pub text: String,
+    /// Calls after this one in the same reply, which Cube doesn't run:
+    /// requests ask for one call, but not every endpoint keeps to it.
+    pub dropped: usize,
     /// The reply reached its length limit: the arguments are missing or
     /// incomplete, so the call must not run.
     pub cut_off: bool,
@@ -212,6 +215,8 @@ struct Reply {
     output_tokens: u64,
     message: Value,
     reasoning: String,
+    /// Calls after the first.
+    dropped: usize,
     cut_off: bool,
 }
 
@@ -556,7 +561,7 @@ impl Client {
         };
         Ok(ToolCall {
             name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens,
-            sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text, cut_off: reply.cut_off,
+            sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text, dropped: reply.dropped, cut_off: reply.cut_off,
         })
     }
 
@@ -801,6 +806,7 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
         message,
         reasoning,
         cut_off,
+        dropped: msg["tool_calls"].as_array().map_or(0, |c| c.len().saturating_sub(1)),
     })
 }
 
