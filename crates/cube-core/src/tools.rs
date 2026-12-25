@@ -4,8 +4,9 @@
 //! shown and approved (once / this session, or trusted for full auto), and
 //! audited by the caller.
 //!
-//! The first command starts in the work dir, each later one in the folder the
-//! last one ended in: its shell writes that to a file as it exits (lab 72).
+//! The first command starts where the user started Cube, each later one in the
+//! folder the last one ended in: its shell writes that to a file as it exits
+//! (lab 72). The work dir is the session's own, for temporary files.
 //! Nothing else carries over. Commands read and write whatever the user can:
 //! approval is the guard (lab 56; writes used to stop at the work dir, and
 //! models asked to write elsewhere couldn't). They have the user's network
@@ -63,9 +64,13 @@ use serde_json::{Value, json};
 use crate::files::Files;
 
 pub struct Tools {
+    /// For temporary files, the model's and Cube's own. Commands start here
+    /// only when there is nowhere else.
     pub workdir: PathBuf,
     /// Where the next command starts. The model is told when it changes.
     folder: PathBuf,
+    /// A command has run, so the model counts on `folder`.
+    used: bool,
     /// Approved for the whole run (full auto, or "s" at a prompt).
     pub session_approved: bool,
     saved: Saved,
@@ -172,13 +177,23 @@ fn find(cmd: &str) -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// The model is told where the user started Cube, often the project they mean:
-/// from the empty work dir alone it searched all of home for it.
-pub fn schema() -> Value {
+/// Where the user started Cube, often the project they mean. None when that
+/// folder is gone.
+pub fn launched() -> Option<PathBuf> {
+    std::env::current_dir().ok()
+}
+
+/// `start`: where the first command starts; `scratch`: the work dir.
+pub fn schema(start: &Path, scratch: &Path) -> Value {
     let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
-    let started = std::env::current_dir().map(|d| format!(" The user started Cube in {}.", d.display())).unwrap_or_default();
+    let folders = if start == scratch {
+        format!("The first starts in {}, an empty directory for temporary files.", scratch.display())
+    } else {
+        let why = if launched().is_some_and(|d| d == start) { "where the user started Cube" } else { "which the user chose" };
+        format!("The first starts in {}, {why}. Put temporary files in {} instead.", start.display(), scratch.display())
+    };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a command in a fresh {} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. The first starts in an empty directory unless the user chose one.{started} Can read and write user files anywhere and access the network.{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name),
+        "description":format!("Run a command in a fresh {} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. {folders} Can read and write user files anywhere and access the network.{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}})
 }
@@ -242,7 +257,15 @@ impl Tools {
 
     /// The same, but the working directory is made by the first command.
     pub(crate) fn later(workdir: PathBuf, session_approved: bool) -> Self {
-        Self { folder: workdir.clone(), workdir, session_approved, saved: Saved::default() }
+        Self { folder: workdir.clone(), workdir, used: false, session_approved, saved: Saved::default() }
+    }
+
+    /// The first command starts in `folder`, not in the work dir.
+    pub fn starting_in(mut self, folder: Option<PathBuf>) -> Self {
+        if let Some(f) = folder {
+            self.folder = f;
+        }
+        self
     }
 
     fn make_workdir(&mut self) -> Result<(), String> {
@@ -258,25 +281,27 @@ impl Tools {
         Ok(())
     }
 
-    /// Whether commands start somewhere else than in the working directory.
-    pub(crate) fn moved(&self) -> bool {
-        self.folder != self.workdir
+    /// The folder to go on in, once a command has run.
+    pub(crate) fn left_in(&self) -> Option<&Path> {
+        self.used.then_some(&*self.folder)
     }
 
     /// Where the next command starts.
-    pub(crate) fn folder(&self) -> &Path {
+    pub fn folder(&self) -> &Path {
         &self.folder
     }
 
     /// Start the next command in `folder`: the conversation goes on with a
     /// new `Tools`.
     pub(crate) fn go_to(&mut self, folder: PathBuf) {
+        self.used = true;
         self.folder = folder;
     }
 
     /// A command ended in `folder`, or None when it couldn't say. What the
     /// model should know about where the next one starts.
     fn follow(&mut self, folder: Option<PathBuf>) -> Option<String> {
+        self.used = true;
         match folder {
             Some(f) if f == self.folder => None,
             Some(f) => {
@@ -298,6 +323,7 @@ impl Tools {
         // Not run elsewhere instead: a relative path means another file there.
         if !can_enter(&self.folder) {
             let gone = std::mem::replace(&mut self.folder, self.workdir.clone());
+            self.used = true;
             let why = format!("Not run: the working directory, {}, is gone. The next command starts in {}", gone.display(), self.folder.display());
             return Err(Box::new(("Shell → not run, its working directory is gone".into(), Some(Ran::said(why)))));
         }
@@ -1332,6 +1358,32 @@ mod tests {
         assert!(out.starts_with("Not run") && out.contains(&moved(&work)) && !work.join("elsewhere.txt").exists(), "{out}");
         let (out, _) = sh(&mut t, "echo hi > elsewhere.txt");
         assert!(out.starts_with("exit 0") && work.join("elsewhere.txt").exists(), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The first command starts where Cube was told to, and the model hears
+    /// of the work dir as the place for temporary files.
+    #[test]
+    fn the_first_command_starts_where_cube_did() {
+        let (scratch, here) = (Path::new("/scratch"), launched().unwrap());
+        let said = |start: &Path| schema(start, scratch)["function"]["description"].as_str().unwrap().to_string();
+        assert!(said(&here).contains(&format!("The first starts in {}, where the user started Cube. Put temporary files in /scratch instead.", here.display())));
+        assert!(said(Path::new("/other")).contains("The first starts in /other, which the user chose."));
+        assert!(said(scratch).contains("The first starts in /scratch, an empty directory"));
+
+        #[cfg(target_os = "linux")]
+        if find("bwrap").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cube-start-{}", std::process::id()));
+        let start = dir.join("project");
+        std::fs::create_dir_all(&start).unwrap();
+        let mut t = Tools::later(dir.join("work"), true).starting_in(Some(start.clone()));
+        assert_eq!((t.folder(), t.left_in()), (&*start, None), "nothing to go on in yet");
+        let ran = t.call(&json!({"command": "echo hi > f.txt"}), &|_| 'n', &|| false).1.unwrap();
+        ran.show(Some(&mut t), str::to_string);
+        assert!(start.join("f.txt").exists() && t.left_in().is_some());
+        assert_eq!(std::fs::read_dir(dir.join("work")).unwrap().count(), 0, "there, and empty");
         let _ = std::fs::remove_dir_all(dir);
     }
 

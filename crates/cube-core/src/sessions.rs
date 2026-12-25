@@ -8,7 +8,7 @@
 //!   history.jsonl  what you saw: activity entries, only ever added to
 //!   images/        what you pasted, by its number in the session
 //!   lock           held while a Cube has the session open
-//!   work/          the shell's working folder, made by its first command
+//!   work/          for the shell's temporary files, made by its first command
 //! ```
 //!
 //! `context.jsonl` is replaced by a new checkpoint after each compaction and
@@ -347,7 +347,7 @@ impl Store {
         &self.meta.route
     }
 
-    /// The shell's folder in this session; None when it isn't saved.
+    /// The shell's folder for temporary files; None when the session isn't saved.
     pub(crate) fn work(&self) -> Option<PathBuf> {
         self.dir.as_ref().filter(|_| self.on && !self.failed).map(|d| d.join("work"))
     }

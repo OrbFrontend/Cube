@@ -49,7 +49,7 @@ Task options
   --approve effects|all|none Approve flagged batches (default), every batch, or run automatically.
                              none also allows enabled shell commands.
   --code                     Enable shell commands
-  --workdir DIR              Set the shell working directory
+  --workdir DIR              Start shell commands in DIR, not the current directory
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
   A goal that starts with -- goes in quotes.
@@ -488,8 +488,16 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     if let Some(e) = cfg.not_ready() {
         return Err(e);
     }
-    let workdir = workdir.unwrap_or_else(|| config::dir().join(format!("work/{}", agent::now_secs())));
-    let code = if code_on { Some(tools::Tools::new(workdir, approval_policy == agent::ApprovalPolicy::Never)?) } else { None };
+    let code = if code_on {
+        let start = match workdir {
+            Some(d) => Some(std::fs::create_dir_all(&d).and_then(|()| std::path::absolute(&d)).map_err(|e| format!("--workdir {}: {e}", d.display()))?),
+            None => tools::launched(),
+        };
+        let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
+        Some(tools::Tools::new(scratch, approval_policy == agent::ApprovalPolicy::Never)?.starting_in(start))
+    } else {
+        None
+    };
     let guard = cube_core::security::Guard::new(&cfg.rules());
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");

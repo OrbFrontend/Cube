@@ -2265,10 +2265,10 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let (mut system, mut tools) = (system(ctx.opts.scope == Scope::Displays), tools(ctx.opts.scope == Scope::Displays));
-    if ctx.opts.code.is_some() {
+    if let Some(t) = &ctx.opts.code {
         system.push('\n');
         system.push_str(SHELL);
-        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema());
+        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir));
     }
     let frame = ctx.capture()?;
     let mut t = Task {

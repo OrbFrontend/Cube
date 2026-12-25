@@ -1277,7 +1277,8 @@ fn prose_to_show(call: &cube_llm::ToolCall) -> Option<&str> {
 /// The schemas of the tools in `on` (names from `config::TOOLS`), in that
 /// list's order; `computer` has `window` only in Auto window, and what is
 /// said to the user takes one of the character's expressions, if it has any.
-fn tools(on: &[&str], scope: Scope, character: Option<&Character>) -> Value {
+/// `work` is the shell's folder for temporary files.
+fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path) -> Value {
     let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name)).map(|&(name, _)| match name {
         "computer" => agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto)),
         "ask" => agent::ask_tool(),
@@ -1288,7 +1289,7 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>) -> Value {
         "end" => json!({"type":"function","function":{"name":"end","description":"Stop looking until the user writes again.",
             "parameters":{"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1,
                 "description":"Tell the user why no further looks are needed."}}}}}),
-        crate::tools::NAME => crate::tools::schema(),
+        crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
     // A timer the model sets on its own call (lab 24: as a separate tool
@@ -1558,7 +1559,7 @@ struct Engine<'a> {
     job: Option<(String, Job)>,
     /// Where shell commands were when the shell was turned off.
     folder: Option<PathBuf>,
-    /// The folder they start in: the session's.
+    /// The session's folder for their temporary files.
     work: PathBuf,
     /// The session was closed then, and the model hasn't heard.
     closed: Option<u64>,
@@ -1752,14 +1753,15 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     e.stopped.map_or(Ok(()), Err)
 }
 
-/// The settings' options, with shell commands that start in `work`.
+/// The settings' options. Shell commands start where the user started Cube,
+/// and have `work` for temporary files.
 fn options(cfg: &Config, work: &std::path::Path) -> agent::Options {
-    let code = cfg.tool_on(crate::tools::NAME).then(|| crate::tools::Tools::later(work.into(), cfg.approval_policy == agent::ApprovalPolicy::Never));
+    let code = cfg.tool_on(crate::tools::NAME).then(|| crate::tools::Tools::later(work.into(), cfg.approval_policy == agent::ApprovalPolicy::Never).starting_in(crate::tools::launched()));
     agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
-/// The folder shell commands start in: the session's, or one of its own for
-/// a session that isn't saved.
+/// The folder for shell commands' temporary files: the session's, or one of
+/// its own for a session that isn't saved.
 fn work_dir(link: &Link) -> PathBuf {
     link.store(|s| s.work()).unwrap_or_else(|| crate::config::dir().join(format!("work/{}", now_ms())))
 }
@@ -1923,7 +1925,7 @@ impl Engine<'_> {
             // The conversation goes on, and the model takes commands to start
             // where the last one ended, also once the shell is back on.
             if let Some(t) = &self.ctx.opts.code {
-                self.folder = Some(t.folder().to_path_buf());
+                self.folder = t.left_in().map(PathBuf::from);
             }
             if let Some(t) = &mut o.code && let Some(folder) = self.folder.take() {
                 t.go_to(folder);
@@ -2157,7 +2159,7 @@ impl Engine<'_> {
     /// What a session keeps besides the transcript.
     fn state(&self) -> sessions::State {
         let folder = match &self.ctx.opts.code {
-            Some(t) => t.moved().then(|| t.folder()),
+            Some(t) => t.left_in(),
             None => self.folder.as_deref(),
         };
         sessions::State {
@@ -2241,12 +2243,12 @@ impl Engine<'_> {
         let system = system_prompt(&on, scope, who);
         // Most looks need no compaction. Build the schemas only for a summary request.
         let mut definitions = None;
-        let (client, spending) = (&self.client, &mut self.spending);
+        let (client, spending, work) = (&self.client, &mut self.spending, &self.work);
         let done = self.transcript.compact(client, &system, &mut |m| {
             if spent {
                 return Err("Hourly model budget reached.".into());
             }
-            let p = client.prose(m, definitions.get_or_insert_with(|| tools(&on, scope, who)))?;
+            let p = client.prose(m, definitions.get_or_insert_with(|| tools(&on, scope, who, work)))?;
             spending.add(p.cost);
             Ok(p.text)
         });
@@ -3086,7 +3088,7 @@ impl Engine<'_> {
         let messages = self.transcript.messages(&self.client, &system, &look);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        let (result, context) = self.client.call_for_look(&messages, &tools(&on, scope, self.character.as_ref()));
+        let (result, context) = self.client.call_for_look(&messages, &tools(&on, scope, self.character.as_ref(), &self.work));
         drop(messages);
         let timing = match &shot {
             Some(s) if look.jpeg.is_some() => {
@@ -4085,6 +4087,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
+    /// A new session's shell starts where Cube did, wherever the last one's was.
+    #[test]
+    fn a_new_session_starts_where_cube_did() {
+        let root = temp("launched");
+        let (h, link) = started(&root, Session::New);
+        let mut e = engine(&link);
+        e.cfg.set_tool(crate::tools::NAME, true);
+        e.ctx.opts = options(&e.cfg, &e.work);
+        let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!((folder(&e), e.state().folder), (here.clone(), None), "nothing ran: reopened elsewhere, it starts there");
+        e.ctx.opts.code.as_mut().unwrap().go_to(root.clone());
+        assert_eq!(e.state().folder.as_deref(), root.to_str());
+        h.new_session().unwrap();
+        e.handle_cmds();
+        assert_eq!((folder(&e), e.state().folder), (here, None));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
     #[test]
     fn sessions_are_switched_without_mixing_them() {
         let root = temp("switch");
@@ -4526,10 +4549,10 @@ mod tests {
     #[test]
     fn expressions_come_from_the_pets_list() {
         let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        let plain = tools(&on, Scope::Window, None);
+        let plain = tools(&on, Scope::Window, None, "/scratch".as_ref());
         let rex = a_character("Rex", &["glad", "Sad"]);
-        assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[]))), plain);
-        for (with, without) in tools(&on, Scope::Window, Some(&rex)).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
+        assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[])), "/scratch".as_ref()), plain);
+        for (with, without) in tools(&on, Scope::Window, Some(&rex), "/scratch".as_ref()).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
             let f = &with["function"];
             if matches!(f["name"].as_str(), Some("tell" | "ask")) {
                 assert_eq!(f["parameters"]["properties"]["expression"]["enum"], json!(["glad", "Sad"]));
@@ -4771,7 +4794,7 @@ mod tests {
             assert!(!desktop.contains(agent::SHELL) && !desktop.contains(agent::ASK));
             assert_eq!(desktop.contains("Use window"), scope == Scope::Auto);
             assert!(desktop.contains("On computer,") && desktop.contains("replaces the previous"));
-            let schema = tools(&["computer"], scope, None).to_string();
+            let schema = tools(&["computer"], scope, None, "/scratch".as_ref()).to_string();
             assert_eq!(schema.contains("window ID"), scope == Scope::Auto);
             assert!(!schema.contains("app name") && !schema.contains("display number"));
         }
@@ -4790,7 +4813,7 @@ mod tests {
 
     #[test]
     fn ambient_tools_have_no_open_app() {
-        let t = tools(&Config::default().tools_on(), Scope::Window, None);
+        let t = tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref());
         let s = t.to_string();
         assert!(!s.contains("open_app"));
         let actions = agent::tests::step_actions(&t);
@@ -4805,13 +4828,13 @@ mod tests {
         assert_eq!(t[4]["function"]["parameters"]["required"], json!(["reason"]), "ending always says why");
         assert!(!s.contains("\"done\"") && !s.contains("\"shell\""));
         assert_eq!(t[1], agent::ask_tool());
-        assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window, None).to_string());
+        assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref()).to_string());
     }
 
     /// The schema has exactly the tools that are on, in `TOOLS` order.
     #[test]
     fn ambient_tools_are_those_turned_on() {
-        let names = |on: &[&str]| tools(on, Scope::Window, None).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref()).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
         assert_eq!(names(&all), all);
         assert_eq!(names(&["tell", "computer"]), ["computer", "tell"]);
@@ -4834,7 +4857,7 @@ mod tests {
     #[test]
     fn auto_window_offers_other_windows() {
         let on = Config::default().tools_on();
-        let actions = |scope| agent::tests::step_actions(&tools(&on, scope, None));
+        let actions = |scope| agent::tests::step_actions(&tools(&on, scope, None, "/scratch".as_ref()));
         assert!(actions(Scope::Auto).iter().any(|a| a == "window"));
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
@@ -4910,7 +4933,7 @@ mod tests {
         let model = std::env::var("CUBE_MODEL").unwrap_or(saved["model"].as_str().unwrap().into());
         let client = Client::new(&endpoint, &std::env::var("CUBE_API_KEY").unwrap_or_default(), &model);
         for _ in 0..std::env::var("CUBE_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
-            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"], Scope::Displays, None)).unwrap();
+            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"], Scope::Displays, None, "/scratch".as_ref())).unwrap();
             println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
         }
     }
