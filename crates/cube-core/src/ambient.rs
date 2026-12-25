@@ -1630,6 +1630,13 @@ impl Engine<'_> {
         self.next_check = Instant::now();
     }
 
+    /// A command's result waits to be read, and is read at once: it takes one
+    /// model call now or later, so waiting saves nothing (lab 69). After a
+    /// failed call it waits as a look does.
+    fn result_due(&self) -> bool {
+        self.unread_result && self.failed_looks == 0
+    }
+
     /// The model's call can't run: it hears `why` at once, in a new look, sooner
     /// than the time between looks allows. The same failure again and again
     /// (`what`) stops until you step in.
@@ -2145,7 +2152,7 @@ impl Engine<'_> {
             // waits to be read: a chat there and then, unless you ran it
             // (it all waits for that look).
             let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
-            let due = may_look(!self.inbox.is_empty() || self.unread_result, since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
+            let due = may_look(!self.inbox.is_empty() || self.unread_result, since, self.cfg.min_look_secs, self.result_due()) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && chats(&self.tools_on(), self.scope()) {
                 // An app's typing box closes as it sends: focus may still be
                 // on its way back to the app you were in.
@@ -2183,12 +2190,14 @@ impl Engine<'_> {
             self.settle = None;
             self.relook_view(key);
         }
-        // A message, a wake or a run waiting makes a look due even while
-        // you're busy; a run doesn't wait for the time between looks either.
-        let asked = !self.inbox.is_empty() || self.woke.is_some() || self.run.is_some();
+        // A message, a wake, a run or a command's result waiting makes a look
+        // due even while you're busy; the last two don't wait for the time
+        // between looks either.
+        let at_once = self.run.is_some() || self.result_due();
+        let asked = !self.inbox.is_empty() || self.woke.is_some() || at_once;
         // Too soon after a look, or you're busy and no look is due: no
         // capture could lead to a look, so don't capture.
-        if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up || self.run.is_some()) {
+        if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up || at_once) {
             self.held_up(if quiet || busy_ok || asked { "too soon after the last look" } else { "you were busy" });
             self.link.set_state(if quiet { State::Watching } else { State::Yielding });
             return Ok(());
@@ -2645,8 +2654,7 @@ impl Engine<'_> {
                     // Output doesn't change the screen: without a turn of its
                     // own, the model might never read it. That is a look if
                     // the view changed, else `same_look` (or a chat, in
-                    // Cube's window). The time between looks still holds, so commands
-                    // can't chain unpaced.
+                    // Cube's window), at once (`result_due`).
                     let ran = result.is_some();
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                     if ran {
@@ -3042,7 +3050,7 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
 /// The turn after a shell command that left the view as it was.
 fn same_look_of(others: &str) -> Look {
     Look {
-        text: format!("Now {}. The screen hasn't changed since your last screenshot: it and its ids still hold. Go on from the result above.", clock()),
+        text: format!("Now {}. The screen hasn't changed so far since your last screenshot: it and its ids still hold. Go on from the result above.", clock()),
         detail: others.into(),
         id: agent::look_id(),
         ..Look::default()
