@@ -206,6 +206,21 @@ fn short(path: &Path, folder: &Path, home: Option<&Path>) -> String {
     visible(&s).replace('\n', "\\n").replace('\t', "\\t")
 }
 
+/// A folder on one line, from home when it's in there.
+pub fn shown(folder: &Path) -> String {
+    let home = std::env::home_dir().filter(|h| h.parent().is_some());
+    folder_from(folder, home.as_deref())
+}
+
+fn folder_from(folder: &Path, home: Option<&Path>) -> String {
+    let s = match home.and_then(|h| folder.strip_prefix(h).ok()) {
+        Some(p) if p.as_os_str().is_empty() => "~".into(),
+        Some(p) => Path::new("~").join(p).display().to_string(),
+        None => folder.display().to_string(),
+    };
+    visible(&s).replace('\n', "\\n").replace('\t', "\\t")
+}
+
 /// The lines added to and removed from all of them, if they were counted.
 fn lines(of: &[&Item]) -> String {
     let sum = of.iter().try_fold((0, 0), |sum, (_, n)| n.map(|n| (sum.0 + n.0, sum.1 + n.1)));
@@ -268,6 +283,14 @@ mod tests {
         assert_eq!((line(&f.edits), line(&f.rest)), ("changed old +1 -2 · created new/", "changed ~/bin · created /srv/a\\nb"));
         assert!(f.edits.unwrap().list.is_none(), "the line says it all");
         assert_eq!(f.log, json!({"changed": ["/h/me/work/old", "/h/me/bin"], "created": ["/h/me/work/new/", "/srv/a\nb"]}));
+    }
+
+    #[test]
+    fn a_folder_is_shown_from_home() {
+        let home = Some(Path::new("/h/me"));
+        let shown = |p: &str| folder_from(Path::new(p), home).replace('\\', "/");
+        assert_eq!([shown("/h/me"), shown("/h/me/repo"), shown("/h/men"), shown("/")], ["~", "~/repo", "/h/men", "/"]);
+        assert!(!folder_from(Path::new("/a\nb"), home).contains('\n'));
     }
 
     #[test]

@@ -2750,11 +2750,20 @@ impl App {
         let now = lines.len() as u16 + 2;
         // Ctrl+R and where it goes, beside where you type: the footer is full.
         let run = if s.target.is_empty() { "Ctrl+R to execute immediately".to_string() } else { format!("Ctrl+R to execute immediately in {}", s.target) };
-        let before = "Message Cube · ";
-        let title = format!("{before}{run}");
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
-        let (height, title, message) = input_box(&title, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
+        let (height, rest, message) = input_box(&run, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
+        let mut before = String::new();
+        // Where shell commands start, in what the rest of the title leaves:
+        // two corners, two spaces and the " · " after it.
+        if let Some(folder) = &s.folder {
+            let room = (area.width as usize).saturating_sub(4 + rest.width() + 3);
+            let folder = ellipsize_start(&cube_core::files::shown(folder), room);
+            if folder != "…" {
+                before = format!("{folder} · ");
+            }
+        }
+        let title = format!("{before}{rest}");
         if told.opens && self.told_open.as_ref() == newest_told(s) {
             told = self::told(s, width, most.max(area.height.saturating_sub(now + 2 + 3 + height) as usize));
         }
@@ -3471,6 +3480,22 @@ fn ellipsize(text: &str, width: usize) -> String {
     out
 }
 
+/// The same, but cut at the start: a path's end says the most.
+fn ellipsize_start(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let (mut from, mut used) = (text.len(), 0);
+    for (i, c) in text.char_indices().rev() {
+        used += c.width().unwrap_or(0);
+        if used + 1 > width {
+            break;
+        }
+        from = i;
+    }
+    format!("…{}", &text[from..])
+}
+
 /// Word-wrap to `width` columns. A word longer than a line is split.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     wrap_rows(text, width).into_iter().map(|(_, row)| row).collect()
@@ -3680,6 +3705,23 @@ mod tests {
     }
 
     #[test]
+    fn the_message_box_says_where_shell_commands_start() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().target = "Firefox".into();
+        assert!(render(&a).contains("╭ Ctrl+R"), "the shell is off");
+        a.shared.lock().folder = Some("/srv/some/long/way/down/to/Cube".into());
+        assert!(render(&a).contains("╭ /srv/some/long/way/down/to/Cube · Ctrl+R to execute immediately in Firefox ─"));
+        // The path gives way, start first; then all of it.
+        let narrow = sized(&a, 65, 30);
+        assert!(narrow.contains("╭ …/way/down/to/Cube · Ctrl+R to execute immediately in Firefox"), "{narrow}");
+        assert!(sized(&a, 47, 30).contains("╭ Ctrl+R to execute immediately in Firefox"));
+        // The shortcut is still where it's clicked.
+        type_text(&mut a, "go");
+        tap(&mut a, "Ctrl+R to execute immediately");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "go"));
+    }
+
+    #[test]
     fn idle_ui_only_redraws_for_changes() {
         let a = app(Screen::Home);
         assert!(a.needs_draw());
@@ -3785,7 +3827,7 @@ mod tests {
         }
         a.input = Editor::new("pick the second one");
         let say = render(&a);
-        assert!(say.contains("Message Cube") && say.contains("pick the second one") && say.contains("skip the tutorial · queued for the next look"));
+        assert!(say.contains("Ctrl+R to execute immediately") && say.contains("pick the second one") && say.contains("skip the tutorial · queued for the next look"));
         let empty = app(Screen::Home);
         empty.shared.lock().said.clear();
         let empty = render(&empty);
@@ -3877,7 +3919,7 @@ mod tests {
         assert!(render(&a).contains("q s · queued for the next look"), "and in your messages");
         assert_eq!(a.input.value(), "");
         a.shared.lock().target = "Safari".into();
-        assert!(render(&a).contains("Message Cube · Ctrl+R to execute immediately in Safari"), "the box says where a run goes");
+        assert!(render(&a).contains("╭ Ctrl+R to execute immediately in Safari ─"), "the box says where a run goes");
         type_text(&mut a, "go");
         a.key(k(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "go"));
@@ -4794,7 +4836,7 @@ mod tests {
         let short = at(&a, 30);
         type_text(&mut a, &format!("The brown fox jumps{}The end", " over the lazy dog".repeat(8)));
         let out = at(&a, 30);
-        assert!(out.contains("The brown fox") && out.contains("The end") && out.contains("╭ Message Cube · Ctrl+R to execute immediately ─"), "{out}");
+        assert!(out.contains("The brown fox") && out.contains("The end") && out.contains("╭ Ctrl+R to execute immediately ─"), "{out}");
         assert!(out.contains("Session") && out.contains("The guard accepted your offer."), "{out}");
         a.input = Editor::new(&(1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
         for height in [30, 24, 20] {

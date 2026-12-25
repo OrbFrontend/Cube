@@ -231,6 +231,8 @@ pub struct Shared {
     /// The shell command that goes on while Cube does what `state` says: you
     /// wrote while it ran.
     pub background: Option<String>,
+    /// Where the next shell command starts. None while the shell is off.
+    pub folder: Option<PathBuf>,
     pub action_batches: usize,
     /// Tokens in the conversation now, and how many it may hold. None
     /// before the first look.
@@ -1732,6 +1734,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
         link.log_status(Kind::Info, format!("watching · model {}", e.client.model));
     }
     e.main_loop();
+    link.shared.lock().folder = None;
     if let Some((at, job)) = e.take_job() {
         let ended = job.stop("Cube quit");
         e.job_ended(&at, ended);
@@ -1825,6 +1828,7 @@ impl Engine<'_> {
             if self.quit {
                 break;
             }
+            self.publish_folder();
             self.report_trouble();
             self.collect_job();
             let now = Instant::now();
@@ -2296,6 +2300,16 @@ impl Engine<'_> {
         self.woke = self.wake.take();
         self.publish_wake();
         true
+    }
+
+    /// Show where shell commands start. Every turn of the loop calls this,
+    /// so it only counts as a change when it is one.
+    fn publish_folder(&self) {
+        let folder = self.ctx.opts.code.as_ref().map(|t| t.folder());
+        let mut s = self.link.shared.lock();
+        if s.folder.as_deref() != folder {
+            s.folder = folder.map(PathBuf::from);
+        }
     }
 
     /// Show the pending wake in the TUI.
@@ -4048,12 +4062,19 @@ mod tests {
         let mut e = engine(&link);
         // The shell is off now: the folder waits for it.
         assert!(e.ctx.opts.code.is_none() && e.folder == Some(gone.clone()));
+        e.publish_folder();
+        assert_eq!(h.shared.lock().folder, None, "nothing to show with the shell off");
         assert!(e.wake_due() && !e.wake_due(), "once");
         assert!(e.woke.as_ref().unwrap().says().contains("while Cube was closed"));
         let mut cfg = e.cfg.clone();
         cfg.set_tool(crate::tools::NAME, true);
         cfg.api_keys.insert(cfg.endpoint(), "k".into());
         e.apply(cfg);
+        e.publish_folder();
+        assert_eq!(h.shared.lock().folder, Some(gone.clone()));
+        let version = h.shared.version();
+        e.publish_folder();
+        assert_eq!(h.shared.version(), version, "no change, no redraw");
         let shell = e.ctx.opts.code.as_mut().unwrap();
         assert_eq!(shell.folder(), gone);
         let Err(why) = shell.approve(&json!({"command": "ls"}), &|_| 'y') else { panic!("the folder is gone") };
