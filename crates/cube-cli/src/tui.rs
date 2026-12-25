@@ -4,7 +4,8 @@
 //! The mouse works where a click has one obvious meaning: the approval
 //! buttons, the keys in the footer, entries that open in the activity log,
 //! a long message of yours, and settings rows; the wheel scrolls what is
-//! under it. Dragging over text in a box copies it (`select`). On Windows the
+//! under it. A message that starts with "/" may be a command (`commands`):
+//! a list of them opens over the activity log. Dragging over text in a box copies it (`select`). On Windows the
 //! right button pastes (`paste`). Everything else stays keyboard only.
 //! The always-on engine runs on the main thread (AppKit needs it); the TUI
 //! draws and reads keys on its own thread.
@@ -38,6 +39,7 @@ use cube_core::config::{Config, KeySource};
 use cube_core::images::{self, Pasted};
 use cube_core::{clock, sessions};
 
+use crate::commands::{self, COMMANDS, Command, Parsed};
 use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
@@ -198,6 +200,13 @@ impl Editor {
         if self.text != before.0 && !(typing && self.typing) {
             self.remember(before);
         }
+    }
+    /// Other text instead, which undo takes back.
+    fn set(&mut self, s: &str) {
+        self.remember((self.text.clone(), self.at));
+        self.text = s.chars().collect();
+        self.at = self.text.len();
+        self.typing = false;
     }
     /// Pasted text, on one line.
     fn paste(&mut self, s: &str) {
@@ -596,8 +605,11 @@ struct App {
     /// An endpoint stepped to with ←→ is saved but reaches the engine only
     /// once you leave its row: passing a provider doesn't switch to it.
     unsent: bool,
-    /// The setting selected when help opened, to go back to.
-    help_back: usize,
+    /// The setting selected when help opened, to go back to. None: it opened
+    /// from the main screen.
+    help_back: Option<usize>,
+    /// What you did in the list of commands.
+    slash: SlashList,
     /// The approval on screen: a new question starts at the top.
     approval: RefCell<Option<Shown>>,
     /// The entry shown in full in the activity log, by its number
@@ -630,6 +642,8 @@ struct App {
     copy: Option<String>,
     /// Choosing a model from the endpoint's list.
     picker: Option<Picker>,
+    /// `/model` opened it: from there it goes back to the main screen.
+    picker_only: bool,
     /// The endpoint's model list, fetched in the background.
     models: Arc<Mutex<ModelList>>,
     /// Request options for the endpoint and model in use.
@@ -657,6 +671,16 @@ struct Select {
     asks: Asks,
     /// When the pointer last moved.
     at: Instant,
+}
+
+/// The list of commands, open while you type the name of one. What you did in
+/// it is about one text in the message box: with another it starts afresh.
+#[derive(Default)]
+struct SlashList {
+    of: String,
+    sel: usize,
+    /// Esc closed it.
+    shut: bool,
 }
 
 /// The approval and the question waiting for your answer.
@@ -1103,6 +1127,8 @@ enum Hit {
     Field(usize, i32),
     /// A model in the picker, by its place among the matches: choose it.
     Model(usize),
+    /// A command, by its place in the list: put it in the message box.
+    Slash(usize),
     /// A saved session, by its place among the matches: select it; once
     /// selected, open it.
     Session(usize),
@@ -1450,7 +1476,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1500,6 +1526,13 @@ impl App {
         self.picker = Some(Picker { filter: Editor::default(), sel: None });
     }
 
+    fn close_picker(&mut self) {
+        self.picker = None;
+        if std::mem::take(&mut self.picker_only) {
+            self.screen = Screen::Home;
+        }
+    }
+
     fn picker_key(&mut self, k: KeyEvent) {
         let Some(p) = &mut self.picker else { return };
         let models = match self.models.lock().unwrap().state.clone() {
@@ -1510,12 +1543,12 @@ impl App {
         let matches = p.matches(&models);
         let at = p.selected(&matches, &current);
         match k.code {
-            KeyCode::Esc => self.picker = None,
+            KeyCode::Esc => self.close_picker(),
             KeyCode::Enter => {
                 // Nothing listed or nothing matches: what you typed is the model.
                 let typed = p.filter.value().trim().to_string();
                 let chosen = matches.get(at).map(|m| m.to_string()).or(Some(typed).filter(|t| !t.is_empty()));
-                self.picker = None;
+                self.close_picker();
                 if let Some(model) = chosen {
                     let mut cfg = self.cfg.clone();
                     cfg.set_model(&model);
@@ -1833,8 +1866,8 @@ impl App {
                 let help = self.help.get_mut();
                 match scroll_step(k.code, help.rows).filter(|_| help.max() > 0) {
                     Some(by) => _ = help.scroll(by),
-                    // Help opens from the settings: back to the one you were on.
-                    None => self.screen = Screen::Settings { sel: self.help_back, edit: None },
+                    // Back to the setting you were on, if it opened from there.
+                    None => self.screen = self.help_back.map_or(Screen::Home, |sel| Screen::Settings { sel, edit: None }),
                 }
             }
             Screen::Update => self.update_key(k),
@@ -2034,7 +2067,117 @@ impl App {
         self.pasted.retain(|(n, _)| input.contains(n) || reply.contains(n));
     }
 
+    /// The commands listed over the activity log, and the one selected; none
+    /// while the list is closed.
+    fn slash_list(&self) -> (Vec<&'static commands::Entry>, usize) {
+        let input = self.input.value();
+        let same = self.slash.of == input;
+        if !matches!(self.screen, Screen::Home) || same && self.slash.shut {
+            return (vec![], 0);
+        }
+        let found = commands::matching(&input);
+        let sel = if same { self.slash.sel.min(found.len().saturating_sub(1)) } else { 0 };
+        (found, sel)
+    }
+
+    /// A key while the list of commands is open. False if it does there what
+    /// it always does.
+    fn slash_key(&mut self, code: KeyCode) -> bool {
+        // As it was before this key: a text typed again opens the list again.
+        let input = self.input.value();
+        if self.slash.of != input {
+            self.slash = SlashList { of: input.clone(), ..Default::default() };
+        }
+        let (found, sel) = self.slash_list();
+        if found.is_empty() {
+            return false;
+        }
+        match code {
+            KeyCode::Up => self.slash.sel = sel.saturating_sub(1),
+            KeyCode::Down => self.slash.sel = (sel + 1).min(found.len() - 1),
+            KeyCode::Esc => self.slash.shut = true,
+            // Typed in full, it runs.
+            KeyCode::Enter if matches!(commands::parse(&input), Parsed::Command(..)) => return false,
+            KeyCode::Tab | KeyCode::Enter => self.fill_in(sel),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Put this one of the commands listed in the message box.
+    fn fill_in(&mut self, i: usize) {
+        if let Some(c) = self.slash_list().0.get(i) {
+            self.input.set(&c.filled());
+        }
+    }
+
+    /// Send what you wrote, or with `now` have it done now (Ctrl+R); if it is
+    /// a command, do that.
+    fn submit(&mut self, now: bool) {
+        let text = self.input.value();
+        let sent = match commands::parse(&text) {
+            Parsed::Message if now => self.cube.run_with(&text, &self.pasted),
+            Parsed::Message => self.cube.say_with(&text, &self.pasted),
+            Parsed::Command(command, _) => return self.command(command),
+            Parsed::Wrong(why) => return self.flash = Some((why, Color::Yellow)),
+        };
+        match sent {
+            Ok(true) => {
+                self.written();
+                self.log_view.get_mut().hold = None;
+            }
+            Ok(false) if now => self.flash = Some(("Nothing to act on yet · write what Cube should do".into(), Color::Yellow)),
+            Ok(false) => {}
+            Err(e) => self.flash = Some((e, Color::Red)),
+        }
+    }
+
+    /// What you wrote is where it belongs: start on the next message.
+    fn written(&mut self) {
+        self.input = Editor::default();
+        self.forget_images();
+    }
+
+    fn command(&mut self, command: Command) {
+        self.written();
+        match command {
+            Command::Clear => self.new_session(),
+            Command::Resume => self.open_sessions(),
+            Command::Model => {
+                let sel = FIELDS.iter().position(|f| f.0 == Field::Model).unwrap_or(0);
+                self.screen = Screen::Settings { sel, edit: None };
+                self.open_picker();
+                self.picker_only = true;
+            }
+            Command::Help => self.open_help(None),
+        }
+    }
+
+    fn new_session(&mut self) {
+        let left = !self.cube.session().1.is_empty();
+        self.flash = Some(match self.cube.new_session() {
+            Ok(()) if left && self.cfg.save_sessions => ("New session · Ctrl+S opens the one before".into(), Color::Green),
+            Ok(()) if left => ("New session · the one before wasn’t saved".into(), Color::Green),
+            Ok(()) => ("New session".into(), Color::Green),
+            Err(e) => (e, Color::Red),
+        });
+    }
+
+    fn open_sessions(&mut self) {
+        self.screen = Screen::Sessions(SessionPicker::new(&self.cube));
+    }
+
+    /// Open the help, from this setting or (None) from the main screen.
+    fn open_help(&mut self, from: Option<usize>) {
+        self.help.take();
+        self.help_back = from;
+        self.screen = Screen::Help;
+    }
+
     fn home_key(&mut self, k: KeyEvent) {
+        if self.slash_key(k.code) {
+            return;
+        }
         match k.code {
             // The switch itself, not a message: it takes effect while the
             // engine is busy, and the header shows it at once.
@@ -2042,13 +2185,7 @@ impl App {
                 let s = self.shared.lock();
                 s.pause.toggle("Esc in Cube");
             }
-            KeyCode::Enter => {
-                if self.cube.say_with(&self.input.value(), &self.pasted) == Ok(true) {
-                    self.input = Editor::default();
-                    self.forget_images();
-                    self.log_view.get_mut().hold = None;
-                }
-            }
+            KeyCode::Enter => self.submit(false),
             KeyCode::Up | KeyCode::Down => self.expand_next(k.code == KeyCode::Up),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let by = scroll_step(k.code, self.log_view.get().rows).unwrap_or(0);
@@ -2060,15 +2197,7 @@ impl App {
                 self.screen = Screen::Settings { sel: 0, edit: None };
             }
             // Do it now: no answer here first; Cube goes back to your app.
-            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => match self.cube.run_with(&self.input.value(), &self.pasted) {
-                Ok(true) => {
-                    self.input = Editor::default();
-                    self.forget_images();
-                    self.log_view.get_mut().hold = None;
-                }
-                Ok(false) => self.flash = Some(("Nothing to act on yet · write what Cube should do".into(), Color::Yellow)),
-                Err(e) => self.flash = Some((e, Color::Red)),
-            },
+            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit(true),
             KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 let s = self.shared.lock();
                 let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize));
@@ -2077,15 +2206,8 @@ impl App {
                     None => self.flash = Some(("Open an activity entry with ↑ to copy it".into(), Color::Yellow)),
                 }
             }
-            KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                let kept = self.cfg.save_sessions && !self.cube.session().1.is_empty();
-                self.flash = Some(match self.cube.new_session() {
-                    Ok(()) if kept => ("New session · Ctrl+S opens the one before".into(), Color::Green),
-                    Ok(()) => ("New session".into(), Color::Green),
-                    Err(e) => (e, Color::Red),
-                });
-            }
-            KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.screen = Screen::Sessions(SessionPicker::new(&self.cube)),
+            KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => self.new_session(),
+            KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.open_sessions(),
             _ => self.input.key(k),
         }
     }
@@ -2176,9 +2298,8 @@ impl App {
         let dir = match k.code {
             KeyCode::Esc | KeyCode::Char('q') => return self.screen = Screen::Home,
             KeyCode::Tab => {
-                self.help.take();
-                self.help_back = *sel;
-                return self.screen = Screen::Help;
+                let from = Some(*sel);
+                return self.open_help(from);
             }
             KeyCode::Up | KeyCode::Char('k') => return *sel = (*sel + FIELDS.len() - 1) % FIELDS.len(),
             KeyCode::Down | KeyCode::Char('j') => return *sel = (*sel + 1) % FIELDS.len(),
@@ -2333,6 +2454,10 @@ impl App {
                     self.picker_key(KeyEvent::from(KeyCode::Enter));
                 }
             }
+            Hit::Slash(i) => {
+                self.flash = None;
+                self.fill_in(i);
+            }
             Hit::Session(i) => {
                 let Screen::Sessions(p @ SessionPicker { doing: Doing::Choosing, .. }) = &mut self.screen else { return };
                 if p.sel != i {
@@ -2463,6 +2588,13 @@ impl App {
             _ if self.quitting.is_some() => &[("s", "stop them and quit", None), ("l", "leave them running and quit", None), ("Esc", "don't quit", Some((KeyCode::Esc, NONE)))],
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), QUIT],
+            Screen::Home if let (found, _) = self.slash_list() && !found.is_empty() => &[
+                ("Enter", if matches!(commands::parse(&self.input.value()), Parsed::Command(..)) { "run" } else { "fill in" }, Some((KeyCode::Enter, NONE))),
+                CHOOSE,
+                ("Tab", "fill in", Some((KeyCode::Tab, NONE))),
+                ("Esc", "close", Some((KeyCode::Esc, NONE))),
+                QUIT,
+            ],
             Screen::Home => &[
                 ("Enter", "send", Some((KeyCode::Enter, NONE))),
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
@@ -2784,12 +2916,41 @@ impl App {
             let tip = Rect { x: activity.x + 2 + before.width() as u16, width: COPY_TIP.width() as u16, height: 1, ..activity };
             self.hit(tip.intersection(activity), Hit::Key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         }
-        self.boxed(f, activity, &log_title, lines);
+        // The commands cover the end of the log, so nothing moves.
+        let (found, sel) = self.slash_list();
+        let height = if found.is_empty() { 0 } else { (found.len() as u16 + 2).min(activity.height) };
+        let list = Rect { y: activity.bottom() - height, height, ..activity };
+        f.render_widget(panel(&log_title), activity);
+        // Only what shows can be selected.
+        let shown = Rect { height: inner.height.min(list.y.saturating_sub(inner.y)), ..inner };
+        self.text(f, shown, lines.into_iter().take(shown.height as usize).collect());
+        if height > 0 {
+            self.draw_slash(f, list, &found, sel);
+        }
 
         self.boxed(f, input, &title, message);
         // The title starts after the corner and a space.
         let tip = Rect { x: input.x + 2 + before.width() as u16, width: run.width() as u16, height: 1, ..input };
         self.hit(tip.intersection(input), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    }
+
+    /// The list of commands. In a short window, those around the selected one.
+    fn draw_slash(&self, f: &mut Frame, area: Rect, found: &[&commands::Entry], sel: usize) {
+        f.render_widget(Clear, area);
+        // Nothing under it takes clicks.
+        self.hits.borrow_mut().retain(|(h, _)| !h.intersects(area));
+        let inner = panel("").inner(area);
+        let room = inner.height as usize;
+        let top = (sel + 1).saturating_sub(room);
+        let usage = COMMANDS.iter().map(|c| c.usage().width()).max().unwrap_or(0);
+        let mut rows = vec![];
+        for (i, c) in found.iter().enumerate().skip(top).take(room) {
+            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Slash(i));
+            let style = if i == sel { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            let text = ellipsize(&format!("{:<usage$}  {}", c.usage(), c.about), inner.width as usize);
+            rows.push(Line::from(Span::styled(text, style)).into());
+        }
+        self.boxed(f, area, "Commands", rows);
     }
 
     /// What the Now panel says: label, value and its style.
@@ -3260,7 +3421,7 @@ impl App {
 
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
-        let t = vec![
+        let mut t = vec![
             h("Getting started"),
             Line::from("Choose an endpoint and model in Settings. Add a key if your provider requires one. Cube waits for your first message before looking at your screen."),
             Line::from(""),
@@ -3290,6 +3451,10 @@ impl App {
             Line::from("Drag over text to copy it. Ctrl+O copies the open activity entry in full."),
             Line::from(cube_core::os::SELECT_TEXT),
         ];
+        let at = t.iter().position(|l| l.to_string() == "What the model sees").unwrap_or(t.len());
+        let commands = COMMANDS.iter().map(|c| Line::from(format!("{} · {}", c.usage(), c.about)));
+        let literal = Line::from("Type / in the message box to choose one. A message that starts with a command’s name needs a space before it.");
+        t.splice(at..at, [h("Commands")].into_iter().chain(commands).chain([literal, Line::from("")]));
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
         let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
         self.text_box(f, area, "Using Cube", "", lines, &mut self.help.borrow_mut());
@@ -3863,6 +4028,9 @@ mod tests {
         a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
         press(&mut a, KeyCode::Up);
         screens.push(a);
+        let mut a = app(Screen::Home);
+        a.input = Editor::new("/");
+        screens.push(a);
         for a in &screens {
             let mut t = Terminal::new(TestBackend::new(110, 60)).unwrap();
             t.draw(|f| a.draw(f)).unwrap();
@@ -4164,6 +4332,173 @@ mod tests {
         assert_eq!(a.copy.take(), Some(command));
     }
 
+    fn ctrl(a: &mut App, c: char) {
+        a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    /// Both ways to send go through the parser: a command never reaches the
+    /// model, and an error keeps what you wrote.
+    #[test]
+    fn commands_are_told_from_messages() {
+        for now in [false, true] {
+            let sent = |text: &str| {
+                let (mut a, rx) = app_with(Screen::Home);
+                a.input = Editor::new(text);
+                if now { ctrl(&mut a, 'r') } else { press(&mut a, KeyCode::Enter) }
+                (a, rx.try_iter().collect::<Vec<_>>())
+            };
+            for text in ["/clear", "/clear  "] {
+                let (a, cmds) = sent(text);
+                assert!(matches!(cmds[..], [Cmd::New(_)]) && a.input.value().is_empty(), "{text:?}");
+            }
+            for text in ["/claer", "/clear the table"] {
+                let (a, cmds) = sent(text);
+                assert!(cmds.is_empty() && a.input.value() == text, "{text:?}");
+                assert!(render(&a).contains("start with a space"));
+            }
+            for text in ["/home/z/notes.txt summarize this", "/etc is full", " /clear"] {
+                let (a, cmds) = sent(text);
+                let [Cmd::Say(got, ..) | Cmd::Run(Some(got), ..)] = &cmds[..] else { panic!("{text:?}") };
+                assert!(got == text.trim() && a.input.value().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_forgets_the_images_of_its_text() {
+        let (mut a, _rx) = app_with(Screen::Home);
+        a.pasted = vec![(1, Arc::from([1]))];
+        a.input = Editor::new("/help");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.pasted.is_empty());
+    }
+
+    #[test]
+    fn the_command_list_takes_its_keys_only_while_open() {
+        let (mut a, rx) = app_with(Screen::Home);
+        let paused = |a: &App| a.shared.lock().pause.is_on();
+        let before = render(&a);
+        type_text(&mut a, "/");
+        let out = render(&a);
+        assert!(COMMANDS.iter().all(|c| out.contains(&c.usage())), "{out}");
+        // Only the end of the log is covered, and the box you type in changes.
+        let rows = |s: &str| s.lines().take(12).map(String::from).collect::<Vec<_>>();
+        assert_eq!(rows(&before), rows(&out));
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Up, KeyCode::Up, KeyCode::Down]);
+        assert_eq!((a.slash_list().1, a.expanded), (1, None), "it stops at the top, and no entry opens");
+        press(&mut a, KeyCode::Tab);
+        assert!(matches!(a.screen, Screen::Home) && a.input.value() == COMMANDS[1].filled());
+        ctrl(&mut a, 'z');
+        assert_eq!(a.input.value(), "/", "undone");
+        // Esc closes it; the next one pauses.
+        press(&mut a, KeyCode::Esc);
+        assert!(!paused(&a) && !render(&a).contains("fill in"));
+        press(&mut a, KeyCode::Esc);
+        assert!(paused(&a));
+        press(&mut a, KeyCode::Up);
+        assert!(a.expanded.is_some(), "closed, the arrows open entries");
+        // Another text opens it again, also the same one typed again.
+        press_keys(&mut a, [KeyCode::Char('h'), KeyCode::Backspace]);
+        assert!(render(&a).contains("fill in"));
+        // Enter fills in what is partly typed, and then runs it.
+        press_keys(&mut a, [KeyCode::Char('h'), KeyCode::Enter]);
+        assert!(matches!(a.screen, Screen::Home) && a.input.value() == "/help");
+        assert!(render(&a).contains("Enter run"));
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.screen, Screen::Help) && a.input.value().is_empty());
+        press(&mut a, KeyCode::Esc);
+        type_text(&mut a, "/nothing");
+        press(&mut a, KeyCode::Tab);
+        assert!(matches!(a.screen, Screen::Settings { .. }), "nothing matches: Tab opens the settings");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_click_in_the_command_list_stays_there() {
+        let (mut a, rx) = app_with(Screen::Home);
+        // Enough that the log goes on under the list.
+        for n in 0..20 {
+            a.shared.lock().push_log(ambient::Entry::new("14:03:00", Kind::Tell, format!("line {n}")));
+        }
+        assert!(render(&a).contains("line 19"));
+        type_text(&mut a, "/");
+        let at = spot(&a, "/help");
+        click(&mut a, at);
+        assert_eq!((a.input.value().as_str(), a.expanded), ("/help", None));
+        assert!(rx.try_recv().is_err(), "filled in, not run");
+        a.input = Editor::new("/");
+        let (x, y) = spot(&a, "/help");
+        let last = spot(&a, "Commands").1 + COMMANDS.len() as u16 + 1;
+        // Its border and what is under it: neither opens an entry, and no
+        // hidden text is copied.
+        for at in [(x - 2, y), (x, last)] {
+            click(&mut a, at);
+            assert!(a.expanded.is_none() && a.input.value() == "/", "{at:?}");
+        }
+        assert!(a.texts.borrow().iter().filter(|t| t.area.contains(Position::new(x, y))).count() == 1);
+        let log = spot(&a, "Activity").1 + 1;
+        drag(&mut a, (x, log), (x + 100, y));
+        let copied = a.copy.take().unwrap();
+        assert!(copied.contains("line 5") && !copied.contains("line 19"), "it is under the list: {copied}");
+    }
+
+    #[test]
+    fn a_question_takes_a_command_as_its_answer() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().state = State::Question("Type what?".into());
+        type_text(&mut a, "/clear");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "/clear") && rx.try_recv().is_err());
+    }
+
+    /// `/help` and `/model` go back to where you were: the main screen, or
+    /// the settings when opened there.
+    #[test]
+    fn help_and_the_model_list_go_back_where_they_opened() {
+        let (mut a, rx) = app_with(Screen::Home);
+        let run = |a: &mut App, text: &str| {
+            a.input = Editor::new(text);
+            press(a, KeyCode::Enter);
+        };
+        run(&mut a, "/help");
+        assert!(render(&a).contains("Using Cube"));
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home));
+        *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(vec!["one".into(), "two".into()]) };
+        run(&mut a, "/model");
+        assert!(render(&a).contains("Models · 2"));
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home) && a.picker.is_none());
+        run(&mut a, "/model");
+        type_text(&mut a, "two");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.screen, Screen::Home) && a.cfg.model() == "two");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(_))));
+        run(&mut a, "/resume");
+        assert!(matches!(a.screen, Screen::Sessions(_)));
+        a.screen = settings(Field::Model);
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
+        assert!(matches!(a.screen, Screen::Settings { .. }) && a.picker.is_none());
+        press_keys(&mut a, [KeyCode::Tab, KeyCode::Esc]);
+        assert!(matches!(a.screen, Screen::Settings { sel, .. } if FIELDS[sel].0 == Field::Model));
+    }
+
+    #[test]
+    fn a_new_session_says_what_became_of_the_last() {
+        for (on, says) in [(true, "Ctrl+S opens the one before"), (false, "the one before wasn’t saved")] {
+            let (mut a, _rx) = app_with(Screen::Home);
+            a.cfg.save_sessions = on;
+            a.input = Editor::new("/clear");
+            press(&mut a, KeyCode::Enter);
+            assert_eq!(a.flash.take().unwrap().0, "New session", "nothing was said in it");
+            let (mut a, _rx) = app_with(Screen::Home);
+            a.cfg.save_sessions = on;
+            a.cube.say("hello").unwrap();
+            ctrl(&mut a, 'l');
+            assert!(a.flash.take().unwrap().0.contains(says));
+        }
+    }
+
     #[test]
     fn the_session_list_opens_renames_and_deletes() {
         let (mut a, rx) = app_with(Screen::Home);
@@ -4301,7 +4636,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 'n'))));
         a.shared.lock().pending = None;
         // Help: a click anywhere goes back.
-        a.screen = Screen::Help;
+        a.open_help(Some(0));
         tap(&mut a, "What the model sees");
         assert!(matches!(a.screen, Screen::Settings { .. }));
     }
@@ -4774,6 +5109,11 @@ mod tests {
                         for code in [KeyCode::PageUp, KeyCode::Up, KeyCode::PageUp, KeyCode::Up, KeyCode::PageDown, KeyCode::Down] {
                             sized(&a, width, height);
                             press(&mut a, code);
+                        }
+                        a.input = Editor::new("/");
+                        for _ in COMMANDS {
+                            sized(&a, width, height);
+                            press(&mut a, KeyCode::Down);
                         }
                         a.shared.lock().state = State::Question("Which file? ".repeat(30));
                         sized(&a, width, height);

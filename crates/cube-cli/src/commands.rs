@@ -1,0 +1,115 @@
+//! Slash commands in the message box. One table says what there is: the
+//! parser, the list over the activity log and the help all read it. Only the
+//! TUI has them: what an app or the voice sends is always a message.
+
+/// What a command does (`App::command`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Clear,
+    Resume,
+    Model,
+    Help,
+}
+
+/// A command as you type it.
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub command: Command,
+    /// Without the slash, in lowercase.
+    pub name: &'static str,
+    /// What may follow the name. None: nothing.
+    pub takes: Option<&'static str>,
+    pub about: &'static str,
+}
+
+pub const COMMANDS: &[Entry] = &[
+    Entry { command: Command::Clear, name: "clear", takes: None, about: "Start a new session" },
+    Entry { command: Command::Resume, name: "resume", takes: None, about: "Open, rename or delete an older session" },
+    Entry { command: Command::Model, name: "model", takes: None, about: "Choose the model" },
+    Entry { command: Command::Help, name: "help", takes: None, about: "Commands and keys" },
+];
+
+impl Entry {
+    /// The command and what may follow it, as the list and the help show it.
+    pub fn usage(&self) -> String {
+        match self.takes {
+            Some(takes) => format!("/{} [{takes}]", self.name),
+            None => format!("/{}", self.name),
+        }
+    }
+
+    /// What choosing it in the list puts in the message box: ready for its
+    /// text, if it takes any.
+    pub fn filled(&self) -> String {
+        format!("/{}{}", self.name, if self.takes.is_some() { " " } else { "" })
+    }
+}
+
+/// What the message box holds.
+#[derive(Debug, PartialEq)]
+pub enum Parsed {
+    /// Something for the model.
+    Message,
+    /// A command, and the text after it.
+    Command(Command, Option<String>),
+    /// Meant as a command, as far as anyone can tell, but it isn't one: why.
+    Wrong(String),
+}
+
+/// How to send text that looks like a command.
+const LITERALLY: &str = "start with a space to send it as a message";
+
+/// Read `input` as typed, not trimmed: a space before the slash makes it a
+/// message. So does more text after a word that is no command, like a path.
+pub fn parse(input: &str) -> Parsed {
+    let Some(rest) = input.strip_prefix('/') else { return Parsed::Message };
+    let (name, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let text = text.trim();
+    match COMMANDS.iter().find(|c| c.name == name) {
+        Some(c) if text.is_empty() => Parsed::Command(c.command, None),
+        Some(c) if c.takes.is_some() => Parsed::Command(c.command, Some(text.into())),
+        Some(_) => Parsed::Wrong(format!("/{name} takes no text · {LITERALLY}")),
+        None if text.is_empty() => Parsed::Wrong(format!("There is no command /{name} · {LITERALLY}")),
+        None => Parsed::Message,
+    }
+}
+
+/// The commands `input` may be the start of, while it is only that: a slash
+/// and the start of a name.
+pub fn matching(input: &str) -> Vec<&'static Entry> {
+    match input.strip_prefix('/') {
+        Some(name) => COMMANDS.iter().filter(|c| c.name.starts_with(name)).collect(),
+        None => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_told_from_a_command() {
+        assert_eq!(parse("/clear"), Parsed::Command(Command::Clear, None));
+        assert_eq!(parse("/clear \t"), Parsed::Command(Command::Clear, None));
+        for wrong in ["/clear the table", "/claer", "/Clear", "/", "/ "] {
+            let Parsed::Wrong(why) = parse(wrong) else { panic!("{wrong:?}: {:?}", parse(wrong)) };
+            assert!(why.contains("start with a space"), "{why}");
+        }
+        for message in ["/home/z/notes.txt summarize this", "/etc is full", " /clear", "", "hello", "and /clear"] {
+            assert_eq!(parse(message), Parsed::Message, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn the_list_narrows_to_what_you_type() {
+        assert_eq!(matching("/").len(), COMMANDS.len());
+        assert_eq!(matching("/re").iter().map(|c| c.name).filter(|n| *n == "resume").count(), 1);
+        for none in ["", "clear", " /clear", "/clear ", "/claer", "/C"] {
+            assert!(matching(none).is_empty(), "{none:?}");
+        }
+        for c in COMMANDS {
+            assert!(c.name.chars().all(|c| c.is_ascii_lowercase()));
+            assert_eq!(parse(&c.filled()), Parsed::Command(c.command, None));
+        }
+    }
+}
