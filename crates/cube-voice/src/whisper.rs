@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cube_onnx::{Pinned, ort};
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 use ort::value::{DynValue, Tensor};
 use realfft::RealFftPlanner;
 use serde_json::Value;
@@ -183,6 +185,39 @@ pub struct Transcript {
     pub complete: bool,
 }
 
+/// Ends a `transcribe` on another thread, before or while it runs.
+#[derive(Default)]
+pub struct Cancel {
+    cancelled: AtomicBool,
+    /// Made once a run needs it: ONNX Runtime is loaded by then.
+    options: OnceLock<RunOptions>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(o) = self.options.get() {
+            let _ = o.terminate();
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The options to run with. Either this sees that it was cancelled, or
+    /// `cancel` sees the options.
+    fn options(&self) -> Result<&RunOptions, String> {
+        if self.options.get().is_none() {
+            let _ = self.options.set(RunOptions::new().map_err(err)?);
+        }
+        if self.cancelled() {
+            return Err("cancelled".into());
+        }
+        Ok(self.options.get().expect("set above"))
+    }
+}
+
 /// The loaded model: encoder and decoder sessions, vocabulary, and the config values decoding needs.
 pub struct Whisper {
     encoder: Session,
@@ -288,6 +323,7 @@ impl Whisper {
         ids: &[usize],
         past: &mut HashMap<String, DynValue>,
         cached: bool,
+        cancel: &Cancel,
     ) -> Result<Vec<f32>, String> {
         if !cached {
             past.clear();
@@ -313,7 +349,7 @@ impl Whisper {
             }
         }
 
-        let outputs = self.decoder.run(feed).map_err(err)?;
+        let outputs = self.decoder.run_with_options(feed, cancel.options()?).map_err(err)?;
         let (shape, data) = outputs.get("logits").ok_or("Whisper: missing logits")?.try_extract_tensor::<f32>().map_err(err)?;
         let size = self.vocab.len();
         if shape.len() != 3 || shape[2] != size as i64 || data.len() < size {
@@ -334,17 +370,18 @@ impl Whisper {
 
     /// Up to 30 s of 16 kHz mono samples in [-1, 1]. `language`: a Whisper code ("en", "vi"),
     /// or None to use the one the model hears, this computer's languages first (`likelier`). Empty text, complete, when the model judges the clip
-    /// speechless with probability above 0.6 (Orb's host value).
-    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>) -> Result<Transcript, String> {
+    /// speechless with probability above 0.6 (Orb's host value). Err once `cancel` says so.
+    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, cancel: &Cancel) -> Result<Transcript, String> {
         if audio.len() > CHUNK_SAMPLES {
             return Err(format!("Whisper reads at most {MAX_SECONDS} s at a time"));
         }
+        cancel.options()?;
         let features = Tensor::from_array(([1, self.n_mels, N_FRAMES], log_mel(audio, self.n_mels))).map_err(err)?;
-        let outputs = self.encoder.run(ort::inputs!["input_features" => features]).map_err(err)?;
+        let outputs = self.encoder.run_with_options(ort::inputs!["input_features" => features], cancel.options()?).map_err(err)?;
         let (_, hidden) = outputs.into_iter().next().ok_or("Whisper: missing encoder output")?;
 
         let mut past = HashMap::new();
-        let heard = self.decode(&hidden, &[self.start], &mut past, false)?;
+        let heard = self.decode(&hidden, &[self.start], &mut past, false, cancel)?;
         // The no-speech token immediately precedes no-timestamps.
         if f64::from(log_softmax(&heard, self.no_timestamps - 1).exp()) > 0.6 {
             return Ok(Transcript { text: String::new(), complete: true });
@@ -357,7 +394,7 @@ impl Whisper {
         let prompt = [self.start, language_id, self.transcribe_id, self.no_timestamps];
         let budget = self.max_length.saturating_sub(prompt.len())
             .min(TOKENS_PER_SECOND * audio.len() / SAMPLE_RATE + TOKEN_SLACK);
-        let mut logits = self.decode(&hidden, &prompt, &mut past, false)?;
+        let mut logits = self.decode(&hidden, &prompt, &mut past, false, cancel)?;
         let mut bytes = Vec::new();
         let mut complete = false;
         for step in 0..budget {
@@ -377,7 +414,7 @@ impl Whisper {
             }
             bytes.extend_from_slice(&self.vocab[token]);
             if step + 1 < budget {
-                logits = self.decode(&hidden, &[token], &mut past, true)?;
+                logits = self.decode(&hidden, &[token], &mut past, true, cancel)?;
             }
         }
         // Python's str.split also treats the four ASCII separators as whitespace.
@@ -483,7 +520,7 @@ mod tests {
         for name in ["open", "skip", "silence"] {
             let audio = wav(&dir, name);
             let start = Instant::now();
-            let result = whisper.transcribe(&audio, None).unwrap();
+            let result = whisper.transcribe(&audio, None, &Cancel::default()).unwrap();
             println!("{name}.wav transcribe: {:.2?}", start.elapsed());
             assert_eq!(refs[name]["text"], result.text, "{name}");
             assert_eq!(refs[name]["complete"], result.complete, "{name}");

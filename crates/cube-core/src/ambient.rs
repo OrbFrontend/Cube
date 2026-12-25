@@ -269,7 +269,7 @@ pub struct Shared {
 pub enum Hearing {
     #[default]
     Off,
-    /// Getting Whisper ready: loading it, or downloading it the first time.
+    /// About to listen, or downloading Whisper the first time.
     Preparing,
     /// Recording until you pause.
     Listening,

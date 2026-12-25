@@ -70,7 +70,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 
 `background` is a shell command that goes on while Cube does what `state` says, because the user wrote while it ran, or null.
 
-`voice.hearing` is `off`, `preparing` (loading Whisper, or downloading it the first time), `listening` or `transcribing`; `speaking` is true while Cube says a reply aloud.
+`voice.hearing` is `off`, `preparing` (about to listen, or downloading Whisper the first time), `listening` or `transcribing`; `speaking` is true while Cube says a reply aloud.
 
 `character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 

@@ -12,6 +12,8 @@ pub const RECORD_RATE: u32 = 16_000;
 const WAIT_FOR_SPEECH: Duration = Duration::from_secs(8);
 /// How long a pause ends what you're saying.
 const PAUSE_ENDS: Duration = Duration::from_millis(1200);
+/// How long a pause may be the end: worth a transcript ahead of time.
+const PAUSE_MAY_END: Duration = Duration::from_millis(400);
 /// How much speech counts as having said something.
 const ENOUGH_SPEECH: Duration = Duration::from_millis(100);
 /// How far back to look for the room's noise.
@@ -44,6 +46,16 @@ pub enum Ended {
     TimeUp,
 }
 
+/// What `record` tells while it runs, so a transcript can begin during the
+/// pause that may end the recording.
+pub enum Moment {
+    /// You said something and have been quiet for a moment: the recording so
+    /// far, as `record` returns it.
+    Pause(Vec<f32>),
+    /// You went on: the last `Pause` isn't all of it.
+    Speech,
+}
+
 /// The loudness of a frame, no sample counting for more than `cap`.
 fn rms(frame: &[f32], cap: f32) -> f32 {
     (frame.iter().map(|s| s.abs().min(cap).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
@@ -55,6 +67,7 @@ fn rms(frame: &[f32], cap: f32) -> f32 {
 /// fan that starts meanwhile doesn't keep the recording open (opensky a4667a7).
 /// What was heard before is judged again as the room gets clearer.
 struct Talk {
+    rate: u32,
     frame: usize,
     /// The recording so far; `levels` has the loudness of each whole frame.
     samples: Vec<f32>,
@@ -66,12 +79,14 @@ struct Talk {
     /// Stays: a room that gets louder doesn't take back what you said.
     said: bool,
     any_sound: bool,
+    /// How many frames the last `Moment::Pause` had, while no speech came after it.
+    paused_at: Option<usize>,
 }
 
 impl Talk {
     fn new(rate: u32) -> Self {
         let frame = (rate as f64 * FRAME.as_secs_f64()) as usize;
-        Self { frame: frame.max(1), samples: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, said: false, any_sound: false }
+        Self { rate, frame: frame.max(1), samples: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, said: false, any_sound: false, paused_at: None }
     }
 
     fn frames_in(&self, d: Duration) -> usize {
@@ -128,6 +143,19 @@ impl Talk {
         }
         Ok(None)
     }
+
+    /// Tell what changed since the last time. After every `feed`, also the
+    /// one that ends the recording: it may have brought speech.
+    fn tell(&mut self, on: &mut dyn FnMut(Moment)) {
+        if self.paused_at.is_some_and(|at| self.quiet_frames < self.levels.len() - at) {
+            self.paused_at = None;
+            on(Moment::Speech);
+        }
+        if self.paused_at.is_none() && self.said && self.quiet_frames >= self.frames_in(PAUSE_MAY_END) {
+            self.paused_at = Some(self.levels.len());
+            on(Moment::Pause(resample(&self.samples, self.rate, RECORD_RATE)));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -137,8 +165,9 @@ const NO_SOUND: &str = "No sound from the microphone: check that one is connecte
 
 /// Record from the default microphone until you stop talking, `stop` says so,
 /// or `max` passes: 16 kHz mono samples in [-1, 1], and why it ended.
-pub fn record(stop: &dyn Fn() -> bool, max: Duration) -> Result<(Vec<f32>, Ended), String> {
-    imp::record(stop, max)
+/// `on` hears of pauses meanwhile; it must not take long.
+pub fn record(stop: &dyn Fn() -> bool, max: Duration, on: &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String> {
+    imp::record(stop, max, on)
 }
 
 /// Play 16-bit mono `samples` at `rate` on the default output, until they end
@@ -217,7 +246,7 @@ mod imp {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{SampleFormat, Stream, StreamConfig};
 
-    use super::{Ended, RECORD_RATE, Talk, resample};
+    use super::{Ended, Moment, RECORD_RATE, Talk, resample};
 
     fn err(e: impl std::fmt::Display) -> String {
         e.to_string()
@@ -249,7 +278,7 @@ mod imp {
         .map_err(err)
     }
 
-    pub fn record(stop: &dyn Fn() -> bool, max: Duration) -> Result<(Vec<f32>, Ended), String> {
+    pub fn record(stop: &dyn Fn() -> bool, max: Duration, on: &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String> {
         let device = cpal::default_host().default_input_device().ok_or("No microphone found")?;
         let supported = device.default_input_config().map_err(err)?;
         let rate = supported.sample_rate();
@@ -261,7 +290,9 @@ mod imp {
         let ended = loop {
             std::thread::sleep(Duration::from_millis(30));
             let new = std::mem::take(&mut *buf.lock().unwrap());
-            if let Some(e) = talk.feed(&new)? {
+            let ended = talk.feed(&new)?;
+            talk.tell(on);
+            if let Some(e) = ended {
                 break e;
             }
             if stop() {
@@ -334,7 +365,7 @@ mod imp {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use super::{Ended, RECORD_RATE, Talk};
+    use super::{Ended, Moment, RECORD_RATE, Talk};
 
     /// The first of these commands that runs.
     fn spawn(tries: &[Vec<String>], stdin: bool) -> Result<Child, String> {
@@ -360,7 +391,7 @@ mod imp {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    pub fn record(stop: &dyn Fn() -> bool, max: Duration) -> Result<(Vec<f32>, Ended), String> {
+    pub fn record(stop: &dyn Fn() -> bool, max: Duration, on: &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String> {
         let rate = RECORD_RATE.to_string();
         let mut child = spawn(
             &[
@@ -400,7 +431,9 @@ mod imp {
                 odd = bytes.pop();
             }
             let new: Vec<f32> = bytes.chunks(2).map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0).collect();
-            match talk.feed(&new) {
+            let ended = talk.feed(&new);
+            talk.tell(on);
+            match ended {
                 Ok(Some(e)) => break e,
                 Ok(None) => {}
                 Err(e) => {
@@ -518,6 +551,47 @@ mod tests {
             let (ended, at) = run(rate, &audio).unwrap().unwrap();
             assert_eq!(ended, Ended::Paused, "{amp} for {secs} s");
             assert!((secs + 0.9..secs + 1.4).contains(&at), "{amp} for {secs} s ended at {at}");
+        }
+    }
+
+    /// What `tell` said and when, in seconds, with pauses as the seconds of
+    /// audio they had.
+    fn told(rate: u32, audio: &[f32], piece: f64) -> Vec<(f64, Option<f64>)> {
+        let (mut talk, mut out) = (Talk::new(rate), vec![]);
+        for (i, new) in audio.chunks((rate as f64 * piece) as usize).enumerate() {
+            let ended = talk.feed(new).unwrap();
+            talk.tell(&mut |m| {
+                let had = match m {
+                    Moment::Pause(s) => Some(s.len() as f64 / RECORD_RATE as f64),
+                    Moment::Speech => None,
+                };
+                out.push(((i + 1) as f64 * piece, had));
+            });
+            if ended.is_some() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pauses_are_told_and_taken_back() {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.1;
+        for rate in [16_000, 48_000] {
+            let room = |secs| noise(rate, secs, 0.002);
+            // One pause, and it was the end.
+            let once = [room(0.5), tone(rate, 1.0, 0.3), room(3.0)].concat();
+            let t = told(rate, &once, 0.03);
+            assert!(matches!(t[..], [(at, Some(had))] if near(at, 1.9) && near(had, 1.9)), "{t:?}");
+            // Words with short gaps, then a pause, more words, and the end.
+            let on = [room(0.5), tone(rate, 1.0, 0.3), room(0.3), tone(rate, 0.5, 0.3), room(0.7), tone(rate, 1.0, 0.3), room(3.0)].concat();
+            let t = told(rate, &on, 0.03);
+            assert!(matches!(t[..], [(a, Some(_)), (b, None), (c, Some(had))] if near(a, 2.7) && near(b, 3.0) && near(c, 4.4) && near(had, 4.4)), "{t:?}");
+            // Speech and the pause that ends it in one piece: still taken back.
+            let t = told(rate, &on, 1.5);
+            let last = t.iter().rposition(|(_, had)| had.is_some()).unwrap();
+            assert!(near(t[last].1.unwrap(), t[last].0) && t[last].1.unwrap() > 4.0, "{t:?}");
+            assert!(told(rate, &room(9.0), 0.03).is_empty(), "nothing said");
         }
     }
 

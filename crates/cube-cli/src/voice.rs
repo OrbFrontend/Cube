@@ -21,7 +21,7 @@ pub fn hear_cmd(file: Option<&str>) -> Result<(), String> {
         }
         None => {
             eprintln!("Listening: speak, then pause.");
-            let (samples, ended) = audio::record(&|| false, Duration::from_secs(whisper::MAX_SECONDS as u64))?;
+            let (samples, ended) = audio::record(&|| false, Duration::from_secs(whisper::MAX_SECONDS as u64), &mut |_| {})?;
             if ended == audio::Ended::NothingSaid {
                 return Err("Heard nothing".into());
             }
@@ -35,7 +35,7 @@ pub fn hear_cmd(file: Option<&str>) -> Result<(), String> {
     }
     let language = Config::load().voice_language.trim().to_string();
     let t = std::time::Instant::now();
-    let heard = model.transcribe(&samples, Some(language.as_str()).filter(|l| !l.is_empty()))?;
+    let heard = model.transcribe(&samples, Some(language.as_str()).filter(|l| !l.is_empty()), &whisper::Cancel::default())?;
     if heard.text.is_empty() {
         eprintln!("Heard nothing");
     } else {
