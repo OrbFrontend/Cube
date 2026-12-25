@@ -616,7 +616,7 @@ impl Transcript {
 
     /// Queue what changes from now on for `take_changes`: every method that
     /// adds to the conversation does so itself, so none can be missed.
-    /// `compact`, `clear` and `head` replace what is there: after those,
+    /// `compact`, `rewind_to`, `clear` and `head` replace what is there: after those,
     /// save a `checkpoint`.
     pub fn keep_changes(&mut self) {
         self.changes.get_or_insert_default();
@@ -803,6 +803,18 @@ impl Transcript {
     /// The looks still in the conversation, oldest first.
     pub fn looks(&self) -> impl Iterator<Item = &Look> {
         self.turns.iter().map(|t| &t.look)
+    }
+
+    /// Go back to before the look with this id: it goes, and all that came
+    /// after it. The summary before the turns stays. False, with nothing
+    /// changed, if no turn has it: it was summarized, say.
+    pub fn rewind_to(&mut self, look: u128) -> bool {
+        let Some(at) = self.turns.iter().position(|t| t.look.id == look) else { return false };
+        self.turns.truncate(at);
+        self.next.clear();
+        // Of a longer conversation. `calls` goes on: ids made from it stay unique.
+        self.counted = None;
+        true
     }
 
     /// Start over, keeping the head.
@@ -1263,6 +1275,32 @@ mod tests {
         let now = Look { text: "Now.".into(), ..Look::default() };
         assert_eq!(unseen(&r.messages(&c, "sys", &now)), unseen(&t.messages(&c, "sys", &now)));
         assert!(r.earlier.lines.iter().any(|l| l.user) && !r.is_empty());
+    }
+    #[test]
+    fn rewinding_drops_a_look_and_all_after_it() {
+        let c = client("m");
+        let whole = || {
+            let mut t = Transcript::new("Goal: g", Ttl::Short);
+            t.earlier.push(Line { text: "Before all that.".into(), user: false, turns: 2 }, usize::MAX);
+            for n in 1..=3 {
+                let mut counted = call("idle", "", "");
+                counted.prompt_tokens = 5_000 * n as u64;
+                t.push(&c, Look { id: n as u128 * 10, ..look(n) }, &counted);
+            }
+            t.note_next("for later");
+            t
+        };
+        for (id, left) in [(10, 0), (20, 1), (30, 2)] {
+            let mut t = whole();
+            assert!(t.rewind_to(id));
+            assert_eq!((t.turns.len(), t.next.len(), t.calls, t.counted), (left, 0, 3, None));
+            let text = t.messages(&c, "sys", &look(9))[1]["content"][0]["text"].as_str().unwrap().to_string();
+            assert!(text.starts_with(&format!("Goal: g\n\n{EARLIER}\nBefore all that.")), "{text}");
+        }
+        let mut t = whole();
+        let before = t.checkpoint();
+        assert!(!t.rewind_to(25) && t.counted.is_some());
+        assert_eq!(t.checkpoint(), before);
     }
     #[test]
     fn a_call_cube_stopped_during_is_unfinished() {

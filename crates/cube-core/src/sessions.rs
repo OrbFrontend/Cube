@@ -17,6 +17,10 @@
 //! short by a crash is dropped. A damaged one elsewhere ends the loading
 //! there, and the file is kept as it was beside the new one.
 //!
+//! Going back to before a message (`Store::fork`) makes a session of its own,
+//! with the conversation, the history and the images up to there. The one it
+//! came from stays as it was, and has the `work/` files both speak of.
+//!
 //! No screenshots or listings are saved, in debug mode either. Saving never
 //! stops a run: after a failure the session goes on in memory (`trouble`).
 
@@ -45,6 +49,8 @@ const IMAGES: &str = "images";
 /// The changes may grow to this many bytes, or twice their checkpoint, before
 /// a new checkpoint replaces them.
 const CHANGES: u64 = 1 << 20;
+/// After the title of a session that goes on from before a message in another.
+const REWOUND: &str = " · rewound";
 /// The longest title, in characters.
 const TITLE: usize = 80;
 /// Files counted in a session's folder at most.
@@ -238,6 +244,32 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn title_of(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= TITLE { line } else { line.chars().take(TITLE - 1).chain(['…']).collect() }
+}
+
+/// The title of a session that goes on from an earlier point of `title`'s.
+fn rewound(title: &str) -> String {
+    let title = title.strip_suffix(REWOUND).unwrap_or(title);
+    let room = TITLE - REWOUND.chars().count();
+    let title = if title.chars().count() <= room { title.into() } else { title.chars().take(room - 1).chain(['…']).collect::<String>() };
+    title + REWOUND
+}
+
+/// Where activity ends for a conversation that goes back to before `look`: at
+/// the message that look read first, the last that says `text`. Failing that
+/// (its images got other numbers since), at the time of the look, which is its
+/// id. For each entry: when it was, its kind and its text.
+pub(crate) fn cut<'a>(entries: impl Iterator<Item = (u64, Kind, &'a str)>, look: u64, text: &str) -> usize {
+    let (mut said, mut later, mut all) = (None, None, 0);
+    for (i, (at, kind, says)) in entries.enumerate() {
+        if at <= look && kind == Kind::User && says == text {
+            said = Some(i);
+        }
+        if at >= look && later.is_none() {
+            later = Some(i);
+        }
+        all = i + 1;
+    }
+    said.or(later).unwrap_or(all)
 }
 
 /// `value` as a line of a session file.
@@ -450,6 +482,11 @@ impl Store {
         }
         if self.meta.title.is_empty() {
             self.meta.title = title_of(text);
+            // One rewound to its start has a folder already.
+            if self.saves() {
+                let named = self.write_meta();
+                self.did(named);
+            }
         }
         self.make();
         if self.saves() {
@@ -610,6 +647,72 @@ impl Store {
         if self.saves() { self.write_meta().map_err(|e| e.to_string()) } else { Ok(()) }
     }
 
+    /// A session that goes on from this one as it was before `look`, whose
+    /// first message says `text`: with this conversation, and what was shown
+    /// and pasted until then. If sessions are saved it is whole on disk, and
+    /// ours, when this returns; an Err leaves nothing of it there.
+    pub(crate) fn fork(&self, look: u64, text: &str, transcript: &mut Transcript, state: State) -> Result<Self, String> {
+        let mut fork = Self::new(&self.root(), self.on);
+        fork.meta.model = self.meta.model.clone();
+        // With nothing left in it, the next message names it.
+        if !transcript.is_empty() || !state.earlier.is_empty() {
+            fork.meta.title = rewound(&self.meta.title);
+        }
+        (fork.images, fork.last_image) = (self.images.clone(), self.last_image);
+        let Some(dir) = fork.dir.clone().filter(|_| self.on) else {
+            // Nowhere to copy them to: the ones on disk come along in memory.
+            for n in 1..=self.last_image {
+                if let Some(jpeg) = self.image(n) {
+                    fork.images.insert(n, jpeg);
+                }
+            }
+            return Ok(fork);
+        };
+        match fork.write_fork(self, &dir, look, text, &transcript.checkpoint(), state) {
+            Ok(()) => Ok(fork),
+            Err(e) => {
+                // Windows deletes no open file.
+                drop(fork);
+                let _ = fs::remove_dir_all(&dir);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn write_fork(&mut self, from: &Self, dir: &Path, look: u64, text: &str, transcript: &Value, state: State) -> io::Result<()> {
+        self.try_make()?;
+        if let Some(old) = &from.dir {
+            let history = match fs::read(old.join(HISTORY)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+                read => read?,
+            };
+            let lines: Vec<&[u8]> = history.split_inclusive(|b| *b == b'\n').collect();
+            // One that can't be read is no message; it goes where it was.
+            let read: Vec<Option<Saved>> = lines.iter().map(|l| serde_json::from_slice(l).ok()).collect();
+            let end = cut(read.iter().map(|s| s.as_ref().map_or((0, Kind::Info, ""), |s| (s.at, s.kind, s.text.as_str()))), look, text);
+            self.add_history(&lines[..end].concat())?;
+            let images = old.join(IMAGES);
+            if images.is_dir() {
+                cube_dirs::make_private(&dir.join(IMAGES))?;
+                for f in fs::read_dir(images)? {
+                    let f = f?;
+                    if f.path().extension().is_some_and(|e| e == "jpg") {
+                        fs::copy(f.path(), dir.join(IMAGES).join(f.file_name()))?;
+                    }
+                }
+            }
+        }
+        if !self.images.is_empty() {
+            self.try_save_images()?;
+        }
+        self.try_checkpoint(transcript, state)
+    }
+
+    /// The newest activity in the history on disk, as `open` gives it.
+    pub(crate) fn past(&self) -> Vec<Entry> {
+        self.dir.as_ref().filter(|_| self.saves()).and_then(|d| tail(&d.join(HISTORY)).ok()).unwrap_or_default()
+    }
+
     /// You asked for another session, which the engine opens once it is free.
     pub(crate) fn leave(&mut self) {
         self.leaving = true;
@@ -760,10 +863,10 @@ fn tail(path: &Path) -> io::Result<Vec<Entry>> {
     for s in saved.into_iter().rev().take(LOG_KEPT).collect::<Vec<_>>().into_iter().rev() {
         let on = clock::date(s.at);
         if on != day {
-            log.push(Entry { restored: true, ..Entry::new(clock::time(s.at), Kind::Info, on.clone()) });
+            log.push(Entry { restored: true, at: s.at, ..Entry::new(clock::time(s.at), Kind::Info, on.clone()) });
             day = on;
         }
-        log.push(Entry { expression: s.expression, more: s.more, restored: true, ..Entry::new(clock::time(s.at), s.kind, s.text) });
+        log.push(Entry { expression: s.expression, more: s.more, restored: true, at: s.at, ..Entry::new(clock::time(s.at), s.kind, s.text) });
     }
     Ok(log)
 }
@@ -847,6 +950,23 @@ mod tests {
 
     fn unread(text: &str) -> State {
         State { unread: vec![(5, text.into())], ..State::default() }
+    }
+
+    #[test]
+    fn a_rewound_title_says_so_once_and_fits() {
+        assert_eq!(rewound("Mail"), "Mail · rewound");
+        assert_eq!(rewound(&rewound("Mail")), "Mail · rewound");
+        let long = rewound(&title_of(&"x".repeat(200)));
+        assert_eq!((long.chars().count(), long.ends_with("… · rewound"), rewound(&long)), (TITLE, true, long.clone()));
+    }
+
+    /// At the message, wherever else it says the same; else at the look.
+    #[test]
+    fn activity_is_cut_at_the_message() {
+        let log = [(1, Kind::User, "go on"), (2, Kind::Tell, "ok"), (3, Kind::User, "go on"), (4, Kind::Tell, "go on"), (5, Kind::User, "stop"), (9, Kind::User, "go on")];
+        let at = |look, text| cut(log.iter().copied(), look, text);
+        assert_eq!((at(6, "go on"), at(6, "stop"), at(2, "go on")), (2, 4, 0));
+        assert_eq!((at(6, "like [Image 2]"), at(20, "like [Image 2]")), (5, 6));
     }
 
     fn note(text: &str) -> Value {

@@ -31,7 +31,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, State};
+use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoint, Shared, State};
 #[cfg(test)]
 use cube_core::ambient::Cmd;
 use cube_core::agent::{ApprovalPolicy, Scope};
@@ -503,6 +503,8 @@ enum Screen {
     Home,
     Settings { sel: usize, edit: Option<Editor> },
     Sessions(SessionPicker),
+    /// Your messages, to go back to before one.
+    Rewind(RewindPicker),
     Help,
     /// A newer release, and whether to install it.
     Update,
@@ -597,6 +599,7 @@ struct App {
     /// The question `reply` was typed for.
     reply_for: Option<String>,
     /// Del was pressed once on an added endpoint or rule: again deletes it.
+    /// Or Enter on a message to go back to, where that loses the session.
     delete_armed: bool,
     /// Quitting waits for you to say what happens to what commands left running.
     quitting: Option<Vec<String>>,
@@ -802,6 +805,18 @@ struct SessionPicker {
     doing: Doing,
     /// Read in the background: counting their files can take a moment.
     list: Arc<Mutex<Option<Vec<sessions::Listed>>>>,
+}
+
+/// The messages the conversation can go back to, newest first.
+struct RewindPicker {
+    points: Vec<RewindPoint>,
+    sel: usize,
+}
+
+impl RewindPicker {
+    fn selected(&self) -> Option<&RewindPoint> {
+        self.points.get(self.sel)
+    }
 }
 
 /// What the keys in the session list do.
@@ -1132,6 +1147,8 @@ enum Hit {
     /// A saved session, by its place among the matches: select it; once
     /// selected, open it.
     Session(usize),
+    /// A message to go back to, by its place in the list: the same.
+    Point(usize),
     /// A request option: select it; once selected, change it.
     Opt(usize),
     /// A tool: select it; once selected, turn it on or off.
@@ -1856,6 +1873,7 @@ impl App {
         match self.screen {
             Screen::Home => self.home_key(k),
             Screen::Sessions(_) => self.sessions_key(k),
+            Screen::Rewind(_) => self.rewind_key(k, delete_armed),
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
             Screen::Settings { .. } if self.opts.is_some() => self.opts_key(k),
@@ -2138,29 +2156,45 @@ impl App {
         self.forget_images();
     }
 
-    /// Do a command, given the text after it if there is any.
+    /// Do a command, given the text after it if there is any. One refused
+    /// stays in the message box.
     fn command(&mut self, command: Command, text: Option<&str>) {
-        // Refused, it stays in the box, to send once Cube goes on.
-        if command == Command::Compact && self.shared.lock().pause.is_on() {
-            return self.flash = Some((ambient::COMPACT_PAUSED.into(), Color::Yellow));
-        }
-        self.written();
-        match command {
-            Command::Compact => {
-                self.flash = Some(match self.cube.compact(text) {
-                    Ok(()) => ("Compacting the conversation · the activity log says when it is done".into(), Color::Green),
-                    Err(e) => (e, Color::Red),
-                });
+        let done = match command {
+            Command::Compact if self.shared.lock().pause.is_on() => {
+                self.flash = Some((ambient::COMPACT_PAUSED.into(), Color::Yellow));
+                false
             }
-            Command::Clear => self.new_session(),
-            Command::Resume => self.open_sessions(),
+            Command::Compact => {
+                let asked = self.cube.compact(text);
+                self.flash = Some(match &asked {
+                    Ok(()) => ("Compacting the conversation · the activity log says when it is done".into(), Color::Green),
+                    Err(e) => (e.clone(), Color::Red),
+                });
+                asked.is_ok()
+            }
+            Command::Clear => {
+                self.new_session();
+                true
+            }
+            Command::Rewind => self.open_rewind(),
+            Command::Resume => {
+                self.open_sessions();
+                true
+            }
             Command::Model => {
                 let sel = FIELDS.iter().position(|f| f.0 == Field::Model).unwrap_or(0);
                 self.screen = Screen::Settings { sel, edit: None };
                 self.open_picker();
                 self.picker_only = true;
+                true
             }
-            Command::Help => self.open_help(None),
+            Command::Help => {
+                self.open_help(None);
+                true
+            }
+        };
+        if done {
+            self.written();
         }
     }
 
@@ -2172,6 +2206,62 @@ impl App {
             Ok(()) => ("New session".into(), Color::Green),
             Err(e) => (e, Color::Red),
         });
+    }
+
+    /// Choose a message to go back to. False with none: it says why.
+    fn open_rewind(&mut self) -> bool {
+        let (points, said) = {
+            let s = self.shared.lock();
+            (s.rewind_points.iter().rev().cloned().collect::<Vec<_>>(), s.said.len() > s.unread)
+        };
+        if points.is_empty() {
+            let why = if said { "Nothing to go back to · your messages so far are only in the summary" } else { "Nothing to go back to · Cube hasn’t read a message yet" };
+            self.flash = Some((why.into(), Color::Yellow));
+            return false;
+        }
+        self.screen = Screen::Rewind(RewindPicker { points, sel: 0 });
+        true
+    }
+
+    fn rewind_key(&mut self, k: KeyEvent, armed: bool) {
+        let Screen::Rewind(p) = &mut self.screen else { return };
+        let last = p.points.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Esc => self.screen = Screen::Home,
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => p.sel = (p.sel + 1).min(last),
+            KeyCode::PageUp => p.sel = p.sel.saturating_sub(10),
+            KeyCode::PageDown => p.sel = (p.sel + 10).min(last),
+            KeyCode::Enter => {
+                let Some(point) = p.selected().cloned() else { return };
+                if !self.cfg.save_sessions && !armed {
+                    self.delete_armed = true;
+                    self.flash = Some(("Press Enter again to go back · this session isn’t saved and will be lost".into(), Color::Yellow));
+                    return;
+                }
+                // The conversation went on while you chose.
+                if !self.shared.lock().rewind_points.iter().any(|q| q.look == point.look) {
+                    self.flash = Some(("That message was summarized just now · choose a newer one".into(), Color::Yellow));
+                    return self.refresh_rewind();
+                }
+                if let Err(e) = self.cube.rewind(point.look) {
+                    return self.flash = Some((e, Color::Red));
+                }
+                // To change and send again. Its images are in the new session too.
+                self.input = Editor::default();
+                self.input.paste(&commands::literal(&point.texts.join("\n")));
+                self.log_view.get_mut().hold = None;
+                self.screen = Screen::Home;
+                self.flash = Some(("Went back · change the message and send it, or write another".into(), Color::Green));
+            }
+            _ => {}
+        }
+    }
+
+    /// Show the messages there are now, or go back if there are none.
+    fn refresh_rewind(&mut self) {
+        let points: Vec<_> = self.shared.lock().rewind_points.iter().rev().cloned().collect();
+        self.screen = if points.is_empty() { Screen::Home } else { Screen::Rewind(RewindPicker { sel: points.len() - 1, points }) };
     }
 
     fn open_sessions(&mut self) {
@@ -2412,6 +2502,7 @@ impl App {
             }
             Screen::Help => self.help.get_mut().max() > 0,
             Screen::Sessions(p) => matches!(p.doing, Doing::Choosing),
+            Screen::Rewind(_) => true,
             Screen::Update => {
                 self.update_view.get_mut().scroll(by);
                 return;
@@ -2472,6 +2563,16 @@ impl App {
             Hit::Session(i) => {
                 let Screen::Sessions(p @ SessionPicker { doing: Doing::Choosing, .. }) = &mut self.screen else { return };
                 if p.sel != i {
+                    p.sel = i;
+                    return;
+                }
+                self.key(KeyEvent::from(KeyCode::Enter));
+            }
+            Hit::Point(i) => {
+                let Screen::Rewind(p) = &mut self.screen else { return };
+                if p.sel != i {
+                    self.flash = None;
+                    self.delete_armed = false;
                     p.sel = i;
                     return;
                 }
@@ -2615,6 +2716,7 @@ impl App {
                 ("Ctrl+S", "sessions", Some((KeyCode::Char('s'), KeyModifiers::CONTROL))),
                 QUIT,
             ],
+            Screen::Rewind(_) => &[("Enter", "go back to before it", Some((KeyCode::Enter, NONE))), CHOOSE, BACK],
             Screen::Sessions(p) => match p.doing {
                 Doing::Renaming(_) => &[SAVE, CANCEL],
                 Doing::Deleting if p.selected().is_some_and(|s| s.files > 0) => &[
@@ -2789,6 +2891,7 @@ impl App {
             Screen::Home => self.draw_home(f, body, &s),
             Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
             Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
+            Screen::Rewind(p) => self.draw_rewind(f, body, p, &s),
             Screen::Help => self.draw_help(f, body),
             Screen::Update => self.draw_update(f, body),
         }
@@ -3430,6 +3533,44 @@ impl App {
         self.boxed(f, input, &title, typed);
     }
 
+    /// Your messages, and under them the selected one in full with what going
+    /// back does and doesn't do.
+    fn draw_rewind(&self, f: &mut Frame, area: Rect, p: &RewindPicker, s: &Shared) {
+        let width = area.width.saturating_sub(4) as usize;
+        let dim = Style::new().dark_gray();
+        let mut says = vec!["Only the conversation goes back. Files, windows and anything sent stay as they are."];
+        says.push(if self.cfg.save_sessions { "It goes on in a new session. This one stays as it is, under Ctrl+S." } else { "It goes on in a new session. This one isn’t saved and will be lost." });
+        if s.background.is_some() || matches!(s.state, State::Running(_)) {
+            says.push("The shell command still running will be stopped.");
+        }
+        let says: Vec<Row> = says.into_iter().flat_map(|t| wrap_rows(t, width)).map(|r| Row::from(r).style(dim)).collect();
+        // The message gives up rows first: what it means has to show.
+        let most = (area.height as usize).saturating_sub(3 + 2 + says.len()).min(INPUT_ROWS as usize);
+        let text = p.selected().map(|p| p.texts.join("\n")).unwrap_or_default();
+        let mut rows: Vec<Row> = text.lines().flat_map(|l| wrap_rows(l, width)).map(Row::from).collect();
+        if rows.len() > most {
+            rows.truncate(most);
+            if let Some(last) = rows.last_mut() {
+                let cut = format!("{} …", last.line);
+                *last = Line::from(ellipsize(&cut, width)).into();
+            }
+        }
+        rows.extend(says);
+        let [list, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(rows.len() as u16 + 2)]).areas(area);
+        let inner = panel("").inner(list);
+        let room = inner.height as usize;
+        let top = (p.sel + 1).saturating_sub(room);
+        let mut lines = vec![];
+        for (i, point) in p.points.iter().enumerate().skip(top).take(room) {
+            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Point(i));
+            let style = if i == p.sel { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            let text = ellipsize(&format!("{}  {}", point.clock, one_line(&point.texts.join(" · "))), inner.width as usize);
+            lines.push(Line::from(Span::styled(text, style)).into());
+        }
+        self.boxed(f, list, "Go back to before · newest first", lines);
+        self.boxed(f, about, "This message", rows);
+    }
+
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
         let mut t = vec![
@@ -4042,6 +4183,10 @@ mod tests {
         let mut a = app(Screen::Home);
         a.input = Editor::new("/");
         screens.push(a);
+        let mut a = app(Screen::Home);
+        with_points(&mut a);
+        a.open_rewind();
+        screens.push(a);
         for a in &screens {
             let mut t = Terminal::new(TestBackend::new(110, 60)).unwrap();
             t.draw(|f| a.draw(f)).unwrap();
@@ -4474,6 +4619,65 @@ mod tests {
         assert!(copied.contains("line 5") && !copied.contains("line 19"), "it is under the list: {copied}");
     }
 
+    /// Two messages to go back to, the newer look with two texts.
+    fn with_points(a: &mut App) {
+        let point = |look, clock: &str, texts: &[&str]| RewindPoint { look, clock: clock.into(), texts: texts.iter().map(|t| t.to_string()).collect() };
+        a.shared.lock().rewind_points = vec![point(1, "14:01:50", &["/clear"]), point(2, "14:02:30", &["tidy [Image 3] up", "and hurry"])];
+    }
+
+    #[test]
+    fn rewinding_shows_what_it_does_and_hands_back_the_message() {
+        let (mut a, rx) = app_with(Screen::Home);
+        let run = |a: &mut App| {
+            a.input = Editor::new("/rewind");
+            press(a, KeyCode::Enter);
+        };
+        a.shared.lock().said.clear();
+        run(&mut a);
+        assert!(matches!(a.screen, Screen::Home) && render(&a).contains("hasn’t read a message yet"));
+        with_points(&mut a);
+        run(&mut a);
+        let out = render(&a);
+        assert!(out.contains("14:02:30  tidy [Image 3] up · and hurry") && out.contains("Files, windows and anything sent stay as they are."), "{out}");
+        assert!(out.contains("under Ctrl+S") && !out.contains("shell command still running"), "{out}");
+        a.shared.lock().background = Some("make".into());
+        assert!(render(&a).contains("shell command still running will be stopped"));
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home) && a.input.value().is_empty() && rx.try_recv().is_err());
+        run(&mut a);
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Rewind { look: 2, .. })));
+        assert!(matches!(a.screen, Screen::Home) && a.input.value() == "tidy [Image 3] up and hurry");
+        // The older one, by mouse: a click chooses it, the next goes. Its
+        // text was a message then, and still is.
+        run(&mut a);
+        tap(&mut a, "14:01:50");
+        assert!(rx.try_recv().is_err());
+        tap(&mut a, "14:01:50");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Rewind { look: 1, .. })) && a.input.value() == " /clear");
+        // Summarized while you chose.
+        run(&mut a);
+        press(&mut a, KeyCode::Down);
+        a.shared.lock().rewind_points.remove(0);
+        press(&mut a, KeyCode::Enter);
+        assert!(rx.try_recv().is_err() && render(&a).contains("summarized just now"));
+        assert!(matches!(&a.screen, Screen::Rewind(p) if p.points.len() == 1));
+    }
+
+    #[test]
+    fn rewinding_an_unsaved_session_asks_twice() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.cfg.save_sessions = false;
+        with_points(&mut a);
+        a.input = Editor::new("/rewind");
+        press(&mut a, KeyCode::Enter);
+        assert!(render(&a).contains("will be lost"));
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+        assert!(rx.try_recv().is_err(), "another message: asked again");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Rewind { look: 1, .. })));
+    }
+
     #[test]
     fn a_question_takes_a_command_as_its_answer() {
         let (mut a, rx) = app_with(Screen::Home);
@@ -4669,7 +4873,7 @@ mod tests {
         a.shared.lock().pending = None;
         // Help: a click anywhere goes back.
         a.open_help(Some(0));
-        tap(&mut a, "What the model sees");
+        tap(&mut a, "Getting started");
         assert!(matches!(a.screen, Screen::Settings { .. }));
     }
 
@@ -5146,6 +5350,13 @@ mod tests {
                         for _ in COMMANDS {
                             sized(&a, width, height);
                             press(&mut a, KeyCode::Down);
+                        }
+                        with_points(&mut a);
+                        a.shared.lock().rewind_points[1].texts[0] = "a long message ".repeat(40);
+                        a.open_rewind();
+                        for code in [KeyCode::Down, KeyCode::Up] {
+                            sized(&a, width, height);
+                            press(&mut a, code);
                         }
                         a.shared.lock().state = State::Question("Which file? ".repeat(30));
                         sized(&a, width, height);

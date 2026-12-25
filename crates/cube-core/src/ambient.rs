@@ -142,6 +142,8 @@ impl Kind {
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub clock: String,
+    /// The same in ms since 1970.
+    pub at: u64,
     pub kind: Kind,
     pub text: String,
     /// The face the character makes while saying it: one its pet listed.
@@ -158,7 +160,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
-        Self { clock: clock.into(), kind, text: text.into(), expression: None, more: None, restored: false, status: false }
+        Self { clock: clock.into(), at: now_ms(), kind, text: text.into(), expression: None, more: None, restored: false, status: false }
     }
 
     /// An entry about this run of Cube (`status`).
@@ -245,6 +247,8 @@ pub struct Shared {
     pub said: crate::config::Said,
     /// How many of the last `said` Cube hasn't read yet.
     pub unread: usize,
+    /// Where the conversation can go back to (`Handle::rewind`), oldest first.
+    pub rewind_points: Vec<RewindPoint>,
     /// What you sent that the engine hasn't taken in yet, oldest first:
     /// it comes after `said`, and is unread too.
     pub sent: crate::config::Said,
@@ -262,6 +266,17 @@ pub struct Shared {
     pub character: Option<String>,
     /// The session open: it saves the log as it grows.
     store: Arc<Mutex<Store>>,
+}
+
+/// A look that read something from you, and is still in the conversation:
+/// it can go back to before that. Messages read together go together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RewindPoint {
+    /// Names the look, by its time (ms since 1970).
+    pub look: u64,
+    /// When you sent the first of them, as `Shared::said` has it.
+    pub clock: String,
+    pub texts: Vec<String>,
 }
 
 /// What the microphone is doing.
@@ -453,6 +468,8 @@ impl Drop for Guard<'_> {
 const STARTUP: &str = "startup";
 /// And when you open an older session.
 const OPENED: &str = "session opened";
+/// Why nothing happens after going back, until you write.
+const REWOUND: &str = "Rewound · write to go on";
 /// How a pause by a security rule's Stop is marked.
 pub const SECURITY_PAUSE: &str = "a security rule";
 
@@ -578,6 +595,9 @@ pub enum Cmd {
     New(u64),
     /// The same with the session of this id.
     Open(String, u64),
+    /// Go on in a new session from before this look, one of
+    /// `Shared::rewind_points`; and the number the next log entry had.
+    Rewind { look: u64, asked: u64 },
     /// Summarize the conversation now, keeping this in particular.
     Compact(Option<String>),
     /// Delete the session open now, for a new one; and where to move the
@@ -812,6 +832,16 @@ impl Handle {
         self.send(Cmd::Open(id.into(), asked))
     }
 
+    /// Go back to before the messages of this look (`Shared::rewind_points`),
+    /// in a new session: the one open now stays as it is, if sessions are
+    /// saved. Only the conversation goes back, not what was done. Cube then
+    /// waits for you to write. If it can't be done, Cube stays in this one
+    /// and says why in the log.
+    pub fn rewind(&self, look: u64) -> Result<(), String> {
+        let asked = self.leave();
+        self.send(Cmd::Rewind { look, asked })
+    }
+
     /// What you send from now on is for another session.
     fn leave(&self) -> u64 {
         let s = self.shared.lock();
@@ -1005,21 +1035,11 @@ impl Link {
 
     /// Show `store` instead of the session open now, which `close` ends, and
     /// give it the entries from `from` on and what was sent for it.
-    fn enter(&self, mut store: Store, loaded: Option<Loaded>, from: u64, close: impl FnOnce(&mut Store) -> Vec<(u64, String)>) -> Parked {
+    fn enter(&self, store: Store, loaded: Option<Loaded>, from: u64, close: impl FnOnce(&mut Store) -> Vec<(u64, String)>) -> Parked {
         let mut loaded = loaded.unwrap_or_else(|| Loaded { transcript: Transcript::new("", cube_llm::Ttl::Hour), state: Default::default(), log: vec![], last: 0, damaged: None });
         let (log, last, damaged) = (std::mem::take(&mut loaded.log), loaded.last, loaded.damaged.take());
         let title = store.title().to_string();
-        {
-            let mut s = self.shared.lock();
-            s.show_session(log, from);
-            let mut now = s.store();
-            now.leave();
-            for (at, text) in close(&mut now) {
-                store.sent(at, &text);
-            }
-            s.log.iter().for_each(|e| store.log(e));
-            *now = store;
-        }
+        self.show(store, log, from, close);
         if last > 0 {
             self.log_status(Kind::Info, format!("Session “{title}” · last used {}", clock::stamp(last)));
         }
@@ -1027,6 +1047,20 @@ impl Link {
             self.log(Kind::Error, format!("Only part of the session could be read: {why}. The damaged file is kept in its folder."));
         }
         Parked::revive(loaded)
+    }
+
+    /// The part of `enter` that changes what is shown and saved: `log` is
+    /// the new session's.
+    fn show(&self, mut store: Store, log: Vec<Entry>, from: u64, close: impl FnOnce(&mut Store) -> Vec<(u64, String)>) {
+        let mut s = self.shared.lock();
+        s.show_session(log, from);
+        let mut now = s.store();
+        now.leave();
+        for (at, text) in close(&mut now) {
+            store.sent(at, &text);
+        }
+        s.log.iter().for_each(|e| store.log(e));
+        *now = store;
     }
 
     /// End the session: Cube quits.
@@ -1202,7 +1236,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
             match link.rx.recv() {
                 Ok(Cmd::Config(c)) => break Some(*c),
                 Ok(Cmd::Quit) | Err(_) => break None,
-                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Compact(_) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
+                Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Rewind { .. } | Cmd::Compact(_) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(..)) => {}
             }
@@ -1901,6 +1935,7 @@ impl Engine<'_> {
                 Cmd::Run(text, at, images) => self.go(text, at, images),
                 Cmd::New(asked) => self.switch(None, asked),
                 Cmd::Open(id, asked) => self.switch(Some(&id), asked),
+                Cmd::Rewind { look, asked } => self.rewind(look, asked),
                 Cmd::Compact(focus) => self.compact_now(focus.as_deref()),
                 Cmd::Delete { id, keep, asked } => {
                     let root = self.link.store(|s| s.root());
@@ -2114,19 +2149,9 @@ impl Engine<'_> {
         };
         let (store, loaded) = match opened {
             Ok(o) => o,
-            Err(e) => {
-                self.link.store(|s| s.stay());
-                self.save();
-                self.link.log(Kind::Error, format!("Could not open the session: {e}"));
-                return;
-            }
+            Err(e) => return self.stay(format!("Could not open the session: {e}")),
         };
-        if let Some((at, job)) = self.take_job() {
-            let ended = job.stop("the user left this session");
-            self.job_ended(&at, ended);
-        }
-        self.save();
-        let (whole, state) = (self.transcript.checkpoint(), self.state());
+        let (whole, state) = self.leave_as_is();
         let from = self.link.shared.lock().sent_since(asked);
         // Paused before it shows: an old request never acts on today's screen by itself.
         if loaded.is_some() {
@@ -2134,6 +2159,84 @@ impl Engine<'_> {
         }
         let parked = self.link.enter(store, loaded, from, |old| old.close(&whole, state));
         self.install(parked);
+    }
+
+    /// The session asked for can't be had: go on in this one, and say why.
+    fn stay(&mut self, why: String) {
+        self.link.store(|s| s.stay());
+        self.save();
+        self.link.log(Kind::Error, why);
+    }
+
+    /// End what goes on in this session, and save it: what `Store::close` takes.
+    fn leave_as_is(&mut self) -> (Value, sessions::State) {
+        if let Some((at, job)) = self.take_job() {
+            let ended = job.stop("the user left this session");
+            self.job_ended(&at, ended);
+        }
+        self.save();
+        (self.transcript.checkpoint(), self.state())
+    }
+
+    /// Go on in a new session, with the conversation from before `look`
+    /// (`Handle::rewind`). What the user sent since the log entry `asked` is
+    /// for that one. If it can't be made, stay here.
+    fn rewind(&mut self, look: u64, asked: u64) {
+        self.link.store(|s| s.leave());
+        // Until the new one is there, nothing happens to this one.
+        let (store, parked, log, clock) = match self.fork(look, asked) {
+            Ok(f) => f,
+            Err(e) => return self.stay(format!("Could not go back: {e}")),
+        };
+        let (whole, state) = self.leave_as_is();
+        let from = self.link.shared.lock().sent_since(asked);
+        // Nothing of it was cut short, and it was never closed: no `Parked::revive`.
+        self.link.show(store, log, from, |old| old.close(&whole, state));
+        self.install(parked);
+        // Saved after the one it came from: the next start opens it.
+        let (whole, state) = (self.transcript.checkpoint(), self.state());
+        self.link.store(|s| s.checkpoint(&whole, state));
+        self.link.log(Kind::Info, format!("Went back to before your message of {clock} · files, windows and anything sent are as they were"));
+    }
+
+    /// The session for `rewind`, its conversation and its log, and when the
+    /// message it goes back to was sent.
+    fn fork(&mut self, look: u64, asked: u64) -> Result<(Store, Parked, Vec<Entry>, String), String> {
+        const GONE: &str = "that message is no longer in the conversation, only in its summary";
+        let (_, clock, text) = self.heard.iter().find(|(id, ..)| *id == u128::from(look)).cloned().ok_or(GONE)?;
+        // The checkpoint takes the changes not saved yet.
+        self.save();
+        let mut transcript = Transcript::restore(&self.transcript.checkpoint(), cube_llm::Ttl::Hour)?;
+        if !transcript.rewind_to(look.into()) {
+            return Err(GONE.into());
+        }
+        transcript.load_images(|n| self.link.store(|s| s.image(n)));
+        transcript.note_next(format!(
+            "The user rewound this conversation to before their message of {clock}. Some of what you did is no longer shown here, such as everything after that message, but it did happen. \
+             Check the current state before relying on earlier results or repeating an action."
+        ));
+        let now = self.state();
+        let kept = |id: u64| transcript.looks().any(|l| l.id == u128::from(id));
+        let state = sessions::State {
+            heard: now.heard.into_iter().filter(|(id, ..)| kept(*id)).collect(),
+            earlier: now.earlier,
+            folder: now.folder,
+            ended: Some(REWOUND.into()),
+            ..Default::default()
+        };
+        let store = self.link.store(|s| s.fork(look, &text, &mut transcript, state.clone()))?;
+        let mut log: Vec<Entry> = {
+            let s = self.link.shared.lock();
+            let until = asked.saturating_sub(s.log_dropped()) as usize;
+            let shown = s.log.iter().take(until);
+            let end = sessions::cut(shown.clone().map(|e| (e.at, e.kind, e.text.as_str())), look, &text);
+            shown.take(end).cloned().map(|e| Entry { restored: true, ..e }).collect()
+        };
+        // The point is older than what is shown.
+        if log.is_empty() {
+            log = store.past();
+        }
+        Ok((store, Parked { transcript, state }, log, clock))
     }
 
     /// Go on with this conversation, and with nothing from the one before.
@@ -2356,8 +2459,16 @@ impl Engine<'_> {
     /// Show what the user said.
     fn publish_said(&self) {
         let said = self.said();
+        let mut points: Vec<RewindPoint> = vec![];
+        for (id, clock, text) in &self.heard {
+            let look = *id as u64;
+            match points.last_mut().filter(|p| p.look == look) {
+                Some(p) => p.texts.push(text.clone()),
+                None => points.push(RewindPoint { look, clock: clock.clone(), texts: vec![text.clone()] }),
+            }
+        }
         let mut s = self.link.shared.lock();
-        (s.said, s.unread) = (said, self.inbox.len());
+        (s.said, s.unread, s.rewind_points) = (said, self.inbox.len(), points);
     }
 
     /// The model asked to look again later: replaces any earlier wake.
@@ -4078,12 +4189,14 @@ mod tests {
     /// The model reads what was said, and calls `name`; nothing runs yet.
     fn reads(e: &mut Engine, name: &str) {
         let said = e.unread();
-        let look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
+        let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
+        look.images = e.pasted(&said);
         e.inbox.clear();
         e.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let mut call = said_call(name);
         call.message = json!({"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":name,"arguments":"{}"}}]});
         e.transcript.push(&e.client, look, &call);
+        e.publish_said();
         e.save();
     }
 
@@ -4401,6 +4514,179 @@ mod tests {
 
     fn whole(e: &mut Engine) -> (Value, sessions::State) {
         (e.transcript.checkpoint(), e.state())
+    }
+
+    /// The look that read this message.
+    fn look_of_text(h: &Handle, text: &str) -> u64 {
+        h.shared.lock().rewind_points.iter().find(|p| p.texts.iter().any(|t| t == text)).unwrap().look
+    }
+
+    fn said_texts(e: &Engine) -> Vec<String> {
+        e.said().into_iter().map(|m| m.1).collect()
+    }
+
+    #[test]
+    fn rewinding_goes_on_in_a_session_of_its_own() {
+        let root = temp("rewind");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let jpeg: Arc<[u8]> = Arc::from([0xFF, 0xD8, 7]);
+        h.say_with("like [Image 1]", &[(1, jpeg.clone())]).unwrap();
+        e.handle_cmds();
+        reads(&mut e, "tell");
+        talked(&h, &mut e);
+        h.shared.lock().push_log(Entry::new(clock(), Kind::Tell, "the mail is read"));
+        e.set_wake(&json!({"minutes": 5, "check": "the mail"}));
+        h.say("not read yet").unwrap();
+        e.handle_cmds();
+        let (a, route) = (h.session().0, e.client.session.clone());
+        let points = h.shared.lock().rewind_points.clone();
+        assert_eq!(points.iter().map(|p| p.texts.join("")).collect::<Vec<_>>(), ["like [Image 1]", "watch the log", "how is it going?", "and the mail"]);
+        let turns = e.transcript.looks().count();
+        // What is sent after asking is for the new one, though the engine is busy.
+        h.rewind(look_of_text(&h, "how is it going?")).unwrap();
+        assert!(link.wrote(), "holds back what the model decided");
+        h.say("how is it going now?").unwrap();
+        e.handle_cmds();
+        let (b, title) = h.session();
+        assert!(b != a && e.client.session != route);
+        assert_eq!(title, "like [Image 1] · rewound");
+        assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "how is it going now?"]);
+        assert!(e.ended.is_none() && e.wake.is_none() && e.unread().len() == 1 && !link.pause.is_on());
+        let log = texts(&h);
+        assert!(log.iter().any(|t| t == "watch the log") && log.iter().any(|t| t.starts_with("Went back")), "{log:?}");
+        assert!(!log.iter().any(|t| t == "how is it going?" || t == "the mail is read" || t == "not read yet"), "{log:?}");
+        {
+            let s = h.shared.lock();
+            let news: Vec<_> = s.log().iter().filter(|e| !e.restored).map(|e| e.kind).collect();
+            assert_eq!(news, [Kind::User, Kind::Info], "the rest isn't said or sent again");
+        }
+        let r = request(&e);
+        assert_eq!(r.matches("The user rewound this conversation").count(), 1);
+        assert!(!r.contains("Cube was closed") && !r.contains("how is it going?") && e.closed.is_none());
+        // Its images are its own, and a new one gets a number of its own.
+        assert_eq!((h.next_image(), link.store(|s| s.image(1))), (2, Some(jpeg.clone())));
+        assert!(r.contains("Image 1:"));
+        reads(&mut e, "tell");
+        drop(e);
+        drop((h, link));
+        // Opened again, it is the last one used, and as it was.
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert_eq!(h.session(), (b.clone(), title));
+        assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "how is it going now?"]);
+        assert!(request(&e).contains("Image 1:") && h.next_image() == 2);
+        let log = texts(&h);
+        assert!(log.iter().any(|t| t == "watch the log") && !log.iter().any(|t| t == "how is it going?"), "{log:?}");
+        // The one it came from has all of it still.
+        h.open_session(&a).unwrap();
+        e.handle_cmds();
+        assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "how is it going?", "and the mail", "not read yet"]);
+        assert_eq!((e.transcript.looks().count(), e.unread().len(), e.client.session == route), (turns, 1, true));
+        assert!(!request(&e).contains("rewound") && e.wake.is_some());
+        assert!(texts(&h).iter().any(|t| t == "the mail is read"));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Nothing old goes on by itself: Cube waits for you to write.
+    #[test]
+    fn a_rewound_session_waits_for_you() {
+        let root = temp("rewind-waits");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        talked(&h, &mut e);
+        h.rewind(look_of_text(&h, "watch the log")).unwrap();
+        e.handle_cmds();
+        // To its start: the next message names it.
+        assert_eq!((h.session().1.as_str(), e.transcript.is_empty(), h.shared.lock().rewind_points.len()), ("", true, 0));
+        e.tick().unwrap();
+        assert_eq!(h.shared.lock().state, State::Ended(REWOUND.into()));
+        let b = h.session().0;
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert_eq!((h.session().0, e.ended.as_deref()), (b, Some(REWOUND)), "also after a crash");
+        h.say("watch the news").unwrap();
+        e.handle_cmds();
+        assert!(e.ended.is_none() && request(&e).contains("The user rewound this conversation"));
+        assert_eq!(h.sessions().into_iter().map(|s| s.title).collect::<Vec<_>>(), ["watch the news", "watch the log"]);
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_rewind_that_cant_be_done_leaves_the_session() {
+        let root = temp("rewind-fails");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        talked(&h, &mut e);
+        let (first, last) = (look_of_text(&h, "watch the log"), look_of_text(&h, "and the mail"));
+        let id = h.session().0;
+        // Summarized before the engine got to it.
+        let done = e.transcript.compact_now(&e.client, "sys", None, &mut |_| Ok("The log is quiet.".into())).unwrap();
+        e.retired(&done.looks);
+        let before = whole(&mut e);
+        h.rewind(first).unwrap();
+        h.say("still here").unwrap();
+        e.handle_cmds();
+        assert_eq!((h.session().0.as_str(), link.leaving()), (id.as_str(), false));
+        assert!(texts(&h).iter().any(|t| t.contains("Could not go back") && t.contains("summary")));
+        assert_eq!(e.transcript.checkpoint(), before.0);
+        assert_eq!(said_texts(&e).last().unwrap(), "still here");
+        assert_eq!(h.sessions().len(), 1);
+        // No history to read: there is a folder in its place.
+        let history = root.join(&id).join("history.jsonl");
+        std::fs::remove_file(&history).unwrap();
+        std::fs::create_dir(&history).unwrap();
+        let before = whole(&mut e);
+        h.rewind(last).unwrap();
+        e.handle_cmds();
+        assert_eq!((h.session().0, h.sessions().len()), (id, 1), "and nothing is left of the other");
+        assert_eq!(whole(&mut e), before);
+        // The summary stays, before and after.
+        std::fs::remove_dir(&history).unwrap();
+        h.rewind(last).unwrap();
+        e.handle_cmds();
+        assert!(e.transcript.looks().count() == 0 && request(&e).contains("The log is quiet."));
+        assert_eq!((said_texts(&e), h.session().1), (vec!["watch the log".to_string(), "how is it going?".into()], "watch the log · rewound".into()));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unsaved_session_rewinds_in_memory() {
+        let root = temp("rewind-off");
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        let off = Config { save_sessions: false, ..no_model() };
+        link.open(&off, &Start { paused: true, session: Session::Last, root: root.clone() });
+        let mut e = engine(&link);
+        e.cfg = off;
+        h.say_with("like [Image 1]", &[(1, Arc::from([0xFF, 0xD8, 7]))]).unwrap();
+        e.handle_cmds();
+        reads(&mut e, "tell");
+        talked(&h, &mut e);
+        let id = h.session().0;
+        h.rewind(look_of_text(&h, "how is it going?")).unwrap();
+        h.say("and again [Image 1]").unwrap();
+        e.handle_cmds();
+        assert!(h.session().0 != id && !root.exists());
+        assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "and again [Image 1]"]);
+        assert!(!texts(&h).iter().any(|t| t == "how is it going?") && texts(&h).iter().any(|t| t == "watch the log"));
+        assert!(link.store(|s| s.image(1)).is_some() && h.next_image() == 2);
+        assert!(request(&e).contains("The user rewound this conversation"));
+        // A look that isn't there.
+        h.rewind(7).unwrap();
+        e.handle_cmds();
+        assert!(texts(&h).last().unwrap().contains("Could not go back") && said_texts(&e).len() == 3 && !link.leaving());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]

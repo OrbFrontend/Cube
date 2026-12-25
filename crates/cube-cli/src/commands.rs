@@ -7,6 +7,7 @@
 pub enum Command {
     Compact,
     Clear,
+    Rewind,
     Resume,
     Model,
     Help,
@@ -26,6 +27,7 @@ pub struct Entry {
 pub const COMMANDS: &[Entry] = &[
     Entry { command: Command::Compact, name: "compact", takes: Some("what to keep"), about: "Summarize the conversation now, to free up context" },
     Entry { command: Command::Clear, name: "clear", takes: None, about: "Start a new session" },
+    Entry { command: Command::Rewind, name: "rewind", takes: None, about: "Go back to before one of your messages, in a new session" },
     Entry { command: Command::Resume, name: "resume", takes: None, about: "Open, rename or delete an older session" },
     Entry { command: Command::Model, name: "model", takes: None, about: "Choose the model" },
     Entry { command: Command::Help, name: "help", takes: None, about: "Commands and keys" },
@@ -76,6 +78,12 @@ pub fn parse(input: &str) -> Parsed {
     }
 }
 
+/// `text` for the message box, so that sending it sends it: with the space
+/// it needs if it would be a command.
+pub fn literal(text: &str) -> String {
+    if parse(text) == Parsed::Message { text.into() } else { format!(" {text}") }
+}
+
 /// The commands `input` may be the start of, while it is only that: a slash
 /// and the start of a name.
 pub fn matching(input: &str) -> Vec<&'static Entry> {
@@ -101,7 +109,9 @@ mod tests {
         }
         for message in ["/home/z/notes.txt summarize this", "/etc is full", " /clear", "", "hello", "and /clear"] {
             assert_eq!(parse(message), Parsed::Message, "{message:?}");
+            assert_eq!(literal(message), message);
         }
+        assert_eq!(literal("/clear"), " /clear");
     }
 
     #[test]
