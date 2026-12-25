@@ -180,6 +180,9 @@ pub struct ToolCall {
     /// What the model wrote outside the call: text beside it, and the prose
     /// of an answer that came without one.
     pub text: String,
+    /// The reply reached its length limit: the arguments are missing or
+    /// incomplete, so the call must not run.
+    pub cut_off: bool,
 }
 
 impl ToolCall {
@@ -209,6 +212,13 @@ struct Reply {
     output_tokens: u64,
     message: Value,
     reasoning: String,
+    cut_off: bool,
+}
+
+/// Whether the reply ended at a length limit, not where the model meant to.
+fn cut_off(v: &Value) -> bool {
+    let stop = v["choices"][0]["finish_reason"].as_str().or(v["stop_reason"].as_str()).unwrap_or("");
+    matches!(stop, "length" | "max_tokens" | "model_context_window_exceeded")
 }
 
 impl Reply {
@@ -538,12 +548,15 @@ impl Client {
             reply = Reply { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
         }
         let Some((name, args)) = reply.call else {
+            if reply.cut_off {
+                return Err(format!("{} reached its output limit before it called a tool. Check Max output tokens in Settings › Request options.", self.model));
+            }
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
         };
         Ok(ToolCall {
             name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens,
-            sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text,
+            sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text, cut_off: reply.cut_off,
         })
     }
 
@@ -553,8 +566,7 @@ impl Client {
     pub fn prose(&self, messages: &[Value], tools: &Value) -> Result<Prose, String> {
         let (v, protocol, _) = self.request(messages, tools, true)?;
         let reply = parse(&v, protocol)?;
-        let stop = v["choices"][0]["finish_reason"].as_str().or(v["stop_reason"].as_str()).unwrap_or("");
-        if matches!(stop, "length" | "max_tokens") {
+        if reply.cut_off {
             return Err("The summary reached the model’s output limit. Check Max output tokens in Request options.".into());
         }
         let text = reply.text.trim().to_string();
@@ -739,12 +751,14 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
     if !msg.is_object() {
         return Err(format!("Could not read the model response: {}", v.to_string().chars().take(300).collect::<String>()));
     }
+    let cut_off = cut_off(v);
     let f = &msg["tool_calls"][0]["function"];
     let call = f["name"].as_str().map(|name| {
         let args = match &f["arguments"] {
             Value::Null => json!({}),
             Value::String(s) if s.trim().is_empty() => json!({}),
-            Value::String(s) => serde_json::from_str(s).map_err(|e| format!("bad tool arguments: {e}"))?,
+            // Cut off inside the arguments: there is a call, but not what it says.
+            Value::String(s) => serde_json::from_str(s).or_else(|e| if cut_off { Ok(json!({})) } else { Err(format!("bad tool arguments: {e}")) })?,
             other => other.clone(),
         };
         Ok::<_, String>((name.to_string(), args))
@@ -770,7 +784,8 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
     if let Some((_, args)) = &call {
         let mut first = msg["tool_calls"][0].clone();
         first["type"] = "function".into();
-        if first["function"]["arguments"].as_str().is_none_or(|a| a.trim().is_empty()) {
+        // Half a JSON object is no call a provider takes back.
+        if cut_off || first["function"]["arguments"].as_str().is_none_or(|a| a.trim().is_empty()) {
             first["function"]["arguments"] = args.to_string().into();
         }
         message["tool_calls"] = json!([first]);
@@ -785,6 +800,7 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
         output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
         message,
         reasoning,
+        cut_off,
     })
 }
 
@@ -1086,6 +1102,22 @@ mod tests {
         );
         assert_eq!(m[3], json!({"role":"tool","tool_call_id":"abc","content":"watching"}));
         assert_eq!(m[4]["content"][0]["text"], "2");
+    }
+
+    /// The call is there, marked, on both protocols, and what goes back to
+    /// the provider is valid.
+    #[test]
+    fn a_reply_cut_off_inside_its_call_is_marked() {
+        let chat = |args: &str, finish: &str| json!({"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"shell","arguments":args}}]},"finish_reason":finish}]});
+        let half = r#"{"command":"cat > notes.txt <<'E'\nfirst"#;
+        let r = parse(&chat(half, "length"), Protocol::OpenAi).unwrap();
+        assert!(r.cut_off);
+        assert_eq!((r.call, &r.message["tool_calls"][0]["function"]["arguments"]), (Some(("shell".into(), json!({}))), &json!("{}")));
+        assert!(parse(&chat(half, "tool_calls"), Protocol::OpenAi).is_err(), "bad arguments that weren't cut are an error");
+        assert!(!parse(&chat("{}", "tool_calls"), Protocol::OpenAi).unwrap().cut_off);
+        let messages = |stop: &str| json!({"content":[{"type":"tool_use","id":"t","name":"shell","input":{}}],"stop_reason":stop});
+        assert!(parse(&messages("max_tokens"), Protocol::Anthropic).unwrap().cut_off);
+        assert!(!parse(&messages("tool_use"), Protocol::Anthropic).unwrap().cut_off);
     }
 
     #[test]

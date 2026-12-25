@@ -369,15 +369,23 @@ pub(crate) fn answered(answer: &str) -> String {
     format!("The user answered: {answer}")
 }
 
+/// What the model hears when its reply ended at the length limit inside a
+/// call. Told only that an argument was missing, it wrote the same long
+/// call again (lab 69).
+pub(crate) fn cut_off(call: &cube_llm::ToolCall) -> String {
+    let at = if call.output_tokens > 0 { format!(" ({} tokens, reasoning included)", call.output_tokens) } else { String::new() };
+    format!("Not run: your reply reached its length limit{at} before the `{}` call was complete. A shorter call fits, or several that each do a part.", call.name)
+}
+
 /// Keep a refused command's result with the user's other decisions.
 /// Shell output goes through the security rules: what they match is
 /// [redacted], and the model is told which rules hid it.
-pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::Guard, summary: String, result: Option<crate::tools::Ran>) {
+pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::Guard, summary: String, result: Option<crate::tools::Ran>, tools: Option<&mut crate::tools::Tools>) {
     transcript.note(summary);
     match result {
         Some(ran) => {
             let mut hit: Vec<String> = vec![];
-            let output = ran.show(|s| {
+            let output = ran.show(tools, |s| {
                 let (s, names) = guard.scrub(s);
                 for n in names {
                     if !hit.contains(&n) {
@@ -426,7 +434,7 @@ pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, 
     let conversation = conversation();
     let ms = look.id;
     let reply = match reply {
-        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text}),
+        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cut_off": c.cut_off}),
         Err(e) => json!({"error": e}),
     };
     let text = conversation.last().and_then(|m| m["content"].as_array()).into_iter().flatten()
@@ -2435,7 +2443,6 @@ impl Task<'_> {
                 return Err(e);
             }
         };
-        self.bad_replies = 0;
         self.transcript.push(&self.client, look, &call);
         self.shown.push(turn);
         self.transcript.fit(&self.client, context);
@@ -2449,6 +2456,19 @@ impl Task<'_> {
         u.cost += call.cost.unwrap_or(0.0);
         u.cost_unknown |= call.cost.is_none();
         (u.prompt, u.cached) = (u.prompt + call.prompt_tokens, u.cached + call.cached_tokens);
+
+        if call.cut_off {
+            self.bad_replies += 1;
+            let why = format!("the model's {} call was cut off at its output limit (Settings › Request options › Max output tokens)", call.name);
+            if self.bad_replies > 2 {
+                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("{} unusable model replies in a row: {why}", self.bad_replies)));
+                return Err(why);
+            }
+            say!(self.ctx.console, "turn {turn}: {why}: not run");
+            self.transcript.note(cut_off(&call));
+            return Ok(true);
+        }
+        self.bad_replies = 0;
 
         let note = call.args["note"].as_str().unwrap_or("").trim();
         if !note.is_empty() {
@@ -2499,7 +2519,7 @@ impl Task<'_> {
                 self.quiet_since = quiet.get();
                 say!(self.ctx.console, "turn {turn}: {summary}");
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
-                note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result);
+                note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                 self.frame = self.ctx.capture()?;
                 self.stalled = 0;
                 return Ok(true);

@@ -56,8 +56,10 @@ impl ToolChoice {
 
 /// Cube's temperature.
 pub const TEMPERATURE: f64 = 0.2;
-/// Messages requires `max_tokens`: Cube's when none is set.
-pub const MAX_TOKENS: u64 = 4096;
+/// Messages requires `max_tokens`: Cube's when none is set. Reasoning counts
+/// too. A reply this long still fits in the 180 s a request gets, down to
+/// about 46 tokens a second.
+pub const MAX_TOKENS: u64 = 8192;
 /// Fields that carry the conversation: extra fields never replace them.
 pub const RESERVED: [&str; 5] = ["model", "messages", "tools", "system", "stream"];
 
@@ -68,7 +70,7 @@ pub struct Options {
     pub temperature: Param<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
-    /// None: Cube's (4096 on Messages, where it's required; else not sent).
+    /// None: Cube's (`MAX_TOKENS` on Messages, where it's required; else not sent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
     /// Effort, sent as each provider spells it (`low`, `medium`, `high`, …).
@@ -230,7 +232,7 @@ mod tests {
         let forced = Options { tool_choice: ToolChoice::Forced, ..Default::default() };
         assert_eq!(forced.prose_fields(Protocol::OpenAi, Dialect::Generic, true)["tool_choice"], "none");
         let messages = forced.prose_fields(Protocol::Anthropic, Dialect::OpenAi, true);
-        assert_eq!(Value::Object(messages), json!({"max_tokens":4096,"tool_choice":{"type":"none"}}), "no forced temperature while Claude may think");
+        assert_eq!(Value::Object(messages), json!({"max_tokens":MAX_TOKENS,"tool_choice":{"type":"none"}}), "no forced temperature while Claude may think");
         let off = Options { tool_choice: ToolChoice::Off, ..Default::default() };
         assert!(off.prose_fields(Protocol::OpenAi, Dialect::Generic, true).get("tool_choice").is_none());
     }
@@ -241,7 +243,7 @@ mod tests {
         assert_eq!(Value::Object(o.fields(Protocol::OpenAi, Dialect::OpenAi, true)), json!({"tool_choice":"auto","parallel_tool_calls":false,"temperature":0.2}));
         assert_eq!(
             Value::Object(o.fields(Protocol::Anthropic, Dialect::OpenAi, true)),
-            json!({"max_tokens":4096,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})
+            json!({"max_tokens":MAX_TOKENS,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})
         );
         assert!(o.fields(Protocol::Anthropic, Dialect::OpenAi, false).get("tool_choice").is_none());
         assert_eq!(o.summary(), "Defaults");

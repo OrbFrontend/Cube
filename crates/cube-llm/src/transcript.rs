@@ -585,7 +585,7 @@ mod tests {
     fn call(name: &str, id: &str, reasoning: &str) -> ToolCall {
         let message = json!({"role":"assistant","content":"","reasoning_content":reasoning,
             "tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}]});
-        ToolCall { name: name.into(), args: json!({}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0, message, reasoning: reasoning.into(), text: String::new() }
+        ToolCall { name: name.into(), args: json!({}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0, message, reasoning: reasoning.into(), text: String::new(), cut_off: false }
     }
 
     fn look(n: usize) -> Look {

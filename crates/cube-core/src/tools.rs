@@ -20,7 +20,8 @@
 //! so a command behaves the same on every machine.
 //!
 //! Output is held in bounded memory and shown to the model with its middle
-//! cut; what is missing is said, and nothing is written to disk. A command has
+//! cut. What was held is then in a private file in the work dir, after the
+//! security rules, until Cube quits (lab 68). A command has
 //! no terminal, so one that prompts (sudo, ssh) fails at once instead of
 //! waiting for its timeout (lab 62).
 //!
@@ -37,9 +38,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-#[cfg(all(test, target_os = "linux"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -56,6 +56,46 @@ pub struct Tools {
     pub workdir: PathBuf,
     /// Approved for the whole run (full auto, or "s" at a prompt).
     pub session_approved: bool,
+    saved: Saved,
+}
+
+/// Output files kept at once; the oldest go first.
+const SAVED_MAX: usize = 20;
+
+/// Files with the long outputs of this session, deleted with it.
+#[derive(Debug, Default)]
+struct Saved {
+    files: VecDeque<PathBuf>,
+    count: usize,
+}
+
+impl Saved {
+    /// Write `text` to a new file only the user can read.
+    fn write(&mut self, dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        self.count += 1;
+        let path = dir.join(format!("cube-output-{}-{}-{name}.txt", std::process::id(), self.count));
+        let mut o = std::fs::OpenOptions::new();
+        // Never through a file or link that is already there.
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&path)?;
+        self.files.push_back(path.clone());
+        f.write_all(text.as_bytes())?;
+        while self.files.len() > SAVED_MAX {
+            let _ = self.files.pop_front().map(std::fs::remove_file);
+        }
+        Ok(path)
+    }
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 /// The tool's name, as the model calls it.
@@ -65,8 +105,8 @@ pub const NAME: &str = "shell";
 const TIMEOUT: f64 = 30.0;
 const TIMEOUT_MAX: f64 = 600.0;
 
-/// Bytes of output the model is shown: about 2k tokens, less than one look.
-const SHOWN: usize = 6000;
+/// Bytes of output the model is shown: about 4k tokens.
+const SHOWN: usize = 12_000;
 
 /// The shell commands run in, and how to start it without startup files.
 pub struct Shell {
@@ -128,7 +168,7 @@ fn find(cmd: &str) -> Option<PathBuf> {
 pub fn schema() -> Value {
     let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. Network access enabled.{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr, the middle cut when long.", shell().name),
+        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. Network access enabled.{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr; a long one has its middle cut and names the file that has the rest.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string"},"timeout_s":{"type":"number","description":format!("default {TIMEOUT}, max {TIMEOUT_MAX}")}}}}})
 }
@@ -187,7 +227,7 @@ impl Tools {
         // Without the `\\?\` that canonicalize adds: approvals show this path.
         #[cfg(windows)]
         let workdir = platform::shell::plain_path(&workdir);
-        Ok(Self { workdir, session_approved })
+        Ok(Self { workdir, session_approved, saved: Saved::default() })
     }
 
     /// The log summary and what came of the command. None means approval
@@ -462,8 +502,8 @@ impl Ran {
 
     /// The model's text: the status, then the output through `scrub`, in
     /// `SHOWN` bytes. A long stream gets what the other leaves, and stderr
-    /// always has a third.
-    pub fn show(self, mut scrub: impl FnMut(&str) -> String) -> String {
+    /// always has a third. One that is cut is saved, scrubbed, by `tools`.
+    pub fn show(self, mut tools: Option<&mut Tools>, mut scrub: impl FnMut(&str) -> String) -> String {
         let mut r = self.status;
         let Some((o, e)) = self.output else { return r };
         if o.is_empty() && e.is_empty() {
@@ -474,7 +514,15 @@ impl Ran {
         let for_e = SHOWN - o.len().min(for_o);
         for (name, text, limit) in [("stdout", o, for_o), ("stderr", e, for_e)] {
             if !text.is_empty() {
-                r += &format!("\n{name}:\n{}", text.cut(limit));
+                let path = tools.as_mut().filter(|_| text.len() > limit).and_then(|t| {
+                    t.saved.write(&t.workdir, name, &text.held()).inspect_err(|e| eprintln!("Could not save the command's output: {e}")).ok()
+                });
+                let rest = match path {
+                    Some(p) if text.dropped > 0 => format!("The first and last part of the output, longer than here, is in {}: search it, or filter the output", p.display()),
+                    Some(p) => format!("The whole output is in {}: search it or read part of it", p.display()),
+                    None => "To read them, filter the output or write it to a file".into(),
+                };
+                r += &format!("\n{name}:\n{}", text.cut(limit, &rest));
             }
         }
         r
@@ -482,7 +530,7 @@ impl Ran {
 
     #[cfg(test)]
     fn text(self) -> String {
-        self.show(str::to_string)
+        self.show(None, str::to_string)
     }
 }
 
@@ -901,8 +949,8 @@ mod tests {
         let ok = |o, e| Ran::new(Some("exit 0".into()), 30.0, false, text(o), text(e)).text();
         let stderr = |r: &str| r.split_once("\nstderr:\n").unwrap().1.len();
         assert_eq!(stderr(&ok(50_000, 1500)), 1500);
-        assert!(!ok(500, 5400).contains("cut here"));
-        assert!((2000..2200).contains(&stderr(&ok(50_000, 50_000))));
+        assert!(!ok(500, 11_400).contains("cut here"));
+        assert!((4000..4200).contains(&stderr(&ok(50_000, 50_000))));
     }
 
     /// The cut would lose a key's BEGIN line and show the rest of the key.
@@ -910,10 +958,28 @@ mod tests {
     fn a_secret_is_hidden_before_the_cut() {
         let key = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n", "c2VjcmV0\n".repeat(700));
         let out = Text { head: "log\n".repeat(3000) + &key + "after\n", ..Text::default() };
+        let dir = std::env::temp_dir().join(format!("cube-saved-{}", std::process::id()));
+        let mut t = Tools::new(dir.clone(), false).unwrap();
         let mut transcript = cube_llm::transcript::Transcript::new("", cube_llm::Ttl::Short);
         let ran = Ran::new(Some("exit 0".into()), 30.0, false, out, Text::default());
-        crate::agent::note_shell(&mut transcript, &crate::security::Guard::new(&crate::config::Config::default().rules()), "Shell".into(), Some(ran));
+        crate::agent::note_shell(&mut transcript, &crate::security::Guard::new(&crate::config::Config::default().rules()), "Shell".into(), Some(ran), Some(&mut t));
         let seen = format!("{transcript:?}");
         assert!(!seen.contains("c2VjcmV0") && seen.contains("[redacted]") && seen.contains("after"), "{seen}");
+        let file = t.saved.files[0].clone();
+        assert!(seen.contains(&file.file_name().unwrap().to_string_lossy().into_owned()), "{seen}");
+        let whole = std::fs::read_to_string(&file).unwrap();
+        assert!(!whole.contains("c2VjcmV0") && whole.contains("[redacted]") && whole.ends_with("after\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for _ in 0..SAVED_MAX {
+            t.saved.write(&dir, "stdout", "x").unwrap();
+        }
+        assert!(!file.exists() && std::fs::read_dir(&dir).unwrap().count() == SAVED_MAX, "the oldest went");
+        drop(t);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the files end with the session");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

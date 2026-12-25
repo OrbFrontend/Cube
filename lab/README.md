@@ -87,6 +87,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [65-auto-window.md](65-auto-window.md) · Auto window, a capture scope where the model picks which open window to work in, always in front. Once you go to another window yourself it stops switching until you write. Runs live on Hyprland, Sway and labwc; GNOME doesn't allow it. Also fixed: `raise_window` brought up the wrong one of two maximized windows of an app on KWin and X11
 - [66-characters.md](66-characters.md) · Pets bring a character in their `hello`: a persona Cube writes to the user as, and expressions the model picks from. One conversation for all; the model has to be told of a switch, or it goes on in the old voice. The pet makes its own voice
 - [67-pet-focus-on-click.md](67-pet-focus-on-click.md) · On KWin Wayland a click on the pet gave it focus, and Cube held until you clicked another window: GTK lists `WM_TAKE_FOCUS` even for a window that accepts no focus. Taken off the list
+- [69-calls-cut-off.md](69-calls-cut-off.md) · A tool call cut off at `max_tokens` came back empty, and the model was told an argument was missing, so it wrote the same long call again. Now marked, not run, and explained; the default on Messages is 8192
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

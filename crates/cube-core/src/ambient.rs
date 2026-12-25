@@ -1021,6 +1021,8 @@ const USER_KEPT: usize = 10;
 const REFUSALS: u32 = 3;
 /// What `refused` counts for a `computer` call whose steps were malformed.
 const MALFORMED: &str = "computer steps";
+/// And for a reply that ended at its length limit inside a call.
+const CUT_OFF: &str = "cut off";
 
 /// Count a call for a tool that's off: how many in a row for this tool.
 fn count_refusal(refused: &mut Option<(String, u32)>, name: &str) -> u32 {
@@ -1209,6 +1211,9 @@ struct Engine<'a> {
     /// What came of a shell command that the model hasn't read. In Cube's
     /// own window, where no look comes, it makes a chat due.
     unread_result: bool,
+    /// What the model saw when it ran that command: while the view stays
+    /// so, it reads the result without a new screenshot (lab 68).
+    ran_at: Option<Shot>,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
     /// A wake that came due; the next successful look reads it.
@@ -1283,6 +1288,8 @@ struct Shot {
     view: u32,
     frame: Frame,
     seen: agent::Observation,
+    /// The look the model saw it in (`Look::id`).
+    look: u128,
 }
 
 /// Hold reasons for Cube's own window in front: what you write then is
@@ -1384,6 +1391,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         turn: 0,
         failed_looks: 0,
         unread_result: false,
+        ran_at: None,
         wake: None,
         woke: None,
         settle: None,
@@ -1649,6 +1657,7 @@ impl Engine<'_> {
         self.follow_up = false;
         self.failed_looks = 0;
         self.unread_result = false;
+        self.ran_at = None;
         self.inbox.clear();
         self.ctx.leave_zoom("the conversation was cleared");
         self.dead.clear();
@@ -2005,6 +2014,9 @@ impl Engine<'_> {
         if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == MALFORMED) {
             return Err(format!("The model's desktop actions were malformed {n} times in a row · write to go on"));
         }
+        if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == CUT_OFF) {
+            return Err(format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Request options or write to go on"));
+        }
         if let Some((name, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
             return Err(format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"));
         }
@@ -2274,6 +2286,7 @@ impl Engine<'_> {
         self.link.set_state(if quiet { State::Watching } else { State::Yielding });
         if let Some((key, frame)) = found {
             self.settle = None;
+            self.ran_at = None;
             let (frame, settled) = match self.after_batch.take() {
                 Some((changed, _)) if key == self.here_key() => {
                     let (frame, settled) = match self.ctx.settled(&frame, changed) {
@@ -2302,6 +2315,14 @@ impl Engine<'_> {
             self.compact();
             if burst {
                 self.settle = Some((key, Instant::now() + SETTLE));
+            }
+        } else if let Some(shot) = self.ran_at.take().filter(|_| self.unread_result) {
+            if self.still_shows(&shot) {
+                self.same_look(shot)?;
+                self.compact();
+            } else {
+                let key = self.here_key();
+                self.look_now(key);
             }
         }
         Ok(())
@@ -2381,7 +2402,28 @@ impl Engine<'_> {
             look.caption.push_str(agent::STILL_CHANGING);
         }
         look.caption.push_str(&hidden);
-        self.call(look, said, Some(Shot { view, frame, seen }), started)
+        let id = look.id;
+        self.call(look, said, Some(Shot { view, frame, seen, look: id }), started)
+    }
+
+    /// Whether `shot` is still what is in view, as far as is known without a
+    /// capture (the check that comes first compares the pixels), and still
+    /// in the conversation with its screenshot.
+    fn still_shows(&self, shot: &Shot) -> bool {
+        // A zoomed look has bounds and a baseline of its own: look again.
+        let here = shot.view == self.here_key() && self.ctx.display == self.here && !self.ctx.zoomed() && shot.frame.zoom.is_none()
+            && shot.frame.bounds == self.ctx.bounds();
+        let nothing_new = self.inbox.is_empty() && self.woke.is_none() && self.run.is_none() && self.secured.is_none() && !self.ctx.switched;
+        here && nothing_new && self.transcript.looks().any(|l| l.id == shot.look && l.jpeg.is_some())
+    }
+
+    /// A command gave its result and the view hasn't changed since the model
+    /// saw it: go on from `shot`, with no new screenshot or listing.
+    fn same_look(&mut self, shot: Shot) -> Result<(), String> {
+        self.follow_up = false;
+        self.link.set_state(State::Replying);
+        let others = self.other_windows();
+        self.call(same_look_of(&others), vec![], Some(shot), Instant::now())
     }
 
     /// You wrote, or a command gave its result, while Cube's own window is in
@@ -2419,6 +2461,7 @@ impl Engine<'_> {
     /// chat (no `shot`) runs nothing on screen.
     fn call(&mut self, look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         self.turn += 1;
+        self.ran_at = None;
         let turn = self.turn;
         let view = shot.as_ref().map_or(self.here_key(), |s| s.view);
         // Paused during the capture or the listing: send nothing.
@@ -2439,14 +2482,14 @@ impl Engine<'_> {
         let (result, context) = self.client.call_for_look(&messages, &tools(&on, scope, self.character.as_ref()));
         drop(messages);
         let timing = match &shot {
-            Some(s) => {
+            Some(s) if look.jpeg.is_some() => {
                 let mut timing = agent::look_timing(started, t0, &s.seen);
                 if let Some(b) = self.since_batch.take() {
                     timing["after_batch"] = json!({"ms": started.saturating_duration_since(b.at).as_millis(), "held_up": b.why});
                 }
                 timing
             }
-            None => json!({"model_ms": t0.elapsed().as_millis()}),
+            _ => json!({"model_ms": t0.elapsed().as_millis()}),
         };
         agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing);
         // Paused while the model thought, even if resumed since: the look is
@@ -2515,6 +2558,14 @@ impl Engine<'_> {
         }
         let note = call.args["note"].as_str().unwrap_or("").trim();
         let line = || format!("{note}  ({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
+        // Its arguments are missing or half there: nothing of it runs.
+        if call.cut_off {
+            self.link.log(Kind::Error, format!("the model's {} call was cut off at its output limit · not run", call.name));
+            // In Cube's own window no look comes: another chat.
+            self.unread_result = shot.is_none();
+            self.refuse(CUT_OFF, &agent::cut_off(&call), view);
+            return Ok(());
+        }
         // Only the tools it was given: one that's off is refused, and it hears why.
         if !on.contains(&call.name.as_str()) {
             let why = if crate::config::TOOLS.iter().any(|t| t.0 == call.name) {
@@ -2591,15 +2642,23 @@ impl Engine<'_> {
                     self.transcript.note(PAUSED_BEFORE);
                     self.unread_result = true;
                 } else {
-                    // Output doesn't change the screen: without a look of its
-                    // own (or a chat, in Cube's window), the model might never
-                    // read it. The time between looks still holds, so commands
+                    // Output doesn't change the screen: without a turn of its
+                    // own, the model might never read it. That is a look if
+                    // the view changed, else `same_look` (or a chat, in
+                    // Cube's window). The time between looks still holds, so commands
                     // can't chain unpaced.
                     let ran = result.is_some();
-                    agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result);
+                    agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                     if ran {
                         self.unread_result = true;
-                        self.look_now(view);
+                        match shot {
+                            // The baseline stays: the check tells if it changed.
+                            Some(shot) => {
+                                self.ran_at = Some(shot);
+                                self.next_check = Instant::now();
+                            }
+                            None => self.look_now(view),
+                        }
                     }
                 }
             }
@@ -2977,6 +3036,16 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
         caption: agent::shot_caption(of, frame),
         jpeg: Some(jpeg),
         id: agent::look_id(),
+    }
+}
+
+/// The turn after a shell command that left the view as it was.
+fn same_look_of(others: &str) -> Look {
+    Look {
+        text: format!("Now {}. The screen hasn't changed since your last screenshot: it and its ids still hold. Go on from the result above.", clock()),
+        detail: others.into(),
+        id: agent::look_id(),
+        ..Look::default()
     }
 }
 
@@ -3406,7 +3475,7 @@ mod tests {
         let mut earlier = vec![];
         let call = cube_llm::ToolCall {
             name: "computer".into(), args: json!({"note":"save draft","steps":[]}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
-            message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(),
+            message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(), cut_off: false,
         };
         t.push(&c, look, &call);
         declined(&mut t, "click Save");
@@ -3428,6 +3497,14 @@ mod tests {
         assert_eq!(look.detail, "t1 OK");
         let plain = look_of(&[], None, "Notes", "", "the window", &blank(4, 4), vec![1]);
         assert!(plain.preface.is_empty() && plain.detail.is_empty() && plain.caption == look.caption);
+    }
+
+    #[test]
+    fn a_command_that_changed_nothing_brings_no_screenshot() {
+        let look = same_look_of("Other open windows: w2 Files");
+        assert!(look.jpeg.is_none() && look.preface.is_empty() && look.caption.is_empty());
+        assert!(look.text.contains("hasn't changed") && look.text.contains("ids still hold"), "{}", look.text);
+        assert_eq!(look.detail, "Other open windows: w2 Files");
     }
 
     #[test]
@@ -3568,7 +3645,7 @@ mod tests {
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {
         cube_llm::ToolCall {
             name: name.into(), args, cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
-            message: json!({"role":"assistant"}), reasoning: String::new(), text: text.into(),
+            message: json!({"role":"assistant"}), reasoning: String::new(), text: text.into(), cut_off: false,
         }
     }
 

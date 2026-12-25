@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 /// PowerShell's CLIXML are turned into text before the final cut.
 const KEEP: usize = 128 * 1024;
 
+/// Left out of a file after a gap: longer than any private key.
+const EDGE: usize = 16 * 1024;
+
 #[derive(Debug, Default)]
 pub struct Output {
     head: Vec<u8>,
@@ -61,11 +64,24 @@ impl Text {
         Self { head: f(&self.head), tail: f(&self.tail), dropped: self.dropped }
     }
 
+    /// All that was held, for a file. After a gap the tail starts `EDGE` bytes
+    /// late: a private key whose BEGIN line fell in the gap can't be
+    /// recognized, and its body would be there to read.
+    pub fn held(&self) -> String {
+        if self.dropped == 0 {
+            return format!("{}{}", self.head, self.tail);
+        }
+        let tail = &self.tail[self.tail.ceil_char_boundary(EDGE.min(self.tail.len()))..];
+        let gap = self.len() - self.head.len() - tail.len();
+        format!("{}\n[… {gap} bytes not kept …]\n{tail}", self.head)
+    }
+
     /// Within `limit` bytes: the start, a line saying how much is missing, and
     /// the end. The end gets two thirds, since the last error is in the tail of
     /// a long output more often (66%) than the first is in its head (33%,
     /// oppi's count over leaderboard runs).
-    pub fn cut(&self, limit: usize) -> String {
+    /// `rest` tells the model how to read what is missing.
+    pub fn cut(&self, limit: usize, rest: &str) -> String {
         if self.len() <= limit {
             return format!("{}{}", self.head, self.tail);
         }
@@ -73,7 +89,7 @@ impl Text {
         let (a, b) = (first(&self.head, limit / 3), last(end, limit - limit / 3));
         let gap = self.len() - a.len() - b.len();
         let br = if a.is_empty() || a.ends_with('\n') { "" } else { "\n" };
-        format!("{a}{br}[… {gap} bytes cut here. To read them, filter the output or write it to a file …]\n{b}")
+        format!("{a}{br}[… {gap} bytes cut here. {rest} …]\n{b}")
     }
 }
 
@@ -126,8 +142,11 @@ mod tests {
         assert!(o.head.len() == KEEP && o.tail.len() == KEEP);
         let t = o.into_text();
         assert_eq!(t.len(), 6 + 100 * 16384 + 5);
-        let cut = t.cut(300);
+        let cut = t.cut(300, "");
         assert!(cut.starts_with("first\n") && cut.ends_with("last") && cut.contains("bytes cut here"), "{cut}");
+        let held = t.held();
+        assert!(held.starts_with("first\n") && held.ends_with("\nlast") && held.contains("bytes not kept"));
+        assert!(held.len() < 2 * KEEP - EDGE + 100, "the edge of the gap is left out");
     }
 
     #[test]
@@ -136,13 +155,13 @@ mod tests {
         let t = text(&s);
         assert_eq!((t.dropped, t.tail.as_str()), (0, ""));
         assert!(t.head == s, "a character split between head and tail is put back together");
-        assert_eq!(text("short\n").cut(300), "short\n");
+        assert_eq!(text("short\n").cut(300, ""), "short\n");
     }
 
     #[test]
     fn a_cut_keeps_whole_lines_of_both_ends_and_says_what_is_missing() {
         let s: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
-        let cut = text(&s).cut(600);
+        let cut = text(&s).cut(600, "");
         let (a, rest) = cut.split_once("[… ").unwrap();
         let (gap, b) = rest.split_once(" …]\n").unwrap();
         assert!(a.starts_with("line 1\n") && a.ends_with('\n'), "{a}");
@@ -151,7 +170,7 @@ mod tests {
         let gap: usize = gap.split(' ').next().unwrap().parse().unwrap();
         assert_eq!(a.len() + gap + b.len(), s.len());
         // One endless line of wide characters: cut inside it, between characters.
-        let cut = text(&"語".repeat(5000)).cut(100);
+        let cut = text(&"語".repeat(5000)).cut(100, "");
         assert!(cut.starts_with('語') && cut.ends_with('語') && !cut.contains('\u{fffd}'), "{cut}");
     }
 

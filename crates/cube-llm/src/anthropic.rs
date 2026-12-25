@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{ANTHROPIC_THINKING, Reply};
+use crate::{ANTHROPIC_THINKING, Reply, cut_off};
 
 /// `text` and `image_url` parts as Messages blocks. A data URL becomes a
 /// base64 image source; any other image URL becomes a URL source.
@@ -167,6 +167,7 @@ pub(crate) fn reply(v: &Value) -> Reply {
         output_tokens: n("output_tokens"),
         message,
         reasoning: reasoning.join("\n\n"),
+        cut_off: cut_off(v),
     }
 }
 
@@ -194,7 +195,7 @@ mod tests {
         assert_eq!(
             b,
             json!({
-                "model":"claude-haiku-5-5", "max_tokens":4096,
+                "model":"claude-haiku-5-5", "max_tokens":crate::options::MAX_TOKENS,
                 "system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}],
                 "messages":[{"role":"user","content":[
                     {"type":"text","text":"Goal: g","cache_control":{"type":"ephemeral","ttl":"1h"}},
