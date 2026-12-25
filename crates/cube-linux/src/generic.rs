@@ -62,7 +62,7 @@ fn paired(tops: Vec<Top>, frames: &[Open]) -> Vec<Open> {
 }
 
 pub(crate) fn desk() -> Result<Desk, String> {
-    let (cx, cy) = cast::last_cursor().unwrap_or((0.0, 0.0));
+    let (cx, cy) = cast::work_place().unwrap_or((0.0, 0.0));
     let m = cast::monitor_at(cx, cy)?;
     let win = |o: Open| Win {
         key: o.key,

@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
@@ -58,6 +58,9 @@ struct Session {
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// The pointer as last seen in a frame's cursor metadata (global logical pixels).
 static LAST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// Where the pointer was last known to be, kept while that is unknown: Cube
+/// works on this monitor where windows don't say theirs (`generic`).
+static WORK_PLACE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 
 /// The restore token's file. The desktop ties a grant to the app that started
@@ -352,6 +355,15 @@ pub(crate) fn monitor_at(x: f64, y: f64) -> Result<Monitor, String> {
 /// Cube just moved the pointer here.
 pub(crate) fn note_cursor(x: f64, y: f64) {
     *LAST_CURSOR.lock().unwrap() = Some((x, y));
+    set_work_place(Some((x, y)));
+}
+
+pub(crate) fn work_place() -> Option<(f64, f64)> {
+    *WORK_PLACE.lock().unwrap()
+}
+
+pub(crate) fn set_work_place(at: Option<(f64, f64)>) {
+    *WORK_PLACE.lock().unwrap() = at;
 }
 
 pub(crate) fn forget_cursor() {
@@ -370,9 +382,16 @@ pub(crate) fn cursor_near(x: f64, y: f64) -> Option<(f64, f64)> {
     if direct() {
         return None; // screencopy doesn't say where the pointer is
     }
-    forget_cursor();
-    grab_at(x, y).ok()?;
-    last_cursor()
+    // GNOME can take a frame or two to notice a pointer that came from another monitor.
+    let end = Instant::now() + if gnome() { Duration::from_millis(350) } else { Duration::ZERO };
+    loop {
+        forget_cursor();
+        grab_at(x, y).ok()?;
+        if last_cursor().is_some() || Instant::now() >= end {
+            return last_cursor();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Logical pixels per pixel of `node`'s stream, once a frame of it came.
@@ -397,6 +416,19 @@ fn unpausable() -> bool {
     bus::has_owner("org.freedesktop.impl.portal.desktop.wlr") || bus::has_owner("org.freedesktop.impl.portal.desktop.hyprland")
 }
 
+/// GNOME's own screen sharing, behind its portal.
+fn gnome() -> bool {
+    bus::has_owner("org.gnome.Mutter.ScreenCast")
+}
+
+fn source() -> pw::Source {
+    match (unpausable(), gnome()) {
+        (true, _) => pw::Source::Unpausable,
+        (_, true) => pw::Source::Gnome,
+        _ => pw::Source::Other,
+    }
+}
+
 /// Grab the monitor holding the point (cx, cy): the frame and that monitor.
 fn grab_at(cx: f64, cy: f64) -> Result<(std::sync::Arc<pw::Image>, Monitor), String> {
     let r = with(|s| {
@@ -405,14 +437,17 @@ fn grab_at(cx: f64, cy: f64) -> Result<(std::sync::Arc<pw::Image>, Monitor), Str
             let conn = bus::session()?;
             let fd: zbus::OwnedFd =
                 bus::call(conn, portal::DEST, portal::PATH, "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote", &(s.path.clone(), HashMap::<&str, Variant>::new()))?;
-            s.remote = Some(pw::Remote::connect(fd.into(), unpausable())?);
+            s.remote = Some(pw::Remote::connect(fd.into(), source())?);
         }
         let (img, cursor) = s.remote.as_ref().expect("connected").grab(m.node)?;
         let (sx, sy) = (m.w / img.width.max(1) as f64, m.h / img.height.max(1) as f64);
         s.pixel.insert(m.node, (sx, sy));
         if let Some((px, py)) = cursor {
             // Off-stream metadata means unknown, even if we had a position before.
-            *LAST_CURSOR.lock().unwrap() = img.contains(px, py).then_some((m.x + px as f64 * sx, m.y + py as f64 * sy));
+            match img.contains(px, py) {
+                true => note_cursor(m.x + px as f64 * sx, m.y + py as f64 * sy),
+                false => forget_cursor(),
+            }
         }
         Ok((img, m))
     });
@@ -446,8 +481,20 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
     if direct() {
         return last_cursor(); // screencopy doesn't say where the pointer is
     }
-    let (x, y) = last_cursor().unwrap_or((0.0, 0.0));
+    let (x, y) = last_cursor().or(work_place()).unwrap_or((0.0, 0.0));
     grab_at(x, y).ok()?;
+    if last_cursor().is_none() && gnome() {
+        let here = work_place();
+        // On another monitor: GNOME says so, and that one's frames say where.
+        let seen = *monitor_at(x, y).ok().as_ref()?;
+        for m in monitors().ok()?.iter().filter(|m| m.node != seen.node) {
+            if grab_at(m.x + m.w / 2.0, m.y + m.h / 2.0).is_err() || last_cursor().is_some() {
+                break;
+            }
+        }
+        // Finding your pointer there doesn't move Cube's work there.
+        set_work_place(here);
+    }
     last_cursor()
 }
 

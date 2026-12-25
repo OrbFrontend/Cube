@@ -636,9 +636,12 @@ pub fn warp(x: f64, y: f64) {
     if x.is_nan() || y.is_nan() {
         return; // where the pointer was isn't known (see `cursor_location`)
     }
+    // Your pointer goes back to its monitor, Cube's work stays on this one.
+    let place = cast::work_place();
     if let Err(e) = as_own(|| motion(x, y)) {
         eprintln!("warp: {e}");
     }
+    cast::set_work_place(place);
 }
 
 /// Scroll at a point. Positive `dy` scrolls content down (wheel toward you).

@@ -16,6 +16,10 @@
 //! every frame is copied: both send frames only when the screen changes, so
 //! a still screen costs nothing, and the last frame is the screen as it is
 //! (lab note 15). The first frame also waits for a change on screen.
+//!
+//! GNOME draws the whole screen for a stream that resumes, but with several
+//! monitors it can hold that frame back for seconds, or send only the
+//! pointer's place. Pausing and resuming again gets it (opensky 9cc6c00).
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -23,7 +27,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type P = *mut c_void;
 
@@ -188,6 +192,29 @@ fn layout(format: u32) -> (usize, usize, usize) {
     }
 }
 const META_CURSOR: u32 = 5;
+const CHUNK_CORRUPTED: i32 = 1;
+/// A place outside every frame: the pointer isn't on this stream's monitor.
+const ELSEWHERE: (i32, i32) = (-1, -1);
+/// How long GNOME gets to send a frame before the stream is resumed again.
+const AGAIN: Duration = Duration::from_millis(150);
+
+/// Whose streams these are, where they differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Gnome,
+    /// Streams that can't be paused: they run all the time (see the module comment).
+    Unpausable,
+    Other,
+}
+
+/// Where a frame says the pointer is. ID 0 is no news on KWin, which keeps
+/// what was known (None); GNOME sends it while the pointer is on another monitor.
+fn pointer_in(id: u32, at: (i32, i32), source: Source) -> Option<(i32, i32)> {
+    match id {
+        0 => (source == Source::Gnome).then_some(ELSEWHERE),
+        _ => Some(at),
+    }
+}
 const DATA_MEMPTR: u32 = 1;
 const DATA_MEMFD: u32 = 2;
 const DATA_FLAG_READABLE: u32 = 1;
@@ -330,8 +357,6 @@ pub(crate) type Grab = (Arc<Image>, Option<(i32, i32)>);
 struct Shared {
     /// A grab is waiting: copy the next frame.
     want: bool,
-    /// The stream never pauses: copy every frame.
-    always: bool,
     /// Frames copied so far.
     seq: u64,
     last: Option<Arc<Image>>,
@@ -354,6 +379,7 @@ impl Shared {
 
 struct StreamState {
     stream: P,
+    source: Source,
     shared: Mutex<Shared>,
     cond: Condvar,
 }
@@ -403,13 +429,11 @@ unsafe extern "C" fn on_process(data: P) {
         let m = unsafe { &*sb.metas.add(i) };
         if m.kind == META_CURSOR && !m.data.is_null() && m.size >= 16 {
             let c = m.data as *const i32;
-            // id 0: no news about the cursor in this frame.
-            if unsafe { *c } != 0 {
-                s.cursor = Some(unsafe { (*c.add(2), *c.add(3)) });
-            }
+            let (id, at) = unsafe { (*c as u32, (*c.add(2), *c.add(3))) };
+            s.cursor = pointer_in(id, at, st.source).or(s.cursor);
         }
     }
-    if (s.want || s.always) && sb.n_datas > 0 && !sb.datas.is_null() {
+    if (s.want || st.source == Source::Unpausable) && sb.n_datas > 0 && !sb.datas.is_null() {
         let d = unsafe { &*sb.datas };
         if let (Some((format, w, h)), false) = (s.format, d.chunk.is_null()) {
             let chunk = unsafe { &*d.chunk };
@@ -417,7 +441,9 @@ unsafe extern "C" fn on_process(data: P) {
             let stride = if chunk.stride > 0 { chunk.stride as usize } else { w * bpp };
             let off = chunk.offset as usize;
             let len = (chunk.size as usize).min((d.maxsize as usize).saturating_sub(off));
-            if len >= stride * h.saturating_sub(1) + w * bpp
+            // GNOME marks an update without a picture as corrupted.
+            if chunk.flags & CHUNK_CORRUPTED == 0
+                && len >= stride * h.saturating_sub(1) + w * bpp
                 && let Some(data) = copy_data(d, off, len)
             {
                 s.last = Some(Arc::new(Image { width: w, height: h, stride, format, data }));
@@ -474,8 +500,7 @@ static EVENTS: StreamEvents = StreamEvents {
 pub(crate) struct Remote {
     tl: P,
     core: P,
-    /// Streams run all the time (xdg-desktop-portal-wlr; see the module comment).
-    always: bool,
+    source: Source,
     streams: Mutex<HashMap<u32, &'static StreamState>>,
 }
 
@@ -484,8 +509,7 @@ unsafe impl Sync for Remote {}
 
 impl Remote {
     /// Connect over the portal's fd (from `ScreenCast.OpenPipeWireRemote`).
-    /// `always`: never pause the streams.
-    pub fn connect(fd: OwnedFd, always: bool) -> Result<Remote, String> {
+    pub fn connect(fd: OwnedFd, source: Source) -> Result<Remote, String> {
         let l = lib()?;
         unsafe {
             let tl = (l.tl_new)(c"cube-screencast".as_ptr(), std::ptr::null_mut());
@@ -506,7 +530,7 @@ impl Remote {
                 return Err("couldn't connect to PipeWire with the portal's fd".into());
             }
             // The loop, context and core live as long as the process (one per portal session).
-            Ok(Remote { tl, core, always, streams: Mutex::new(HashMap::new()) })
+            Ok(Remote { tl, core, source, streams: Mutex::new(HashMap::new()) })
         }
     }
 
@@ -515,8 +539,7 @@ impl Remote {
             return Ok(s);
         }
         let l = lib()?;
-        let shared = Shared { always: self.always, ..Shared::default() };
-        let st: &'static StreamState = Box::leak(Box::new(StreamState { stream: std::ptr::null_mut(), shared: Mutex::new(shared), cond: Condvar::new() }));
+        let st: &'static StreamState = Box::leak(Box::new(StreamState { stream: std::ptr::null_mut(), source: self.source, shared: Mutex::default(), cond: Condvar::new() }));
         let props = CString::new("media.type=Video media.category=Capture node.dont-reconnect=true").expect("no NUL");
         unsafe {
             (l.tl_lock)(self.tl);
@@ -533,7 +556,7 @@ impl Remote {
             let params = [f.as_ptr()];
             // SPA_DIRECTION_INPUT is 0; the node id as target sets node.target.
             // Flags: AUTOCONNECT | INACTIVE (unless always running) | MAP_BUFFERS.
-            let inactive = if self.always { 0 } else { 2 };
+            let inactive = if self.source == Source::Unpausable { 0 } else { 2 };
             let r = (l.stream_connect)(stream, 0, node, 1 | inactive | 4, params.as_ptr(), 1);
             (l.tl_unlock)(self.tl);
             if r < 0 {
@@ -559,7 +582,7 @@ impl Remote {
     /// screen: then the last frame is still current and is returned.
     pub fn grab(&self, node: u32) -> Result<Grab, String> {
         let st = self.stream(node)?;
-        if self.always {
+        if self.source == Source::Unpausable {
             return Self::latest(st);
         }
         let (before, wait) = {
@@ -571,8 +594,20 @@ impl Remote {
             // The first frame can take a while.
             (s.seq, if s.last.is_none() { Duration::from_secs(3) } else { Duration::from_millis(400) })
         };
-        self.set_active(st, true);
-        let mut s = st.cond.wait_timeout_while(st.shared.lock().unwrap(), wait, |s| s.seq == before && s.error.is_none()).unwrap().0;
+        let deadline = Instant::now() + wait;
+        let mut s = loop {
+            self.set_active(st, true);
+            let left = deadline.saturating_duration_since(Instant::now());
+            let turn = if self.source == Source::Gnome { left.min(AGAIN) } else { left };
+            // `set_active` needs PipeWire's lock, which `on_process` holds
+            // while it waits for this one.
+            let s = st.cond.wait_timeout_while(st.shared.lock().unwrap(), turn, |s| s.seq == before && s.error.is_none()).unwrap().0;
+            if s.seq != before || s.error.is_some() || left <= turn {
+                break s;
+            }
+            drop(s);
+            self.set_active(st, false);
+        };
         s.want = false;
         let out = s.grab();
         drop(s);
@@ -632,6 +667,17 @@ mod tests {
         for (x, y) in [(-1, 0), (0, -1), (3, 1), (2, 2)] {
             assert!(!img.contains(x, y));
         }
+    }
+
+    #[test]
+    fn only_gnome_says_the_pointer_is_elsewhere() {
+        for source in [Source::Gnome, Source::Unpausable, Source::Other] {
+            assert_eq!(pointer_in(1, (5, 6), source), Some((5, 6)));
+        }
+        assert_eq!(pointer_in(0, (5, 6), Source::Other), None);
+        let img = Image { width: 9, height: 9, stride: 36, format: BGRX, data: vec![] };
+        let (x, y) = pointer_in(0, (5, 6), Source::Gnome).unwrap();
+        assert!(!img.contains(x, y));
     }
 
     #[test]
