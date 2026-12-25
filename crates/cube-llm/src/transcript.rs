@@ -17,6 +17,8 @@
 //! by its pixels as the model's family tokenizes images (`Vision`). Without a
 //! count from the provider everything is estimated.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -140,6 +142,15 @@ fn jpeg_size(jpeg: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
+/// An image the user pasted into a message.
+#[derive(Clone, Debug)]
+pub struct Image {
+    /// The message says where it goes by this number.
+    pub number: u32,
+    /// Empty in a conversation from disk until `load_images`.
+    pub jpeg: Arc<[u8]>,
+}
+
 /// What the model is shown at one look.
 #[derive(Clone, Debug, Default)]
 pub struct Look {
@@ -156,6 +167,8 @@ pub struct Look {
     pub detail: String,
     pub caption: String,
     pub jpeg: Option<Vec<u8>>,
+    /// What the user pasted. Unlike the screenshot, kept as long as the look.
+    pub images: Vec<Image>,
     /// Names this look: its saved copy, and what a caller keeps about it.
     pub id: u128,
 }
@@ -184,6 +197,8 @@ struct Turn {
     look: Look,
     /// The screenshot's tokens while it is kept.
     shot: u64,
+    /// The tokens of the look's pasted images.
+    pasted: u64,
     /// The assistant message, with the id `result` answers.
     reply: Value,
     /// `reply`'s size as sent.
@@ -212,6 +227,9 @@ struct SavedTurn {
     /// It had a screenshot or a listing: `GONE` stands in for them.
     #[serde(default)]
     gone: bool,
+    /// The numbers of its pasted images. They are saved elsewhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<u32>,
     reply: Value,
     reply_chars: usize,
     by: (String, String),
@@ -234,6 +252,7 @@ impl SavedTurn {
             zoomed: l.zoomed,
             number: l.number,
             gone: l.jpeg.is_some() || !l.detail.is_empty(),
+            images: l.images.iter().map(|i| i.number).collect(),
             reply: t.reply.clone(),
             reply_chars: t.reply_chars,
             by: t.by.clone(),
@@ -246,8 +265,10 @@ impl SavedTurn {
 
     fn turn(self) -> Turn {
         let detail = if self.gone { GONE.into() } else { String::new() };
-        let look = Look { preface: self.preface, text: self.text, zoomed: self.zoomed, number: self.number, detail, id: self.id.into(), ..Look::default() };
-        Turn { look, shot: 0, reply: self.reply, reply_chars: self.reply_chars, by: self.by, id: self.call_id, call: self.call, result: self.result, done: self.done }
+        let images: Vec<_> = self.images.into_iter().map(|number| Image { number, jpeg: Arc::default() }).collect();
+        let pasted = SHOT_TOKENS * images.len() as u64;
+        let look = Look { preface: self.preface, text: self.text, zoomed: self.zoomed, number: self.number, detail, images, id: self.id.into(), ..Look::default() };
+        Turn { look, shot: 0, pasted, reply: self.reply, reply_chars: self.reply_chars, by: self.by, id: self.call_id, call: self.call, result: self.result, done: self.done }
     }
 }
 
@@ -278,7 +299,7 @@ enum Change {
 impl Turn {
     fn look_tokens(&self) -> u64 {
         let l = &self.look;
-        tokens(l.preface.len() + l.text.len() + l.detail.len() + l.caption.len()) + if l.jpeg.is_some() { self.shot } else { 0 }
+        tokens(l.preface.len() + l.text.len() + l.detail.len() + l.caption.len()) + if l.jpeg.is_some() { self.shot } else { 0 } + self.pasted
     }
 
     fn tokens(&self) -> u64 {
@@ -400,8 +421,11 @@ pub(super) fn strip_reasoning(reply: &mut Value) {
     }
 }
 
+/// Makes the part for a look's screenshot, or for the pasted image with this number.
+type ImagePart<'a> = &'a dyn Fn(&Look, Option<u32>, &[u8]) -> Value;
+
 /// The caption comes last so a text-only breakpoint covers the screenshot.
-fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option<Ttl>, image: &dyn Fn(&Look, &[u8]) -> Value) -> Value {
+fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option<Ttl>, image: ImagePart) -> Value {
     let next = next.join("\n");
     let view = match look.number {
         Some(n) => format!("Look {n}. {}", look.text),
@@ -409,10 +433,16 @@ fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option
     };
     let parts = [head.unwrap_or(""), &next, &look.preface, &view, &look.detail];
     let text: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
-    let mut content = vec![json!({"type":"text","text":text.join("\n\n")})];
+    let mut content = vec![];
+    // Ahead of the text, which can then take the breakpoint.
+    for i in look.images.iter().filter(|i| !i.jpeg.is_empty()) {
+        content.push(json!({"type":"text","text":format!("Image {}, pasted by the user into a message:", i.number)}));
+        content.push(image(look, Some(i.number), &i.jpeg));
+    }
+    content.push(json!({"type":"text","text":text.join("\n\n")}));
     if let Some(jpeg) = &look.jpeg {
         let caption = if look.caption.is_empty() { "Screenshot above." } else { &look.caption };
-        content.push(image(look, jpeg));
+        content.push(image(look, None, jpeg));
         content.push(json!({"type":"text","text":caption}));
     }
     if let Some(ttl) = marker {
@@ -439,19 +469,22 @@ impl Transcript {
 
     /// The request for `look`: system, every turn so far, then the look.
     pub fn messages(&self, client: &Client, system: &str, look: &Look) -> Vec<Value> {
-        self.render(client, system, self.turns.len(), Some(look), &|_, jpeg| image_part(jpeg))
+        self.render(client, system, self.turns.len(), Some(look), &|_, _, jpeg| image_part(jpeg))
     }
 
     /// The same request for keeping on disk: without the system prompt, and
     /// each screenshot named by its look's id.
     pub fn record(&self, client: &Client, look: &Look) -> Vec<Value> {
-        let mut out = self.render(client, "", self.turns.len(), Some(look), &|l, _| json!({"type":"image_url","image_url":{"url":format!("look:{}", l.id)}}));
+        let mut out = self.render(client, "", self.turns.len(), Some(look), &|l, pasted, _| {
+            let url = pasted.map_or_else(|| format!("look:{}", l.id), |n| format!("pasted:{n}"));
+            json!({"type":"image_url","image_url":{"url":url}})
+        });
         out.remove(0);
         out
     }
 
     /// System, the first `upto` turns, then `look` if there is one.
-    fn render(&self, client: &Client, system: &str, upto: usize, look: Option<&Look>, image: &dyn Fn(&Look, &[u8]) -> Value) -> Vec<Value> {
+    fn render(&self, client: &Client, system: &str, upto: usize, look: Option<&Look>, image: ImagePart) -> Vec<Value> {
         let me = (client.endpoint.as_str(), client.model.as_str());
         let keep = !client.options.drop_reasoning;
         let first = self.earlier.after(&self.head);
@@ -511,9 +544,11 @@ impl Transcript {
                 }
             }
         }
-        let shot = look.jpeg.as_deref().map_or(0, |j| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h)));
+        let size = |j: &[u8]| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h));
+        let shot = look.jpeg.as_deref().map_or(0, size);
+        let pasted = look.images.iter().map(|i| size(&i.jpeg)).sum();
         let by = (client.endpoint.clone(), client.model.clone());
-        self.turns.push(Turn { look, shot, reply, reply_chars, by, id, call: one_line(&description, LINE_CHARS), result: vec![], done: false });
+        self.turns.push(Turn { look, shot, pasted, reply, reply_chars, by, id, call: one_line(&description, LINE_CHARS), result: vec![], done: false });
         self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
             self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
@@ -609,6 +644,15 @@ impl Transcript {
         Ok(Self { earlier: c.earlier, turns, next: c.next, calls: c.calls, ..Self::new(c.head, ttl) })
     }
 
+    /// Give a conversation from disk its pasted images again. One that is gone
+    /// leaves the look.
+    pub fn load_images(&mut self, load: impl Fn(u32) -> Option<Arc<[u8]>>) {
+        for t in &mut self.turns {
+            t.look.images.retain_mut(|i| load(i.number).map(|jpeg| i.jpeg = jpeg).is_some());
+            t.pasted = SHOT_TOKENS * t.look.images.len() as u64;
+        }
+    }
+
     /// Make a saved change again. Err: it isn't one, and nothing changed.
     pub fn apply(&mut self, change: &Value) -> Result<(), String> {
         match Change::deserialize(change).map_err(|e| e.to_string())? {
@@ -655,7 +699,7 @@ impl Transcript {
         for whole in if whole { &[true, false][..] } else { &[false][..] } {
             let words = if *whole { (self.limit / 16).min(1_500) } else { (retiring / 20).clamp(60, 400) };
             let ask = summary_prompt(*whole, words);
-            let mut messages = self.render(client, system, cut, None, &|_, jpeg| image_part(jpeg));
+            let mut messages = self.render(client, system, cut, None, &|_, _, jpeg| image_part(jpeg));
             messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
             let replaces = retiring + if *whole { previous } else { 0 };
             match write(&messages) {
@@ -735,7 +779,6 @@ impl Transcript {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
     use super::*;
@@ -769,6 +812,37 @@ mod tests {
         j.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
         j
     }
+
+    #[test]
+    fn pasted_images_stay_with_their_look() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        let pasted = Look { text: "Like [Image 3].".into(), images: vec![Image { number: 3, jpeg: Arc::from([255, 216, 3]) }], ..Default::default() };
+        let first = t.messages(&c, "sys", &pasted);
+        assert_eq!(first[1]["content"], json!([
+            {"type":"text","text":"Image 3, pasted by the user into a message:"},
+            image_part(&[255, 216, 3]),
+            {"type":"text","text":"Like [Image 3].","cache_control":cache_control(Ttl::Short)}
+        ]));
+        assert!(!t.record(&c, &pasted).iter().any(|m| m.to_string().contains("base64")));
+        t.push(&c, pasted, &call("idle", "x", ""));
+        for n in 0..8 {
+            t.push(&c, look(n), &call("idle", "", ""));
+            t.compact(&c, "sys", &mut no_summary);
+        }
+        let shown = |t: &Transcript| t.messages(&c, "sys", &look(9))[1].to_string().contains(&image_part(&[255, 216, 3]).to_string());
+        assert!(shown(&t), "screenshots go, a pasted image stays");
+        // Saved by its number.
+        let saved = t.checkpoint();
+        assert!(!saved.to_string().contains("base64"));
+        let mut back = Transcript::restore(&saved, Ttl::Short).unwrap();
+        assert!(!shown(&back));
+        back.load_images(|n| (n == 3).then(|| Arc::from([255, 216, 3])));
+        assert!(shown(&back));
+        back.load_images(|_| None);
+        assert!(back.looks().all(|l| l.images.is_empty()));
+    }
+
     #[test]
     fn each_request_extends_the_last() {
         let c = client("m");
@@ -951,7 +1025,7 @@ mod tests {
     #[test]
     fn a_numbered_look_says_its_number_and_keeps_it_in_the_summary() {
         let look = Look { number: Some(7), zoomed: true, text: "In front: Notes".into(), ..Default::default() };
-        let m = look_message(None, &[], &look, None, &|_, _| json!({}));
+        let m = look_message(None, &[], &look, None, &|_, _, _| json!({}));
         assert_eq!(m["content"][0]["text"], "Look 7. In front: Notes");
         let mut t = Transcript::new("", Ttl::Short);
         t.push(&client("m"), Look { text: "long window title ".repeat(20), ..look }, &call("computer", "", ""));

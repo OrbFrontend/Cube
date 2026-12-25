@@ -10,6 +10,7 @@ pub mod ambient;
 pub mod clock;
 pub mod config;
 pub mod files;
+pub mod images;
 pub mod os;
 pub mod security;
 pub mod sessions;

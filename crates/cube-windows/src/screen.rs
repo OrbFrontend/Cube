@@ -12,8 +12,8 @@ use cube_frame::Rect;
 pub use cube_frame::{Change, Display, Frame, WindowInfo, Zoom, Moving, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, scroll_shift, to_global, to_grid};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
     MONITORINFOEXW, MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
@@ -218,6 +218,40 @@ impl Drop for Canvas {
             ReleaseDC(None, self.screen);
         }
     }
+}
+
+/// A bitmap someone else owns, as a picture.
+pub(crate) fn from_bitmap(bmp: HBITMAP) -> Result<Frame, String> {
+    let mut b = BITMAP::default();
+    let size = unsafe { GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut BITMAP as *mut c_void)) };
+    if size == 0 || b.bmWidth <= 0 || b.bmHeight <= 0 {
+        return Err("reading the image failed".into());
+    }
+    let (w, h) = (b.bmWidth, b.bmHeight);
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    let rows = unsafe {
+        let screen = GetDC(None);
+        let rows = GetDIBits(screen, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(None, screen);
+        rows
+    };
+    if rows != h {
+        return Err("reading the image failed".into());
+    }
+    bgra_to_rgba(&mut px);
+    Ok(Frame::picture(w as usize, h as usize, px))
 }
 
 pub(crate) fn bgra_to_rgba(px: &mut [u8]) {

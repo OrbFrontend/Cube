@@ -186,6 +186,10 @@ fn contract() {
     // ---- clipboard ----------------------------------------------------------
     // Put text you selected in Cube's terminal on the clipboard; Err says why not.
     let _: fn(&str) -> Result<(), String> = clipboard::set;
+    // The image on the clipboard, read only when you paste. Ok(None): it holds none.
+    let _: fn() -> Result<Option<screen::Frame>, String> = clipboard::image;
+    // An image file you paste the path of: PNG and JPEG at least.
+    let _: fn(&[u8]) -> Result<screen::Frame, String> = clipboard::decode;
 
     // ---- command output -----------------------------------------------------
     // What a shell command prints, in bounded memory, then as text.

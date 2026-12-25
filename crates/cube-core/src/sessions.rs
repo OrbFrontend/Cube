@@ -6,6 +6,7 @@
 //!   meta.json      title, times, model, provider session id
 //!   context.jsonl  what the model needs: a checkpoint, then the changes since
 //!   history.jsonl  what you saw: activity entries, only ever added to
+//!   images/        what you pasted, by its number in the session
 //!   lock           held while a Cube has the session open
 //!   work/          the shell's working folder, made by its first command
 //! ```
@@ -22,6 +23,8 @@
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use cube_llm::Ttl;
@@ -32,11 +35,13 @@ use serde_json::{Map, Value, json};
 use crate::ambient::{Entry, Kind, LOG_KEPT};
 use crate::clock;
 use crate::config::Said;
+use crate::images::{Pasted, marker};
 
 /// The version of these files. A Cube opens no newer one.
 const VERSION: u64 = 1;
 const CONTEXT: &str = "context.jsonl";
 const HISTORY: &str = "history.jsonl";
+const IMAGES: &str = "images";
 /// The changes may grow to this many bytes, or twice their checkpoint, before
 /// a new checkpoint replaces them.
 const CHANGES: u64 = 1 << 20;
@@ -278,6 +283,10 @@ pub struct Store {
     sent: Vec<(u64, String)>,
     /// Activity from before there was a folder.
     waiting: Vec<Vec<u8>>,
+    /// Images pasted since the session was opened, also when it isn't saved.
+    images: BTreeMap<u32, Arc<[u8]>>,
+    /// The highest number an image has.
+    last_image: u32,
     /// You asked for another session: what you send from now on is for that one.
     leaving: bool,
     /// And what came since, should Cube stay after all.
@@ -314,8 +323,10 @@ impl Store {
         if meta.route.is_empty() {
             meta.route = cube_llm::new_session();
         }
+        loaded.transcript.load_images(|n| fs::read(image_file(&dir, n)).ok().map(Arc::from));
+        let last_image = last_image(&dir);
         loaded.log = tail(&dir.join(HISTORY)).unwrap_or_default();
-        let store = Self { id: id.into(), dir: Some(dir), meta, made: true, on, lock: Some(lock), damaged: loaded.damaged.is_some(), ..Self::default() };
+        let store = Self { id: id.into(), dir: Some(dir), meta, made: true, on, lock: Some(lock), damaged: loaded.damaged.is_some(), last_image, ..Self::default() };
         Ok((store, loaded))
     }
 
@@ -444,7 +455,59 @@ impl Store {
             self.did(added);
             // Saved, so that taking it in is a change.
             self.state.insert("sent".into(), json!(self.sent));
+            self.save_images();
         }
+    }
+
+    /// The number the next image pasted gets.
+    pub(crate) fn next_image(&self) -> u32 {
+        self.last_image.saturating_add(1)
+    }
+
+    /// Keep the images of a message, which may have been written in another
+    /// session: one whose number is taken here gets a new one. Returns the
+    /// text with the numbers they have now.
+    pub(crate) fn add_images(&mut self, text: &str, mut images: Vec<Pasted>) -> String {
+        let mut text = text.to_string();
+        // The highest first: a new number is never one still to come.
+        images.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        let taken = self.last_image;
+        for (n, jpeg) in images {
+            let mut number = n;
+            if n <= taken {
+                number = self.next_image();
+                text = text.replace(&marker(n), &marker(number));
+            }
+            self.last_image = self.last_image.max(number);
+            self.images.insert(number, jpeg);
+        }
+        self.save_images();
+        text
+    }
+
+    pub(crate) fn image(&self, n: u32) -> Option<Arc<[u8]>> {
+        self.images.get(&n).cloned().or_else(|| fs::read(image_file(self.dir.as_ref()?, n)).ok().map(Arc::from))
+    }
+
+    /// Write the images that aren't on disk yet.
+    fn save_images(&mut self) {
+        if self.images.is_empty() || !self.saves() {
+            return;
+        }
+        let saved = self.try_save_images();
+        self.did(saved);
+    }
+
+    fn try_save_images(&self) -> io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        cube_dirs::make_private(&dir.join(IMAGES))?;
+        for (n, jpeg) in &self.images {
+            let path = image_file(dir, *n);
+            if !path.exists() {
+                replace(&path, jpeg)?;
+            }
+        }
+        Ok(())
     }
 
     /// The engine took in the oldest of what you sent; its next `save` says so.
@@ -497,6 +560,7 @@ impl Store {
 
     /// Replace the saved context with this one.
     pub(crate) fn checkpoint(&mut self, transcript: &Value, state: State) {
+        self.save_images();
         if self.saves() {
             let replaced = self.try_checkpoint(transcript, state);
             self.did(replaced);
@@ -593,6 +657,16 @@ fn open_lines(path: &Path) -> io::Result<File> {
         }
     }
     Ok(f)
+}
+
+fn image_file(dir: &Path, n: u32) -> PathBuf {
+    dir.join(IMAGES).join(format!("{n}.jpg"))
+}
+
+/// The highest number of an image saved in `dir`; 0 without any.
+fn last_image(dir: &Path) -> u32 {
+    let files = fs::read_dir(dir.join(IMAGES)).into_iter().flatten().flatten();
+    files.filter_map(|f| f.file_name().to_str()?.strip_suffix(".jpg")?.parse().ok()).max().unwrap_or(0)
 }
 
 /// Read the context file: the checkpoint, and the changes since made again.
@@ -909,6 +983,33 @@ mod tests {
         for bad in ["", "..", "../x", "a/b", "nope"] {
             assert!(Store::open(&root, bad, true).is_err() && delete(&root, bad, None).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pasted_images_come_back() {
+        let root = Temp::new("images");
+        let mut s = Store::new(&root, true);
+        assert_eq!(s.next_image(), 1);
+        s.sent(5, "like [Image 1]");
+        let one: Arc<[u8]> = Arc::from(*b"one");
+        assert_eq!(s.add_images("like [Image 1]", vec![(1, one.clone())]), "like [Image 1]");
+        // Written in another session, where these numbers were free.
+        let two = vec![(1, Arc::from(*b"two")), (2, Arc::from(*b"three"))];
+        assert_eq!(s.add_images("[Image 1] or [Image 2]", two), "[Image 3] or [Image 2]");
+        assert_eq!((s.trouble(), s.next_image()), (None, 4));
+        s.checkpoint(&Transcript::new("", Ttl::Hour).checkpoint(), State::default());
+        let id = s.id.clone();
+        drop(s);
+        let (s, _) = Store::open(&root, &id, true).unwrap();
+        assert_eq!((s.next_image(), s.image(1), s.image(3).as_deref()), (4, Some(one.clone()), Some(&b"two"[..])));
+        assert_eq!(s.image(4), None);
+        // Not saved: in memory only.
+        let root = Temp::new("no-images");
+        let mut s = Store::new(&root, false);
+        s.sent(5, "[Image 1]");
+        s.add_images("[Image 1]", vec![(1, one.clone())]);
+        assert_eq!(s.image(1), Some(one));
+        assert!(!root.exists());
     }
 
     #[test]

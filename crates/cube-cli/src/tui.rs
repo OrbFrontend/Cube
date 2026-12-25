@@ -35,6 +35,7 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, S
 use cube_core::ambient::Cmd;
 use cube_core::agent::{ApprovalPolicy, Scope};
 use cube_core::config::{Config, KeySource};
+use cube_core::images::{self, Pasted};
 use cube_core::{clock, sessions};
 
 use crate::markdown;
@@ -183,7 +184,7 @@ impl Editor {
                 self.typing = true;
             }
             KeyCode::Backspace if word => self.cut(self.word_back(char::is_alphanumeric), self.at),
-            KeyCode::Backspace => self.cut_quietly(self.at.saturating_sub(1), self.at),
+            KeyCode::Backspace => self.cut_quietly(self.image_back().unwrap_or(self.at.saturating_sub(1)), self.at),
             KeyCode::Delete if word => self.cut(self.at, self.word_forward()),
             KeyCode::Delete => self.cut_quietly(self.at, (self.at + 1).min(end)),
             KeyCode::Left if word => self.at = self.word_back(char::is_alphanumeric),
@@ -205,6 +206,19 @@ impl Editor {
             self.remember((self.text.clone(), self.at));
             self.put(&flat);
         }
+    }
+    /// The marker of a pasted image, apart from the words around it.
+    fn paste_image(&mut self, n: u32) {
+        let apart = self.at > 0 && !self.text[self.at - 1].is_whitespace();
+        let marker = format!("{}{} ", if apart { " " } else { "" }, images::marker(n));
+        self.remember((self.text.clone(), self.at));
+        self.put(&marker.chars().collect::<Vec<_>>());
+    }
+    /// Where the image marker that ends at the cursor starts: it is deleted whole.
+    fn image_back(&self) -> Option<usize> {
+        let from = self.text[..self.at].iter().rposition(|&c| c == '[')?;
+        let last: String = self.text[from..self.at].iter().collect();
+        images::mentioned(&last).first().is_some_and(|&n| images::marker(n) == last).then_some(from)
     }
     fn remember(&mut self, state: (Vec<char>, usize)) {
         if self.undo.len() == 100 {
@@ -361,7 +375,7 @@ const FIELDS: [(Field, &str, &str); 17] = [
     (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Read replies and questions aloud."),
-    (Field::Sessions, "Save sessions", "Keep conversations on this computer to continue them later. They include messages, replies, window titles and command output, but no screenshots."),
+    (Field::Sessions, "Save sessions", "Keep conversations on this computer to continue them later. They include messages, pasted images, replies, window titles and command output, but no screenshots."),
     (Field::Updates, "Check for updates", "Look for updates when Cube starts. You choose when to update."),
 ];
 
@@ -573,6 +587,8 @@ struct App {
     /// What you're typing to Cube; kept while you visit settings.
     input: Editor,
     reply: Editor,
+    /// The images pasted into either, by the number in their marker there.
+    pasted: Vec<Pasted>,
     /// The question `reply` was typed for.
     reply_for: Option<String>,
     /// Del was pressed once on an added endpoint or rule: again deletes it.
@@ -1198,13 +1214,20 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         // unless it is selecting.
         input = app.select.is_some() || !matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
         match ev {
+            Event::Key(k) if asks_for_image(&k) && app.takes_images() => app.paste_image(clipboard_image(), true),
+            // What some terminals make of pasting an image.
+            Event::Paste(text) if text.is_empty() && app.takes_images() => app.paste_image(clipboard_image(), false),
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if !app.key(k) {
                     break Ok(app.quit());
                 }
             }
             Event::Mouse(m) => app.mouse(m),
-            Event::Paste(text) => app.paste(&text),
+            Event::Paste(text) => {
+                if !(app.takes_images() && app.paste_files(&text)) {
+                    app.paste(&text);
+                }
+            }
             Event::Resize(..) => app.select = None,
             _ => {}
         }
@@ -1223,6 +1246,21 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     r
 }
 
+/// Over SSH this machine's clipboard isn't yours: only the terminal reaches it.
+fn over_ssh() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some())
+}
+
+/// Ctrl+V: terminals paste only text themselves, with other keys. Alt+V is
+/// for those that keep Ctrl+V (Windows Terminal).
+fn asks_for_image(k: &KeyEvent) -> bool {
+    k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Char('v' | 'V')) && matches!(k.modifiers, KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn clipboard_image() -> Result<Option<platform::screen::Frame>, String> {
+    if over_ssh() { Err("the clipboard can't be read over SSH".into()) } else { platform::clipboard::image() }
+}
+
 /// Put `text` on the clipboard, on a thread as another app can hold it up.
 /// Hands back what was copied and how it went, for `copied`.
 fn copy(mut text: String) -> mpsc::Receiver<(String, Result<(), String>)> {
@@ -1230,8 +1268,7 @@ fn copy(mut text: String) -> mpsc::Receiver<(String, Result<(), String>)> {
     // carriage return would run what you paste in a shell.
     text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
     let (tx, rx) = mpsc::channel();
-    // Over SSH this machine's clipboard isn't yours: only the terminal reaches it.
-    if ["SSH_CONNECTION", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some()) {
+    if over_ssh() {
         let _ = tx.send((text, Err("over SSH".into())));
         return rx;
     }
@@ -1417,7 +1454,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: 0, approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1755,7 +1792,8 @@ impl App {
             match k.code {
                 KeyCode::Enter | KeyCode::Esc => {
                     let reply = std::mem::take(&mut self.reply);
-                    let _ = self.cube.reply(&if k.code == KeyCode::Esc { String::new() } else { reply.value() });
+                    let _ = self.cube.reply_with(&if k.code == KeyCode::Esc { String::new() } else { reply.value() }, &self.pasted);
+                    self.forget_images();
                 }
                 code => match scroll_step(code, self.asked.get_mut().rows) {
                     Some(by) => _ = self.asked.get_mut().scroll(by),
@@ -1928,6 +1966,78 @@ impl App {
         }
     }
 
+    /// Whether an image can be pasted now: into a message, or the answer to a question.
+    fn takes_images(&mut self) -> bool {
+        self.forget_stale_reply();
+        let free = matches!(self.screen, Screen::Home) && self.shared.lock().pending.is_none();
+        self.quitting.is_none() && (self.reply_for.is_some() || free)
+    }
+
+    /// Put the image from the clipboard where you are writing. `asked`: with
+    /// the key for it, so it is said when there is none.
+    fn paste_image(&mut self, image: Result<Option<platform::screen::Frame>, String>, asked: bool) {
+        self.flash = None;
+        self.select = None;
+        let jpeg = match image.and_then(|i| i.map(|f| images::encode(&f)).transpose()) {
+            Ok(Some(jpeg)) => jpeg,
+            Ok(None) => {
+                if asked {
+                    self.flash = Some(("No image on the clipboard".into(), Color::Yellow));
+                }
+                return;
+            }
+            Err(e) => {
+                self.flash = Some((format!("Could not paste the image: {e}"), Color::Red));
+                return;
+            }
+        };
+        self.attach(jpeg);
+    }
+
+    /// Take a paste that is only the paths of image files, as dropping files
+    /// on a terminal gives: the images, and the paths, which Cube may need to
+    /// use the files. False if it is something else, for `paste`.
+    fn paste_files(&mut self, text: &str) -> bool {
+        let files = images::files(text);
+        if files.is_empty() {
+            return false;
+        }
+        let read: Result<Vec<_>, String> = files.iter().map(|f| images::read(f).map_err(|e| format!("Could not attach {}: {e}", f.display()))).collect();
+        match read {
+            Ok(read) => {
+                self.flash = None;
+                self.select = None;
+                for (file, jpeg) in files.iter().zip(read) {
+                    self.attach(jpeg);
+                    self.writing().paste(&format!("{} ", file.display()));
+                }
+            }
+            // The path is still worth something.
+            Err(e) => {
+                self.paste(text);
+                self.flash = Some((e, Color::Red));
+            }
+        }
+        true
+    }
+
+    /// The answer you are writing, else the message.
+    fn writing(&mut self) -> &mut Editor {
+        if self.reply_for.is_some() { &mut self.reply } else { &mut self.input }
+    }
+
+    fn attach(&mut self, jpeg: Arc<[u8]>) {
+        let n = self.pasted.iter().map(|(n, _)| n + 1).max().unwrap_or(0).max(self.cube.next_image());
+        self.pasted.push((n, jpeg));
+        self.writing().paste_image(n);
+    }
+
+    /// After sending: only images in what you are still writing are needed.
+    fn forget_images(&mut self) {
+        let (input, reply) = (images::mentioned(&self.input.value()), images::mentioned(&self.reply.value()));
+        self.pasted.retain(|(n, _)| input.contains(n) || reply.contains(n));
+    }
+
     fn home_key(&mut self, k: KeyEvent) {
         match k.code {
             // The switch itself, not a message: it takes effect while the
@@ -1937,8 +2047,9 @@ impl App {
                 s.pause.toggle("Esc in Cube");
             }
             KeyCode::Enter => {
-                if self.cube.say(&self.input.value()) == Ok(true) {
+                if self.cube.say_with(&self.input.value(), &self.pasted) == Ok(true) {
                     self.input = Editor::default();
+                    self.forget_images();
                     self.log_view.get_mut().hold = None;
                 }
             }
@@ -1953,9 +2064,10 @@ impl App {
                 self.screen = Screen::Settings { sel: 0, edit: None };
             }
             // Do it now: no answer here first; Cube goes back to your app.
-            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => match self.cube.run(&self.input.value()) {
+            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => match self.cube.run_with(&self.input.value(), &self.pasted) {
                 Ok(true) => {
                     self.input = Editor::default();
+                    self.forget_images();
                     self.log_view.get_mut().hold = None;
                 }
                 Ok(false) => self.flash = Some(("Nothing to act on yet · write what Cube should do".into(), Color::Yellow)),
@@ -3149,8 +3261,9 @@ impl App {
             h("Messages"),
             Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act."),
             Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
+            Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
             Line::from("Cube continues your last session when you reopen it, paused. Ctrl+L starts a new session. Ctrl+S opens, renames or deletes older ones."),
-            Line::from("Sessions are saved on this computer with your messages, replies, window titles and command output, but no screenshots. Turn Save sessions off to keep them in memory only."),
+            Line::from("Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only."),
             Line::from(""),
             h("What the model sees"),
             Line::from("Cube checks for screen changes locally. Each look sends the model a screenshot, screen text, available controls and recent context."),
@@ -3727,10 +3840,10 @@ mod tests {
         assert!(render(&a).contains("Which file?"));
         type_text(&mut a, "Notes 2");
         a.key(KeyEvent::from(KeyCode::Enter));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes 2"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "Notes 2"));
         for key in [KeyCode::Esc, KeyCode::Enter] {
             assert!(a.key(KeyEvent::from(key)));
-            assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t.is_empty()));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t.is_empty()));
         }
         assert!(!a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
     }
@@ -3746,7 +3859,7 @@ mod tests {
         a.forget_stale_reply();
         a.shared.lock().state = State::Question("Which app?".into());
         press_keys(&mut a, [KeyCode::Char('M'), KeyCode::Enter]);
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "M"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "M"));
     }
 
     #[test]
@@ -3757,7 +3870,7 @@ mod tests {
             assert!(a.key(k(KeyCode::Char(c), KeyModifiers::NONE)), "letters are typed, not commands");
         }
         a.key(k(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "q s"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "q s"));
         // In the log at once, before the engine reads it.
         let last = a.shared.lock().log().back().cloned().unwrap();
         assert!(last.kind == Kind::User && last.text == "q s", "{last:?}");
@@ -3767,7 +3880,7 @@ mod tests {
         assert!(render(&a).contains("Message Cube · Ctrl+R to execute immediately in Safari"), "the box says where a run goes");
         type_text(&mut a, "go");
         a.key(k(KeyCode::Char('r'), KeyModifiers::CONTROL));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), _)) if t == "go"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "go"));
         assert_eq!(a.input.value(), "", "sent, as with Enter");
         a.key(k(KeyCode::Esc, KeyModifiers::NONE));
         assert!(a.shared.lock().pause.is_on() && rx.try_recv().is_err(), "Esc flips the switch, no message");
@@ -4889,6 +5002,55 @@ mod tests {
         assert_eq!((e.value().as_str(), e.at), ("one two threehi", 13));
         e.key(KeyEvent::new(KeyCode::Char('z'), ctrl));
         assert_eq!(e.value(), "hi");
+    }
+
+    #[test]
+    fn an_image_goes_where_you_write() {
+        let image = || Ok(Some(platform::screen::Frame::picture(4, 2, vec![9; 32])));
+        let (mut a, rx) = app_with(Screen::Home);
+        assert!(a.takes_images());
+        type_text(&mut a, "like");
+        a.paste_image(image(), true);
+        a.paste_image(image(), true);
+        assert_eq!(a.input.value(), "like [Image 1] [Image 2] ");
+        // The marker goes whole, and its image isn't sent.
+        press_keys(&mut a, [KeyCode::Backspace, KeyCode::Backspace]);
+        assert_eq!(a.input.value(), "like [Image 1] ");
+        press(&mut a, KeyCode::Enter);
+        let Ok(Cmd::Say(text, _, late)) = rx.try_recv() else { panic!("sent") };
+        assert_eq!((text.as_str(), late.len(), a.cube.next_image()), ("like [Image 1]", 0, 2), "it is in the session already");
+        assert!(a.pasted.is_empty());
+        // Its number isn't given again.
+        a.paste_image(image(), true);
+        assert_eq!(a.input.value(), "[Image 2] ");
+        a.paste_image(Ok(None), false);
+        assert!(a.flash.is_none());
+        a.paste_image(Ok(None), true);
+        assert!(a.flash.take().unwrap().0.contains("No image"));
+        a.paste_image(Err("no".into()), false);
+        assert!(a.flash.is_some());
+        // A file dropped on the terminal, with its path.
+        let file = std::env::temp_dir().join(format!("cube-drop-{}.png", std::process::id()));
+        std::fs::write(&file, include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
+        let path = file.display().to_string();
+        a.input = Editor::default();
+        a.pasted.clear();
+        assert!(a.paste_files(&path) && !a.paste_files(&format!("look at {path}")));
+        assert_eq!((a.input.value(), a.pasted.len()), (format!("[Image 2] {path} "), 1));
+        std::fs::write(&file, "broken").unwrap();
+        assert!(a.paste_files(&path) && a.pasted.len() == 1);
+        assert!(a.flash.take().unwrap().0.contains("Could not attach"));
+        std::fs::remove_file(&file).unwrap();
+        // Into the answer to a question, on any screen; else not in settings.
+        a.screen = settings(Field::Model);
+        assert!(!a.takes_images());
+        a.shared.lock().state = State::Question("Which one?".into());
+        assert!(a.takes_images());
+        a.paste_image(image(), true);
+        press(&mut a, KeyCode::Enter);
+        let Ok(Cmd::Reply(text, images)) = rx.try_recv() else { panic!("answered") };
+        assert_eq!((text.as_str(), images.len()), ("[Image 3]", 0));
+        assert_eq!(a.pasted.len(), 1, "the draft keeps its own");
     }
 
     #[test]

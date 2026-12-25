@@ -27,7 +27,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 1. **Task mode**: `cube agent "rename the files on my Desktop by date"`, and Cube works until it's done or needs you
 2. **Always-on mode**: Cube watches quietly, helps when it's useful, and waits while you're busy
-3. **Talk to it anytime**: type a message in the terminal, or press Ctrl+T and speak. Cube can say its replies out loud
+3. **Talk to it anytime**: type a message in the terminal, or press Ctrl+T and speak. Ctrl+V pastes an image into your message, and so does dropping an image file on the terminal. Cube can say its replies out loud
 4. **Window or screen**: work in the window in front, let Cube switch between your open windows (**Auto window** in Settings; it stops switching when you go to another window yourself, until you write again), or look at a whole display
 5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, risky actions ask first, and security rules black out secrets such as private keys and API tokens before the model sees the screen
 6. **Shell commands**: Cube can run commands too. When enabled, most LLMs usually try this first before touching computer use. On Linux, the activity log shows which files each command changed and read
@@ -46,7 +46,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 ## Drawbacks
 
 1. **Speed**: every step is a screenshot plus a model call, so a step takes seconds
-2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you. Sessions stay on your computer, in the `sessions` folder of Cube's settings folder, readable only by your user. They hold your messages, window titles, the model's replies and reasoning, and the output of shell commands, which can contain secrets: security rules don't catch everything. They hold no screenshots. Delete sessions in the Ctrl+S list, or turn off **Save sessions** in Settings to keep conversations in memory only
+2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you. Sessions stay on your computer, in the `sessions` folder of Cube's settings folder, readable only by your user. They hold your messages and the images you paste, window titles, the model's replies and reasoning, and the output of shell commands, which can contain secrets: security rules don't catch everything. They hold none of the screenshots Cube takes. Delete sessions in the Ctrl+S list, or turn off **Save sessions** in Settings to keep conversations in memory only
 3. **Cost**: cheap with a small model, but always-on mode looks at the screen many times an hour
 4. **Not every app listens**: some ignore background input, so Cube needs to borrow your cursor, which you have to allow
 

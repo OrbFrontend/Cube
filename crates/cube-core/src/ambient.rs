@@ -79,7 +79,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cube_llm::Client;
-use cube_llm::transcript::{Look, Transcript};
+use cube_llm::transcript::{Image, Look, Transcript};
 use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
@@ -89,6 +89,7 @@ use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan, Scope};
 use crate::clock::{self, now_ms};
 use crate::config::Config;
+use crate::images::{self, Pasted};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -558,13 +559,14 @@ pub enum Cmd {
     Config(Box<Config>),
     /// Reply to the approval with this id, if it's still open.
     Answer(u64, char),
-    Reply(String),
+    Reply(String, Vec<Pasted>),
     /// Something the user tells Cube: what to do, a correction, a question;
-    /// and when it was sent (ms since 1970). Made by `Handle::say`, which logs it.
-    Say(String, u64),
+    /// when it was sent (ms since 1970); and the images it mentions that
+    /// aren't in the session yet. Made by `Handle::say`, which logs it.
+    Say(String, u64, Vec<Pasted>),
     /// Do it now (`Handle::run`): what the user wrote, if anything, and
     /// when; then back to the app they were in, and a look.
-    Run(Option<String>, Instant),
+    Run(Option<String>, Instant, Vec<Pasted>),
     /// Start a new session; and the number the next log entry had when
     /// asked. What the user sent since is for the new one.
     New(u64),
@@ -663,17 +665,39 @@ impl Handle {
         self.tx.send(cmd).map_err(|_| "Cube has stopped".to_string())
     }
 
+    /// Put those of `images` that `text` mentions in the session at once, so
+    /// a crash doesn't lose them; the text has their numbers there. On the way
+    /// to another session they go with the message instead (`Engine::hear`).
+    fn keep(&self, text: &str, images: &[Pasted]) -> (String, Vec<Pasted>) {
+        let numbers = images::mentioned(text);
+        let images: Vec<_> = images.iter().filter(|(n, _)| numbers.contains(n)).cloned().collect();
+        let s = self.shared.lock();
+        let mut store = s.store();
+        if store.leaving() { (text.into(), images) } else { (store.add_images(text, images), vec![]) }
+    }
+
     /// Something you tell Cube, as you send it: it goes in the activity log
     /// at once, stamped with now, while the engine may be busy with a call
     /// or a plan; the engine takes it in when it is next free. False for
     /// blank text.
     pub fn say(&self, text: &str) -> Result<bool, String> {
+        self.say_with(text, &[])
+    }
+
+    /// The number the next image pasted gets, for its `images::marker`.
+    pub fn next_image(&self) -> u32 {
+        self.shared.lock().store().next_image()
+    }
+
+    /// `say`, with the images whose markers are in the text.
+    pub fn say_with(&self, text: &str, images: &[Pasted]) -> Result<bool, String> {
         let text = text.trim();
         if text.is_empty() {
             return Ok(false);
         }
-        let at = self.show_sent(text);
-        self.send(Cmd::Say(text.into(), clock::ms_at(at)))?;
+        let (text, images) = self.keep(text, images);
+        let at = self.show_sent(&text);
+        self.send(Cmd::Say(text, clock::ms_at(at), images))?;
         Ok(true)
     }
 
@@ -682,6 +706,11 @@ impl Handle {
     /// looks at once. Blank text runs what you said before. False if
     /// nothing was ever said.
     pub fn run(&self, text: &str) -> Result<bool, String> {
+        self.run_with(text, &[])
+    }
+
+    /// `run`, with the images whose markers are in the text.
+    pub fn run_with(&self, text: &str, images: &[Pasted]) -> Result<bool, String> {
         let text = text.trim();
         if text.is_empty() {
             let s = self.shared.lock();
@@ -689,11 +718,12 @@ impl Handle {
                 return Ok(false);
             }
             drop(s);
-            self.send(Cmd::Run(None, Instant::now()))?;
+            self.send(Cmd::Run(None, Instant::now(), vec![]))?;
             return Ok(true);
         }
-        let at = self.show_sent(text);
-        self.send(Cmd::Run(Some(text.into()), at))?;
+        let (text, images) = self.keep(text, images);
+        let at = self.show_sent(&text);
+        self.send(Cmd::Run(Some(text), at, images))?;
         Ok(true)
     }
 
@@ -721,10 +751,16 @@ impl Handle {
     /// Answer Cube's open question; empty declines it. Only to an open
     /// question: a reply queued meanwhile would answer the next one.
     pub fn reply(&self, text: &str) -> Result<(), String> {
+        self.reply_with(text, &[])
+    }
+
+    /// `reply`, with the images whose markers are in the text.
+    pub fn reply_with(&self, text: &str, images: &[Pasted]) -> Result<(), String> {
         if !self.question_open() {
             return Err("no question is open".into());
         }
-        self.send(Cmd::Reply(text.trim().into()))
+        let (text, images) = self.keep(text.trim(), images);
+        self.send(Cmd::Reply(text, images))
     }
 
     /// What you typed or said, where it belongs: the answer to an open
@@ -1154,7 +1190,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
                 Ok(Cmd::Quit) | Err(_) => break None,
                 Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
                 // Nothing is open to answer.
-                Ok(Cmd::Answer(..) | Cmd::Reply(_)) => {}
+                Ok(Cmd::Answer(..) | Cmd::Reply(..)) => {}
             }
         };
         let Some(c) = changed else { break };
@@ -1478,6 +1514,9 @@ struct Engine<'a> {
     heard: Vec<(u128, String, String)>,
     /// What the user said since the last look, and when (ms since 1970).
     inbox: Vec<(u64, String)>,
+    /// Images in answers to questions, for the next look: a call's result
+    /// holds only text.
+    answered: Vec<u32>,
     /// Per view (`WINDOW`, or each display id in screen mode): what was seen and looked at.
     watches: std::collections::HashMap<u32, Watch>,
     /// Screen mode: the display your front window is on.
@@ -1743,6 +1782,7 @@ impl<'a> Engine<'a> {
             earlier: vec![],
             heard: vec![],
             inbox: vec![],
+            answered: vec![],
             watches: Default::default(),
             here: None,
             last_view: None,
@@ -1822,7 +1862,7 @@ impl Engine<'_> {
                     self.quit = true;
                     break;
                 }
-                Cmd::Answer(..) | Cmd::Reply(_) => {}
+                Cmd::Answer(..) | Cmd::Reply(..) => {}
                 Cmd::Config(cfg) => {
                     self.apply(*cfg);
                     // Settings it can't run with: what follows waits for the next start.
@@ -1830,8 +1870,8 @@ impl Engine<'_> {
                         break;
                     }
                 }
-                Cmd::Say(text, at) => self.hear(text, at),
-                Cmd::Run(text, at) => self.go(text, at),
+                Cmd::Say(text, at, images) => self.hear(text, at, images),
+                Cmd::Run(text, at, images) => self.go(text, at, images),
                 Cmd::New(asked) => self.switch(None, asked),
                 Cmd::Open(id, asked) => self.switch(Some(&id), asked),
                 Cmd::Delete { id, keep, asked } => {
@@ -1919,7 +1959,8 @@ impl Engine<'_> {
 
     /// Queue a message for the next look, and make that look due now.
     /// `say` logged it when it was sent, at `at`.
-    fn hear(&mut self, text: String, at: u64) {
+    fn hear(&mut self, text: String, at: u64, images: Vec<Pasted>) {
+        let text = self.link.store(|s| s.add_images(&text, images));
         // A message to answer: a run before it doesn't hold the chat back.
         self.run = None;
         self.refused = None;
@@ -1954,14 +1995,14 @@ impl Engine<'_> {
             s.sent.splice(0..0, shown);
             s.store().hand_back(inbox.iter().cloned());
         }
-        self.link.deferred.lock().unwrap().splice(0..0, inbox.into_iter().map(|(t, m)| Cmd::Say(m, t)));
+        self.link.deferred.lock().unwrap().splice(0..0, inbox.into_iter().map(|(t, m)| Cmd::Say(m, t, vec![])));
     }
 
     /// Run: take in what you wrote, if anything, then bring back the app
     /// you were in and look (`Run`). Asked at `at`.
-    fn go(&mut self, text: Option<String>, at: Instant) {
+    fn go(&mut self, text: Option<String>, at: Instant, images: Vec<Pasted>) {
         match text {
-            Some(t) => self.hear(t, clock::ms_at(at)),
+            Some(t) => self.hear(t, clock::ms_at(at), images),
             None => {
                 self.refused = None;
                 self.reopen();
@@ -2082,6 +2123,7 @@ impl Engine<'_> {
         self.earlier = state.earlier;
         self.heard = state.heard.into_iter().map(|(id, at, m)| (id.into(), at, m)).collect();
         self.inbox = state.unread;
+        self.answered.clear();
         self.ended = state.ended;
         self.closed = state.closed;
         self.wake = state.wake.map(|w| Wake { late: w.due < now_ms(), due: w.due, check: w.check });
@@ -2989,6 +3031,17 @@ impl Engine<'_> {
         }
     }
 
+    /// The images in what the user said and answered since the last look. One
+    /// the conversation still shows isn't sent again.
+    fn pasted(&self, said: &[(String, String)]) -> Vec<Image> {
+        let mut numbers = self.answered.clone();
+        numbers.extend(said.iter().flat_map(|(_, m)| images::mentioned(m)));
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers.retain(|n| !self.transcript.looks().any(|l| l.images.iter().any(|i| i.number == *n)));
+        self.link.store(|s| numbers.into_iter().filter_map(|number| Some(Image { number, jpeg: s.image(number)? })).collect())
+    }
+
     /// The model call of `call`, and what it leads to.
     fn ask_model(&mut self, mut look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         self.turn += 1;
@@ -3012,6 +3065,7 @@ impl Engine<'_> {
         if let Some((at, _)) = &self.job {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
+        look.images = self.pasted(&said);
         self.meet_character();
         let system = system_prompt(&on, scope, self.character.as_ref());
         self.ctx.note_zoom_exit(&mut self.transcript);
@@ -3062,6 +3116,7 @@ impl Engine<'_> {
         self.woke = None;
         // Read: from now on it's in the conversation, with the look it came in.
         self.inbox.clear();
+        self.answered.clear();
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let looked = look.jpeg.is_some();
         self.transcript.push(&self.client, look, &call);
@@ -3409,7 +3464,11 @@ impl Engine<'_> {
                 break Some(String::new());
             }
             match self.link.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Reply(line)) => break Some(line.trim().to_string()),
+                Ok(Cmd::Reply(line, images)) => {
+                    let line = self.link.store(|s| s.add_images(line.trim(), images));
+                    self.answered.extend(images::mentioned(&line));
+                    break Some(line);
+                }
                 Ok(Cmd::Quit) => {
                     self.quit = true;
                     self.transcript.note("Not answered: the user closed Cube.");
@@ -3732,6 +3791,7 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
         detail: listing.into(),
         caption: agent::shot_caption(of, frame),
         jpeg: Some(jpeg),
+        images: vec![],
         id: agent::look_id(),
     }
 }
@@ -3870,6 +3930,42 @@ mod tests {
 
     fn request(e: &Engine) -> String {
         serde_json::to_string(&e.transcript.messages(&e.client, "sys", &Look::default())).unwrap()
+    }
+
+    /// A pasted image is there after a crash, is in the look that reads its
+    /// message, and comes back with that look.
+    #[test]
+    fn a_pasted_image_goes_with_its_message() {
+        let root = temp("pasted");
+        let jpeg: std::sync::Arc<[u8]> = std::sync::Arc::from([0xFF, 0xD8, 7]);
+        let (h, link) = started(&root, Session::Last);
+        let e = engine(&link);
+        h.say_with("like [Image 1]", &[(1, jpeg.clone()), (2, jpeg.clone())]).unwrap();
+        assert_eq!(h.next_image(), 2, "one the text doesn't mention stays out");
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert_eq!(h.next_image(), 2);
+        let said = e.unread();
+        let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, true, None);
+        look.images = e.pasted(&said);
+        assert_eq!(look.images.iter().map(|i| (i.number, i.jpeg.clone())).collect::<Vec<_>>(), [(1, jpeg.clone())]);
+        e.transcript.push(&e.client, look, &said_call("idle"));
+        assert!(e.pasted(&said).is_empty(), "the conversation still shows it");
+        e.inbox.clear();
+        e.save();
+        drop(e);
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        assert!(request(&e).contains("Image 1, pasted by the user"));
+        // Sent on the way to a new session: it is that one's.
+        h.new_session().unwrap();
+        h.say_with("and [Image 2]", &[(2, jpeg.clone())]).unwrap();
+        e.handle_cmds();
+        assert_eq!(e.pasted(&e.unread()).len(), 1);
+        assert!(!request(&e).contains("Image 1, pasted"));
     }
 
     /// Cube is killed at each point of a request, and started again.
@@ -4229,12 +4325,12 @@ mod tests {
         assert_eq!(h.say("   "), Ok(false));
         assert!(rx.try_recv().is_err(), "blank says nothing");
         h.input("  hello  ").unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "hello"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "hello"));
         assert_eq!(h.shared.lock().sent.len(), 1, "shown as sent at once");
         assert_eq!(h.reply("Notes"), Err("no question is open".into()));
         h.shared.lock().state = State::Question("Which app?".into());
         h.input("Notes").unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes"), "with a question open, input answers it");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "Notes"), "with a question open, input answers it");
     }
 
     /// A run carries what you wrote, or with nothing typed runs what you
@@ -4245,12 +4341,12 @@ mod tests {
         assert_eq!(h.run("  "), Ok(false), "nothing said yet");
         assert!(rx.try_recv().is_err());
         assert_eq!(h.run(" open my mail "), Ok(true));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), _)) if t == "open my mail"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "open my mail"));
         let s = h.shared.lock();
         assert_eq!((s.sent.len(), s.log().back().map(|e| e.kind)), (1, Some(Kind::User)), "shown as sent at once");
         drop(s);
         assert_eq!(h.run(""), Ok(true));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, _))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, ..))));
     }
 
     /// Without an engine (no API key), what you say waits for it: it was
@@ -4286,8 +4382,8 @@ mod tests {
         run_until_quit(cfg, &link, &Start { paused: true, session: Session::Last, root: root.clone() });
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
         assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
-        assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, _)) if t == "open my mail"));
-        assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), _)) if t == "now"));
+        assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, ..)) if t == "open my mail"));
+        assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), ..)) if t == "now"));
         assert!(matches!(link.next_cmd(), Some(Cmd::New(_))));
         assert!(link.next_cmd().is_none());
     }

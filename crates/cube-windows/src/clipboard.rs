@@ -1,15 +1,20 @@
-//! Text someone pastes into Cube's own terminal, or copies from it. Never read
-//! unasked.
+//! Text and images someone pastes into Cube's own terminal, or text they copy
+//! from it. Never read unasked.
 
 use std::thread::sleep;
 use std::time::Duration;
 
+use cube_frame::Frame;
+pub use cube_frame::picture::decode;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
+use windows::Win32::Graphics::Gdi::HBITMAP;
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
 
 const CF_UNICODETEXT: u32 = 13;
+/// Windows makes one from any other bitmap format.
+const CF_BITMAP: u32 = 2;
 
 /// The text on the clipboard, if it holds any.
 pub fn text() -> Option<String> {
@@ -19,6 +24,20 @@ pub fn text() -> Option<String> {
     let text = unsafe { locked_text() };
     let _ = unsafe { CloseClipboard() };
     text
+}
+
+/// The image on the clipboard, if it holds one.
+pub fn image() -> Result<Option<Frame>, String> {
+    if unsafe { IsClipboardFormatAvailable(CF_BITMAP) }.is_err() {
+        return Ok(None);
+    }
+    if !open() {
+        return Err("another app is using the clipboard".into());
+    }
+    // The bitmap stays the clipboard's: read it before closing.
+    let frame = unsafe { GetClipboardData(CF_BITMAP) }.map_err(|e| e.message()).and_then(|h| crate::screen::from_bitmap(HBITMAP(h.0)));
+    let _ = unsafe { CloseClipboard() };
+    frame.map(Some)
 }
 
 /// Put `text` on the clipboard, with the line breaks Windows apps expect.

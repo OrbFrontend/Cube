@@ -2441,6 +2441,7 @@ impl Task<'_> {
             detail: guard.scrub(&std::mem::take(&mut seen.listing)).0,
             caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING } + &hidden,
             jpeg: Some(jpeg),
+            images: vec![],
             id: look_id(),
         };
         let messages = self.transcript.messages(&self.client, &self.system, &look);

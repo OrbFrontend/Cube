@@ -84,6 +84,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGImageDestinationCreateWithData(d: CFTypeRef, ty: CFTypeRef, n: usize, opts: CFTypeRef) -> CFTypeRef;
     fn CGImageDestinationAddImage(dest: CFTypeRef, img: CFTypeRef, props: CFTypeRef);
+    fn CGImageSourceCreateWithData(data: CFTypeRef, options: CFTypeRef) -> CFTypeRef;
+    fn CGImageSourceCreateImageAtIndex(source: CFTypeRef, index: usize, options: CFTypeRef) -> CFTypeRef;
     fn CGImageDestinationFinalize(dest: CFTypeRef) -> bool;
     static kCGImageDestinationLossyCompressionQuality: CFTypeRef;
 }
@@ -375,6 +377,36 @@ unsafe fn from_cgimage(img: CFTypeRef, bounds: Rect, w: usize, h: usize) -> Resu
         CGContextRelease(ctx);
         Ok(Frame::new(w, h, rgba, bounds))
     }
+}
+
+/// An image file's bytes, in any format ImageIO reads.
+pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
+    let data = objc2_core_foundation::CFData::from_bytes(bytes);
+    let unreadable = || "the image can't be read".to_string();
+    let frame = unsafe {
+        let source = CGImageSourceCreateWithData((&*data as *const objc2_core_foundation::CFData).cast(), std::ptr::null());
+        if source.is_null() {
+            return Err(unreadable());
+        }
+        let img = CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null());
+        CFRelease(source);
+        if img.is_null() {
+            return Err(unreadable());
+        }
+        let (w, h) = (CGImageGetWidth(img), CGImageGetHeight(img));
+        let frame = from_cgimage(img, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, w, h);
+        CGImageRelease(img);
+        frame?
+    };
+    // Premultiplied: what is transparent lets white through.
+    let mut px = frame.rgba().to_vec();
+    for p in px.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] < 255) {
+        let white = 255 - p[3];
+        for c in p.iter_mut() {
+            *c = c.saturating_add(white);
+        }
+    }
+    Ok(Frame::picture(frame.width, frame.height, px))
 }
 
 /// Only model observations and explicit shots need ImageIO. Keep the same

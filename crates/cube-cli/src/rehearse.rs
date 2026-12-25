@@ -69,7 +69,7 @@ pub fn run() -> Result<(), String> {
     r.say(question);
     // Typing takes focus, as it should.
     let before = r.focused.take();
-    let answer = r.wait(PATIENCE, |c| matches!(c, Cmd::Reply(_)));
+    let answer = r.wait(PATIENCE, |c| matches!(c, Cmd::Reply(..)));
     r.wait(Duration::from_secs(1), |_| false);
     r.focused = before;
     checks.push(("Answers a question", if answer { Pass } else { CantTell("nobody answered it".into()) }));

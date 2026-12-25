@@ -10,6 +10,7 @@ pub mod files;
 pub mod input;
 pub mod ocr;
 pub mod output;
+pub mod picture;
 pub mod watch;
 
 use serde::Serialize;
@@ -243,6 +244,19 @@ impl Frame {
     pub fn new(width: usize, height: usize, rgba: Vec<u8>, bounds: Rect) -> Self {
         assert!(width > 0 && height > 0 && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(rgba.len()));
         Self { width, height, bounds, maybe_old: false, zoom: None, pixels: Arc::new(rgba) }
+    }
+
+    /// An image that isn't from the screen (straight alpha), over white: JPEG
+    /// has no transparency.
+    pub fn picture(width: usize, height: usize, mut rgba: Vec<u8>) -> Self {
+        for p in rgba.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] < 255) {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 255 * (255 - a)) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+        Self::new(width, height, rgba, Rect { x: 0.0, y: 0.0, w: width as f64, h: height as f64 })
     }
 
     pub fn enlargement(&self) -> f64 {

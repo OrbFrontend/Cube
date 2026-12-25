@@ -7,3 +7,7 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+# Images you paste.
+png = "0.18"
+zune-jpeg = "0.5"
+zune-core = "0.5"

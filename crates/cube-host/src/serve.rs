@@ -524,17 +524,17 @@ mod tests {
         answer(5, " Y ").unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(5, 'y'))));
         handle(r#"{"type":"say","text":"  hello  "}"#, &mut peer, &r).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, _)) if t == "hello"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "hello"));
         handle(r#"{"type":"say","text":"   "}"#, &mut peer, &r).unwrap();
         assert!(rx.try_recv().is_err(), "blank says nothing");
         handle(r#"{"type":"say","text":" open mail ","run":true}"#, &mut peer, &r).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), _)) if t == "open mail"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "open mail"));
         handle(r#"{"type":"say","text":"","run":true}"#, &mut peer, &r).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, _))), "blank runs what was said before");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, ..))), "blank runs what was said before");
         assert_eq!(handle(r#"{"type":"reply","text":"Notes"}"#, &mut peer, &r), Err("no question is open".into()));
         r.cube.shared.lock().state = State::Question("Which app?".into());
         handle(r#"{"type":"reply","text":"Notes"}"#, &mut peer, &r).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t)) if t == "Notes"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "Notes"));
         handle(r#"{"type":"pause"}"#, &mut peer, &r).unwrap();
         assert!(r.cube.pause.is_on() && r.cube.pause.how() == "Pet");
         assert_eq!(handle(r#"{"type":"answer","choice":"y"}"#, &mut peer, &r), Err("needs the approval's \"id\"".into()));
@@ -632,7 +632,7 @@ mod tests {
         for (next, c) in &mut apps {
             assert_eq!(next().unwrap()["state"], "acting");
             c.write_all(b"{\"type\":\"say\",\"text\":\"hi\"}\n").unwrap();
-            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(ambient::Cmd::Say(t, _)) if t == "hi"));
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(ambient::Cmd::Say(t, ..)) if t == "hi"));
         }
         assert_eq!(r.cube.frontends.lock().unwrap().len(), 4);
         // Their reading threads still hold the connections: end those.
