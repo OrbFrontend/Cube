@@ -404,13 +404,14 @@ impl Store {
         self.context.as_mut().map_or(Ok(()), |f| f.write_all(lines))
     }
 
-    /// An activity entry, as it is shown.
+    /// An activity entry, as it is shown. One about this run of Cube
+    /// (`Entry::status`) isn't saved.
     pub(crate) fn log(&mut self, e: &Entry) {
         self.log_at(e, clock::now_ms());
     }
 
     fn log_at(&mut self, e: &Entry, at: u64) {
-        if e.restored || !self.on || self.failed || self.dir.is_none() {
+        if e.restored || e.status || !self.on || self.failed || self.dir.is_none() {
             return;
         }
         if self.leaving && (e.kind == Kind::User || !self.later.is_empty()) {
@@ -808,7 +809,9 @@ mod tests {
         let root = Temp::new("sent");
         let mut s = Store::new(&root, true);
         s.log(&Entry::new("", Kind::Info, "before"));
+        s.log(&Entry::status("", Kind::Info, "about this run"));
         s.sent(5, "one\n  two");
+        s.log(&Entry::status("", Kind::Error, "about this run"));
         let id = s.id.clone();
         drop(s);
         let (mut s, l) = Store::open(&root, &id, true).unwrap();

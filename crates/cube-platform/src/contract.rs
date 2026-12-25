@@ -221,7 +221,7 @@ fn contract() {
     {
         let _: fn() -> usize = crate::shortcuts::send_pause;
         let _: fn() -> Vec<(bool, String, String)> = session::setup;
-        let _: fn(bool) -> Result<String, String> = session::grant_capture;
+        let _: fn() -> Result<String, String> = session::grant_capture;
         let _: fn() -> bool = screen::kwin_capture_allowed;
         let _: fn(&mut std::process::Command) -> crate::files::Trace = crate::files::Trace::on;
         let _: fn(crate::files::Trace) -> crate::files::Watch = crate::files::Trace::start;

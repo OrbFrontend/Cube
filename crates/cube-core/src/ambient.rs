@@ -149,11 +149,19 @@ pub struct Entry {
     /// From before this session was opened here: shown, but no news. It isn't
     /// spoken or sent to apps.
     pub restored: bool,
+    /// About this run of Cube, not the conversation: shown, but not saved with
+    /// the session, where every start would add it again.
+    pub status: bool,
 }
 
 impl Entry {
     pub fn new(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
-        Self { clock: clock.into(), kind, text: text.into(), expression: None, more: None, restored: false }
+        Self { clock: clock.into(), kind, text: text.into(), expression: None, more: None, restored: false, status: false }
+    }
+
+    /// An entry about this run of Cube (`status`).
+    pub fn status(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
+        Self { status: true, ..Self::new(clock, kind, text) }
     }
 }
 
@@ -963,7 +971,7 @@ impl Link {
             *now = store;
         }
         if last > 0 {
-            self.log(Kind::Info, format!("Session “{title}” · last used {}", clock::stamp(last)));
+            self.log_status(Kind::Info, format!("Session “{title}” · last used {}", clock::stamp(last)));
         }
         if let Some(why) = damaged {
             self.log(Kind::Error, format!("Only part of the session could be read: {why}. The damaged file is kept in its folder."));
@@ -1032,6 +1040,11 @@ impl Link {
 
     fn log(&self, kind: Kind, text: impl Into<String>) {
         self.shared.lock().push_log(Entry::new(clock(), kind, text));
+    }
+
+    /// Log something about this run of Cube, not the conversation (`Entry::status`).
+    fn log_status(&self, kind: Kind, text: impl Into<String>) {
+        self.shared.lock().push_log(Entry::status(clock(), kind, text));
     }
 
     /// A message to the user, and the face that goes with it.
@@ -1131,7 +1144,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
             let mut s = link.shared.lock();
             s.state = State::Unavailable(e.clone());
             if e != shown {
-                s.push_log(Entry::new(clock(), Kind::Error, e.clone()));
+                s.push_log(Entry::status(clock(), Kind::Error, e.clone()));
                 shown = e;
             }
         }
@@ -1650,14 +1663,14 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     let client = link.client(&cfg);
     let home = agent::home_pid();
     if !watch::start() {
-        link.log(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
+        link.log_status(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
     }
     crate::ahead::warm();
     let Some(parked) = link.parked.lock().unwrap().take() else { return Err("no session is open".into()) };
     link.shared.lock().model = client.model.clone();
     let mut e = Engine::new(cfg, link, client, home);
     if let Some(cmd) = session::capture_fix() {
-        link.log(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
+        link.log_status(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
     }
     e.install(parked);
     // With nothing said yet there's nothing to pause: Cube holds until you speak.
@@ -1673,11 +1686,11 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
         let how = link.pause.how();
         link.set_state(State::Paused(how.clone()));
         let resume = format!("Resume with {}", crate::os::PAUSE_SHORT);
-        link.log(Kind::Pause, if how == STARTUP { format!("Started paused. {resume}.") } else { format!("paused ({how}). {resume}.") });
+        link.log_status(Kind::Pause, if how == STARTUP { format!("Started paused. {resume}.") } else { format!("paused ({how}). {resume}.") });
     } else if !said && !link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
-        link.log(Kind::Info, "Send a message to start watching");
+        link.log_status(Kind::Info, "Send a message to start watching");
     } else {
-        link.log(Kind::Info, format!("watching · model {}", e.client.model));
+        link.log_status(Kind::Info, format!("watching · model {}", e.client.model));
     }
     e.main_loop();
     if let Some((at, job)) = e.take_job() {
@@ -3441,14 +3454,14 @@ impl Engine<'_> {
     /// Rules that can't be used are said, not left out silently.
     fn report_rules(&self) {
         for e in &self.ctx.opts.guard.errors {
-            self.link.log(Kind::Error, format!("Security rule not in use · {e}"));
+            self.link.log_status(Kind::Error, format!("Security rule not in use · {e}"));
         }
     }
 
     /// Auto window needs a desktop that lets programs raise windows.
     fn report_scope(&self) {
         if self.cfg.scope == Scope::Auto && !ax::raises_windows() {
-            self.link.log(Kind::Error, "This desktop doesn’t let Cube bring windows to the front: Auto window works like Active window here");
+            self.link.log_status(Kind::Error, "This desktop doesn’t let Cube bring windows to the front: Auto window works like Active window here");
         }
     }
 
@@ -3906,6 +3919,8 @@ mod tests {
         let r = request(&e);
         assert!(r.matches(STOPPED_DURING).count() == 1 && r.contains("clicked"), "{r}");
         assert!(h.shared.lock().log().iter().filter(|e| e.kind == Kind::User).all(|e| e.restored));
+        // What each start says of itself doesn't pile up.
+        assert_eq!(h.shared.lock().log().iter().filter(|e| e.kind == Kind::Info).map(|e| e.restored).collect::<Vec<_>>(), [false]);
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());

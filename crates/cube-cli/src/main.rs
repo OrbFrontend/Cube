@@ -113,8 +113,7 @@ const PLATFORM_USAGE: &str = r#"
 
 Linux setup
   cube setup                 Enable accessibility and check desktop access
-  cube grant-capture [--force]
-                             Register this executable for KWin window capture
+  cube grant-capture         Register this executable for KWin window capture
   cube pause                 Toggle pause in the running Cube"#;
 
 #[cfg(windows)]
@@ -296,7 +295,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(target_os = "macos"))]
         "setup" => a.done().and_then(|_| setup()),
         #[cfg(target_os = "linux")]
-        "grant-capture" => grant_capture(a),
+        "grant-capture" => a.done().and_then(|_| grant_capture()),
         #[cfg(target_os = "linux")]
         "pause" => match a.done().map(|_| platform::shortcuts::send_pause())? {
             // Presses the pause shortcut of the running Cube: bind a key to this.
@@ -713,11 +712,10 @@ fn setup() -> Result<(), String> {
     if all && ready { Ok(()) } else { Err(format!("Setup checks flagged the items marked {}", os::NO)) }
 }
 
-/// `cube grant-capture [--force]` (the user's opt-in: Cube only prints this command).
+/// `cube grant-capture` (the user's opt-in: Cube only prints this command).
 #[cfg(target_os = "linux")]
-fn grant_capture(mut a: Args) -> Result<(), String> {
-    let force = a.flag("--force");
-    println!("{}", platform::session::grant_capture(force)?);
+fn grant_capture() -> Result<(), String> {
+    println!("{}", platform::session::grant_capture()?);
     // KWin may need a moment to see the refreshed service cache.
     for _ in 0..10 {
         if platform::screen::kwin_capture_allowed() {

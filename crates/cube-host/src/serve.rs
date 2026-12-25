@@ -41,7 +41,7 @@ pub fn open(cube: Handle, voice: Voice) -> Option<Serving> {
         Ok(s) => (Some(s), format!("Apps can connect at {}", path().display())),
         Err(e) => (None, e),
     };
-    shared.lock().push_log(Entry::new(ambient::clock(), Kind::Info, text));
+    shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, text));
     serving
 }
 

@@ -1,6 +1,7 @@
 //! Session state that decides whether Cube may look at the screen at all:
 //! screen locked, a password field focused, and what Cube can use.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::bus;
@@ -173,20 +174,54 @@ pub fn terminal_pid() -> Option<i32> {
 
 const GRANT_MARK: &str = "# Written by `cube grant-capture`: lets KWin give this binary window screenshots (ScreenShot2).";
 const SCREENSHOT2: &str = "org.kde.KWin.ScreenShot2";
+/// The one entry the app launcher shows; those of further binaries are hidden.
+const MAIN_ENTRY: &str = "cube.desktop";
 
-fn this_exe() -> Option<std::path::PathBuf> {
+fn this_exe() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.canonicalize().ok())
 }
 
-fn applications_dir() -> Option<std::path::PathBuf> {
+fn applications_dir() -> Option<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))?;
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
     Some(data.join("applications"))
 }
 
-fn desktop_file() -> Option<std::path::PathBuf> {
-    applications_dir().map(|d| d.join("cube.desktop"))
+/// The desktop entries in `dir` that `cube grant-capture` wrote, each with the binary it is for.
+fn grants(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cube") && n.ends_with(".desktop")))
+        .filter_map(|f| {
+            let text = std::fs::read_to_string(&f).ok().filter(|t| t.contains(GRANT_MARK))?;
+            let program = text.lines().find_map(|l| l.trim().strip_prefix("Exec=")).map(exec_program)?;
+            Some((f, program.into()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn is_for(program: &Path, exe: &Path) -> bool {
+    program.canonicalize().is_ok_and(|p| p == exe)
+}
+
+/// The file in `dir` for `exe`'s grant. Each binary has its own, so granting
+/// a debug build leaves the installed one its grant: the file it has, else
+/// one whose binary is gone, else a new one.
+fn grant_file(dir: &Path, exe: &Path) -> PathBuf {
+    let grants = grants(dir);
+    let had = grants.iter().find(|(_, p)| is_for(p, exe)).or_else(|| grants.iter().find(|(_, p)| matches!(p.try_exists(), Ok(false))));
+    if let Some((file, _)) = had {
+        return file.clone();
+    }
+    let free = |f: &PathBuf| f.symlink_metadata().is_err();
+    let main = dir.join(MAIN_ENTRY);
+    if free(&main) { main } else { (2..).map(|n| dir.join(format!("cube-{n}.desktop"))).find(free).expect("a free name") }
 }
 
 /// The command to paste into a terminal to grant fast capture.
@@ -217,14 +252,11 @@ fn exec_quote(s: &str) -> String {
     q.replace('\\', "\\\\")
 }
 
-/// Does `cube.desktop` grant ScreenShot2 to this binary? (A file check;
+/// Did `cube grant-capture` run for this binary? (A file check;
 /// `screen::kwin_capture_allowed` asks KWin itself.)
 fn granted_on_disk() -> bool {
-    let (Some(exe), Some(file)) = (this_exe(), desktop_file()) else { return false };
-    let Ok(text) = std::fs::read_to_string(file) else { return false };
-    let lists = text.lines().any(|l| l.trim().strip_prefix("X-KDE-DBUS-Restricted-Interfaces=").is_some_and(|v| v.split(',').any(|i| i.trim() == SCREENSHOT2)));
-    let exec = text.lines().find_map(|l| l.trim().strip_prefix("Exec=")).map(exec_program);
-    lists && exec.is_some_and(|p| std::path::Path::new(&p).canonicalize().ok().as_ref() == Some(&exe))
+    let (Some(exe), Some(dir)) = (this_exe(), applications_dir()) else { return false };
+    grants(&dir).iter().any(|(_, p)| is_for(p, &exe))
 }
 
 /// The program of an `Exec=` value (first argument, quotes removed).
@@ -253,25 +285,27 @@ pub fn capture_fix() -> Option<String> {
     (route() == Route::Kwin && !granted_on_disk() && !crate::screen::kwin_capture_allowed()).then(grant_command)
 }
 
-/// `cube grant-capture`: write ~/.local/share/applications/cube.desktop for
-/// this binary and refresh KDE's service cache. Returns what was done.
-pub fn grant_capture(force: bool) -> Result<String, String> {
-    let exe = this_exe().ok_or("can't tell where this binary is")?;
-    let file = desktop_file().ok_or("no HOME or XDG_DATA_HOME")?;
-    if let Ok(old) = std::fs::read_to_string(&file)
-        && !old.contains(GRANT_MARK)
-        && !force
-    {
-        return Err(format!("{} exists and wasn't written by Cube; rerun with --force to replace it", file.display()));
-    }
+/// Write `exe`'s desktop entry in `dir`, and return its path.
+fn write_grant(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
+    let file = grant_file(dir, exe);
+    let hidden = if file.ends_with(MAIN_ENTRY) { "" } else { "NoDisplay=true\n" };
     let text = format!(
-        "[Desktop Entry]\n{GRANT_MARK}\n# Rerun it if the binary moves (a release build lives elsewhere than a debug one).\n\
+        "[Desktop Entry]\n{GRANT_MARK}\n# Rerun it if the binary moves. Each binary (a release build, a debug one) has a file of its own.\n\
          Type=Application\nName=Cube\nComment=Operate desktop apps from the terminal\nExec={}\nTerminal=true\nIcon=utilities-terminal\n\
-         Categories=Utility;\nX-KDE-DBUS-Restricted-Interfaces={SCREENSHOT2}\n",
+         Categories=Utility;\n{hidden}X-KDE-DBUS-Restricted-Interfaces={SCREENSHOT2}\n",
         exec_quote(&exe.to_string_lossy())
     );
-    std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// `cube grant-capture`: write a desktop entry for this binary in
+/// ~/.local/share/applications and refresh KDE's service cache. Returns what
+/// was done.
+pub fn grant_capture() -> Result<String, String> {
+    let exe = this_exe().ok_or("can't tell where this binary is")?;
+    let file = write_grant(&applications_dir().ok_or("no HOME or XDG_DATA_HOME")?, &exe)?;
     // KWin reads desktop files through KService's cache (ksycoca).
     let refreshed = ["kbuildsycoca6", "kbuildsycoca5"].iter().find(|c| which(c)).is_some_and(|c| {
         std::process::Command::new(c).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
@@ -297,5 +331,39 @@ mod tests {
             assert_eq!(exec_program(&format!("{} --flag", exec_quote(p))), p, "{p}");
         }
         assert_eq!(exec_quote("/usr/bin/cube"), "/usr/bin/cube");
+    }
+
+    #[test]
+    fn each_binary_keeps_its_own_grant() {
+        let root = std::env::temp_dir().join(format!("cube-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let dir = root.join("applications");
+        let binary = |name: &str| {
+            let exe = root.join(name);
+            std::fs::write(&exe, "").unwrap();
+            exe
+        };
+        let has = |exe: &Path| grants(&dir).iter().filter(|(_, p)| is_for(p, exe)).count();
+        let (installed, debug, moved) = (binary("installed"), binary("a debug build"), binary("moved"));
+        let first = write_grant(&dir, &installed).unwrap();
+        let second = write_grant(&dir, &debug).unwrap();
+        assert_ne!(first, second);
+        assert_eq!((has(&installed), has(&debug), has(&moved)), (1, 1, 0));
+        // Only one shows in the launcher.
+        let hidden = |f: &Path| std::fs::read_to_string(f).unwrap().contains("NoDisplay=true");
+        assert!(!hidden(&first) && hidden(&second));
+        // Again: the same file.
+        assert_eq!(write_grant(&dir, &debug).unwrap(), second);
+        // A binary that is gone leaves its file to the next one.
+        std::fs::remove_file(&debug).unwrap();
+        assert_eq!(write_grant(&dir, &moved).unwrap(), second);
+        assert_eq!((has(&installed), has(&moved)), (1, 1));
+        // An entry Cube didn't write is left alone.
+        std::fs::write(&first, "[Desktop Entry]\nExec=/usr/bin/other\n").unwrap();
+        assert_ne!(write_grant(&dir, &installed).unwrap(), first);
+        assert!(std::fs::read_to_string(&first).unwrap().contains("/usr/bin/other"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
