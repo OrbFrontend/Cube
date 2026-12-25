@@ -98,6 +98,8 @@ struct Facts {
     /// The model's context in tokens, once asked: None inside if the
     /// endpoint's model list doesn't say.
     context: Option<Option<u64>>,
+    /// The most tokens the model writes in one reply, where that list says.
+    output: Option<u64>,
     /// How long its last tool calls took, latest last.
     took: Vec<Duration>,
 }
@@ -387,10 +389,19 @@ impl Client {
         h
     }
 
+    /// `max_tokens` where the route requires one and you set none: Cube's, or
+    /// the model's own maximum where that is known to be lower.
+    fn max_tokens(&self, r: &Route) -> Option<u64> {
+        let needed = r.protocol == Protocol::Anthropic && self.options.max_tokens.is_none();
+        needed.then(|| self.load(&self.model).output.unwrap_or(u64::MAX).min(options::MAX_TOKENS))
+    }
+
     /// The request body for this route, with or without cache markers.
-    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, prose: bool) -> Result<Vec<u8>, String> {
+    /// `max_tokens` is sent where you set none.
+    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, prose: bool, max_tokens: Option<u64>) -> Result<Vec<u8>, String> {
         let has_tools = tools.as_array().is_some_and(|t| !t.is_empty());
-        let (dialect, o) = (Dialect::of(&self.endpoint), &self.options);
+        let dialect = Dialect::of(&self.endpoint);
+        let o = Options { max_tokens: self.options.max_tokens.or(max_tokens), ..self.options.clone() };
         let fields = if prose { o.prose_fields(r.protocol, dialect, has_tools) } else { o.fields(r.protocol, dialect, has_tools) };
         let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
         match r.protocol {
@@ -465,7 +476,8 @@ impl Client {
         'routes: for (i, r) in routes.iter().enumerate() {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
-                let body = self.body(r, messages, tools, markers, prose)?;
+                let max_tokens = self.max_tokens(r);
+                let body = self.body(r, messages, tools, markers, prose, max_tokens)?;
                 let (status, text) = self.post(r, auth, body, &mut sent, prose)?;
                 let (status, text) = if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -501,6 +513,15 @@ impl Client {
                     eprintln!("Model endpoint probe: {} answered HTTP {status}; trying {}", r.url, routes[i + 1].url);
                     first.get_or_insert_with(|| self.describe(r, status, &text));
                     continue 'routes;
+                }
+                // Messages refuses more `max_tokens` than the model writes: ask
+                // the model list, and send again if it says less than was sent.
+                if max_tokens.is_some() && (status == 400 || status == 422) {
+                    self.context_tokens();
+                    if self.max_tokens(r) != max_tokens {
+                        eprintln!("Model recovery: HTTP {status}; retrying with the model's own output limit.");
+                        continue;
+                    }
                 }
                 // A strict schema can refuse the markers' shape: learned only
                 // if the unmarked retry is accepted.
@@ -634,18 +655,18 @@ impl Client {
         if let Some(known) = self.load(&self.model).context {
             return known;
         }
-        let found = match self.model_entries() {
+        let (context, output) = match self.model_entries() {
             Ok((r, data)) => {
                 let dialect = Dialect::of(&r.url);
                 let entry = data.iter().find(|m| m["id"].as_str().is_some_and(|id| dialect.normalize_model_id(id.trim()) == self.model));
-                entry.and_then(context_of)
+                (entry.and_then(context_of), entry.and_then(output_of))
             }
-            Err(NoList::Refused(_)) => None,
+            Err(NoList::Refused(_)) => (None, None),
             // Stopped, or the endpoint out of reach: asked again next time.
             Err(NoList::Unanswered(_)) => return None,
         };
-        self.update(&self.model, |f| f.context = Some(found));
-        found
+        self.update(&self.model, |f| (f.context, f.output) = (Some(context), output));
+        context
     }
 
     /// The endpoint's model list as it answers it, and the route that did.
@@ -726,6 +747,13 @@ fn context_of(entry: &Value) -> Option<u64> {
         return size[1].as_str()?.parse().ok().filter(|n| *n > 0);
     }
     n("/context_length").or_else(|| n("/context_window")).or_else(|| n("/max_input_tokens"))
+}
+
+/// The most a model writes in one reply, from its model-list entry: Anthropic
+/// lists `max_tokens`, OpenRouter `top_provider.max_completion_tokens`.
+fn output_of(entry: &Value) -> Option<u64> {
+    let n = |p: &str| entry.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0);
+    n("/max_tokens").or_else(|| n("/top_provider/max_completion_tokens"))
 }
 
 /// Messages for chat/completions without Cube's Anthropic field; without
@@ -1026,6 +1054,26 @@ mod tests {
         assert_eq!(seen[0].2["tool_choice"]["type"], "auto");
         assert!(seen[0].2.get("temperature").is_none());
         assert_eq!(seen[0].2["system"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    /// The markers aren't blamed for it, and later requests know.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_model_that_writes_less_gets_its_own_maximum() {
+        let refusal = json!({"error":{"message":"max_tokens: too many"}}).to_string();
+        let list = json!({"data":[{"id":"test","max_input_tokens":9000,"max_tokens":700}]}).to_string();
+        let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
+        let (addr, server) = serve(vec![(400, refusal), (200, list), (200, reply.clone()), (200, reply)]);
+        let c = test_client(format!("{addr}/v1/messages"));
+        c.one_tool_call(&turn(), &json!([])).unwrap();
+        c.one_tool_call(&turn(), &json!([])).unwrap();
+        assert_eq!(c.context_tokens(), Some(9000));
+        let seen = server.join().unwrap();
+        assert!(seen[0].2["max_tokens"].as_u64() > Some(700) && seen[1].0.starts_with("GET /v1/models"));
+        for (_, _, body) in &seen[2..] {
+            assert_eq!(body["max_tokens"], 700);
+            assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        }
     }
 
     #[test]

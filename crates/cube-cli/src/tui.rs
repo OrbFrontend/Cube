@@ -41,7 +41,7 @@ use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
-use cube_llm::route::PRESETS;
+use cube_llm::route::{PRESETS, Protocol};
 use cube_llm::transcript::CONTEXT;
 
 use cube_host::Voice;
@@ -857,7 +857,7 @@ fn tool_help(name: &str) -> &'static str {
 
 const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
-const MAX_TOKENS: [Option<u64>; 6] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384)];
+const MAX_TOKENS: [Option<u64>; 9] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384), Some(32_000), Some(64_000), Some(cube_llm::options::MAX_TOKENS)];
 const CONTEXTS: [u64; 7] = [8_000, 16_000, 32_000, 64_000, CONTEXT, 200_000, 1_000_000];
 const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
 const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
@@ -885,6 +885,21 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
+fn tokens(n: u64) -> String {
+    format!("{} tokens", cube_llm::options::token_count(n))
+}
+
+/// A typed token count: 16000 or 16k.
+fn typed_tokens(v: &str) -> Option<u64> {
+    let (digits, scale) = v.strip_suffix(['k', 'K']).map_or((v, 1), |digits| (digits, 1000));
+    digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// `max_tokens` when none is set: Messages requires one, so Cube sends its own.
+fn unset_max_tokens(protocol: Protocol) -> Option<u64> {
+    (protocol == Protocol::Anthropic).then_some(cube_llm::options::MAX_TOKENS)
+}
+
 impl Opt {
     /// What the option does, or what the choice it is on does.
     fn help(self, o: &Options) -> &'static str {
@@ -897,7 +912,7 @@ impl Opt {
     fn helps() -> impl Iterator<Item = &'static str> {
         OPTS.iter().map(|o| o.2).chain(TOOL_CHOICES.map(tool_choice_help))
     }
-    fn value(self, o: &Options, protocol: cube_llm::route::Protocol) -> String {
+    fn value(self, o: &Options, protocol: Protocol) -> String {
         match self {
             Opt::Temperature => match &o.temperature {
                 Param::Cube => o.cube_temperature(protocol).map_or_else(|| "Cube default".into(), |t| format!("Cube default ({t})")),
@@ -905,11 +920,8 @@ impl Opt {
                 Param::Set(t) => num(*t),
             },
             Opt::TopP => o.top_p.map_or("Provider default".into(), num),
-            Opt::MaxTokens => o.max_tokens.map_or_else(|| match protocol {
-                cube_llm::route::Protocol::Anthropic => format!("Cube default ({})", cube_llm::options::MAX_TOKENS),
-                cube_llm::route::Protocol::OpenAi => "Provider default".into(),
-            }, |n| n.to_string()),
-            Opt::Context => format!("{} tokens", cube_llm::options::token_count(o.context.unwrap_or(CONTEXT))),
+            Opt::MaxTokens => o.max_tokens.or(unset_max_tokens(protocol)).map_or("Provider default".into(), tokens),
+            Opt::Context => tokens(o.context.unwrap_or(CONTEXT)),
             Opt::Reasoning => o.reasoning.clone().unwrap_or_else(|| "Provider default".into()),
             Opt::ToolChoice => match o.tool_choice {
                 ToolChoice::Auto => "Auto".into(),
@@ -938,11 +950,16 @@ impl Opt {
             Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
         }
     }
-    fn adjust(self, o: &mut Options, dir: i32) {
+    fn adjust(self, o: &mut Options, protocol: Protocol, dir: i32) {
         match self {
             Opt::Temperature => o.temperature = step(&TEMPERATURES, &o.temperature, dir),
             Opt::TopP => o.top_p = step(&TOP_PS, &o.top_p, dir),
-            Opt::MaxTokens => o.max_tokens = step(&MAX_TOKENS, &o.max_tokens, dir),
+            Opt::MaxTokens => {
+                // Where unset already is one of the counts, it is one step, not two.
+                let unset = unset_max_tokens(protocol);
+                let list = &MAX_TOKENS[usize::from(unset.is_some())..];
+                o.max_tokens = step(list, &o.max_tokens.or(unset), dir).filter(|&n| Some(n) != unset);
+            }
             Opt::Context => {
                 let current = o.context.unwrap_or(CONTEXT);
                 let next = if dir < 0 {
@@ -967,11 +984,10 @@ impl Opt {
         match self {
             Opt::Temperature => o.temperature = if v.is_empty() { Param::Cube } else { Param::Set(number()?) },
             Opt::TopP => o.top_p = if v.is_empty() { None } else { Some(number()?) },
-            Opt::MaxTokens => o.max_tokens = if v.is_empty() { None } else { Some(v.parse().map_err(|_| format!("“{v}” isn’t a whole number"))?) },
+            Opt::MaxTokens => o.max_tokens = if v.is_empty() { None } else { Some(typed_tokens(v).ok_or_else(|| format!("“{v}” isn’t a whole number"))?) },
             Opt::Context if v.is_empty() => o.context = None,
             Opt::Context => {
-                let (digits, scale) = v.strip_suffix(['k', 'K']).map_or((v, 1), |digits| (digits, 1000));
-                let size = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(scale))
+                let size = typed_tokens(v)
                     .filter(|&n| n >= CONTEXTS[0])
                     .ok_or("Enter at least 8,000 tokens, like 16k or 16000.")?;
                 o.context = (size != CONTEXT).then_some(size);
@@ -1424,6 +1440,7 @@ impl App {
         let Some(p) = &mut self.opts else { return };
         let row = OPTS[p.sel].0;
         let mut o = self.cfg.options();
+        let protocol = cube_llm::route::deterministic(&self.cfg.endpoint()).protocol;
         if let Some(ed) = &mut p.edit {
             match k.code {
                 KeyCode::Esc => p.edit = None,
@@ -1442,9 +1459,9 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => return self.opts = None,
             KeyCode::Up | KeyCode::Char('k') => return p.sel = (p.sel + OPTS.len() - 1) % OPTS.len(),
             KeyCode::Down | KeyCode::Char('j') => return p.sel = (p.sel + 1) % OPTS.len(),
-            KeyCode::Left | KeyCode::Char('h') if row.steps() => row.adjust(&mut o, -1),
-            KeyCode::Right | KeyCode::Char('l') if row.steps() => row.adjust(&mut o, 1),
-            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => row.adjust(&mut o, 1),
+            KeyCode::Left | KeyCode::Char('h') if row.steps() => row.adjust(&mut o, protocol, -1),
+            KeyCode::Right | KeyCode::Char('l') if row.steps() => row.adjust(&mut o, protocol, 1),
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => row.adjust(&mut o, protocol, 1),
             KeyCode::Enter | KeyCode::Char(' ') => return p.edit = Some(Editor::new(&row.edit_value(&o))),
             KeyCode::Delete | KeyCode::Backspace => _ = row.set_text(&mut o, ""),
             _ => return,
@@ -2760,8 +2777,8 @@ impl App {
         let dim = Style::new().dark_gray();
         let sends = o.fields(route.protocol, cube_llm::route::Dialect::of(&endpoint), true);
         let shape = match route.protocol {
-            cube_llm::route::Protocol::OpenAi => "chat/completions",
-            cube_llm::route::Protocol::Anthropic => "Messages",
+            Protocol::OpenAi => "chat/completions",
+            Protocol::Anthropic => "Messages",
         };
         let sends = Line::from(vec![Span::styled(format!("Sends ({shape}): "), dim), Span::raw(serde_json::Value::Object(sends).to_string())]);
         let sends = wrap_line(&sends, width);
@@ -4926,6 +4943,29 @@ mod tests {
         cfg.set_model("openai/gpt-5.2");
         a.commit(cfg);
         assert!(a.cfg.options().is_default());
+    }
+
+    #[test]
+    fn max_output_tokens_steps_through_each_choice_once() {
+        for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+            for dir in [-1, 1] {
+                let mut o = Options::default();
+                let mut shown = vec![];
+                loop {
+                    shown.push(Opt::MaxTokens.value(&o, protocol));
+                    Opt::MaxTokens.adjust(&mut o, protocol, dir);
+                    if o.is_default() {
+                        break;
+                    }
+                }
+                let distinct: std::collections::HashSet<_> = shown.iter().collect();
+                assert_eq!(distinct.len(), shown.len(), "{shown:?}");
+            }
+        }
+        let mut o = Options::default();
+        Opt::MaxTokens.set_text(&mut o, "20k").unwrap();
+        assert_eq!(o.max_tokens, Some(20_000));
+        assert!(Opt::MaxTokens.set_text(&mut o, "lots").is_err());
     }
 
     #[test]

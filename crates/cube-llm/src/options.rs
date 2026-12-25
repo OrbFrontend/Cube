@@ -56,10 +56,10 @@ impl ToolChoice {
 
 /// Cube's temperature.
 pub const TEMPERATURE: f64 = 0.2;
-/// Messages requires `max_tokens`: Cube's when none is set. Reasoning counts
-/// too. A reply this long still fits in the 180 s a request gets, down to
-/// about 46 tokens a second.
-pub const MAX_TOKENS: u64 = 8192;
+/// Messages requires `max_tokens`: Cube's when none is set, all that current
+/// Claude models write in one reply, reasoning included. A model that writes
+/// less gets its own maximum (`Client::max_tokens`).
+pub const MAX_TOKENS: u64 = 128_000;
 /// Fields that carry the conversation: extra fields never replace them.
 pub const RESERVED: [&str; 5] = ["model", "messages", "tools", "system", "stream"];
 
@@ -199,7 +199,7 @@ impl Options {
             parts.push(format!("Top P {p}"));
         }
         if let Some(n) = self.max_tokens {
-            parts.push(format!("max tokens {n}"));
+            parts.push(format!("max tokens {}", token_count(n)));
         }
         if let Some(r) = &self.reasoning {
             parts.push(format!("reasoning {r}"));
