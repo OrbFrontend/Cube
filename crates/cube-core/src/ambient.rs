@@ -133,6 +133,8 @@ pub enum State {
     Starting,
     Unavailable(String),
     WaitingForApp(String),
+    /// Cube is bringing this app forward for a run.
+    Switching(String),
     /// Paused by you; the reason says how.
     Paused(String),
     /// Only shown: you paused, and the engine is still ending what it was doing.
@@ -141,6 +143,8 @@ pub enum State {
     Resuming,
     /// Held automatically; resumes when the reason goes away.
     Held(String),
+    /// Held until something in particular happens: why, and what it waits for.
+    HeldUntil { why: String, until: String },
     /// The model ended the conversation, for this reason: no looks until you write.
     Ended(String),
     /// Nothing new on screen, or waiting for the next look.
@@ -155,7 +159,10 @@ pub enum State {
     Replying,
     Approval,
     Question(String),
+    /// Taking desktop actions.
     Acting,
+    /// Running a shell command.
+    Running,
 }
 
 /// What Cube shows: the engine writes it, and the TUI, `cube ambient`'s
@@ -369,7 +376,7 @@ impl Drop for Guard<'_> {
 /// How Cube was paused when it starts paused.
 const STARTUP: &str = "startup";
 /// How a pause by a security rule's Stop is marked.
-const SECURITY_PAUSE: &str = "a security rule";
+pub const SECURITY_PAUSE: &str = "a security rule";
 
 /// What a model call answers when pausing ended it.
 const LOOK_PAUSED: &str = "Model request stopped: Cube was paused";
@@ -751,6 +758,14 @@ impl Link {
     /// A message to the user, and the face that goes with it.
     fn tell(&self, text: &str, expression: Option<String>) {
         self.shared.lock().push_log(Entry { expression, ..Entry::new(clock(), Kind::Tell, text) });
+    }
+
+    /// The work the state names has ended: back to watching.
+    fn settle_state(&self) {
+        let mut s = self.shared.lock();
+        if matches!(s.state, State::Looking(_) | State::Replying | State::Acting | State::Running | State::Switching(_)) {
+            s.state = State::Watching;
+        }
     }
 
     fn set_state(&self, st: State) {
@@ -1167,6 +1182,8 @@ struct Engine<'a> {
     /// The terminal the TUI runs in.
     home: Option<i32>,
     held: Option<String>,
+    /// What the hold `follow_front` just reported waits for, if it has an end to name.
+    until: Option<String>,
     /// A security rule holds: why, and since when. Looks still come as the
     /// screen changes, and the first that passes ends it.
     secured: Option<(String, Instant)>,
@@ -1369,6 +1386,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         stopped: None,
         home,
         held: None,
+        until: None,
         secured: None,
         transcript,
         earlier,
@@ -1471,6 +1489,8 @@ impl Engine<'_> {
             if let Err(e) = self.tick() {
                 self.ctx.release_cursor();
                 self.link.log(Kind::Error, e);
+                // What failed is over.
+                self.link.settle_state();
                 self.next_check = Instant::now() + Duration::from_secs(1);
             }
         }
@@ -1904,10 +1924,16 @@ impl Engine<'_> {
             Some(w) => {
                 self.ctx.release_cursor();
                 self.drop_batch_frame();
-                self.link.set_state(State::Held(w.clone()));
+                self.link.set_state(match self.until.take() {
+                    Some(until) => State::HeldUntil { why: w.clone(), until },
+                    None => State::Held(w.clone()),
+                });
                 self.link.log(Kind::Hold, w.clone());
             }
-            None => self.link.log(Kind::Hold, "Hold cleared"),
+            None => {
+                self.link.set_state(State::Watching);
+                self.link.log(Kind::Hold, "Hold cleared");
+            }
         }
         self.held = why;
         self.relook();
@@ -1993,7 +2019,7 @@ impl Engine<'_> {
         if Instant::now() > by {
             return Err(format!("Not switching to {app}: you asked over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
         }
-        self.link.set_state(State::WaitingForApp(app.clone()));
+        self.link.set_state(State::Switching(app.clone()));
         // Raised first so activation surfaces it, and again if the app
         // brought another of its windows forward anyway.
         let win = self.target_win.and_then(screen::window).filter(|w| w.pid == pid);
@@ -2014,17 +2040,21 @@ impl Engine<'_> {
     /// Check and follow the same front app. Never select an unchecked
     /// second pid between the exclusion check and the window lookup.
     fn follow_front(&mut self) -> Result<(), String> {
+        self.until = None;
         if self.inbox.is_empty() && self.earlier.is_empty() && self.heard.is_empty() {
             self.track_target();
             return Err("Waiting for your first message".into());
         }
         if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == MALFORMED) {
+            self.until = Some("Waiting for your message.".into());
             return Err(format!("The model's desktop actions were malformed {n} times in a row · write to go on"));
         }
         if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == CUT_OFF) {
+            self.until = Some("Waiting for your message or a higher Max output tokens in Request options.".into());
             return Err(format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Request options or write to go on"));
         }
         if let Some((name, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
+            self.until = Some(format!("Waiting for your message or {name} turned on in Settings › Tools."));
             return Err(format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"));
         }
         if self.tools_on().is_empty() {
@@ -2038,6 +2068,7 @@ impl Engine<'_> {
         }
         // Before Cube's own window: a chat there spends too.
         if self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour {
+            self.until = Some(format!("Waiting for hourly spend to drop below ${:.2}.", self.cfg.budget_per_hour));
             return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
         }
         let pid = ax::frontmost_pid().map_err(|e| e.to_string())?;
@@ -2265,7 +2296,10 @@ impl Engine<'_> {
             let (thumb, frame) = match grabbed {
                 Ok(r) => r,
                 // Your own view must work; another display can fail alone (unplugged meanwhile).
-                Err(e) if here => return Err(e),
+                Err(e) if here => {
+                    self.link.set_state(State::Held("Can’t capture the screen. Retrying.".into()));
+                    return Err(e);
+                }
                 Err(_) => continue,
             };
             moved |= this_moved && !refuted;
@@ -2641,7 +2675,7 @@ impl Engine<'_> {
                 // Pausing or quitting stops a command that is running.
                 let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst);
                 // It can take minutes: shown as work, not as a look.
-                link.set_state(State::Acting);
+                link.set_state(State::Running);
                 let (summary, result) = code.call(&call.args, &|q: &str| link.ask(ApprovalScope::ShellCommand, q, notify), &halt);
                 agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": summary}));
                 self.link.log(Kind::Act, summary.clone());

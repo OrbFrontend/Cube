@@ -165,10 +165,13 @@ fn find(cmd: &str) -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// The model is told where the user started Cube, often the project they mean:
+/// from the empty work dir alone it searched all of home for it.
 pub fn schema() -> Value {
     let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
+    let started = std::env::current_dir().map(|d| format!(" The user started Cube in {}.", d.display())).unwrap_or_default();
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a {} command. It starts in the working directory and can read and write the user's files anywhere. Network access enabled.{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr; a long one has its middle cut and names the file that has the rest.", shell().name),
+        "description":format!("Run a {} command. It starts in a new, empty folder unless the user chose another, and can read and write the user's files anywhere.{started} Network access enabled.{scripting} Each command is a new shell without a terminal, so anything that prompts for input fails. Background processes stop when the command ends. Returns exit status, stdout and stderr; a long one has its middle cut and names the file that has the rest.", shell().name),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string"},"timeout_s":{"type":"number","description":format!("default {TIMEOUT}, max {TIMEOUT_MAX}")}}}}})
 }
@@ -482,11 +485,14 @@ pub struct Ran {
 impl Ran {
     /// `ended` None: the timeout or a halt stopped it.
     fn new(ended: Option<String>, timeout: f64, halted: bool, stdout: Text, stderr: Text) -> Self {
+        // Most programs hold back what they write to a pipe until they have a
+        // few kB: a grep stopped here had found its matches and shown none.
+        let lost = "Output its programs had not written out yet is lost: none shown doesn't mean none found.";
         let status = match ended {
             Some(ended) => ended,
             None if halted => HALTED.into(),
-            None if timeout < TIMEOUT_MAX => format!("Command stopped after the {timeout:.0} s timeout; `timeout_s` can be up to {TIMEOUT_MAX}"),
-            None => format!("Command stopped after the {timeout:.0} s timeout, the longest there is"),
+            None if timeout < TIMEOUT_MAX => format!("Command stopped after the {timeout:.0} s timeout; `timeout_s` can be up to {TIMEOUT_MAX}\n{lost}"),
+            None => format!("Command stopped after the {timeout:.0} s timeout, the longest there is\n{lost}"),
         };
         Self { status, output: Some((stdout, stderr)) }
     }
@@ -660,7 +666,7 @@ mod process_tests {
         let (out, elapsed) = shell_command("echo before; sleep 38.4; echo after", 1.0, "timeout");
         assert_sleep_gone("38.4");
         assert!((1.0..3.0).contains(&elapsed.as_secs_f64()), "{elapsed:?}");
-        assert!(out.starts_with("Command stopped after the 1 s timeout; `timeout_s` can be up to 600\nProcesses still running"), "{out}");
+        assert!(out.starts_with("Command stopped after the 1 s timeout") && out.contains("\nProcesses still running"), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
 
@@ -685,7 +691,8 @@ mod process_tests {
         assert!(out.contains("\n5000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
         assert!(out.len() < SHOWN + 300, "{}", out.len());
         let (out, _) = shell_command("yes", 1.0, "endless");
-        assert!(out.contains("timeout") && out.contains("bytes cut here") && out.len() < SHOWN + 300, "{out}");
+        let shown = out.split_once("stdout:\n").map_or(0, |(_, o)| o.len());
+        assert!(out.contains("timeout") && out.contains("bytes cut here") && shown < SHOWN + 300, "{shown}");
     }
 
     pub(super) fn progress_and_no_output() {

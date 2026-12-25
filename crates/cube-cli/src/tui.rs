@@ -1191,20 +1191,26 @@ fn redraw_tails(buf: &mut Buffer, wide: &mut Vec<Position>) {
 fn state_shown(st: &State) -> (&'static str, Color, String) {
     match st {
         State::Starting => ("STARTING", Color::Blue, "Starting Cube.".into()),
-        State::Unavailable(why) => ("NOT READY", Color::Yellow, why.clone()),
+        State::Unavailable(why) => ("NOT READY", Color::Yellow, why.split(cube_core::config::KEYS_PAGE).next().unwrap_or(why).into()),
         State::Held(why) => ("ON HOLD", Color::Blue, why.clone()),
-        State::Ended(why) => ("ENDED", Color::Blue, format!("{why} Write to go on.")),
+        State::HeldUntil { until, .. } => ("ON HOLD", Color::Blue, until.clone()),
+        State::Ended(_) => ("ENDED", Color::Blue, "Waiting for your next message.".into()),
         State::WaitingForApp(app) => ("WAITING FOR APP", Color::Blue, format!("Switch back to {app} to continue the plan.")),
-        State::Paused(how) => ("PAUSED", Color::Yellow, format!("Paused ({how}). Resume with Esc or {}.", cube_core::os::PAUSE_SHORT)),
+        State::Switching(app) => ("SWITCHING", Color::Blue, format!("Switching to {app}.")),
+        State::Paused(how) => {
+            let by = if how.starts_with(ambient::SECURITY_PAUSE) { format!(" by {how}") } else { String::new() };
+            ("PAUSED", Color::Yellow, format!("Paused{by}. Resume with Esc or {}.", cube_core::os::PAUSE_SHORT))
+        }
         State::Pausing => ("PAUSING", Color::Yellow, "Pausing.".into()),
         State::Resuming => ("RESUMING", Color::Green, "Resuming.".into()),
         State::Watching => ("WATCHING", Color::Green, "Watching for screen changes.".into()),
         State::Yielding => ("WAITING FOR IDLE", Color::Cyan, "Waiting for you to finish typing or using the mouse.".into()),
         State::Looking(view) => ("LOOKING", Color::Magenta, format!("Looking at {view}.")),
-        State::Replying => ("REPLYING", Color::Magenta, "Replying without a screenshot.".into()),
-        State::Question(_) => ("QUESTION", Color::LightYellow, "Waiting for your answer.".into()),
-        State::Approval => ("APPROVAL", Color::LightYellow, "Answer the request below.".into()),
-        State::Acting => ("ACTING", Color::LightRed, cube_core::os::ACTING_NOTE.into()),
+        State::Replying => ("REPLYING", Color::Magenta, "Replying.".into()),
+        State::Question(_) => ("WAITING FOR ANSWER", Color::LightYellow, "Waiting for your answer.".into()),
+        State::Approval => ("WAITING FOR APPROVAL", Color::LightYellow, "Answer the request below.".into()),
+        State::Acting => ("ACTING", Color::LightRed, "Taking desktop actions.".into()),
+        State::Running => ("ACTING", Color::LightRed, "Running a shell command.".into()),
     }
 }
 
@@ -3173,6 +3179,19 @@ mod tests {
 
     /// The console keeps the second half of a double-width character that is
     /// overwritten by its first cell only: both have to be drawn again.
+    #[test]
+    fn state_says_only_what_is_so_now() {
+        let text = |st: State| state_shown(&st).2;
+        assert_eq!(text(State::Ended("Reported the thread.".into())), "Waiting for your next message.");
+        assert!(text(State::Paused("Esc in Cube".into())).starts_with("Paused. Resume with "));
+        assert!(text(State::Paused(format!("{}: Card", ambient::SECURITY_PAUSE))).starts_with("Paused by a security rule: Card. "));
+        assert_eq!(text(State::HeldUntil { why: "Too much".into(), until: "Waiting for less.".into() }), "Waiting for less.");
+        let key = format!("No API key. Set one in Settings.{}https://example.com/keys.", cube_core::config::KEYS_PAGE);
+        assert_eq!(text(State::Unavailable(key)), "No API key. Set one in Settings.");
+        assert_eq!(text(State::Switching("Notes".into())), "Switching to Notes.");
+        assert_eq!(text(State::Running), "Running a shell command.");
+    }
+
     #[test]
     fn both_halves_of_a_gone_wide_character_are_redrawn() {
         let area = Rect::new(0, 0, 6, 1);

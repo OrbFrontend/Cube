@@ -18,7 +18,6 @@ mod imp {
     pub const CANCEL_KEY: &str = "Esc";
     pub const TASK_INPUT_HELP: &str = "Esc cancels. A mouse click or another key press prompts you to continue.";
     pub const INPUT_STOPS_ACTIONS: &str = "A mouse click or key press stops desktop actions.";
-    pub const ACTING_NOTE: &str = "A mouse click or key press stops desktop actions. Esc also pauses Cube.";
     pub const ESC_PAUSES: &str = "Esc also pauses Cube while it’s taking desktop actions.";
     pub const PERM_AX: &str = "Accessibility · Read and operate app controls";
     pub const PERM_SCREEN: &str = "Screen Recording · Capture windows and displays";
@@ -50,7 +49,6 @@ mod imp {
     pub const CANCEL_KEY: &str = "the pause shortcut";
     pub const TASK_INPUT_HELP: &str = "The desktop pause shortcut cancels. Esc also cancels on X11. Other detected input prompts you to continue.";
     pub const INPUT_STOPS_ACTIONS: &str = "Mouse and keyboard activity stops desktop actions on Wayland. On X11, clicks and key presses stop them.";
-    pub const ACTING_NOTE: &str = "The desktop pause shortcut stops desktop actions and pauses Cube.";
     pub const ESC_PAUSES: &str = "On X11, Esc also pauses Cube while it’s taking desktop actions.";
     pub const PERM_AX: &str = "Accessibility (AT-SPI) · Read and operate app controls";
     pub const PERM_SCREEN: &str = "Screen capture · KWin, X11, or desktop screen sharing";
@@ -82,7 +80,6 @@ mod imp {
     pub const CANCEL_KEY: &str = "Esc";
     pub const TASK_INPUT_HELP: &str = "Esc cancels. A mouse click or another key press prompts you to continue.";
     pub const INPUT_STOPS_ACTIONS: &str = "A mouse click or key press stops desktop actions.";
-    pub const ACTING_NOTE: &str = "A mouse click or key press stops desktop actions. Esc also pauses Cube.";
     pub const ESC_PAUSES: &str = "Esc also pauses Cube while it’s taking desktop actions.";
     pub const PERM_AX: &str = "UI Automation · Read and operate app controls";
     pub const PERM_SCREEN: &str = "Screen capture · Windows and displays";

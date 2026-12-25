@@ -55,7 +55,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `acting` | | Clicking and typing, or running a shell command. **Get out of the way** (see below) |
 | `approval` | | Waiting on `approval` |
 | `question` | the question | Waiting for the user's answer |
-| `waiting_for_app` | app | Waiting for the user to switch back to it |
+| `waiting_for_app` | app | Waiting for this app to be in front: the user switches back to it, or Cube is bringing it forward |
 
 `approval`, while one is open:
 

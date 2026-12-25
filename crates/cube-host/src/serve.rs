@@ -53,11 +53,11 @@ fn status(s: &Shared) -> Value {
     let (state, detail) = match s.shown_state() {
         State::Starting => ("starting", None),
         State::Unavailable(why) => ("unavailable", Some(why)),
-        State::WaitingForApp(app) => ("waiting_for_app", Some(app)),
+        State::WaitingForApp(app) | State::Switching(app) => ("waiting_for_app", Some(app)),
         State::Paused(how) => ("paused", Some(how)),
         State::Pausing => ("pausing", None),
         State::Resuming => ("resuming", None),
-        State::Held(why) => ("held", Some(why)),
+        State::Held(why) | State::HeldUntil { why, .. } => ("held", Some(why)),
         State::Ended(why) => ("ended", Some(why)),
         State::Watching => ("watching", None),
         State::Yielding => ("yielding", None),
@@ -65,7 +65,7 @@ fn status(s: &Shared) -> Value {
         State::Replying => ("replying", None),
         State::Approval => ("approval", None),
         State::Question(q) => ("question", Some(q)),
-        State::Acting => ("acting", None),
+        State::Acting | State::Running => ("acting", None),
     };
     let approval = s.pending.as_ref().map(|a| {
         let scope = match a.scope {

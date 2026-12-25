@@ -280,7 +280,7 @@ impl Config {
         }
         let e = self.endpoint();
         let p = cube_llm::route::preset(&e);
-        let page = p.map(|p| p.keys_page).filter(|u| !u.is_empty()).map(|u| format!(" Make one at {u}.")).unwrap_or_default();
+        let page = p.map(|p| p.keys_page).filter(|u| !u.is_empty()).map(|u| format!("{KEYS_PAGE}{u}.")).unwrap_or_default();
         let var = p.map(|p| p.key_var).filter(|v| !v.is_empty()).unwrap_or("CUBE_API_KEY");
         if self.settings_only {
             // Tasks don't read the environment: say so when the key is there.
@@ -305,6 +305,9 @@ impl Config {
         self.endpoint() == other.endpoint() && self.api_key().0 == other.api_key().0
     }
 }
+
+/// Where a missing key's message goes on to the page that makes one.
+pub const KEYS_PAGE: &str = " Make one at ";
 
 /// Cube's settings folder (`cube_dirs::config`).
 pub fn dir() -> PathBuf {
