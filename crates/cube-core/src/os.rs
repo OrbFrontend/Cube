@@ -27,7 +27,8 @@ mod imp {
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
     pub const CODE_HELP: &str = "Enable commands in zsh. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
-    pub const SCREEN_HELP: &str = "Active window captures one app window. Auto window also lets Cube bring other windows to the front, and sends the titles of all open windows to the model. Displays captures one display at a time, starting with the active window’s.";
+    pub const WINDOW_HELP: &str = "Cube captures one app window.";
+    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
     /// Marks: Cube itself, done or fine, not so, and a step of a plan.
@@ -58,7 +59,8 @@ mod imp {
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as desktop notifications while another app has focus.";
     pub const CODE_HELP: &str = "Enable commands in Bash (or sh if Bash is unavailable) with bubblewrap. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
-    pub const SCREEN_HELP: &str = "Active window captures one app window. Auto window (not on GNOME) also lets Cube bring other windows to the front, and sends the titles of all open windows to the model. Displays captures one display at a time, starting with the active window’s. Some Wayland desktops supply the shared display instead of a window.";
+    pub const WINDOW_HELP: &str = "Cube captures one app window. Some Wayland desktops supply the shared display instead.";
+    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). The titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Shift while dragging.";
     /// Marks: Cube itself, done or fine, not so, and a step of a plan.
@@ -89,7 +91,8 @@ mod imp {
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
     pub const CODE_HELP: &str = "Enable commands in Windows PowerShell. Approve one command or the current shell session. Approval Off skips these prompts.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
-    pub const SCREEN_HELP: &str = "Active window captures one app window. Auto window also lets Cube bring other windows to the front, and sends the titles of all open windows to the model. Displays captures one display at a time, starting with the active window’s.";
+    pub const WINDOW_HELP: &str = "Cube captures one app window.";
+    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
     /// The TUI takes the mouse: how to select past the edges of a box. Shift works in
     /// Windows Terminal only.
     pub const SELECT_TEXT: &str = "Right-click pastes, like Ctrl+V. For the terminal’s own selection, hold Shift while dragging (Windows Terminal).";

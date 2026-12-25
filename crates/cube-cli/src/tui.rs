@@ -339,7 +339,8 @@ enum Field {
     Updates,
 }
 
-/// Each setting, with its label and help.
+/// Each setting, with its label and help (empty where each choice has its
+/// own: `Field::help`).
 const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Endpoint, "Endpoint", "Choose a provider or enter an OpenAI-compatible or Anthropic server URL."),
     (Field::ApiKey, "  API key", "Cube saves a separate key for each endpoint. Leave blank to use an environment variable or connect without a key."),
@@ -347,9 +348,9 @@ const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Options, "    Request options", "Adjust reply length, conversation history and other settings for this model."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
-    (Field::Approval, "Approval", "Always asks before desktop actions. Changes only asks before actions like sending a message. Off skips all prompts, even for enabled shell commands."),
+    (Field::Approval, "Approval", ""),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
-    (Field::Screen, "Capture scope", cube_core::os::SCREEN_HELP),
+    (Field::Screen, "Capture scope", ""),
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
     (Field::Quiet, "Idle time before desktop actions", "How long Cube waits after you stop typing or moving the mouse."),
     (Field::MinLook, "Minimum time between looks", "Space out looks to reduce costs. Cube can still look right after it changes the screen."),
@@ -372,6 +373,18 @@ impl Field {
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
         !matches!(self, Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Security)
+    }
+    /// What the setting does, or what the choice it is on does.
+    fn help(self, c: &Config) -> &'static str {
+        match self {
+            Field::Approval => c.approval_policy.describe(),
+            Field::Screen => c.scope.describe(),
+            _ => FIELDS.iter().find(|f| f.0 == self).map_or("", |f| f.2),
+        }
+    }
+    /// Every text `help` can give, so the box for it keeps its height.
+    fn helps() -> impl Iterator<Item = &'static str> {
+        FIELDS.iter().map(|f| f.2).chain(ApprovalPolicy::ALL.map(ApprovalPolicy::describe)).chain(Scope::ALL.map(Scope::describe))
     }
     fn value(self, c: &Config) -> String {
         let onoff = |b: bool| if b { "On" } else { "Off" }.to_string();
@@ -449,9 +462,8 @@ impl Field {
             }
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
             Field::Approval => {
-                const ORDER: [ApprovalPolicy; 3] = [ApprovalPolicy::Every, ApprovalPolicy::Effects, ApprovalPolicy::Never];
-                let i = ORDER.iter().position(|&a| a == c.approval_policy).unwrap_or(1);
-                c.approval_policy = ORDER[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
+                let i = ApprovalPolicy::ALL.iter().position(|&a| a == c.approval_policy).unwrap_or(1);
+                c.approval_policy = ApprovalPolicy::ALL[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
             }
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
@@ -813,13 +825,14 @@ enum Opt {
     Extra,
 }
 
+/// Each request option, with its label and help (as in `FIELDS`).
 const OPTS: [(Opt, &str, &str); 8] = [
     (Opt::Temperature, "Temperature", "Higher values make responses more varied."),
     (Opt::TopP, "Top P", "Lower values narrow the range of words the model considers."),
     (Opt::MaxTokens, "Max output tokens", "Limit the length of each reply."),
     (Opt::Context, "Soft context limit", "Lower limits summarize older activity sooner and can reduce costs."),
     (Opt::Reasoning, "Reasoning effort", "Choose how much effort the model spends thinking."),
-    (Opt::ToolChoice, "Tool choice", "Auto lets the model decide. Required calls for a tool on every turn."),
+    (Opt::ToolChoice, "Tool choice", ""),
     (Opt::KeepReasoning, "Keep reasoning", "Share earlier reasoning with the model on later turns."),
     (Opt::Extra, "Extra fields", "Add or override request fields with a JSON object like {\"top_k\": 40}. Use null to remove a field."),
 ];
@@ -844,6 +857,14 @@ const CONTEXTS: [u64; 7] = [8_000, 16_000, CONTEXT, 64_000, 128_000, 200_000, 1_
 const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
 const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
 
+fn tool_choice_help(choice: ToolChoice) -> &'static str {
+    match choice {
+        ToolChoice::Auto => "The model decides when to use a tool.",
+        ToolChoice::Forced => "The model must use a tool on every turn.",
+        ToolChoice::Off => "Cube leaves this out of the request, so the provider’s default applies.",
+    }
+}
+
 /// The next value in `list` from `cur` (one not in the list starts before it).
 fn step<T: PartialEq + Clone>(list: &[T], cur: &T, dir: i32) -> T {
     let n = list.len() as i32;
@@ -860,6 +881,17 @@ fn num(v: f64) -> String {
 }
 
 impl Opt {
+    /// What the option does, or what the choice it is on does.
+    fn help(self, o: &Options) -> &'static str {
+        match self {
+            Opt::ToolChoice => tool_choice_help(o.tool_choice),
+            _ => OPTS.iter().find(|x| x.0 == self).map_or("", |x| x.2),
+        }
+    }
+    /// Every text `help` can give.
+    fn helps() -> impl Iterator<Item = &'static str> {
+        OPTS.iter().map(|o| o.2).chain(TOOL_CHOICES.map(tool_choice_help))
+    }
     fn value(self, o: &Options, protocol: cube_llm::route::Protocol) -> String {
         match self {
             Opt::Temperature => match &o.temperature {
@@ -2530,7 +2562,7 @@ impl App {
         let mut about = self.about.borrow_mut();
         type Panel = (OptsText, String, fn(usize) -> Hit);
         let opts: Option<Panel> = if let Some(p) = &self.opts {
-            about.show(OPTS[p.sel].2);
+            about.show(OPTS[p.sel].0.help(&self.cfg.options()));
             Some((self.opts_text(p, width), format!("Request options{{}} · {} at {}", self.cfg.model(), self.cfg.endpoint()), Hit::Opt))
         } else if let Some(i) = self.tool_sel {
             about.show(tool_help(cube_core::config::TOOLS[i].0));
@@ -2550,7 +2582,7 @@ impl App {
                 ([list, panel, 0], columns)
             }
             None => {
-                let about = tallest(FIELDS.iter().map(|f| f.2), width) as u16 + 2;
+                let about = tallest(Field::helps(), width) as u16 + 2;
                 let setup = setup.len() as u16 + 2;
                 let columns = columns && area.height >= wide + 6;
                 let heights = if columns {
@@ -2637,8 +2669,9 @@ impl App {
             self.draw_opts(f, help, t, &mut about, &title, hit);
             return;
         }
-        about.show(FIELDS[sel].2);
-        let text = wrap_rows(FIELDS[sel].2, width).into_iter().map(|l| Row::from(l).style(Style::new().dark_gray())).collect();
+        let help_text = FIELDS[sel].0.help(&self.cfg);
+        about.show(help_text);
+        let text = wrap_rows(help_text, width).into_iter().map(|l| Row::from(l).style(Style::new().dark_gray())).collect();
         self.text_box(f, help, "About this setting", PAGE_KEYS, text, &mut about);
         self.text_box(f, perms, "Setup", PAGE_KEYS, setup, &mut self.setup.borrow_mut());
     }
@@ -2718,8 +2751,8 @@ impl App {
         };
         let sends = Line::from(vec![Span::styled(format!("Sends ({shape}): "), dim), Span::raw(serde_json::Value::Object(sends).to_string())]);
         let sends = wrap_line(&sends, width);
-        let most = tallest(OPTS.iter().map(|o| o.2), width) + 1 + sends.len();
-        let mut about: Vec<Row> = wrap_rows(OPTS[p.sel].2, width).into_iter().map(|l| Row::from(l).style(dim)).collect();
+        let most = tallest(Opt::helps(), width) + 1 + sends.len();
+        let mut about: Vec<Row> = wrap_rows(OPTS[p.sel].0.help(&o), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
         about.push(Line::default().into());
         about.extend(sends);
         OptsText { rows, at, about, most }
@@ -3278,14 +3311,30 @@ mod tests {
         let mut a = app(screen);
         let mut terminal = Terminal::new(TestBackend::new(60, 28)).unwrap();
 
-        for label in ["Changes only", "Always", "Off"] {
+        for policy in [ApprovalPolicy::Effects, ApprovalPolicy::Every, ApprovalPolicy::Never] {
+            let label = policy.label();
             terminal.draw(|f| a.draw(f)).unwrap();
             let shown = format!("{}", terminal.backend());
             assert!(shown.contains("▸ Approval") && shown.contains(&format!("‹ {label} ›")), "{shown}");
-            assert!(shown.contains("sending a message") && shown.contains("enabled shell commands."), "{shown}");
+            // Only what the chosen one does.
+            for p in ApprovalPolicy::ALL {
+                assert_eq!(shown.contains(p.describe()), p == policy, "{shown}");
+            }
             let row = terminal.backend().buffer().content().chunks(60).nth(sel + 2).unwrap();
             assert!(row.iter().all(|cell| !cell.modifier.contains(Modifier::BOLD)));
             Field::Approval.adjust(&mut a.cfg, -1);
+        }
+    }
+
+    #[test]
+    fn capture_scope_describes_only_the_chosen_one() {
+        let mut a = app(settings(Field::Screen));
+        for _ in Scope::ALL {
+            let shown = sized(&a, 240, 50);
+            for s in Scope::ALL {
+                assert_eq!(shown.contains(s.describe()), s == a.cfg.scope, "{shown}");
+            }
+            Field::Screen.adjust(&mut a.cfg, 1);
         }
     }
 
@@ -4770,6 +4819,10 @@ mod tests {
         press_keys(&mut a, [KeyCode::Down; 2]);
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.options().tool_choice, ToolChoice::Forced);
+        let shown = tall(&a);
+        for choice in TOOL_CHOICES {
+            assert_eq!(shown.contains(tool_choice_help(choice)), choice == ToolChoice::Forced, "{shown}");
+        }
         // Keep reasoning: Enter switches it off and back on.
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         assert!(a.cfg.options().drop_reasoning && tall(&a).contains("‹ Off ›"));

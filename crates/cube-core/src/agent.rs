@@ -209,11 +209,21 @@ pub enum ApprovalPolicy {
 }
 
 impl ApprovalPolicy {
+    pub const ALL: [Self; 3] = [Self::Every, Self::Effects, Self::Never];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Effects => "Changes only",
             Self::Every => "Always",
             Self::Never => "Off",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Effects => "Cube asks before actions like sending a message.",
+            Self::Every => "Cube asks before all desktop actions.",
+            Self::Never => "Cube skips all prompts, even for enabled shell commands.",
         }
     }
 
@@ -249,6 +259,14 @@ impl Scope {
             Self::Window => "Active window",
             Self::Auto => "Auto window",
             Self::Displays => "Displays",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Window => crate::os::WINDOW_HELP,
+            Self::Auto => crate::os::AUTO_HELP,
+            Self::Displays => "Cube captures one display at a time, starting with the active window’s.",
         }
     }
 }
