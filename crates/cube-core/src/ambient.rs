@@ -274,7 +274,7 @@ pub struct Shared {
 pub struct RewindPoint {
     /// Names the look, by its time (ms since 1970).
     pub look: u64,
-    /// When you sent the first of them, as `Shared::said` has it.
+    /// When you sent the first of them, with the date unless it was today.
     pub clock: String,
     pub texts: Vec<String>,
 }
@@ -2211,11 +2211,16 @@ impl Engine<'_> {
             return Err(GONE.into());
         }
         transcript.load_images(|n| self.link.store(|s| s.image(n)));
-        transcript.note_next(format!(
-            "The user rewound this conversation to before their message of {clock}. Some of what you did is no longer shown here, such as everything after that message, but it did happen. \
-             Check the current state before relying on earlier results or repeating an action."
-        ));
         let now = self.state();
+        // What the turns that stay say of a wake, a running command and the
+        // folder may no longer be so.
+        let folder = now.folder.as_ref().map(|f| format!(" The next shell command starts in {f}.")).unwrap_or_default();
+        transcript.note_next(format!(
+            "The user rewound this conversation to before their message of {}. Some of what you did is no longer shown here, such as everything after that message, but it did happen. \
+             Check the current state before relying on earlier results or repeating an action. \
+             No wake is set now, and no result of an earlier shell command is still to come: one shown as running has ended or was stopped.{folder}",
+            dated(look, &clock)
+        ));
         let kept = |id: u64| transcript.looks().any(|l| l.id == u128::from(id));
         let state = sessions::State {
             heard: now.heard.into_iter().filter(|(id, ..)| kept(*id)).collect(),
@@ -2229,8 +2234,8 @@ impl Engine<'_> {
             let s = self.link.shared.lock();
             let until = asked.saturating_sub(s.log_dropped()) as usize;
             let shown = s.log.iter().take(until);
-            let end = sessions::cut(shown.clone().map(|e| (e.at, e.kind, e.text.as_str())), look, &text);
-            shown.take(end).cloned().map(|e| Entry { restored: true, ..e }).collect()
+            let stays = sessions::before(shown.clone().map(|e| (e.at, e.kind, e.text.as_str())), look, &text);
+            shown.zip(stays).filter(|(_, stays)| *stays).map(|(e, _)| Entry { restored: true, ..e.clone() }).collect()
         };
         // The point is older than what is shown.
         if log.is_empty() {
@@ -2459,12 +2464,16 @@ impl Engine<'_> {
     /// Show what the user said.
     fn publish_said(&self) {
         let said = self.said();
+        let today = clock::date(now_ms());
         let mut points: Vec<RewindPoint> = vec![];
         for (id, clock, text) in &self.heard {
             let look = *id as u64;
             match points.last_mut().filter(|p| p.look == look) {
                 Some(p) => p.texts.push(text.clone()),
-                None => points.push(RewindPoint { look, clock: clock.clone(), texts: vec![text.clone()] }),
+                None => {
+                    let clock = if clock::date(look) == today { clock.clone() } else { dated(look, clock) };
+                    points.push(RewindPoint { look, clock, texts: vec![text.clone()] });
+                }
             }
         }
         let mut s = self.link.shared.lock();
@@ -4130,16 +4139,21 @@ fn thousands(n: u64) -> String {
     if n < 1_000 { n.to_string() } else { format!("{}k", (n + 500) / 1_000) }
 }
 
+/// The clock time `at` of something the user said, with the date of the look
+/// that read it (its id is its time) if it has none.
+fn dated(look: u64, at: &str) -> String {
+    if at.contains(' ') { at.into() } else { format!("{} {at}", clock::date(look)) }
+}
+
 /// Move what the user said in looks dropped from the conversation to
-/// `earlier`, with the date (a look's id is its time) and keeping the newest
+/// `earlier`, with the date and keeping the newest
 /// `USER_KEPT` there. True if any moved.
 fn keep_earlier(earlier: &mut Vec<(String, String)>, heard: &mut Vec<(u128, String, String)>, gone: &[Look]) -> bool {
     let before = heard.len();
     heard.retain(|(id, at, m)| {
         let dropped = gone.iter().any(|l| l.id == *id);
         if dropped {
-            let at = if at.contains(' ') { at.clone() } else { format!("{} {at}", clock::date(*id as u64)) };
-            earlier.push((at, m.clone()));
+            earlier.push((dated(*id as u64, at), m.clone()));
         }
         !dropped
     });
@@ -4585,6 +4599,65 @@ mod tests {
         assert_eq!((e.transcript.looks().count(), e.unread().len(), e.client.session == route), (turns, 1, true));
         assert!(!request(&e).contains("rewound") && e.wake.is_some());
         assert!(texts(&h).iter().any(|t| t == "the mail is read"));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A session from another day, opened again, with a command running: the
+    /// point says the day, and the model that nothing is left to wait for.
+    #[test]
+    fn rewinding_an_older_session_stops_its_command() {
+        let root = temp("rewind-older");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        talked(&h, &mut e);
+        drop(e);
+        drop((h, link));
+        // As if it was three days ago.
+        let id = sessions::last(&root).unwrap();
+        for file in ["context.jsonl", "history.jsonl"] {
+            let path = root.join(&id).join(file);
+            let lines = std::fs::read_to_string(&path).unwrap();
+            // Every time in ms, and nothing else here, has 13 digits.
+            let older = |w: &str| w.parse::<u64>().ok().filter(|_| w.len() == 13).map_or(w.to_string(), |ms| (ms - 3 * 86_400_000).to_string());
+            let mut out = String::new();
+            let mut digits = String::new();
+            for c in lines.chars() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    continue;
+                }
+                out += &older(&std::mem::take(&mut digits));
+                out.push(c);
+            }
+            std::fs::write(&path, out).unwrap();
+        }
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let point = h.shared.lock().rewind_points[1].clone();
+        let day = clock::date(point.look);
+        assert!(day != clock::date(now_ms()) && point.clock.starts_with(&day), "{point:?}");
+        let halted = |halt: &dyn Fn() -> bool| {
+            while !halt() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("expected in this test")
+        };
+        e.job = Some((clock(), Job::start(halted, || false)));
+        e.folder = Some(root.join("sub"));
+        h.rewind(point.look).unwrap();
+        e.handle_cmds();
+        assert!(e.job.is_none() && h.shared.lock().background.is_none() && !e.unread_result);
+        let r = request(&e);
+        assert!(r.contains(&format!("their message of {day}")) && r.contains("was stopped. The next shell command starts in"), "{r}");
+        assert!(!r.contains("Cube was closed") && !r.contains("still running when Cube stopped"));
+        let log = texts(&h);
+        assert!(log.iter().any(|t| t == "watch the log") && !log.iter().any(|t| t == "how is it going?"), "{log:?}");
+        // The one it came from has what became of the command.
+        h.open_session(&id).unwrap();
+        e.handle_cmds();
+        assert!(request(&e).contains("has ended") && said_texts(&e).len() == 3);
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());

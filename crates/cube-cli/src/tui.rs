@@ -2252,7 +2252,7 @@ impl App {
                 self.input.paste(&commands::literal(&point.texts.join("\n")));
                 self.log_view.get_mut().hold = None;
                 self.screen = Screen::Home;
-                self.flash = Some(("Went back · change the message and send it, or write another".into(), Color::Green));
+                self.flash = Some(("Going back · change the message and send it, or write another".into(), Color::Green));
             }
             _ => {}
         }

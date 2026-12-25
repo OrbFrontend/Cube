@@ -254,22 +254,24 @@ fn rewound(title: &str) -> String {
     title + REWOUND
 }
 
-/// Where activity ends for a conversation that goes back to before `look`: at
-/// the message that look read first, the last that says `text`. Failing that
-/// (its images got other numbers since), at the time of the look, which is its
-/// id. For each entry: when it was, its kind and its text.
-pub(crate) fn cut<'a>(entries: impl Iterator<Item = (u64, Kind, &'a str)>, look: u64, text: &str) -> usize {
-    let (mut said, mut later, mut all) = (None, None, 0);
-    for (i, (at, kind, says)) in entries.enumerate() {
+/// Which activity stays for a conversation that goes back to before `look`:
+/// what is before the message that look read first, the last that says `text`.
+/// Failing that (its images got other numbers since), before the time of the
+/// look, which is its id. You may have sent it while Cube was still busy with
+/// the look before: what came of that one stays too. For each entry: when it
+/// was, its kind and its text.
+pub(crate) fn before<'a>(entries: impl Iterator<Item = (u64, Kind, &'a str)> + Clone, look: u64, text: &str) -> Vec<bool> {
+    let (mut said, mut later) = (None, usize::MAX);
+    for (i, (at, kind, says)) in entries.clone().enumerate() {
         if at <= look && kind == Kind::User && says == text {
             said = Some(i);
         }
-        if at >= look && later.is_none() {
-            later = Some(i);
+        if at >= look {
+            later = later.min(i);
         }
-        all = i + 1;
     }
-    said.or(later).unwrap_or(all)
+    let end = said.unwrap_or(later);
+    entries.enumerate().map(|(i, (at, kind, _))| i < end || at < look && kind != Kind::User).collect()
 }
 
 /// `value` as a line of a session file.
@@ -687,10 +689,11 @@ impl Store {
                 read => read?,
             };
             let lines: Vec<&[u8]> = history.split_inclusive(|b| *b == b'\n').collect();
-            // One that can't be read is no message; it goes where it was.
+            // One that can't be read is no message.
             let read: Vec<Option<Saved>> = lines.iter().map(|l| serde_json::from_slice(l).ok()).collect();
-            let end = cut(read.iter().map(|s| s.as_ref().map_or((0, Kind::Info, ""), |s| (s.at, s.kind, s.text.as_str()))), look, text);
-            self.add_history(&lines[..end].concat())?;
+            let stays = before(read.iter().map(|s| s.as_ref().map_or((0, Kind::Info, ""), |s| (s.at, s.kind, s.text.as_str()))), look, text);
+            let kept: Vec<&[u8]> = lines.into_iter().zip(stays).filter_map(|(l, stays)| stays.then_some(l)).collect();
+            self.add_history(&kept.concat())?;
             let images = old.join(IMAGES);
             if images.is_dir() {
                 cube_dirs::make_private(&dir.join(IMAGES))?;
@@ -962,11 +965,17 @@ mod tests {
 
     /// At the message, wherever else it says the same; else at the look.
     #[test]
-    fn activity_is_cut_at_the_message() {
-        let log = [(1, Kind::User, "go on"), (2, Kind::Tell, "ok"), (3, Kind::User, "go on"), (4, Kind::Tell, "go on"), (5, Kind::User, "stop"), (9, Kind::User, "go on")];
-        let at = |look, text| cut(log.iter().copied(), look, text);
-        assert_eq!((at(6, "go on"), at(6, "stop"), at(2, "go on")), (2, 4, 0));
-        assert_eq!((at(6, "like [Image 2]"), at(20, "like [Image 2]")), (5, 6));
+    fn activity_ends_at_the_message() {
+        let log = [(1, Kind::User, "go on"), (3, Kind::Tell, "ok"), (4, Kind::User, "go on"), (6, Kind::User, "stop"), (9, Kind::Tell, "stopped"), (9, Kind::User, "go on")];
+        let stays = |look, text| {
+            let stays = before(log.iter().copied(), look, text);
+            log.iter().zip(stays).filter(|(_, s)| *s).map(|((at, ..), _)| *at).collect::<Vec<_>>()
+        };
+        assert_eq!((stays(5, "go on"), stays(7, "stop"), stays(2, "go on")), (vec![1, 3], vec![1, 3, 4], vec![]));
+        assert_eq!((stays(7, "like [Image 2]"), stays(20, "like [Image 2]").len()), (vec![1, 3, 4, 6], 6));
+        // Sent during the look before: its reply came after, and stays.
+        let busy = [(1, Kind::User, "mail?"), (3, Kind::User, "and news?"), (4, Kind::User, "quick"), (5, Kind::Tell, "no mail"), (8, Kind::Tell, "no news")];
+        assert_eq!(before(busy.iter().copied(), 6, "and news?"), [true, false, false, true, false]);
     }
 
     fn note(text: &str) -> Value {
