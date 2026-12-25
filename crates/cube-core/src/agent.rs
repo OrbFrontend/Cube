@@ -105,6 +105,9 @@ impl Navigation {
     }
 }
 
+/// The keys of a zoom's box: all of them, or none to see the whole view.
+const CORNERS: [&str; 4] = ["x", "y", "x2", "y2"];
+
 const EFFECTS: [&str; 7] = ["none", "send", "submit", "pay", "delete", "install", "settings"];
 
 /// Step shapes: the actions that take them and their keys, `effect` aside.
@@ -121,7 +124,7 @@ const SHAPES: [(&[&str], &[&str]); 13] = [
     (&["key"], &["text", "seconds"]),
     (&["wait"], &["seconds"]),
     (&["zoom"], &[]),
-    (&["zoom"], &["x", "y", "x2", "y2"]),
+    (&["zoom"], &CORNERS),
 ];
 
 /// All fields in each branch are required. Optional nested fields break
@@ -411,9 +414,13 @@ pub(crate) fn audit(entry: Value) {
 /// How many looks `save_look` keeps.
 const LOOKS_KEPT: usize = 50;
 
+fn since_epoch() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
 /// A new look's id: the time in ms, which also names its saved copy.
 pub(crate) fn look_id() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    since_epoch().as_millis()
 }
 
 /// Keep what the model was shown and what it answered, for reading back
@@ -516,7 +523,7 @@ fn risky_word(text: &str) -> Option<&'static str> {
 }
 
 pub fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    since_epoch().as_secs()
 }
 
 struct Lease {
@@ -679,12 +686,11 @@ impl Ctx {
     }
 
     fn set_zoom(&mut self, st: &Value, frame: &Frame) -> Result<(), String> {
-        let keys = ["x", "y", "x2", "y2"];
-        if keys.iter().all(|k| st.get(k).is_none()) {
+        if CORNERS.iter().all(|k| st.get(k).is_none()) {
             self.zoom = None;
             return Ok(());
         }
-        let [Some(x), Some(y), Some(x2), Some(y2)] = keys.map(|k| st[k].as_f64()) else {
+        let [Some(x), Some(y), Some(x2), Some(y2)] = CORNERS.map(|k| st[k].as_f64()) else {
             return Err("zoom needs all four coordinates x,y,x2,y2 or none".into());
         };
         self.zoom = Some(screen::Zoom::new(self.zoom, (frame.width, frame.height), [x, y, x2, y2])?);
@@ -854,7 +860,6 @@ fn window_display<'a>(ds: &'a [screen::Display], win: &WindowInfo) -> Option<&'a
     screen::display_for(ds, (win.bounds.w > 0.0).then_some(win.bounds), input::cursor_location())
 }
 
-/// An app's stand-in window when it has none on screen (screen mode only).
 /// A window in one phrase: its app and title, as far as they are known.
 fn window_text(app: Option<&str>, title: Option<&str>) -> String {
     let title = title.map(str::trim).filter(|t| !t.is_empty()).map(|t| {
@@ -891,6 +896,7 @@ fn bring_window(win: &WindowInfo) -> bool {
     ax::bring_to_front(win.pid) && (there() || ax::raise_window(win).is_ok() && there())
 }
 
+/// An app's stand-in window when it has none on screen (screen mode only).
 pub(crate) fn no_window(pid: i32) -> WindowInfo {
     WindowInfo { id: 0, pid, bounds: ax::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, title: None }
 }
@@ -922,6 +928,11 @@ fn px_to_grid(frame: &Frame, x: Option<f64>, y: Option<f64>) -> (f64, f64) {
         (Some(x), Some(y)) if x >= 0.0 && y >= 0.0 => (x / frame.width as f64 * 1000.0, y / frame.height as f64 * 1000.0),
         _ => (-1.0, -1.0),
     }
+}
+
+/// A point on the 0–1000 grid in pixels of `frame`.
+fn grid_to_px(frame: &Frame, (x, y): (f64, f64)) -> (f64, f64) {
+    (x * frame.width as f64 / 1000.0, y * frame.height as f64 / 1000.0)
 }
 
 /// The app to work in: the frontmost one, unless that is the terminal Cube
@@ -1148,8 +1159,6 @@ fn already_shown(marks: &[Mark], label: &str, state: Option<ax::ControlState>, (
 /// `guard`: check everything read against the security rules.
 /// `early`: what was already read of this very frame (`ahead`).
 pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse, screen: bool, guard: Option<&crate::security::Guard>, early: Early) -> Observation {
-    let (fw, fh) = (frame.width as f64, frame.height as f64);
-    let to_px = |x: f64, y: f64| (x * fw / 1000.0, y * fh / 1000.0);
     let (ahead, miss) = ((early.text.is_some(), early.walk.is_some()), early.miss);
     // OCR only needs the immutable JPEG and can run while the application
     // answers the accessibility queries.
@@ -1204,8 +1213,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
             ui.get_or_insert_with(|| ax::ChromeMap::new(pid)).at(gx, gy)
         });
         for (mark, ours) in marks.iter().zip(ours) {
-            let (cx, cy) = mark.center();
-            let (px, py) = to_px(cx, cy);
+            let (px, py) = grid_to_px(frame, mark.center());
             let line = format!("{} {:?} ({px:.0},{py:.0})\n", mark.id, mark.text);
             if ours { chrome += &line } else { content += &line }
         }
@@ -1237,8 +1245,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
     // Count only the controls that survived OCR deduplication and the cap.
     let mut controls = String::new();
     for (mark, (key, role, parent, chrome, state)) in marks[n_ocr..].iter().zip(listed) {
-        let (cx, cy) = mark.center();
-        let (px, py) = to_px(cx, cy);
+        let (px, py) = grid_to_px(frame, mark.center());
         let label = control_label(&mark.text, &key, parent.as_deref(), names[&key] > 1);
         let state = state.map_or(String::new(), |s| format!(" ({})", s.name()));
         controls += &format!("{} [{role}] {label:?}{state} ({px:.0},{py:.0}){}\n", mark.id, if chrome { " (app UI)" } else { "" });
@@ -1400,7 +1407,7 @@ fn app_matches(name: &str, app: &str) -> bool {
 /// Launch an app by name, or switch to it.
 fn open_app(name: &str) -> bool {
     // macOS `open -a` switches by itself; elsewhere a running app is switched to first.
-    let running = || platform::screen::windows().iter().find(|w| ax::app_name(w.pid).is_some_and(|n| n.eq_ignore_ascii_case(name))).map(|w| ax::bring_to_front(w.pid)).unwrap_or(false);
+    let running = || screen::windows().iter().find(|w| ax::app_name(w.pid).is_some_and(|n| n.eq_ignore_ascii_case(name))).is_some_and(|w| ax::bring_to_front(w.pid));
     (!cfg!(target_os = "macos") && running()) || ax::open_app(name).is_ok()
 }
 
@@ -1447,8 +1454,7 @@ fn moves_caret(combo: &str) -> bool {
 impl Ctx {
     /// Do one step of a batch planned on `frame`.
     fn step(&mut self, st: &Value, aim: &Aim, frame: &Frame, dead: &mut DeadSpots) -> Result<Outcome, String> {
-        self.already_settled = None;
-        self.ahead = None;
+        self.drop_settled();
         let text = st["text"].as_str().unwrap_or("");
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
@@ -1484,9 +1490,7 @@ impl Ctx {
                     },
                 }
             }
-            "wait" => {
-                Ok((self.wait(wait_time(st))?, "waited".into(), true))
-            }
+            "wait" => Ok((self.wait(wait_time(st))?, "waited".into(), true)),
             other => refused(frame, format!("ERROR unknown action {other}")),
         }
     }
@@ -1910,20 +1914,18 @@ impl Ctx {
         // One hit test answers both: a control to press, a field to focus.
         let ax::ClickTargets { landed, press, field: mut found } = if kind == "click" { ax::click_targets(pid, gx, gy) } else { ax::ClickTargets::default() };
         if let Some((el, node)) = &press {
-            let label = short(node.label().unwrap_or(""));
-            match ax::press_element(el) {
-                Ok(()) => {
+            let pressed = ax::press_element(el);
+            // CannotComplete: the app was too slow to answer, but the
+            // press may still land. Never follow it with a second click.
+            let late = matches!(&pressed, Err(e) if e.is_timeout());
+            // Otherwise unsupported or invalid: deliver by coordinates instead.
+            if pressed.is_ok() || late {
+                if !late {
                     self.tiers[0] += 1;
-                    let (after, what, ok) = self.observe(before, Some((x, y)))?;
-                    return Ok((after, format!("accessibility press {} {label:?} · {what}", node.role), ok));
                 }
-                // CannotComplete: the app was too slow to answer, but the
-                // press may still land. Never follow it with a second click.
-                Err(e) if e.is_timeout() => {
-                    let (after, what, ok) = self.observe(before, Some((x, y)))?;
-                    return Ok((after, format!("accessibility press {} {label:?} timed out · {what}", node.role), ok));
-                }
-                Err(_) => {} // unsupported or invalid: deliver by coordinates instead
+                let (after, what, ok) = self.observe(before, Some((x, y)))?;
+                let label = short(node.label().unwrap_or(""));
+                return Ok((after, format!("accessibility press {} {label:?}{} · {what}", node.role, if late { " timed out" } else { "" }), ok));
             }
         }
         // A click into a text input only needs keyboard focus there.
@@ -2119,8 +2121,7 @@ fn check_step(st: &Value, ctx: &Ctx) -> Result<(), String> {
         _ => st[k].is_number(),
     };
     // A zoom matches its no-key shape whatever it holds: half a box isn't one.
-    let corners = ["x", "y", "x2", "y2"];
-    if action == "zoom" && corners.iter().any(|k| st.get(*k).is_some()) && !corners.iter().all(|k| st[*k].is_number()) {
+    if action == "zoom" && CORNERS.iter().any(|k| st.get(k).is_some()) && !CORNERS.iter().all(|k| st[k].is_number()) {
         return Err("zoom needs all of x, y, x2, y2, or none of them".into());
     }
     if !shapes.iter().any(|keys| keys.iter().all(|k| has(k))) {
@@ -2192,6 +2193,15 @@ struct Usage {
     model_ms: u128,
     prompt: u64,
     cached: u64,
+}
+
+impl Usage {
+    fn add(&mut self, cost: Option<f64>, prompt: u64, cached: u64) {
+        self.cost += cost.unwrap_or(0.0);
+        self.cost_unknown |= cost.is_none();
+        self.prompt += prompt;
+        self.cached += cached;
+    }
 }
 
 /// How a task goes on after a batch.
@@ -2299,6 +2309,11 @@ pub(crate) fn held_note(why: &str, since: Instant) -> String {
 }
 
 impl Task<'_> {
+    /// Cube ends the run itself, for this reason.
+    fn give_up(&mut self, why: String) {
+        self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), why));
+    }
+
     /// Look at `self.frame` through the security rules: the picture to
     /// send, what was read, and what to tell the model about what they
     /// hid. While a rule holds, wait (a new capture every few seconds)
@@ -2354,9 +2369,7 @@ impl Task<'_> {
         let t0 = Instant::now();
         let done = self.transcript.compact(client, &self.system, &mut |m| {
             let p = client.prose(m, tools)?;
-            u.cost += p.cost.unwrap_or(0.0);
-            u.cost_unknown |= p.cost.is_none();
-            (u.prompt, u.cached) = (u.prompt + p.prompt_tokens, u.cached + p.cached_tokens);
+            u.add(p.cost, p.prompt_tokens, p.cached_tokens);
             Ok(p.text)
         });
         if let Some(note) = done.note {
@@ -2438,7 +2451,7 @@ impl Task<'_> {
                 return Ok(true);
             }
             Err(e) => {
-                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("{} unusable model replies in a row: {e}", self.bad_replies + 1)));
+                self.give_up(format!("{} unusable model replies in a row: {e}", self.bad_replies + 1));
                 return Err(e);
             }
         };
@@ -2453,17 +2466,14 @@ impl Task<'_> {
         if call.name != "computer" {
             say!(self.ctx.console, "{timing}");
         }
-        let u = &mut self.usage;
-        u.model_ms += model_ms;
-        u.cost += call.cost.unwrap_or(0.0);
-        u.cost_unknown |= call.cost.is_none();
-        (u.prompt, u.cached) = (u.prompt + call.prompt_tokens, u.cached + call.cached_tokens);
+        self.usage.model_ms += model_ms;
+        self.usage.add(call.cost, call.prompt_tokens, call.cached_tokens);
 
         if call.cut_off {
             self.bad_replies += 1;
             let why = format!("the model's {} call was cut off at its output limit (Settings › Request options › Max output tokens)", call.name);
             if self.bad_replies > 2 {
-                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("{} unusable model replies in a row: {why}", self.bad_replies)));
+                self.give_up(format!("{} unusable model replies in a row: {why}", self.bad_replies));
                 return Err(why);
             }
             say!(self.ctx.console, "turn {turn}: {why}: not run");
@@ -2560,7 +2570,7 @@ impl Task<'_> {
             }
             Err(why) => {
                 say!(self.ctx.console, "Task ended · not verified ({why}) · {summary}");
-                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("done refused {} times: {why}", DONE_REFUSALS + 1)));
+                self.give_up(format!("done refused {} times: {why}", DONE_REFUSALS + 1));
                 false
             }
         }
@@ -2644,7 +2654,7 @@ impl Task<'_> {
         let Some(answer) = self.ctx.console.answer(question) else {
             if self.stalled >= STUCK_AFTER {
                 say!(self.ctx.console, "Task ended · no visible progress for {} turns and no way to ask for help", self.stalled);
-                self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), format!("stuck for {} turns, no one to ask", self.stalled)));
+                self.give_up(format!("stuck for {} turns, no one to ask", self.stalled));
                 return Ok(false);
             }
             self.transcript.note(NO_ANSWER);
@@ -2852,7 +2862,7 @@ fn step_summary(st: &Value, marks: &[Mark]) -> String {
         "key" => key_summary(st),
         "menu" | "open_app" | "window" | "display" => format!("{a} {text}"),
         "wait" => format!("wait {}s", st["seconds"].as_f64().unwrap_or(1.0)),
-        "zoom" if ["x", "y", "x2", "y2"].iter().all(|k| st.get(k).is_none()) => "zoom out".into(),
+        "zoom" if CORNERS.iter().all(|k| st.get(k).is_none()) => "zoom out".into(),
         "zoom" => format!("zoom ({},{}) to ({},{})", st["x"], st["y"], st["x2"], st["y2"]),
         "drag" => format!("drag {} → {}", place("target", "x", "y"), place("to_target", "x2", "y2")),
         "scroll" => format!("scroll {} dy={}", place("target", "x", "y"), scroll_dy(st)),
@@ -2984,9 +2994,8 @@ impl Aim {
     fn describe(&self, st: &Value, frame: &Frame) -> String {
         let action = st["action"].as_str().unwrap_or("");
         let text = st["text"].as_str().unwrap_or("");
-        let px = |(x, y): (f64, f64)| (x * frame.width as f64 / 1000.0, y * frame.height as f64 / 1000.0);
         let place = |m: &Option<Mark>, p| {
-            let (x, y) = px(p);
+            let (x, y) = grid_to_px(frame, p);
             match m {
                 Some(m) => format!("{} {:?} ({x:.0},{y:.0})", m.id, short(&m.text)),
                 None => format!("({x:.0},{y:.0})"),
@@ -3133,6 +3142,11 @@ pub(crate) fn run_batch(
     let mut changed = false;
     for (i, st) in plan.steps.iter().enumerate() {
         let (n, rest) = (i + 1, plan.steps.len() + plan.dropped - i - 1);
+        let skip_rest = |log: &mut Vec<String>| {
+            if rest > 0 {
+                log.push(format!("   (remaining {rest} step(s) of this batch skipped)"));
+            }
+        };
         if task && platform::watch::cancelled() {
             log.push(format!("{n}. cancelled by user input"));
             return Ok(BatchEnd::Stop);
@@ -3146,14 +3160,15 @@ pub(crate) fn run_batch(
         let pointer = is_pointer(action);
         let mut aim = Aim::new(st, marks, frame);
         if let Some((m, p)) = pointer.then(|| aim.conflict(frame)).flatten() {
-            let px = |(x, y): (f64, f64)| format!("({:.0},{:.0})", x * frame.width as f64 / 1000.0, y * frame.height as f64 / 1000.0);
+            let px = |p| {
+                let (x, y) = grid_to_px(frame, p);
+                format!("({x:.0},{y:.0})")
+            };
             let why = format!("{} is {:?} at {}, but the point given with it, {}, is elsewhere; nothing done", m.id, short(&m.text), px(m.center()), px(p));
             log.push(format!("{n}. {} → REFUSED: {why}", aim.describe(st, frame)));
             say!(ctx.console, "turn {turn}.{n}: refused: {why}");
             audit(json!({"ts": now_secs(), "turn": turn, "step": n, "action": aim.describe(st, frame), "result": format!("refused: {why}")}));
-            if rest > 0 {
-                log.push(format!("   (remaining {rest} step(s) of this batch skipped)"));
-            }
+            skip_rest(log);
             break;
         }
         // Ignore motion elsewhere while the model was thinking.
@@ -3182,9 +3197,7 @@ pub(crate) fn run_batch(
                 "{n}. {} → SKIPPED: the earlier steps redrew the screen at this point, so these coordinates were a guess; look again",
                 aim.describe(st, frame)
             ));
-            if rest > 0 {
-                log.push(format!("   (remaining {rest} step(s) of this batch skipped)"));
-            }
+            skip_rest(log);
             break;
         }
         // Ids refer to the screenshot the model saw. Re-find both ends of a drag.
@@ -3240,12 +3253,10 @@ pub(crate) fn run_batch(
         if ok && !ctx.switched {
             continue;
         }
-        if rest > 0 {
-            log.push(if ctx.switched {
-                format!("   (the view changed; remaining {rest} step(s) skipped: look at it first)")
-            } else {
-                format!("   (remaining {rest} step(s) of this batch skipped)")
-            });
+        if ctx.switched && rest > 0 {
+            log.push(format!("   (the view changed; remaining {rest} step(s) skipped: look at it first)"));
+        } else {
+            skip_rest(log);
         }
         break;
     }

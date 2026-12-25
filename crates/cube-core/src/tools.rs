@@ -77,12 +77,7 @@ impl Saved {
         use std::io::Write;
         self.count += 1;
         let path = dir.join(format!("cube-output-{}-{}-{name}.txt", std::process::id(), self.count));
-        let mut o = std::fs::OpenOptions::new();
-        // Never through a file or link that is already there.
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut f = o.open(&path)?;
+        let mut f = crate::config::create_private(&path)?;
         self.files.push_back(path.clone());
         f.write_all(text.as_bytes())?;
         while self.files.len() > SAVED_MAX {

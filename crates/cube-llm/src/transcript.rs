@@ -45,6 +45,7 @@ pub const GONE: &str = "(This look's screenshot and on-screen text are no longer
 const NO_RESULT: &str = "(no result)";
 const EARLIER: &str = "Earlier in this conversation (older turns, summarized):";
 const LINE_CHARS: usize = 400;
+
 /// A summary replaces either the retiring turns alone or the entire prefix.
 fn summary_prompt(whole: bool, words: u64) -> String {
     let task = if whole {

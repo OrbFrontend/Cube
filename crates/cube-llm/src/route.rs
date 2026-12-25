@@ -143,15 +143,14 @@ pub fn deterministic(endpoint: &str) -> Route {
     if path.ends_with("/messages") {
         return resource_route(Protocol::Anthropic, endpoint, true);
     }
-    // A provider's own OpenAI base path is as explicit as a resource URL.
-    let explicit = Dialect::of(endpoint).openai_base().is_some();
-    base_route(Protocol::OpenAi, endpoint, explicit)
+    // Google's own OpenAI base path is as explicit as a resource URL.
+    base_route(Protocol::OpenAi, endpoint, Dialect::of(endpoint) == Dialect::Google)
 }
 
 /// Routes to try in order. An explicit or learned route is the only one;
 /// an ambiguous URL also tries the Messages sibling, the conventional `/v1`
-/// at the host root, then providers' own OpenAI bases there. Callers move on
-/// on a 404 or 405.
+/// at the host root, then Google's OpenAI base there. Callers move on on a
+/// 404 or 405.
 pub fn candidates(endpoint: &str, learned: Option<&Route>) -> Vec<Route> {
     if let Some(r) = learned {
         return vec![r.clone()];
@@ -164,8 +163,8 @@ pub fn candidates(endpoint: &str, learned: Option<&Route>) -> Vec<Route> {
         base_route(Protocol::Anthropic, endpoint, false),
         base_route(Protocol::OpenAi, &format!("{root}/v1"), false),
         base_route(Protocol::Anthropic, &format!("{root}/v1"), false),
+        base_route(Protocol::OpenAi, &format!("{root}/v1beta/openai"), false),
     ];
-    out.extend(Dialect::ALL.iter().filter_map(|d| d.openai_base()).map(|b| base_route(Protocol::OpenAi, &format!("{root}{b}"), false)));
     let mut seen = std::collections::HashSet::new();
     out.retain(|r| seen.insert((r.protocol, r.url.clone())));
     out
@@ -204,8 +203,6 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    const ALL: [Dialect; 2] = [Dialect::Google, Dialect::OpenRouter];
-
     pub fn of(url: &str) -> Self {
         let segs: Vec<String> = split(clean(url)).map_or("", |u| u.path).split('/').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
         if segs.windows(2).any(|w| (w[0] == "v1beta" || w[0] == "v1alpha") && w[1] == "openai") {
@@ -224,10 +221,6 @@ impl Dialect {
                 Dialect::Generic
             }
         }
-    }
-
-    fn openai_base(self) -> Option<&'static str> {
-        (self == Dialect::Google).then_some("/v1beta/openai")
     }
 
     /// Headers beyond auth. OpenRouter keeps a run on the provider holding

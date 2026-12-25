@@ -189,15 +189,14 @@ impl Options {
 
     /// One line on what differs from Cube's, for the settings row.
     pub fn summary(&self) -> String {
-        let num = |v: f64| format!("{v}");
         let mut parts = vec![];
         match &self.temperature {
             Param::Cube => {}
             Param::Off => parts.push("temperature provider default".into()),
-            Param::Set(t) => parts.push(format!("temperature {}", num(*t))),
+            Param::Set(t) => parts.push(format!("temperature {t}")),
         }
         if let Some(p) = self.top_p {
-            parts.push(format!("Top P {}", num(p)));
+            parts.push(format!("Top P {p}"));
         }
         if let Some(n) = self.max_tokens {
             parts.push(format!("max tokens {n}"));

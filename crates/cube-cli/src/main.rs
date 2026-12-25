@@ -15,6 +15,7 @@ use cube_core::{agent, ambient, config, tools};
 #[cfg(not(target_os = "macos"))]
 use cube_core::os;
 use platform::ax::{self, Node, WalkOptions};
+use platform::screen::WindowInfo;
 
 const USAGE: &str = r#"Cube operates desktop apps through screenshots, accessibility, and input.
 
@@ -190,6 +191,16 @@ fn target_pid(a: &mut Args) -> Result<i32, String> {
         std::thread::sleep(delay);
     }
     ax::frontmost_pid().map_err(|e| e.to_string())
+}
+
+/// The trailing X Y, on the target app's front window: the app, the window,
+/// and the point in global coordinates.
+fn window_point(a: &mut Args) -> Result<(i32, WindowInfo, (f64, f64)), String> {
+    let (x, y) = grid_point(a)?;
+    let pid = target_pid(a)?;
+    let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
+    let at = platform::screen::to_global(win.bounds, x, y);
+    Ok((pid, win, at))
 }
 
 fn line(n: &Node) -> String {
@@ -468,13 +479,10 @@ fn click(mut a: Args) -> Result<(), String> {
     let global = a.flag("--global");
     let no_window = a.flag("--no-window");
     let borrow_focus = a.flag("--borrow-focus");
-    let (x, y) = grid_point(&mut a)?;
-    let pid = target_pid(&mut a)?;
-    let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
+    let (pid, win, (gx, gy)) = window_point(&mut a)?;
     if !no_window {
         platform::input::set_target_window(win.id);
     }
-    let (gx, gy) = platform::screen::to_global(win.bounds, x, y);
     if let Some((_, n)) = ax::pressable_at(pid, gx, gy) {
         eprintln!("AX control at point: {} {:?}", n.role, n.label());
     }
@@ -541,10 +549,7 @@ fn menu(mut a: Args) -> Result<(), String> {
 /// `cube hover [TARGET] X Y` (0–1000 grid on the front window; holds 1 s,
 /// then puts the cursor back; debug).
 fn hover(mut a: Args) -> Result<(), String> {
-    let (x, y) = grid_point(&mut a)?;
-    let pid = target_pid(&mut a)?;
-    let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
-    let (gx, gy) = platform::screen::to_global(win.bounds, x, y);
+    let (_, win, (gx, gy)) = window_point(&mut a)?;
     let was = platform::input::hover(gx, gy)?;
     std::thread::sleep(Duration::from_secs(1));
     platform::input::warp(was.0, was.1);
@@ -556,10 +561,7 @@ fn hover(mut a: Args) -> Result<(), String> {
 /// pixels, positive scrolls content down).
 fn scroll(mut a: Args) -> Result<(), String> {
     let dy: i32 = a.rest.pop().ok_or("missing DY")?.parse().map_err(|_| "DY must be an integer")?;
-    let (x, y) = grid_point(&mut a)?;
-    let pid = target_pid(&mut a)?;
-    let win = platform::screen::front_window(pid).ok_or("no on-screen window")?;
-    let (gx, gy) = platform::screen::to_global(win.bounds, x, y);
+    let (_, win, (gx, gy)) = window_point(&mut a)?;
     let (bx, by) = platform::input::cursor_location();
     let result = platform::input::scroll(platform::input::Route::Global, gx, gy, dy);
     restore_if_moved(bx, by);

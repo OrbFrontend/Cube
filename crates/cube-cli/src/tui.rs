@@ -445,26 +445,21 @@ impl Field {
     /// Left/right (dir -1/+1) or enter (dir 0, toggles).
     fn adjust(self, c: &mut Config, dir: i32) {
         let d = if dir == 0 { 1.0 } else { dir as f64 };
+        let way = if dir < 0 { -1 } else { 1 };
         match self {
             Field::Endpoint => {
                 c.keep_endpoint();
                 let all = c.endpoints();
                 let n = all.len() as i32;
                 let next = match all.iter().position(|e| *e == c.endpoint()) {
-                    Some(i) => (i as i32 + if dir < 0 { n - 1 } else { 1 }) % n,
+                    Some(i) => (i as i32 + way).rem_euclid(n),
                     None => 0,
                 };
                 c.endpoint = all[next as usize].clone();
             }
-            Field::Screen => {
-                let i = Scope::ALL.iter().position(|&s| s == c.scope).unwrap_or(0);
-                c.scope = Scope::ALL[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
-            }
+            Field::Screen => c.scope = step(&Scope::ALL, &c.scope, way),
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
-            Field::Approval => {
-                let i = ApprovalPolicy::ALL.iter().position(|&a| a == c.approval_policy).unwrap_or(1);
-                c.approval_policy = ApprovalPolicy::ALL[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
-            }
+            Field::Approval => c.approval_policy = step(&ApprovalPolicy::ALL, &c.approval_policy, way),
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
             Field::Updates => c.check_updates = !c.check_updates,
@@ -648,6 +643,15 @@ struct Select {
 
 /// The approval and the question waiting for your answer.
 type Asks = (Option<Approval>, Option<String>);
+
+fn asks(s: &Shared) -> Asks {
+    (s.pending.clone(), if let State::Question(q) = &s.state { Some(q.clone()) } else { None })
+}
+
+/// Whether anything waits for your answer.
+fn asking(s: &Shared) -> bool {
+    s.pending.is_some() || matches!(s.state, State::Question(_))
+}
 
 /// Some terminals don't say when the button is let go outside the window:
 /// a selection left alone this long ends, so the screen goes on.
@@ -1582,10 +1586,7 @@ impl App {
     /// A draft answer belongs to the question it was typed for: once that
     /// question is answered elsewhere (an app, the voice) or replaced, it goes.
     fn forget_stale_reply(&mut self) {
-        let asked = match &self.shared.lock().state {
-            State::Question(q) => Some(q.clone()),
-            _ => None,
-        };
+        let (_, asked) = asks(&self.shared.lock());
         if asked != self.reply_for {
             self.reply = Editor::default();
             self.reply_for = asked;
@@ -1719,10 +1720,7 @@ impl App {
     /// True when there is something new to draw.
     fn tend_offer(&mut self) -> bool {
         let Some(o) = &mut self.offer else { return false };
-        let idle = || {
-            let s = self.shared.lock();
-            s.pending.is_none() && !matches!(s.state, State::Question(_))
-        };
+        let idle = || !asking(&self.shared.lock());
         if let Install::Running(rx) = &o.state
             && self.quitting.is_none()
             && idle()
@@ -1947,14 +1945,10 @@ impl App {
         }
     }
 
-    fn asks(s: &Shared) -> Asks {
-        (s.pending.clone(), if let State::Question(q) = &s.state { Some(q.clone()) } else { None })
-    }
-
     /// Something to answer came up, or went: stop selecting, and show it.
     /// True when the screen has to be drawn again.
     fn tend_select(&mut self) -> bool {
-        let ends = self.select.as_ref().is_some_and(|sel| sel.at.elapsed() > SELECT_IDLE || sel.asks != Self::asks(&self.shared.lock()));
+        let ends = self.select.as_ref().is_some_and(|sel| sel.at.elapsed() > SELECT_IDLE || sel.asks != asks(&self.shared.lock()));
         if ends {
             self.select = None;
         }
@@ -2005,10 +1999,7 @@ impl App {
     /// the selection, so what the keys change is always on screen.
     fn wheel(&mut self, at: Position, down: bool) {
         let (key, by) = if down { (KeyEvent::from(KeyCode::Down), 1) } else { (KeyEvent::from(KeyCode::Up), -1) };
-        let modal = {
-            let s = self.shared.lock();
-            s.pending.is_some() || matches!(s.state, State::Question(_))
-        };
+        let modal = asking(&self.shared.lock());
         let presses = match &self.screen {
             _ if modal => true,
             Screen::Home => {
@@ -2289,7 +2280,7 @@ impl App {
 
     fn draw_screen(&self, f: &mut Frame) {
         let s = self.shared.lock();
-        *self.last_asks.borrow_mut() = Self::asks(&s);
+        *self.last_asks.borrow_mut() = asks(&s);
         self.hits.borrow_mut().clear();
         self.texts.borrow_mut().clear();
         let area = f.area();

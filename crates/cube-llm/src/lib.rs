@@ -202,7 +202,6 @@ pub struct Prose {
     pub cost: Option<f64>,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
-    pub output_tokens: u64,
 }
 
 /// One parsed answer.
@@ -578,7 +577,7 @@ impl Client {
         if text.is_empty() {
             return Err(format!("{} returned an empty summary.", self.model));
         }
-        Ok(Prose { text, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens })
+        Ok(Prose { text, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens })
     }
 
     /// Whether calls end now: Cube is quitting, or the halt holds.

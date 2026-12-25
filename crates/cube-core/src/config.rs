@@ -480,17 +480,23 @@ fn open_capped(path: &std::path::Path, cap: u64) -> Option<std::fs::File> {
         .ok()
 }
 
+/// Make a new file only you can read, never through a file or link that is
+/// already there.
+pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
+}
+
 /// Write JSON atomically, readable only by you: config.json can hold a key.
 fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
+    let mut f = create_private(&tmp).map_err(|e| e.to_string())?;
     f.write_all(&serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     drop(f);
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())

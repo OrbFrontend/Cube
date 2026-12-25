@@ -448,7 +448,6 @@ fn follow_gesture(pause: Weak<Pause>) {
     }
 }
 
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct Approval {
     /// Answers name it: one for an approval that has closed is dropped.
@@ -782,9 +781,8 @@ impl Link {
     }
 
     /// Show the choices for this request and return the answer: one of
-    /// `scope`'s keys, 'n' for anything else. Waits up to two minutes, then
-    /// declines.
-    /// None: no answer in time, or you paused or quit instead.
+    /// `scope`'s keys, 'n' for anything else. None: no answer within
+    /// `APPROVAL_TIMEOUT`, or you paused or quit instead.
     fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> Option<char> {
         let before = self.shared.lock().state.clone();
         let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1158,6 +1156,30 @@ fn view_key(display: Option<&screen::Display>) -> u32 {
 /// after that, the next change on screen or the next message tries.
 const FAILED_LOOK_RETRIES: u32 = 2;
 
+/// What the model calls cost, where the endpoint says.
+#[derive(Default)]
+struct Spending {
+    /// The past hour's calls: when, and their cost.
+    recent: VecDeque<(Instant, f64)>,
+    total: f64,
+}
+
+impl Spending {
+    fn add(&mut self, cost: Option<f64>) {
+        let cost = cost.unwrap_or(0.0);
+        self.recent.push_back((Instant::now(), cost));
+        self.total += cost;
+    }
+
+    /// Spent in the past hour.
+    fn hour(&mut self) -> f64 {
+        while self.recent.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
+            self.recent.pop_front();
+        }
+        self.recent.iter().map(|(_, c)| c).sum()
+    }
+}
+
 struct Engine<'a> {
     cfg: Config,
     link: &'a Link,
@@ -1208,8 +1230,7 @@ struct Engine<'a> {
     /// When the next check is due.
     next_check: Instant,
     every: Duration,
-    spend: VecDeque<(Instant, f64)>,
-    total: f64,
+    spending: Spending,
     /// Said once per endpoint: its calls don't report what they cost.
     warned_cost: bool,
     dead: DeadSpots,
@@ -1403,8 +1424,7 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         refused: None,
         next_check: Instant::now(),
         every: CHECK_MIN,
-        spend: VecDeque::new(),
-        total: 0.0,
+        spending: Spending::default(),
         warned_cost: false,
         dead: vec![],
         turn: 0,
@@ -1686,7 +1706,7 @@ impl Engine<'_> {
     /// A planned batch doesn't run: say so, and tell the model why.
     fn skip(&mut self, shown: impl Into<String>, why: impl Into<String>) -> Result<(), String> {
         let shown = shown.into();
-        agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": self.turn, "skipped": shown}));
+        audit(json!({"turn": self.turn, "skipped": shown}));
         self.link.log(Kind::Yield, shown);
         self.transcript.note(why);
         Ok(())
@@ -1768,29 +1788,27 @@ impl Engine<'_> {
     /// to the head.
     fn compact(&mut self) {
         // Spent: the oldest turns keep a line each instead.
-        let spent = self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour;
+        let spent = self.over_budget();
         let on = self.tools_on();
         let scope = self.scope();
         let who = self.character.as_ref();
         let system = system_prompt(&on, scope, who);
         // Most looks need no compaction. Build the schemas only for a summary request.
         let mut definitions = None;
-        let (client, spend, total) = (&self.client, &mut self.spend, &mut self.total);
+        let (client, spending) = (&self.client, &mut self.spending);
         let done = self.transcript.compact(client, &system, &mut |m| {
             if spent {
                 return Err("Hourly model budget reached.".into());
             }
             let p = client.prose(m, definitions.get_or_insert_with(|| tools(&on, scope, who)))?;
-            let cost = p.cost.unwrap_or(0.0);
-            spend.push_back((Instant::now(), cost));
-            *total += cost;
+            spending.add(p.cost);
             Ok(p.text)
         });
         if let Some(note) = done.note {
             self.link.log(Kind::Info, note);
-            let (hour, total) = (self.spent_hour(), self.total);
+            let hour = self.spending.hour();
             let mut s = self.link.shared.lock();
-            (s.spent_hour, s.spent_total) = (hour, total);
+            (s.spent_hour, s.spent_total) = (hour, self.spending.total);
         }
         if keep_earlier(&mut self.earlier, &mut self.heard, &done.looks) {
             self.transcript.head = head(&self.earlier);
@@ -1803,7 +1821,7 @@ impl Engine<'_> {
         self.link.shared.lock().context = Some((self.transcript.tokens(), self.transcript.context()));
     }
 
-    /// Show what the user said; after a change, also keep it for next time.
+    /// Show what the user said.
     fn publish_said(&self) {
         let said = self.said();
         let mut s = self.link.shared.lock();
@@ -1839,6 +1857,7 @@ impl Engine<'_> {
         s.wake = self.wake.as_ref().map(|w| (w.at.clone(), w.check.clone()));
     }
 
+    /// Show what the user said after a change, and keep it for next time.
     fn save_said(&self) {
         self.publish_said();
         if let Err(e) = crate::config::save_said(&self.said()) {
@@ -1967,16 +1986,15 @@ impl Engine<'_> {
 
     /// A security rule holds: show it, once; the next look that passes ends it.
     fn secure_hold(&mut self, why: String) {
-        if self.secured.as_ref().is_none_or(|s| s.0 != why) {
-            let since = self.secured.take().map_or_else(Instant::now, |s| s.1);
-            self.ctx.release_cursor();
-            self.link.set_state(State::Held(why.clone()));
-            self.link.log(Kind::Hold, why.clone());
-            self.held = Some(why.clone());
-            self.secured = Some((why, since));
-        } else {
-            self.link.set_state(State::Held(why));
+        if self.secured.as_ref().is_some_and(|s| s.0 == why) {
+            return self.link.set_state(State::Held(why));
         }
+        let since = self.secured.take().map_or_else(Instant::now, |s| s.1);
+        self.ctx.release_cursor();
+        self.link.set_state(State::Held(why.clone()));
+        self.link.log(Kind::Hold, why.clone());
+        self.held = Some(why.clone());
+        self.secured = Some((why, since));
     }
 
     /// A security rule stops: pause, and tell you.
@@ -1990,11 +2008,14 @@ impl Engine<'_> {
         self.sync_pause();
     }
 
-    fn spent_hour(&mut self) -> f64 {
-        while self.spend.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
-            self.spend.pop_front();
-        }
-        self.spend.iter().map(|(_, c)| c).sum()
+    /// The past hour's spending reached the budget, if there is one.
+    fn over_budget(&mut self) -> bool {
+        self.cfg.budget_per_hour > 0.0 && self.spending.hour() >= self.cfg.budget_per_hour
+    }
+
+    /// Seconds since the last look.
+    fn since_look(&self) -> f64 {
+        self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64())
     }
 
     /// Why `pid` is Cube's own (its terminal, a connected app), if it is.
@@ -2071,21 +2092,21 @@ impl Engine<'_> {
             self.track_target();
             return Err("Waiting for your first message".into());
         }
-        if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == MALFORMED) {
-            self.until = Some("Waiting for your message.".into());
-            return Err(format!("The model's desktop actions were malformed {n} times in a row · write to go on"));
-        }
-        if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == MISSING_TEXT) {
-            self.until = Some("Waiting for your message.".into());
-            return Err(format!("The model omitted required text {n} times in a row · write to go on"));
-        }
-        if let Some((_, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS && r.0 == CUT_OFF) {
-            self.until = Some("Waiting for your message or a higher Max output tokens in Request options.".into());
-            return Err(format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Request options or write to go on"));
-        }
-        if let Some((name, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
-            self.until = Some(format!("Waiting for your message or {name} turned on in Settings › Tools."));
-            return Err(format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"));
+        if let Some((what, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
+            let (until, why) = match what.as_str() {
+                MALFORMED => ("Waiting for your message.".into(), format!("The model's desktop actions were malformed {n} times in a row · write to go on")),
+                MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row · write to go on")),
+                CUT_OFF => (
+                    "Waiting for your message or a higher Max output tokens in Request options.".into(),
+                    format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Request options or write to go on"),
+                ),
+                name => (
+                    format!("Waiting for your message or {name} turned on in Settings › Tools."),
+                    format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"),
+                ),
+            };
+            self.until = Some(until);
+            return Err(why);
         }
         if self.tools_on().is_empty() {
             return Err("No tools are on · turn one on in Settings › Tools".into());
@@ -2097,7 +2118,7 @@ impl Engine<'_> {
             return Err("Secure keyboard input is active".into());
         }
         // Before Cube's own window: a chat there spends too.
-        if self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour {
+        if self.over_budget() {
             self.until = Some(format!("Waiting for hourly spend to drop below ${:.2}.", self.cfg.budget_per_hour));
             return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
         }
@@ -2154,10 +2175,8 @@ impl Engine<'_> {
         self.link.log(Kind::Info, format!("Target · {front}"));
     }
 
-    /// Screen mode: find the display you're on, and keep Cube's own windows
-    /// out of view.
+    /// Screen mode: find the display you're on.
     fn screen_view(&mut self) -> Result<(), String> {
-        self.ctx.hidden = self.own_pids();
         let here = self.ctx.front_display()?;
         if self.here.as_ref().map(|d| d.id) != Some(here.id) {
             let n = screen::displays().len();
@@ -2217,9 +2236,8 @@ impl Engine<'_> {
             if own && self.run.is_none() {
                 self.wake_due();
             }
-            let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
             let asked = !self.inbox.is_empty() || self.unread_result || self.woke.is_some();
-            let due = may_look(asked, since, self.cfg.min_look_secs, self.result_due() || self.follow_up) && self.failed_looks <= FAILED_LOOK_RETRIES;
+            let due = may_look(asked, self.since_look(), self.cfg.min_look_secs, self.result_due() || self.follow_up) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && chats(&self.tools_on(), self.scope()) {
                 // An app's typing box closes as it sends: focus may still be
                 // on its way back to the app you were in.
@@ -2244,7 +2262,7 @@ impl Engine<'_> {
         }
         let idle = input::user_idle_secs();
         let quiet = idle >= self.cfg.quiet_secs;
-        let since = self.last_look.map(|t| t.elapsed().as_secs_f64()).unwrap_or(f64::INFINITY);
+        let since = self.since_look();
         let busy_ok = self.cfg.busy_look_secs > 0.0 && since >= self.cfg.busy_look_secs;
         // The model's wake came due: look again, changed or not.
         if self.wake_due() {
@@ -2625,10 +2643,8 @@ impl Engine<'_> {
         if call.dropped > 0 {
             self.transcript.note(agent::dropped(&call));
         }
-        let cost = call.cost.unwrap_or(0.0);
-        self.spend.push_back((Instant::now(), cost));
-        self.total += cost;
-        let spent = self.spent_hour();
+        self.spending.add(call.cost);
+        let spent = self.spending.hour();
         if call.cost.is_none() && !self.warned_cost {
             self.warned_cost = true;
             self.link.log(Kind::Error, format!("{} doesn’t report what calls cost: spending isn’t counted, and the hourly budget can’t hold Cube", self.client.endpoint));
@@ -2638,7 +2654,7 @@ impl Engine<'_> {
             s.cost_unknown = call.cost.is_none();
             s.looks += 1;
             s.spent_hour = spent;
-            s.spent_total = self.total;
+            s.spent_total = self.spending.total;
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
         let acts = matches!(call.name.as_str(), "computer" | "ask") || call.name == crate::tools::NAME;
@@ -2749,13 +2765,13 @@ impl Engine<'_> {
                         Some((summary, ran)) => (summary, Some(ran)),
                         // You wrote: read that first.
                         None => {
-                            agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": "still running"}));
+                            audit(json!({"tool": name, "args": call.args, "summary": "still running"}));
                             return Ok(());
                         }
                     },
                     Err(not_run) => *not_run,
                 };
-                agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": name, "args": call.args, "summary": summary}));
+                audit(json!({"tool": name, "args": call.args, "summary": summary}));
                 self.link.log(Kind::Act, summary.clone());
                 if result.is_none() && self.sync_pause() {
                     // Pausing closed the approval: not a decline.
@@ -2832,7 +2848,7 @@ impl Engine<'_> {
     /// The next turn reads what came of the command started at `at`: its own
     /// call was answered long ago.
     fn job_ended(&mut self, at: &str, (summary, ran): (String, crate::tools::Ran)) {
-        agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "tool": crate::tools::NAME, "started": at, "summary": summary}));
+        audit(json!({"tool": crate::tools::NAME, "started": at, "summary": summary}));
         self.link.log(Kind::Act, summary.clone());
         let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
         self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
@@ -2863,7 +2879,7 @@ impl Engine<'_> {
             let needs_ok = self.cfg.approval_policy.requires_approval(&[]);
             let answer = if needs_ok { self.link.ask(ApprovalScope::ActionBatch, &format!("Bring this window to the front?\n{name}"), self.notify(Notice::Approval)) } else { Some('y') };
             let approved = answer == Some('y');
-            agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step], "approval_needed": needs_ok, "approved": approved}));
+            audit(json!({"turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step], "approval_needed": needs_ok, "approved": approved}));
             if !approved {
                 if self.sync_pause() {
                     self.transcript.note(PAUSED_BEFORE);
@@ -2991,7 +3007,7 @@ impl Engine<'_> {
         let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
         let steps = plan.summary.join(" → ");
         if let Some(why) = &plan.invalid {
-            agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
+            audit(json!({"turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
             self.link.log(Kind::Error, format!("model's steps were malformed · {why}"));
             self.refuse(MALFORMED, why, view);
             return Ok(());
@@ -3014,8 +3030,8 @@ impl Engine<'_> {
             self.transcript.note(PAUSED_BEFORE);
             return Ok(());
         }
-        agent::audit(json!({
-            "ts": agent::now_secs(), "mode": "ambient", "turn": turn, "said": self.said().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), "model": self.client.model,
+        audit(json!({
+            "turn": turn, "said": self.said().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), "model": self.client.model,
             "window": self.ctx.win.title, "note": args["note"], "steps": plan.steps, "effects": plan.effects, "approval_needed": plan.needs_ok, "approved": approved,
         }));
         if !approved {
@@ -3143,7 +3159,7 @@ impl Engine<'_> {
         match end? {
             BatchEnd::Interrupted(why) => {
                 self.link.log(Kind::Yield, format!("Stopped desktop actions · {why}"));
-                agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "interrupted": why.to_string()}));
+                audit(json!({"turn": turn, "interrupted": why.to_string()}));
                 // What you wrote is read at once, not after the time between looks.
                 self.follow_up = why == agent::Interruption::Message;
                 if why == agent::Interruption::Escape {
@@ -3188,6 +3204,15 @@ impl Engine<'_> {
             overlay::pump(0.1);
         }
     }
+}
+
+/// Add `entry` to the audit log, marked as always-on mode's.
+fn audit(entry: Value) {
+    let mut line = json!({"ts": agent::now_secs(), "mode": "ambient"});
+    if let (Some(line), Value::Object(entry)) = (line.as_object_mut(), entry) {
+        line.extend(entry);
+    }
+    agent::audit(line);
 }
 
 /// When a batch ended, and what kept the look at its result waiting since.
