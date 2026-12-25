@@ -1,8 +1,8 @@
 //! Cube's OpenAI-shaped request as Anthropic Messages, and the answer back.
-//! Ported from Orb's `inference/anthropic.py`, without streaming: Cube makes
-//! one call per turn and needs one tool call from it. Calls and their results
-//! become `tool_use` and `tool_result` blocks; thinking blocks go back as they
-//! came, signatures included, before the call they led to.
+//! Ported from Orb's `inference/anthropic.py`. The answer is read whole:
+//! `stream` puts it together. Calls and their results become `tool_use` and
+//! `tool_result` blocks; thinking blocks go back as they came, signatures
+//! included, before the call they led to.
 
 use serde_json::{Map, Value, json};
 

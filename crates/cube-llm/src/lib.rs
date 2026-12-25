@@ -1,4 +1,4 @@
-//! Model requests: one call per turn, no streaming, exactly one tool call back.
+//! Model requests: one call per turn, streamed but read whole, exactly one tool call back.
 //!
 //! Endpoints: any OpenAI-compatible `/chat/completions` or Anthropic Messages
 //! endpoint. `route` reads which from the configured URL's shape (probing a
@@ -21,12 +21,13 @@ pub mod anthropic;
 pub mod errors;
 pub mod options;
 pub mod route;
+mod stream;
 pub mod transcript;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -83,6 +84,7 @@ struct ChatBody<'a> {
     model: &'a str,
     messages: &'a [Value],
     tools: &'a Value,
+    stream: bool,
     #[serde(flatten)]
     fields: serde_json::Map<String, Value>,
 }
@@ -100,21 +102,26 @@ struct Facts {
     context: Option<Option<u64>>,
     /// The most tokens the model writes in one reply, where that list says.
     output: Option<u64>,
-    /// How long its last tool calls took, latest last.
+    /// How long its last tool calls took to begin, latest last.
     took: Vec<Duration>,
 }
 
+/// A connection silent for this long is dead. There is no limit on a whole
+/// reply: while a model thinks or writes a long argument, a stream can hold
+/// nothing but a ping every 30 s (lab 73).
+const QUIET: Duration = Duration::from_secs(180);
 /// A call isn't given up sooner than this, however fast the model usually is.
 const PATIENCE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(20) };
 /// Calls remembered to tell a model's pace, and how many it takes.
 const PACE: std::ops::RangeInclusive<usize> = 3..=8;
 
-/// How long to wait for try number `attempt` before sending it again: a
-/// provider now and then never answers (lab 58). None: as long as the
-/// connection allows, for a model whose pace isn't known and for the last try.
+/// How long try number `attempt` may take to begin before it is sent again: a
+/// provider now and then never answers (lab 58), and OpenRouter's comments
+/// keep the connection from going silent. None: the last try waits for as
+/// long as anything comes.
 fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
-    let slowest = took.iter().max().filter(|_| took.len() >= *PACE.start())?;
-    (attempt < 3).then(|| (*slowest * 4).max(PATIENCE) * attempt)
+    let slowest = took.iter().max().filter(|_| took.len() >= *PACE.start());
+    (attempt < 3).then(|| slowest.map_or(QUIET, |s| (*s * 4).max(PATIENCE)) * attempt)
 }
 
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
@@ -257,12 +264,14 @@ impl Client {
             http: Mutex::new((
                 0,
                 ureq::Agent::config_builder()
+                    .timeout_resolve(Some(Duration::from_secs(20)))
                     .timeout_connect(Some(Duration::from_secs(20)))
                     // Turns can be over ureq's 15 s apart: keep the
                     // connection rather than shake hands again. One the
                     // server closed meanwhile is noticed before it is used.
                     .max_idle_age(Duration::from_secs(60))
-                    .timeout_global(Some(Duration::from_secs(180)))
+                    .timeout_per_read(Some(QUIET))
+                    .timeout_per_write(Some(QUIET))
                     .http_status_as_error(false)
                     .build()
                     .new_agent(),
@@ -319,8 +328,8 @@ impl Client {
     /// Run one blocking HTTP exchange on its own thread, so a stop needn't
     /// wait for the provider. Stopped, nothing goes out; stopped meanwhile,
     /// its connection is closed and an answer that came is not read. The same
-    /// after `limit`, which ends as a timeout.
-    fn exchange(&self, limit: Option<Duration>, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
+    /// once `give_up` says so of the time waited, which ends as a timeout.
+    fn exchange(&self, give_up: impl Fn(Duration) -> bool, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
         if let Some(why) = self.stopped() {
             return Err(why.into());
         }
@@ -339,7 +348,7 @@ impl Client {
             match rx.recv_timeout(SLICE) {
                 // Stopped as it came: the stop wins, and the connection is done with.
                 Ok(r) => return self.stopped().map_or(Ok(r), |why| Err(why.into())),
-                Err(mpsc::RecvTimeoutError::Timeout) if limit.is_some_and(|l| start.elapsed() >= l) => {
+                Err(mpsc::RecvTimeoutError::Timeout) if give_up(start.elapsed()) => {
                     self.cut(generation, http);
                     return Ok(Err(ureq::Error::Timeout(ureq::Timeout::Global)));
                 }
@@ -408,15 +417,20 @@ impl Client {
             Protocol::OpenAi => {
                 let foreign = messages.iter().any(|m| m.get(ANTHROPIC_THINKING).is_some());
                 let messages = &if markers && !foreign { Cow::Borrowed(messages) } else { Cow::Owned(for_chat(messages, markers)) };
-                serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, fields }).map_err(encode)
+                serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, stream: true, fields }).map_err(encode)
             }
-            Protocol::Anthropic => serde_json::to_vec(&anthropic::body(&self.model, messages, tools, fields, markers)?).map_err(encode),
+            Protocol::Anthropic => {
+                let mut body = anthropic::body(&self.model, messages, tools, fields, markers)?;
+                body["stream"] = true.into();
+                serde_json::to_vec(&body).map_err(encode)
+            }
         }
     }
 
     /// POST, retrying dropped connections. Any HTTP status comes back with
-    /// its body. `sent` counts the bytes of every attempt. A tool call that
-    /// takes far longer than the model's last ones is sent again.
+    /// its body, a streamed reply put together. `sent` counts the bytes of
+    /// every attempt. A tool call that takes far longer to begin than the
+    /// model's last ones is sent again; one that has begun may take its time.
     fn post(&self, r: &Route, auth: Auth, body: Vec<u8>, sent: &mut usize, prose: bool) -> Result<(u16, String), String> {
         let body: Arc<[u8]> = body.into();
         let took = if prose { vec![] } else { self.load(&self.model).took };
@@ -425,21 +439,28 @@ impl Client {
             attempt += 1;
             let start = Instant::now();
             *sent += body.len();
-            let (url, headers, body) = (r.url.clone(), self.headers(r, auth), body.clone());
-            let res = self.exchange(patience(&took, attempt), move |http| {
+            let (url, headers, body, protocol) = (r.url.clone(), self.headers(r, auth), body.clone(), r.protocol);
+            let begun = Arc::new(OnceLock::new());
+            let (seen, limit) = (begun.clone(), patience(&took, attempt));
+            let give_up = |waited| limit.is_some_and(|l| waited >= l) && begun.get().is_none();
+            let res = self.exchange(give_up, move |http| {
                 let mut req = http.post(&url).header("Content-Type", "application/json");
                 for (k, v) in headers {
                     req = req.header(k, v);
                 }
                 let mut resp = req.send(&body[..])?;
                 let status = resp.status().as_u16();
-                resp.body_mut().read_to_string().map(|t| (status, t))
+                if status >= 400 {
+                    return resp.body_mut().read_to_string().map(|t| (status, t));
+                }
+                let reply = stream::read(resp.body_mut().as_reader(), protocol, || _ = seen.set(start.elapsed()))?;
+                Ok((status, reply))
             })?;
             match res {
                 Ok(x) => {
                     if !prose && x.0 < 400 {
                         self.update(&self.model, |f| {
-                            f.took.push(start.elapsed());
+                            f.took.push(begun.get().copied().unwrap_or(start.elapsed()));
                             f.took.drain(..f.took.len().saturating_sub(*PACE.end()));
                         });
                     }
@@ -483,7 +504,8 @@ impl Client {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
                         return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
                     };
-                    // OpenRouter can answer 200 with an error object.
+                    // OpenRouter can answer 200 with an error object, and any
+                    // stream can end in one.
                     match v.get("error").filter(|e| !e.is_null()) {
                         Some(e) => (e["code"].as_u64().filter(|c| (400..600).contains(c)).unwrap_or(502) as u16, text),
                         None => {
@@ -687,7 +709,7 @@ impl Client {
             };
             let (get, headers) = (url.clone(), self.headers(&r, r.auth));
             let (status, text) = self
-                .exchange(None, move |http| {
+                .exchange(|_| false, move |http| {
                     let mut req = http.get(&get).config().timeout_global(Some(Duration::from_secs(20))).build();
                     for (k, v) in headers {
                         req = req.header(k, v);
@@ -901,12 +923,17 @@ mod tests {
                     body,
                     json!({
                         "model": "test", "messages": [{"role":"user","content":turn.to_string()}], "tools": [],
+                        "stream": true, "stream_options": {"include_usage": true},
                         "tool_choice": "auto", "parallel_tool_calls": false, "temperature": 0.2,
                         "chat_template_kwargs": {"preserve_thinking": true, "clear_thinking": false}
                     })
                 );
-                let response = json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"idle","arguments":"{}"}}]}}]}).to_string();
-                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+                // Streamed or not, the connection is free again after it.
+                let head = "HTTP/1.1 200 OK\r\n";
+                match (turn, streamed("idle"), tool("idle")) {
+                    (1, body, _) => write!(reader.get_mut(), "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).unwrap(),
+                    (_, _, body) => write!(reader.get_mut(), "{head}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap(),
+                }
             }
         });
         for turn in 1..=2 {
@@ -918,7 +945,7 @@ mod tests {
 
     fn test_client(endpoint: String) -> Client {
         let mut c = Client::new(&endpoint, "local-test", "test");
-        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(3))).http_status_as_error(false).build().new_agent()));
+        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(None).timeout_per_read(Some(Duration::from_secs(3))).http_status_as_error(false).build().new_agent()));
         c.session = "s1".into();
         c
     }
@@ -961,23 +988,78 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_call_never_answered_is_sent_again() {
-        let quiet = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let c = test_client(format!("http://{}/v1", quiet.local_addr().unwrap()));
-        c.update("test", |f| f.took = vec![Duration::from_millis(10); 3]);
+        // Silence, and a provider that hangs behind OpenRouter's comments.
+        for first_says in ["", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n: OPENROUTER PROCESSING\n\n"] {
+            let quiet = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let c = test_client(format!("http://{}/v1", quiet.local_addr().unwrap()));
+            c.update("test", |f| f.took = vec![Duration::from_millis(10); 3]);
+            let server = std::thread::spawn(move || {
+                use std::io::{BufReader, Write};
+                let mut first = BufReader::new(quiet.accept().unwrap().0);
+                read_request(&mut first);
+                first.get_mut().write_all(first_says.as_bytes()).unwrap();
+                let mut second = BufReader::new(quiet.accept().unwrap().0);
+                read_request(&mut second);
+                let body = tool("idle");
+                write!(second.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                drop(first);
+            });
+            let start = Instant::now();
+            assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([])).unwrap().name, "idle");
+            assert!(start.elapsed() < Duration::from_secs(3), "given up before the connection's own limit");
+            assert_eq!(c.load("test").took.len(), 4);
+            server.join().unwrap();
+        }
+    }
+
+    /// However quick the model's last calls were, and past what the
+    /// connection allows for one silence.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_reply_that_has_begun_may_take_its_time() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut c = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let silence = PATIENCE;
+        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(None).timeout_per_read(Some(silence)).build().new_agent()));
+        c.update("test", |f| f.took = vec![Duration::from_millis(1); 3]);
         let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (first, _) = quiet.accept().unwrap(); // Never answered.
-            let (mut second, _) = quiet.accept().unwrap();
-            let _ = second.read(&mut [0; 65536]).unwrap();
-            let body = tool("idle");
-            write!(second, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            drop(first);
+            use std::io::{BufReader, Write};
+            let mut only = BufReader::new(listener.accept().unwrap().0);
+            drop(listener); // Sent again, it would fail.
+            read_request(&mut only);
+            let (first, rest) = (json!({"choices":[{"delta":{"content":"So"}}]}), streamed("idle"));
+            write!(only.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: {first}\n\n").unwrap();
+            for _ in 0..12 {
+                std::thread::sleep(silence / 4);
+                only.get_mut().write_all(b": ping\n\n").unwrap();
+            }
+            only.get_mut().write_all(rest.as_bytes()).unwrap();
         });
-        let start = Instant::now();
-        assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([])).unwrap().name, "idle");
-        assert!(start.elapsed() < Duration::from_secs(3), "given up before the connection's own limit");
-        assert_eq!(c.load("test").took.len(), 4);
+        let call = c.one_tool_call(&turn(), &json!([])).unwrap();
+        assert_eq!((call.name.as_str(), call.text.as_str()), ("idle", "So"));
         server.join().unwrap();
+        assert!(*c.load("test").took.last().unwrap() < silence, "the pace is how long it took to begin");
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_broken_stream_is_sent_again() {
+        let whole = streamed("idle");
+        let half = whole.split_inclusive("\n\n").next().unwrap().to_string();
+        let error = json!({"error":{"type":"overloaded_error","message":"Overloaded"}});
+        let (addr, server) = serve(vec![(200, half.clone()), (200, format!("{half}data: {error}\n\n")), (200, whole)]);
+        let c = test_client(format!("{addr}/v1"));
+        let call = c.one_tool_call(&turn(), &json!([])).unwrap();
+        assert_eq!((call.name.as_str(), call.args), ("idle", json!({"note":"n"})));
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    /// A call to `name` as a chat stream.
+    fn streamed(name: &str) -> String {
+        let pieces = [json!({"name":name,"arguments":"{\"note\""}), json!({"arguments":":\"n\"}"})];
+        let mut out: String = pieces.iter().map(|f| format!("data: {}\n\n", json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":f}]}}]}))).collect();
+        out += &format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
+        out
     }
 
     fn tool(name: &str) -> String {
@@ -1344,7 +1426,7 @@ mod tests {
         let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone());
         let sent = Arc::new(AtomicBool::new(false));
         let s = sent.clone();
-        assert_eq!(c.exchange(None, move |_| {
+        assert_eq!(c.exchange(|_| false, move |_| {
             s.store(true, Ordering::SeqCst);
             Ok((200, String::new()))
         })

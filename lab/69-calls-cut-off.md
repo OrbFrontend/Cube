@@ -13,13 +13,13 @@ Date: 2026-12-25. From the saved looks of one always-on run, mostly shell work i
 
 - A reply that stopped at a length limit is marked (`ToolCall::cut_off`) and nothing of its call runs. The model hears that it was cut off and at how many tokens. After three in a row Cube holds (task mode gives up), and says which setting to raise.
 - Cube's `max_tokens` on Messages is 8192. Not more: a request gets 180 s, and one that runs out is sent again from the start.
-  - Update, same day: now 128,000, or the model's own maximum if the endpoint lists less. Messages refuses more than a model writes (Haiku 4.5 and Opus 4.5: 64,000), so a 400 there looks it up in the model list and sends again. The 180 s stay: a reply that takes longer is no longer cut and explained, it times out and is sent again, three tries in all.
+  - Update, same day: now 128,000, or the model's own maximum if the endpoint lists less. Messages refuses more than a model writes (Haiku 4.5 and Opus 4.5: 64,000), so a 400 there looks it up in the model list and sends again. The 180 s now count from the last byte, not for the whole reply ([lab 73](73-streaming.md)).
 - Saved looks have `output_tokens` and `cut_off`.
 - **A command's result is read at once.** 38 of 47 commands were followed by about 3 s of waiting, 117 s of a 588 s stretch. That was the time between looks, given to results too so that commands couldn't chain unpaced (lab 51). But a result takes one model call, now or later, so waiting saves none, and actions that changed the view never waited. With an app in front it also waited until you were still, up to `busy_look_secs` (30 s). Both are gone; after a failed call the wait stays. What limits a long chain is the hourly budget (where the endpoint reports costs), and pausing.
 
 ## Left
 
-- **Long replies after quick ones are sent twice** (lab 58): the first try is given up after 4 times the slowest recent call, at least 20 s, about 2,900 tokens at this run's speed. Not seen in this run. Streaming would tell a slow answer from none, and allow a higher limit.
+- Done in [lab 73](73-streaming.md): **long replies after quick ones are sent twice** (lab 58): the first try is given up after 4 times the slowest recent call, at least 20 s, about 2,900 tokens at this run's speed. Not seen in this run. Streaming tells a slow answer from none, and allows a higher limit.
 - **Sandboxes don't nest on Ubuntu**: its AppArmor profile for bwrap refuses user namespaces to what bwrap starts. `bwrap` and `unshare -U` fail inside `shell`, and so do 13 of `cube-core`'s tests when Cube runs them; they pass in a terminal.
 - A command that opens something slowly in an app is now read before it shows: the model hears the screen hasn't changed so far, and the change brings the next look. Watch for it running such a command twice.
 - A live run of a cut call in both modes, and of results read at once, in a chat and with an app in front.

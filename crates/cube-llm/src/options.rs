@@ -132,6 +132,11 @@ impl Options {
         }
         if !anthropic {
             f.insert("parallel_tool_calls".into(), false.into());
+            // Without it a stream can leave out the token counts. These two
+            // always send them.
+            if !matches!(dialect, Dialect::OpenRouter | Dialect::ZAi) {
+                f.insert("stream_options".into(), json!({"include_usage":true}));
+            }
         }
         let temperature = match self.temperature {
             Param::Cube => self.cube_temperature(protocol),
@@ -239,7 +244,7 @@ mod tests {
     #[test]
     fn cubes_defaults_on_each_protocol() {
         let o = Options::default();
-        assert_eq!(Value::Object(o.fields(Protocol::OpenAi, Dialect::OpenAi, true)), json!({"tool_choice":"auto","parallel_tool_calls":false,"temperature":0.2}));
+        assert_eq!(Value::Object(o.fields(Protocol::OpenAi, Dialect::OpenAi, true)), json!({"tool_choice":"auto","parallel_tool_calls":false,"stream_options":{"include_usage":true},"temperature":0.2}));
         assert_eq!(
             Value::Object(o.fields(Protocol::Anthropic, Dialect::OpenAi, true)),
             json!({"max_tokens":MAX_TOKENS,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})
