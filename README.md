@@ -43,12 +43,10 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 3. The model always knows what happened: no silent failures, no hidden retries
 4. Measure before building: every change starts as a dated experiment in [lab/](lab/README.md) with numbers
 
-## Drawbacks
-
-1. **Speed**: every step is a screenshot plus a model call, so a step takes seconds
-2. **Privacy**: screenshots go to the model provider you choose. Use a local model if that matters to you. Sessions stay on your computer, in the `sessions` folder of Cube's settings folder, readable only by your user. They hold your messages and the images you paste, window titles, the model's replies and reasoning, and the output of shell commands, which can contain secrets: security rules don't catch everything. They hold none of the screenshots Cube takes. Delete sessions in the Ctrl+S list, or turn off **Save sessions** in Settings to keep conversations in memory only
-3. **Cost**: cheap with a small model, but always-on mode looks at the screen many times an hour
-4. **Not every app listens**: some ignore background input, so Cube needs to borrow your cursor, which you have to allow
+## Safety
+1. YOLO. Even the shell tool doesn't have a sandbox, it can access the network and read/edit all your files, anywhere.
+2. Don't leave it alone on a machine with data you can't afford to lose.
+3. If you can't be arsed to use a VM, run Cube under a different user account.
 
 ## Requirements
 
