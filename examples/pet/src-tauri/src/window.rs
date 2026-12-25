@@ -59,6 +59,7 @@ pub fn prepare(pet: &WebviewWindow) -> tauri::Result<()> {
         w.set_accept_focus(false);
         w.set_type_hint(gtk::gdk::WindowTypeHint::Dock);
         keep_size(&w);
+        refuse_focus(&w);
     }
     // The first time, the bottom right corner; then where it was left.
     let left = pet.app_handle().path().app_config_dir()?.join(tauri_plugin_window_state::DEFAULT_FILENAME);
@@ -175,6 +176,21 @@ fn apply(pet: &WebviewWindow) {
             w.input_shape_combine_region(&region, 0, 0);
         }
     });
+}
+
+/// GTK lists `WM_TAKE_FOCUS` among the window's protocols even when it accepts
+/// no focus, and KWin on Wayland goes by that: a click made the pet the active
+/// window, and Cube held until you clicked another (lab 67). GTK's list
+/// without it.
+#[cfg(target_os = "linux")]
+fn refuse_focus(window: &gtk::ApplicationWindow) {
+    use gtk::gdk::{Atom, ChangeData, PropMode, property_change};
+    use gtk::prelude::*;
+    window.realize();
+    let Some(w) = window.window() else { return };
+    // GDK turns its own atoms into X11's for a property of this type.
+    let kept = ["WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_SYNC_REQUEST"].map(|p| Atom::intern(p).value() as _);
+    property_change(&w, &Atom::intern("WM_PROTOCOLS"), &Atom::intern("ATOM"), 32, PropMode::Replace, ChangeData::ULongs(&kept));
 }
 
 /// GTK makes a window that can't be resized at least 200×200: a smaller one

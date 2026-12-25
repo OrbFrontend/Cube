@@ -30,7 +30,7 @@ A persona sits in the prompt that also decides clicks, so this was tried before 
 | Private KWin desktop, real `cube ambient`, two test pets, stub model: an instruction, then Rex comes, restarts, Mia comes, leaves, Rex leaves | No model call as pets come and go; the right name, faces and note each time; the first instruction stays in the conversation ✅ |
 | `cube rehearse`, which now shows each expression: the template, and a pet with a character | As before this change (below) |
 
-**Rehearse fails one check on KWin Wayland, with the pet before this change too:** clicking the pet's button gives it focus for a moment. Lab 46 passed it on `kwin_x11`. Not looked into here.
+**Rehearse fails one check on KWin Wayland, with the pet before this change too:** clicking the pet's button gives it focus. Lab 46 passed it on `kwin_x11`. Fixed in [lab 67](67-pet-focus-on-click.md).
 
 ## Not tested yet
 - A live run with a real model and a pet of someone's own; the first will be a separate repository.
