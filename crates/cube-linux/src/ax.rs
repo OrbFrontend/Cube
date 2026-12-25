@@ -1312,9 +1312,15 @@ pub fn keep_focus<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Raise (activate) `win`, found by its pid and client area.
+/// Raise (activate) `win`, found by its number.
 pub fn raise_window(win: &cube_frame::WindowInfo) -> Result<(), Error> {
-    if desk::activate(win.pid, Some(win.bounds)) { Ok(()) } else { Err(Error::NoSuchPath("window with matching frame".into())) }
+    if screen::key_of(win.id).is_some_and(|k| desk::activate(win.pid, Some(&k))) { Ok(()) } else { Err(Error::NoSuchPath("window that can be raised".into())) }
+}
+
+/// Whether `raise_window` works on this desktop: not on GNOME, nor on other
+/// Wayland desktops that don't let a program choose the window in front.
+pub fn raises_windows() -> bool {
+    desk::route() != desk::Route::Generic || crate::toplevel::list().is_some()
 }
 
 /// The client area of `pid`'s active (else front-most) window.

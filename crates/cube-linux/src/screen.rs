@@ -40,7 +40,7 @@ fn id_for(key: &str) -> u32 {
 }
 
 /// The route's key for one of our window numbers.
-fn key_of(id: u32) -> Option<String> {
+pub(crate) fn key_of(id: u32) -> Option<String> {
     IDS.lock().unwrap().get((id as usize).checked_sub(1)?).cloned()
 }
 
@@ -96,7 +96,8 @@ fn info(w: &Win) -> WindowInfo {
 /// back, without consent/secret prompts (`PROTECTED`).
 pub fn windows() -> Vec<WindowInfo> {
     match desk() {
-        Ok(d) => d.windows.iter().filter(|w| !is_protected(w.pid)).map(info).collect(),
+        // By app id too: the generic route may not know the pid.
+        Ok(d) => d.windows.iter().filter(|w| !is_protected(w.pid) && !protected_name(&w.class)).map(info).collect(),
         Err(e) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("can't list windows: {e}"));

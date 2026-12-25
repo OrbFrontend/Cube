@@ -32,8 +32,12 @@ pub struct Config {
     pub request_options: BTreeMap<String, BTreeMap<String, cube_llm::options::Options>>,
     /// Tier 3: borrow the real cursor when nothing gentler works.
     pub allow_cursor: bool,
-    /// Screen mode: look at the whole display you work on, not just your window.
-    pub whole_screen: bool,
+    /// What Cube looks at, and whether it may change windows itself.
+    #[serde(rename = "capture_scope")]
+    pub scope: crate::agent::Scope,
+    /// Older configs: `true` meant whole displays.
+    #[serde(rename = "whole_screen", skip_serializing)]
+    pub legacy_whole_screen: Option<bool>,
     /// Always-on tools turned on or off, by name: only those that differ
     /// from `TOOLS`. One that's on is in the model's schema and allowed.
     pub tools: BTreeMap<String, bool>,
@@ -92,7 +96,8 @@ impl Default for Config {
             legacy_model: None,
             request_options: BTreeMap::new(),
             allow_cursor: false,
-            whole_screen: false,
+            scope: Default::default(),
+            legacy_whole_screen: None,
             tools: BTreeMap::new(),
             legacy_shell: None,
             approval_policy: Default::default(),
@@ -334,6 +339,9 @@ impl Config {
         if let Some(on) = c.legacy_shell.take() {
             c.set_tool(crate::tools::NAME, c.tools.get(crate::tools::NAME).copied().unwrap_or(on));
         }
+        if c.legacy_whole_screen.take() == Some(true) {
+            c.scope = crate::agent::Scope::Displays;
+        }
         if c.legacy_ask_every.take() == Some(true) {
             c.approval_policy = crate::agent::ApprovalPolicy::Every;
         }
@@ -518,6 +526,21 @@ mod tests {
         assert!(!ApprovalPolicy::Never.requires_approval(&["send".into()]));
         assert!(ApprovalPolicy::Effects.requires_approval(&["send".into()]) && !ApprovalPolicy::Effects.requires_approval(&[]));
         assert!(ApprovalPolicy::Every.requires_approval(&[]));
+    }
+
+    #[test]
+    fn capture_scope_reads_old_and_new_configs() {
+        use crate::agent::Scope;
+        assert_eq!(Config::parse(b"{}").unwrap().scope, Scope::Window);
+        assert_eq!(Config::parse(br#"{"whole_screen": false}"#).unwrap().scope, Scope::Window);
+        assert_eq!(Config::parse(br#"{"whole_screen": true}"#).unwrap().scope, Scope::Displays);
+        for scope in Scope::ALL {
+            let c = Config { scope, ..Config::default() };
+            let json = serde_json::to_string(&c).unwrap();
+            assert!(!json.contains("whole_screen"), "{json}");
+            assert_eq!(Config::parse(json.as_bytes()).unwrap(), c);
+        }
+        assert_eq!(Config::parse(br#"{"capture_scope": "auto"}"#).unwrap().scope, Scope::Auto);
     }
 
     #[test]

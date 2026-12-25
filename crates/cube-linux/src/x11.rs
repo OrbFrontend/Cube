@@ -200,10 +200,10 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
     Some((p.root_x as f64, p.root_y as f64))
 }
 
-/// Ask the window manager to activate `pid`'s front-most window (or the one at `bounds`).
-pub(crate) fn activate(pid: i32, bounds: Option<Rect>) -> bool {
+/// Ask the window manager to activate `pid`'s front-most window (or the one with this `key`).
+pub(crate) fn activate(pid: i32, key: Option<&str>) -> bool {
     let Ok(d) = desk() else { return false };
-    let Some(win) = d.windows.iter().find(|w| w.pid == pid && bounds.is_none_or(|b| w.rect().approx_eq(&b, 2.0))) else { return false };
+    let Some(win) = d.windows.iter().find(|w| w.pid == pid && key.is_none_or(|k| w.key == k)) else { return false };
     let Some(id) = win.key.strip_prefix("x11:").and_then(|k| k.parse::<u32>().ok()) else { return false };
     let Ok(x) = x() else { return false };
     // Source 2: a pager, which window managers obey without focus-stealing checks.

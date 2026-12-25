@@ -13,7 +13,8 @@
 //!   wlr-screencopy or the portal's screen sharing for capture (and the
 //!   pointer, from the portal), AT-SPI for the app in front. Window positions
 //!   are unknown, so Cube works on the whole monitor ("screen mode"): windows'
-//!   `exact` is false and AT-SPI positions aren't placed on screen.
+//!   `exact` is false and AT-SPI positions aren't placed on screen. Where the
+//!   compositor lists its windows (`toplevel`), Cube can raise them too.
 //!
 //! `CUBE_DESK=kwin|hypr|x11|generic` forces a route (for testing).
 
@@ -86,7 +87,7 @@ fn detect() -> Route {
 /// A top-level window as a route sees it.
 #[derive(Deserialize, Debug, Clone)]
 pub(crate) struct Win {
-    /// The route's id for the window (KWin UUID, Hyprland address, X11 window id, AT-SPI path).
+    /// The route's id for the window (KWin UUID, Hyprland address, X11 window id, `toplevel` number, AT-SPI path).
     pub key: String,
     pub pid: i32,
     pub class: String,
@@ -152,14 +153,14 @@ const DESK_TTL: Duration = Duration::from_millis(150);
 
 /// Fresh keyboard destination, without enumerating windows. On generic
 /// Wayland top_frames rechecks ACTIVE on the previous window in one call.
-/// Without accessibility that route knows only the screen, as in generic::desk.
+/// Without accessibility or a window list that route knows only the screen,
+/// as in generic::desk.
 pub(crate) fn active_window() -> Option<(i32, String)> {
     match route() {
         Route::X11 => x11::active_window(),
         Route::Hypr => hypr::active_window(),
         Route::Kwin => kwin::active_window(),
-        Route::Generic => Some(crate::ax::top_frames().iter().find(|f| f.active)
-            .map_or_else(|| (UNKNOWN_PID, "screen".into()), |f| (f.pid, f.key()))),
+        Route::Generic => Some(generic::active_window()),
     }
 }
 
@@ -210,13 +211,14 @@ pub(crate) fn invalidate() {
     *DESK.lock().unwrap() = None;
 }
 
-/// Activate `pid`'s front-most window (or its window with client area `bounds`).
-pub(crate) fn activate(pid: i32, bounds: Option<Rect>) -> bool {
+/// Activate `pid`'s front-most window, or its window with this `key`: two
+/// maximized windows of one app differ in nothing else (lab note 65).
+pub(crate) fn activate(pid: i32, key: Option<&str>) -> bool {
     let ok = match route() {
-        Route::Kwin => kwin::activate(pid, bounds),
-        Route::Hypr => hypr::activate(pid, bounds),
-        Route::X11 => x11::activate(pid, bounds),
-        Route::Generic => generic::activate(pid),
+        Route::Kwin => kwin::activate(pid, key),
+        Route::Hypr => hypr::activate(pid, key),
+        Route::X11 => x11::activate(pid, key),
+        Route::Generic => generic::activate(pid, key),
     };
     invalidate();
     ok

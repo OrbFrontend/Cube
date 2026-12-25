@@ -514,6 +514,11 @@ pub fn raise_window(win: &WindowInfo) -> Result<(), Error> {
     check(unsafe { w.perform_action(&cfstr("AXRaise")) }, "AXRaise")
 }
 
+/// Whether `raise_window` works on this desktop (not on every Linux one).
+pub fn raises_windows() -> bool {
+    true
+}
+
 /// Frame (global points) of the app's main window, falling back to its focused window.
 pub fn main_window_frame(pid: i32) -> Option<Rect> {
     let app = app_element(pid);

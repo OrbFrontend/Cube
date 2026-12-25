@@ -92,6 +92,8 @@ fn contract() {
     let win: Option<screen::WindowInfo> = screen::pick_window(0, Some("title"), None);
     // Raise this window, also over its app's other windows (by id where the OS can).
     let _: Result<(), ax::Error> = ax::raise_window(win.as_ref().unwrap());
+    // Whether raising can work here at all (some Wayland desktops refuse it).
+    let _: bool = ax::raises_windows();
     // Consent, password and lock-screen windows: never captured or clicked.
     let _: bool = screen::is_protected(0);
     // Display captures can leave windows of the given pids out.

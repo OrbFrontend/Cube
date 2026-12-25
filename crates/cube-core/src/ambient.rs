@@ -73,7 +73,7 @@ use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
 
-use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan};
+use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Mark, OnInput, Plan, Scope};
 use crate::config::Config;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -826,12 +826,13 @@ fn clock_shifted(secs: i64) -> String {
 /// Always-on decisions use the current view and message history. The tool
 /// schemas supply the action names, arguments and limits; the prompt names
 /// only the tools that are on (`on`, as `tools` takes it).
-fn system_prompt(on: &[&str], screen: bool) -> String {
+fn system_prompt(on: &[&str], scope: Scope) -> String {
     let has = |t: &str| on.contains(&t);
-    let view = if screen {
-        "Work on the display shown. Click another app only to reach the requested target. Keys, typing and menu commands go to the front app, which changes on click."
-    } else {
-        "Stay in the front window. Never switch apps."
+    let screen = scope == Scope::Displays;
+    let view = match scope {
+        Scope::Displays => "Work on the display shown. Click another app only to reach the requested target. Keys, typing and menu commands go to the front app, which changes on click.",
+        Scope::Auto if has("computer") => "You see one window at a time: the one in front. Each look lists the other open windows. When a request needs one of them, the `window` action brings it to the front, and you see it in your next look.",
+        Scope::Auto | Scope::Window => "Stay in the front window. Never switch apps.",
     };
     let terminal = if screen && !screen::HIDES_WINDOWS { " Never act on Cube's terminal or apps connected to Cube." } else { "" };
     let mut rules = vec![];
@@ -890,14 +891,16 @@ fn prose_to_show(call: &cube_llm::ToolCall) -> Option<&str> {
 }
 
 /// The schemas of the tools in `on` (names from `config::TOOLS`), in that
-/// list's order.
-fn tools(on: &[&str]) -> Value {
+/// list's order; `computer` has `window` only in Auto window.
+fn tools(on: &[&str], scope: Scope) -> Value {
+    let auto = scope == Scope::Auto;
     let mut computer = agent::flat_tools(false)[0].clone();
     if let Some(Value::Array(actions)) = computer.pointer_mut("/function/parameters/properties/steps/items/properties/action/enum") {
         actions.retain(|a| a != "open_app");
+        actions.extend(auto.then(|| "window".into()));
     }
     if let Some(Value::String(d)) = computer.pointer_mut("/function/parameters/properties/steps/items/properties/text/description") {
-        *d = d.replace("; open_app: app name", "");
+        *d = d.replace("; open_app: app name", if auto { "; window: id of an open window to bring to the front, like w2 (ends the batch)" } else { "" });
     }
     agent::split_steps(&mut computer);
     let mut out = vec![
@@ -1137,7 +1140,41 @@ struct Engine<'a> {
     target_win: Option<u32>,
     /// A run waiting for its look.
     run: Option<Run>,
+    /// Auto window: where Cube works. None when you write: wherever you are
+    /// when it next looks.
+    place: Option<Place>,
 }
+
+/// The window Cube works in: the one you were in after you last wrote, then
+/// any it acts in or brings to the front. Times are on the input watch's clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    /// (pid, window id).
+    window: (i32, u32),
+    /// When it was last seen in front.
+    seen: u64,
+    /// When Cube last began to act (0: not since you wrote).
+    acted: u64,
+}
+
+/// An app you start can take this long (ms) to show its window.
+const OPENS_WITHIN: u64 = 10_000;
+
+impl Place {
+    /// Whether, with `window` in front now, you moved there or use it
+    /// yourself. You did if you used the mouse or keyboard (`input_since`
+    /// that time) after Cube last acted, up to `OPENS_WITHIN` before its own
+    /// window was last in front. Otherwise a step of Cube's or the app itself
+    /// opened it, like a dialog.
+    fn left_for(&self, window: (i32, u32), input_since: impl Fn(u64) -> bool) -> bool {
+        self.window != window && input_since(self.acted.max(self.seen.saturating_sub(OPENS_WITHIN)))
+    }
+}
+
+/// Why Cube doesn't switch then, for you.
+const MOVED: &str = "you moved to another window yourself · write to let Cube switch again";
+/// What the model hears while you are in a window you moved to (`Ctx::stay`).
+const STAY: &str = "The user moved to this window themselves: `window` works again once they write.";
 
 /// A run (`Handle::run`, or a chat that called `computer`), until a look
 /// takes it: no chat meanwhile, and the look comes as soon as you're in an app.
@@ -1185,10 +1222,10 @@ fn focus_comes_back(mut in_app: impl FnMut() -> bool) -> bool {
 }
 
 /// Whether a chat could come to anything with the tools in `on`: every tool
-/// works in one but `computer`, which needs a screenshot. With only that on,
-/// what you wrote waits for the next look.
-fn chats(on: &[&str]) -> bool {
-    on.iter().any(|t| *t != "computer")
+/// works in one but `computer`, which needs a screenshot (or, in Auto window,
+/// a window to go to). With only that on, what you wrote waits for the next look.
+fn chats(on: &[&str], scope: Scope) -> bool {
+    on.iter().any(|t| *t != "computer" || scope == Scope::Auto)
 }
 
 /// A look the model asked for (`wake`).
@@ -1267,12 +1304,14 @@ pub fn run(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
         target: None,
         target_win: None,
         run: None,
+        place: None,
     };
     if let Some(cmd) = session::capture_fix() {
         link.log(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
     }
     e.publish_said();
     e.report_rules();
+    e.report_scope();
     if paused {
         let how = link.pause.how();
         link.set_state(State::Paused(how.clone()));
@@ -1306,7 +1345,7 @@ fn options(cfg: &Config) -> Result<agent::Options, String> {
 
 /// The settings' options, with shell commands off.
 fn options_without_shell(cfg: &Config) -> agent::Options {
-    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code: None, screen: cfg.whole_screen, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code: None, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 impl Engine<'_> {
@@ -1372,7 +1411,7 @@ impl Engine<'_> {
             self.quit = true;
             return;
         }
-        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.whole_screen != self.cfg.whole_screen;
+        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.scope != self.cfg.scope;
         // What the settings say always applies, the approval policy first;
         // shell commands that can't get their folder stay off, and say so.
         let mut failed = None;
@@ -1403,13 +1442,15 @@ impl Engine<'_> {
             self.ctx.opts.guard = Arc::new(crate::security::Guard::new(&cfg.rules()));
             self.report_rules();
         }
-        if cfg.whole_screen != self.cfg.whole_screen {
+        if cfg.scope != self.cfg.scope {
             // Look again from scratch at the new view.
             self.ctx.leave_zoom("the view setting changed");
             self.ctx.display = None;
             self.here = None;
             self.watches.clear();
             self.ctx.pid = 0;
+            self.settle_in();
+            self.report_scope();
         }
         if cfg.tools != self.cfg.tools {
             self.refused = None;
@@ -1563,6 +1604,7 @@ impl Engine<'_> {
 
     /// You wrote, or cleared the conversation: an ended one goes on.
     fn reopen(&mut self) {
+        self.settle_in();
         if self.ended.take().is_some()
             && let Err(e) = crate::config::save_ended(None)
         {
@@ -1588,7 +1630,8 @@ impl Engine<'_> {
     /// to the head.
     fn compact(&mut self) {
         let on = self.tools_on();
-        let (system, tools) = (system_prompt(&on, self.ctx.display.is_some()), tools(&on));
+        let scope = self.scope();
+        let (system, tools) = (system_prompt(&on, scope), tools(&on, scope));
         // Spent: the oldest turns keep a line each instead.
         let spent = self.cfg.budget_per_hour > 0.0 && self.spent_hour() >= self.cfg.budget_per_hour;
         let (client, spend, total) = (&self.client, &mut self.spend, &mut self.total);
@@ -1696,6 +1739,55 @@ impl Engine<'_> {
             on.retain(|t| *t != crate::tools::NAME);
         }
         on
+    }
+
+    /// What the model is told it sees: Auto window only where it can work.
+    fn scope(&self) -> Scope {
+        if self.ctx.display.is_some() {
+            Scope::Displays
+        } else if self.ctx.picks_windows() {
+            Scope::Auto
+        } else {
+            Scope::Window
+        }
+    }
+
+    /// Wherever you are when Cube next looks is where it works from.
+    fn settle_in(&mut self) {
+        self.place = None;
+        self.ctx.stay = false;
+    }
+
+    /// Note whether you are in another window than Cube's by your own doing.
+    /// What you wrote and Cube hasn't read is from wherever you are.
+    fn note_move(&mut self) {
+        if !self.inbox.is_empty() {
+            self.settle_in();
+        }
+        let (window, seen) = ((self.ctx.pid, self.ctx.win.id), watch::now());
+        let place = self.place.get_or_insert(Place { window, seen, acted: 0 });
+        if place.window == window {
+            place.seen = seen;
+        } else if place.left_for(window, watch::user_input_since) {
+            self.ctx.stay = true;
+        }
+    }
+
+    /// Cube acts in this window, or brings it to the front, from the time `acted`.
+    fn work_in(&mut self, window: (i32, u32), acted: u64) {
+        self.place = Some(Place { window, seen: acted, acted });
+    }
+
+    /// The other open windows, under a look's "In front" line, or why the
+    /// model can't go to them now. Empty unless it may choose windows.
+    fn other_windows(&self) -> String {
+        if self.scope() != Scope::Auto || !self.tools_on().contains(&"computer") {
+            return String::new();
+        }
+        if self.ctx.stay {
+            return STAY.into();
+        }
+        Some(self.ctx.window_list(true)).filter(|l| !l.is_empty()).map(|l| format!("Other open windows: {l}")).unwrap_or_default()
     }
 
     /// Log only transitions, so a long hold is one line.
@@ -1851,7 +1943,7 @@ impl Engine<'_> {
         }
         let win = match screen::pick_window(pid, None, ax::main_window_frame(pid)) {
             Some(w) => w,
-            None if self.ctx.opts.screen => agent::no_window(pid),
+            None if self.ctx.opts.scope == Scope::Displays => agent::no_window(pid),
             None => return Err(format!("Waiting for a window in {app}")),
         };
         if name.is_some() && win.id != 0 {
@@ -1868,7 +1960,7 @@ impl Engine<'_> {
         self.ctx.win = win.clone();
         self.ctx.check_zoom();
         self.ctx.hidden = self.own_pids();
-        if self.ctx.opts.screen {
+        if self.ctx.opts.scope == Scope::Displays {
             self.screen_view()?;
         } else {
             self.here = None;
@@ -1876,15 +1968,21 @@ impl Engine<'_> {
         if before != (pid, win.id, self.here_key()) {
             self.ctx.leave_zoom("the front display changed");
             // You moved: look at where you are now.
-            let key = self.here_key();
-            self.watches.remove(&key);
-            self.dead.clear();
-            let title = win.title.clone().unwrap_or_default();
-            let front = if title.is_empty() { app.clone() } else { format!("{app} · {title}") };
-            self.link.shared.lock().front = front.clone();
-            self.link.log(Kind::Info, format!("Target · {front}"));
+            self.new_view(&app);
         }
+        self.note_move();
         Ok(())
+    }
+
+    /// Another window (of `app`) or display is in view: look at it afresh.
+    fn new_view(&mut self, app: &str) {
+        let key = self.here_key();
+        self.watches.remove(&key);
+        self.dead.clear();
+        let title = self.ctx.win.title.clone().unwrap_or_default();
+        let front = if title.is_empty() { app.to_string() } else { format!("{app} · {title}") };
+        self.link.shared.lock().front = front.clone();
+        self.link.log(Kind::Info, format!("Target · {front}"));
     }
 
     /// Screen mode: find the display you're on, and keep Cube's own windows
@@ -1935,6 +2033,7 @@ impl Engine<'_> {
                         self.next_check = Instant::now();
                     }
                     Err(why) => {
+                        self.place = None;
                         self.link.set_state(State::Held(e));
                         self.link.log(Kind::Error, why);
                     }
@@ -1946,7 +2045,7 @@ impl Engine<'_> {
             // (it all waits for that look).
             let since = self.last_look.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
             let due = may_look(!self.inbox.is_empty() || self.unread_result, since, self.cfg.min_look_secs, false) && self.failed_looks <= FAILED_LOOK_RETRIES;
-            if own && due && self.run.is_none() && chats(&self.tools_on()) {
+            if own && due && self.run.is_none() && chats(&self.tools_on(), self.scope()) {
                 // An app's typing box closes as it sends: focus may still be
                 // on its way back to the app you were in.
                 if e == APP_IN_FRONT && focus_comes_back(|| ax::frontmost_pid().is_ok_and(|p| self.own(p).is_none())) {
@@ -2180,7 +2279,11 @@ impl Engine<'_> {
             self.link.log(Kind::Hold, "Security hold cleared");
             self.transcript.note_next(agent::held_note(&why, since));
         }
-        let listing = guard.scrub(&std::mem::take(&mut seen.listing)).0;
+        let mut listing = guard.scrub(&std::mem::take(&mut seen.listing)).0;
+        let others = self.other_windows();
+        if !others.is_empty() {
+            listing = format!("{others}\n\n{listing}").trim_end().to_string();
+        }
         let window = guard.scrub(&self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false)).0;
         let woke = self.woke.as_ref().map(|w| format!("Your wake for {} is due: {}", w.at, w.check));
         let said = self.unread();
@@ -2199,7 +2302,13 @@ impl Engine<'_> {
     fn chat(&mut self, why: &str) -> Result<(), String> {
         self.link.set_state(State::Replying);
         let said = self.unread();
-        let look = chat_look(&said, why, self.tools_on().contains(&crate::tools::NAME));
+        let on = self.tools_on();
+        let mut windows = None;
+        if self.scope() == Scope::Auto && on.contains(&"computer") {
+            self.ctx.hidden = self.own_pids();
+            windows = Some(if self.ctx.stay { String::new() } else { self.ctx.window_list(false) }).filter(|l| !l.is_empty());
+        }
+        let look = chat_look(&said, why, on.contains(&crate::tools::NAME), windows.as_deref());
         self.call(look, said, None, Instant::now())
     }
 
@@ -2217,12 +2326,13 @@ impl Engine<'_> {
         // Looks can be minutes apart: the transcript keeps the cache for an hour.
         // A chat sends the same system prompt and tools, so the cache holds.
         let on = self.tools_on();
-        let system = system_prompt(&on, self.ctx.display.is_some());
+        let scope = self.scope();
+        let system = system_prompt(&on, scope);
         self.ctx.note_zoom_exit(&mut self.transcript);
         let messages = self.transcript.messages(&self.client, &system, &look);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        let (result, context) = self.client.call_for_look(&messages, &tools(&on));
+        let (result, context) = self.client.call_for_look(&messages, &tools(&on, scope));
         drop(messages);
         let timing = match &shot {
             Some(s) => {
@@ -2351,19 +2461,7 @@ impl Engine<'_> {
                 let q = call.args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, view);
             }
-            // A chat has no screenshot to act on. Its answer is to act on
-            // screen: run it, unless you're typing.
-            "computer" if shot.is_none() => match self.target.clone() {
-                Some((_, app)) if input::user_idle_secs() >= self.cfg.quiet_secs => {
-                    self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
-                    self.link.log(Kind::Info, format!("The model wants to act · switching to {app}"));
-                    self.transcript.note(format!("Not run: there was no screenshot. Cube brings {app} forward and looks again."));
-                }
-                _ => {
-                    self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
-                    self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks again once the user is back in an app.");
-                }
-            },
+            "computer" if shot.is_none() => self.act_from_chat(turn, &call.args, view),
             "computer" => {
                 if !note.is_empty() {
                     self.link.log(Kind::Look, line());
@@ -2408,6 +2506,64 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// The model's answer in a chat is to act on screen, with no screenshot
+    /// to act on: bring back the app you were in, or the window the model
+    /// chose (Auto window), and look there, unless you're typing.
+    fn act_from_chat(&mut self, turn: usize, args: &Value, view: u32) {
+        let step = &args["steps"][0];
+        let mut chosen = None;
+        if step["action"] == "window" && self.ctx.picks_windows() {
+            if self.ctx.stay {
+                let _ = self.skip(format!("Skipped switching windows ({MOVED})"), format!("Not done. {STAY}"));
+                return;
+            }
+            let win = match self.ctx.open_window(step["text"].as_str().unwrap_or("")) {
+                Ok(w) => w,
+                Err(why) => {
+                    self.link.log(Kind::Error, format!("model's steps were malformed · {why}"));
+                    // No look comes here: another chat, to choose again.
+                    self.unread_result = true;
+                    return self.refuse(MALFORMED, &format!("ERROR {why}"), view);
+                }
+            };
+            let name = self.ctx.window_name(&win);
+            let needs_ok = self.cfg.approval_policy.requires_approval(&[]);
+            let approved = !needs_ok || self.link.ask(ApprovalScope::ActionBatch, &format!("Bring this window to the front?\n{name}"), self.notify(Notice::Approval)) == 'y';
+            agent::audit(json!({"ts": agent::now_secs(), "mode": "ambient", "turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step], "approval_needed": needs_ok, "approved": approved}));
+            if !approved {
+                if self.sync_pause() {
+                    self.transcript.note(PAUSED_BEFORE);
+                } else {
+                    self.link.log(Kind::Yield, format!("Skipped desktop actions · switch to {name}"));
+                    declined(&mut self.transcript, &format!("switch to {name}"));
+                }
+                return;
+            }
+            chosen = Some((win, name, needs_ok));
+        }
+        let quiet = input::user_idle_secs() >= self.cfg.quiet_secs;
+        match (chosen, self.target.clone()) {
+            // You just said yes to it: that is input too.
+            (Some((win, name, asked)), _) if quiet || asked => {
+                self.set_target(win.pid, &ax::app_name(win.pid).unwrap_or_else(|| name.clone()));
+                self.target_win = Some(win.id);
+                self.work_in((win.pid, win.id), watch::now());
+                self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
+                self.link.log(Kind::Info, format!("The model wants to act · switching to {name}"));
+                self.transcript.note(format!("Cube brings {name} to the front, and you see it in your next look. Any other steps were not run."));
+            }
+            (None, Some((_, app))) if quiet => {
+                self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
+                self.link.log(Kind::Info, format!("The model wants to act · switching to {app}"));
+                self.transcript.note(format!("Not run: there was no screenshot. Cube brings {app} forward and looks again."));
+            }
+            _ => {
+                self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
+                self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks again once the user is back in an app.");
+            }
+        }
+    }
+
     /// Wait for your answer to the model's question: the result of its `ask`.
     fn put_question(&mut self, q: &str, view: u32) {
         let since = watch::now();
@@ -2445,6 +2601,7 @@ impl Engine<'_> {
             None => self.transcript.note(agent::NO_ANSWER),
             Some(a) if a.is_empty() => self.transcript.note_user("The user dismissed the question."),
             Some(a) => {
+                self.settle_in();
                 self.transcript.note_user(agent::answered(&a));
                 self.link.log(Kind::User, a);
                 self.dead.clear();
@@ -2473,6 +2630,13 @@ impl Engine<'_> {
         }
     }
 
+    /// Auto window needs a desktop that lets programs raise windows.
+    fn report_scope(&self) {
+        if self.cfg.scope == Scope::Auto && !ax::raises_windows() {
+            self.link.log(Kind::Error, "This desktop doesn’t let Cube bring windows to the front: Auto window works like Active window here");
+        }
+    }
+
     /// Cube itself, its terminal and its apps: never captured or acted on.
     fn own_pids(&self) -> Vec<i32> {
         let mut v = agent::own_pids(self.home);
@@ -2493,6 +2657,9 @@ impl Engine<'_> {
             return Ok(());
         }
         self.refused = None;
+        if self.ctx.stay && plan.steps.iter().any(|st| st["action"] == "window") {
+            return self.skip(format!("Skipped {steps} ({MOVED})"), format!("Not done. {STAY}"));
+        }
         let approved = !plan.needs_ok || {
             self.ctx.release_cursor();
             let front = self.link.shared.lock().front.clone();
@@ -2582,6 +2749,7 @@ impl Engine<'_> {
             acted = true;
         };
         let mut quiet_since = watch::now();
+        self.work_in((self.ctx.pid, self.ctx.win.id), quiet_since);
         let mut log = vec![];
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
         let link = self.link;
@@ -2598,9 +2766,16 @@ impl Engine<'_> {
         if let Some(g) = self.ctx.ghost.as_mut() {
             g.hide();
         }
+        // Auto window: the model chose this window, and Cube stays in it. Your
+        // input during the batch still counts as a move, if you made one.
+        let brought = std::mem::take(&mut self.ctx.brought);
+        if brought {
+            self.new_view(&ax::app_name(self.ctx.pid).unwrap_or_default());
+            self.work_in((self.ctx.pid, self.ctx.win.id), quiet_since);
+        }
         // Screen mode: a click into another app's window brought that app
         // forward. Give you back the app you were in, unless you took over.
-        if self.ctx.pid != front_pid && !matches!(end, Ok(BatchEnd::Interrupted(_))) {
+        if !brought && self.ctx.pid != front_pid && !matches!(end, Ok(BatchEnd::Interrupted(_))) {
             ax::bring_to_front(front_pid);
             self.ctx.pid = front_pid;
             self.ctx.win = front_win;
@@ -2702,13 +2877,20 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
 
 /// A chat: what the user said, if anything (else it is for a command's
 /// result), why there is no screenshot (`why`: Cube's own window is in
-/// front), and whether the `shell` is there to use.
-fn chat_look(said: &[(String, String)], why: &str, shell: bool) -> Look {
+/// front), whether the `shell` is there to use, and in Auto window the open
+/// `windows` the model can go to.
+fn chat_look(said: &[(String, String)], why: &str, shell: bool, windows: Option<&str>) -> Look {
     let works = if shell { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
     let then = if said.is_empty() { "Go on from the result above." } else { "Answer now if the message calls for it." };
+    let screen = if windows.is_some() {
+        "no screenshot. Of the desktop actions only `window` works now: it brings a window to the front, and you see it in your next look."
+    } else {
+        "no screenshot, and nothing can be done on screen until the user is back in an app, at your next look."
+    };
     Look {
         preface: from_user(said),
-        text: format!("Now {}. {why}: no screenshot, and nothing can be done on screen until the user is back in an app, at your next look.{works} {then}", clock()),
+        text: format!("Now {}. {why}: {screen}{works} {then}", clock()),
+        detail: windows.map(|w| format!("Open windows: {w}")).unwrap_or_default(),
         id: agent::look_id(),
         ..Default::default()
     }
@@ -3088,7 +3270,7 @@ mod tests {
 
     #[test]
     fn a_chat_has_no_screenshot_and_says_why() {
-        let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, false);
+        let look = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, false, None);
         assert_eq!(look.preface, "FROM THE USER (new):\n[12:00:00] hi");
         assert!(look.text.starts_with(&format!("Now {}. Cube’s terminal has focus: no screenshot", clock())), "{}", look.text);
         assert!(look.text.ends_with("Answer now if the message calls for it.") && !look.text.contains("shell"), "{}", look.text);
@@ -3099,20 +3281,20 @@ mod tests {
     /// has no message, and says to go on from it.
     #[test]
     fn a_chat_offers_the_shell() {
-        let asked = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, true);
+        let asked = chat_look(&[("12:00:00".into(), "hi".into())], TERMINAL_IN_FRONT, true, None);
         assert!(asked.text.contains("`shell` works now. Answer now"), "{}", asked.text);
-        let result = chat_look(&[], TERMINAL_IN_FRONT, true);
+        let result = chat_look(&[], TERMINAL_IN_FRONT, true, None);
         assert!(result.preface.is_empty() && result.text.ends_with("`shell` works now. Go on from the result above."), "{}", result.text);
     }
 
     #[test]
     fn a_chat_needs_a_tool_that_works_without_a_screenshot() {
-        assert!(chats(&Config::default().tools_on()));
-        assert!(chats(&["computer", crate::tools::NAME]), "the shell needs no screen");
-        assert!(!chats(&["computer"]), "only refusals possible");
-        assert!(!chats(&[]));
+        assert!(chats(&Config::default().tools_on(), Scope::Window));
+        assert!(chats(&["computer", crate::tools::NAME], Scope::Window), "the shell needs no screen");
+        assert!(!chats(&["computer"], Scope::Window), "only refusals possible");
+        assert!(!chats(&[], Scope::Window));
         for (t, _) in crate::config::TOOLS {
-            assert_eq!(chats(&[t]), t != "computer", "{t}");
+            assert_eq!(chats(&[t], Scope::Window), t != "computer", "{t}");
         }
     }
 
@@ -3160,7 +3342,7 @@ mod tests {
 
     #[test]
     fn ambient_tools_have_no_open_app() {
-        let t = tools(&Config::default().tools_on());
+        let t = tools(&Config::default().tools_on(), Scope::Window);
         let s = t.to_string();
         assert!(!s.contains("open_app"));
         let actions = agent::tests::step_actions(&t);
@@ -3175,13 +3357,13 @@ mod tests {
         assert_eq!(t[4]["function"]["parameters"]["required"], json!(["reason"]), "ending always says why");
         assert!(!s.contains("\"done\"") && !s.contains("\"shell\""));
         assert_eq!(t[1], agent::ask_tool());
-        assert_eq!(s, tools(&Config::default().tools_on()).to_string());
+        assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window).to_string());
     }
 
     /// The schema has exactly the tools that are on, in `TOOLS` order.
     #[test]
     fn ambient_tools_are_those_turned_on() {
-        let names = |on: &[&str]| tools(on).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |on: &[&str]| tools(on, Scope::Window).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
         assert_eq!(names(&all), all);
         assert_eq!(names(&["tell", "computer"]), ["computer", "tell"]);
@@ -3207,8 +3389,8 @@ mod tests {
         sets.extend(all.iter().map(|&t| vec![t]));
         sets.extend(all.iter().map(|&t| all.iter().copied().filter(|&x| x != t).collect()));
         for on in &sets {
-            for screen in [false, true] {
-                let p = system_prompt(on, screen);
+            for scope in Scope::ALL {
+                let p = system_prompt(on, scope);
                 for name in &all {
                     assert_eq!(p.contains(&format!("`{name}`")), on.contains(name), "{name} with {on:?}:\n{p}");
                 }
@@ -3218,14 +3400,56 @@ mod tests {
                 assert!(!p.contains("open_app") && !p.contains("`done`") && !p.contains("display action"));
             }
         }
-        assert!(system_prompt(&["idle", "computer"], false).contains("`idle` and `computer` take an optional `wake`"));
-        assert!(system_prompt(&["idle"], false).contains("`idle` takes an optional `wake`"));
+        assert!(system_prompt(&["idle", "computer"], Scope::Window).contains("`idle` and `computer` take an optional `wake`"));
+        assert!(system_prompt(&["idle"], Scope::Window).contains("`idle` takes an optional `wake`"));
+    }
+
+    /// Auto window's prompt, tools and chat belong together: the model has
+    /// `window` exactly where it is told about it (lab 65).
+    #[test]
+    fn auto_window_offers_other_windows() {
+        let on = Config::default().tools_on();
+        let actions = |scope| agent::tests::step_actions(&tools(&on, scope));
+        assert!(actions(Scope::Auto).iter().any(|a| a == "window"));
+        assert!(tools(&on, Scope::Auto).to_string().contains("window: id of an open window"));
+        for scope in [Scope::Window, Scope::Displays] {
+            assert!(!actions(scope).iter().any(|a| a == "window"));
+            assert!(!tools(&on, scope).to_string().contains("window: id") && !system_prompt(&on, scope).contains("`window`"));
+        }
+        let p = system_prompt(&on, Scope::Auto);
+        assert!(p.contains("`window` action") && !p.contains("Never switch apps"));
+        assert!(system_prompt(&["tell", "idle"], Scope::Auto).contains("Never switch apps"), "nothing to switch with");
+
+        let hi = [("12:00:00".into(), "log it in the sheet".into())];
+        let chat = chat_look(&hi, TERMINAL_IN_FRONT, false, Some("w2 Sheets · \"Budget\""));
+        assert!(chat.text.contains("only `window` works now") && chat.text.ends_with("Answer now if the message calls for it."), "{}", chat.text);
+        assert!(!chat.text.contains("nothing can be done") && chat.detail == "Open windows: w2 Sheets · \"Budget\"");
+        assert!(chats(&["computer"], Scope::Auto), "it can go to a window");
+    }
+
+    /// Only your own doing takes switching away: not a dialog that the app or
+    /// Cube's step opened, nor your input in the window Cube works in.
+    #[test]
+    fn using_another_window_yourself_is_a_move() {
+        let seen = 100_000;
+        let place = |acted| Place { window: (7, 1), seen, acted };
+        let input_at = |t: u64| move |since: u64| t > since;
+        assert!(place(0).left_for((8, 2), input_at(seen + 500)));
+        assert!(place(0).left_for((7, 2), input_at(seen + 500)), "another window of the same app");
+        assert!(place(0).left_for((8, 2), input_at(seen - 4000)), "an app you started before the last check");
+        assert!(place(seen - 2000).left_for((8, 2), input_at(seen - 100)), "you clicked after Cube's step");
+        // You started an app, then Cube acted, then the app's window came up:
+        // it may be Cube's doing, until you use it.
+        assert!(!place(seen - 2000).left_for((8, 2), input_at(seen - 4000)));
+        assert!(place(seen - 2000).left_for((8, 2), input_at(seen + 9000)));
+        assert!(!place(0).left_for((8, 2), input_at(seen - OPENS_WITHIN - 1)), "it came up by itself");
+        assert!(!place(0).left_for((7, 1), input_at(seen + 500)), "you used Cube's window");
     }
 
     #[test]
     fn ambient_prompt_limits_actions_to_the_current_view() {
-        let window = system_prompt(&Config::default().tools_on(), false);
-        let display = system_prompt(&Config::default().tools_on(), true);
+        let window = system_prompt(&Config::default().tools_on(), Scope::Window);
+        let display = system_prompt(&Config::default().tools_on(), Scope::Displays);
         assert!(window.contains("Never switch apps") && !window.contains("display"));
         assert!(display.contains("display shown") && !display.contains("Never switch apps"));
         assert_eq!(display.contains("Cube's terminal"), !screen::HIDES_WINDOWS);
@@ -3260,7 +3484,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("CUBE_LOOK").expect("CUBE_LOOK"));
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let dir = path.parent().unwrap();
-        let mut messages = vec![cube_llm::system_message(&system_prompt(&["computer", "ask", "idle", "tell", "end"], true), cube_llm::Ttl::Hour)];
+        let mut messages = vec![cube_llm::system_message(&system_prompt(&["computer", "ask", "idle", "tell", "end"], Scope::Displays), cube_llm::Ttl::Hour)];
         for m in saved["conversation"].as_array().unwrap() {
             let mut m = m.clone();
             if let Some(parts) = m["content"].as_array_mut() {
@@ -3278,7 +3502,7 @@ mod tests {
         let model = std::env::var("CUBE_MODEL").unwrap_or(saved["model"].as_str().unwrap().into());
         let client = Client::new(&endpoint, &std::env::var("CUBE_API_KEY").unwrap_or_default(), &model);
         for _ in 0..std::env::var("CUBE_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
-            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"])).unwrap();
+            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"], Scope::Displays)).unwrap();
             println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
         }
     }

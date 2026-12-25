@@ -439,7 +439,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
     }
-    let opts = agent::Options { allow_cursor, approval_policy, code, screen, guard: std::sync::Arc::new(guard) };
+    let opts = agent::Options { allow_cursor, approval_policy, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
     let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();

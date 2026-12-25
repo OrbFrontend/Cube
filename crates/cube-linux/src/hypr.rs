@@ -21,7 +21,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ax::Rect;
 use crate::desk::{Desk, Win};
 
 fn socket() -> Option<PathBuf> {
@@ -183,14 +182,14 @@ pub(crate) fn desk() -> Result<Desk, String> {
     Ok(Desk { windows, cursor, active_pid: active.pid.filter(|p| *p > 0) })
 }
 
-/// Focus `pid`'s front-most window (or its window with client area `bounds`).
+/// Focus `pid`'s front-most window (or the one with this `key`).
 /// Hyprland switches to the window's workspace if needed.
-pub(crate) fn activate(pid: i32, bounds: Option<Rect>) -> bool {
+pub(crate) fn activate(pid: i32, key: Option<&str>) -> bool {
     let Ok(clients) = json::<Vec<Client>>("j/clients") else { return false };
     let mut mine: Vec<&Client> = clients
         .iter()
         .filter(|c| c.pid == pid && c.mapped)
-        .filter(|c| bounds.is_none_or(|b| Rect { x: c.at.0, y: c.at.1, w: c.size.0, h: c.size.1 }.approx_eq(&b, 2.0)))
+        .filter(|c| key.is_none_or(|k| c.address == k))
         .collect();
     mine.sort_by_key(|c| c.focus_history);
     let Some(c) = mine.first() else { return false };

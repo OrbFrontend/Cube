@@ -1,0 +1,12 @@
+[package]
+name = "auto-window"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+platform = { package = "cube-platform", path = "../../../crates/cube-platform" }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

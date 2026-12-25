@@ -33,7 +33,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, Shared, State};
 #[cfg(test)]
 use cube_core::ambient::Cmd;
-use cube_core::agent::ApprovalPolicy;
+use cube_core::agent::{ApprovalPolicy, Scope};
 use cube_core::config::{Config, KeySource};
 
 use crate::select::{Join, Row, TextArea};
@@ -395,7 +395,7 @@ impl Field {
             },
             Field::Model => Some(c.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "None chosen · Enter lists the endpoint’s models".into()),
             Field::Options => c.options().summary(),
-            Field::Screen => if c.whole_screen { "Displays" } else { "Active window" }.into(),
+            Field::Screen => c.scope.label().into(),
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools => {
                 let on = c.tools_on();
@@ -443,7 +443,10 @@ impl Field {
                 };
                 c.endpoint = all[next as usize].clone();
             }
-            Field::Screen => c.whole_screen = !c.whole_screen,
+            Field::Screen => {
+                let i = Scope::ALL.iter().position(|&s| s == c.scope).unwrap_or(0);
+                c.scope = Scope::ALL[(i as i32 + if dir < 0 { 2 } else { 1 }) as usize % 3];
+            }
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
             Field::Approval => {
                 const ORDER: [ApprovalPolicy; 3] = [ApprovalPolicy::Every, ApprovalPolicy::Effects, ApprovalPolicy::Never];

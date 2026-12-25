@@ -28,7 +28,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 1. **Task mode**: `cube agent "rename the files on my Desktop by date"`, and Cube works until it's done or needs you
 2. **Always-on mode**: Cube watches quietly, helps when it's useful, and waits while you're busy
 3. **Talk to it anytime**: type a message in the terminal, or press Ctrl+T and speak. Cube can say its replies out loud
-4. **Window or screen**: work in the window in front, or look at a whole display
+4. **Window or screen**: work in the window in front, let Cube switch between your open windows (**Auto window** in Settings; it stops switching when you go to another window yourself, until you write again), or look at a whole display
 5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, risky actions ask first, and security rules black out secrets such as private keys and API tokens before the model sees the screen
 6. **Shell commands**: Cube can run commands when that's easier than clicking, and asks before each one. Whatever they started stops when Cube does; if something is still running when you quit, you can choose to leave it
 7. **Ghost cursor**: on macOS and Windows you see where Cube is pointing without losing your own cursor

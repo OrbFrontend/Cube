@@ -1096,6 +1096,11 @@ pub fn raise_window(w: &cube_frame::WindowInfo) -> Result<(), Error> {
     }
 }
 
+/// Whether `raise_window` works on this desktop (not on every Linux one).
+pub fn raises_windows() -> bool {
+    true
+}
+
 /// The frame of `pid`'s front-most window.
 pub fn main_window_frame(pid: i32) -> Option<Rect> {
     win::front_of(pid).and_then(win::frame_of)

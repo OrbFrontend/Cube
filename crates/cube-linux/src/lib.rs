@@ -22,6 +22,7 @@ mod pw;
 pub mod screen;
 pub mod session;
 pub mod shortcuts;
+mod toplevel;
 mod vinput;
 pub mod watch;
 mod wlcopy;

@@ -182,10 +182,10 @@ pub(crate) fn desk() -> Result<crate::desk::Desk, String> {
     serde_json::from_str(&eval(&DESK_JS.replace("VIS", VISIBLE_JS))?).map_err(|e| format!("window list: {e}"))
 }
 
-/// Activate `pid`'s front-most window (or the one whose visible area is `bounds`).
-pub(crate) fn activate(pid: i32, bounds: Option<crate::ax::Rect>) -> bool {
-    let cond = match bounds {
-        Some(b) => format!("Math.abs(g.x - {}) < 2 && Math.abs(g.y - {}) < 2 && Math.abs(g.width - {}) < 2 && Math.abs(g.height - {}) < 2", b.x, b.y, b.w, b.h),
+/// Activate `pid`'s front-most window (or the one with this `key`).
+pub(crate) fn activate(pid: i32, key: Option<&str>) -> bool {
+    let cond = match key {
+        Some(k) => format!("w.internalId.toString() === {k:?}"),
         None => "true".into(),
     };
     let js = format!(
