@@ -112,8 +112,8 @@ pub const NAME: &str = "shell";
 const TIMEOUT: f64 = 30.0;
 const TIMEOUT_MAX: f64 = 600.0;
 
-/// Bytes of output the model is shown: about 4k tokens.
-const SHOWN: usize = 12_000;
+/// Bytes of output the model is shown: about 10k tokens.
+const SHOWN: usize = 30_000;
 
 /// The shell commands run in, and how to start it without startup files.
 pub struct Shell {
@@ -997,9 +997,9 @@ mod process_tests {
     /// The end of a long output is where the error is, and a command that
     /// prints without end is held in bounded memory.
     pub(super) fn long_output() {
-        let (out, _) = shell_command("seq 1 5000; echo 'error: last line' >&2; exit 1", 10.0, "long");
+        let (out, _) = shell_command("seq 1 20000; echo 'error: last line' >&2; exit 1", 10.0, "long");
         assert!(out.starts_with("exit 1\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
-        assert!(out.contains("\n5000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
+        assert!(out.contains("\n20000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
         assert!(out.len() < SHOWN + 300, "{}", out.len());
         let (out, _) = shell_command("yes", 1.0, "endless");
         let shown = out.split_once("stdout:\n").map_or(0, |(_, o)| o.len());
@@ -1393,16 +1393,16 @@ mod tests {
         let text = |n: usize| Text { head: "x".repeat(n), ..Text::default() };
         let ok = |o, e| Ran::new(Some("exit 0".into()), 30.0, false, text(o), text(e)).text();
         let stderr = |r: &str| r.split_once("\nstderr:\n").unwrap().1.len();
-        assert_eq!(stderr(&ok(50_000, 1500)), 1500);
-        assert!(!ok(500, 11_400).contains("cut here"));
-        assert!((4000..4200).contains(&stderr(&ok(50_000, 50_000))));
+        assert_eq!(stderr(&ok(2 * SHOWN, 1500)), 1500);
+        assert!(!ok(500, SHOWN - 600).contains("cut here"));
+        assert!((SHOWN / 3..SHOWN / 3 + 200).contains(&stderr(&ok(2 * SHOWN, 2 * SHOWN))));
     }
 
     /// The cut would lose a key's BEGIN line and show the rest of the key.
     #[test]
     fn a_secret_is_hidden_before_the_cut() {
-        let key = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n", "c2VjcmV0\n".repeat(700));
-        let out = Text { head: "log\n".repeat(3000) + &key + "after\n", ..Text::default() };
+        let key = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n", "c2VjcmV0\n".repeat(SHOWN / 9));
+        let out = Text { head: "log\n".repeat(SHOWN / 4) + &key + "after\n", ..Text::default() };
         let dir = std::env::temp_dir().join(format!("cube-saved-{}", std::process::id()));
         let mut t = Tools::new(dir.clone(), false).unwrap();
         let mut transcript = cube_llm::transcript::Transcript::new("", cube_llm::Ttl::Short);
