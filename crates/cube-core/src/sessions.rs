@@ -331,7 +331,7 @@ fn private() -> fs::OpenOptions {
 }
 
 /// Replace `path` at once, or not at all.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
     let mut f = crate::config::create_private(&tmp)?;

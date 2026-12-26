@@ -186,8 +186,8 @@ fn find(cmd: &str) -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// Where the user started Cube, often the project they mean. None when that
-/// folder is gone.
+/// Where the user started Cube, or moved it to since (`Handle::work_in`): often
+/// the project they mean. None when that folder is gone.
 pub fn launched() -> Option<PathBuf> {
     std::env::current_dir().ok()
 }
@@ -429,7 +429,7 @@ pub struct Ready {
 }
 
 /// Whether a command can start in `folder`.
-fn can_enter(folder: &Path) -> bool {
+pub(crate) fn can_enter(folder: &Path) -> bool {
     #[cfg(unix)]
     let allowed = {
         use std::os::unix::ffi::OsStrExt;

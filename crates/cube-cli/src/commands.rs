@@ -7,6 +7,7 @@
 pub enum Command {
     Compact,
     Clear,
+    Cd,
     Rewind,
     Agents,
     Resume,
@@ -28,6 +29,7 @@ pub struct Entry {
 pub const COMMANDS: &[Entry] = &[
     Entry { command: Command::Compact, name: "compact", takes: Some("what to keep"), about: "Summarize the conversation now, to free up context" },
     Entry { command: Command::Clear, name: "clear", takes: None, about: "Start a new session" },
+    Entry { command: Command::Cd, name: "cd", takes: Some("folder"), about: "Choose the folder to work in, before your first message" },
     Entry { command: Command::Rewind, name: "rewind", takes: None, about: "Go back to before one of your messages, in a new session" },
     Entry { command: Command::Agents, name: "agents", takes: None, about: "See what background agents do, or stop one" },
     Entry { command: Command::Resume, name: "resume", takes: None, about: "Open, rename or delete an older session" },
@@ -87,6 +89,11 @@ pub fn literal(text: &str) -> String {
     if parse(text) == Parsed::Message { text.into() } else { format!(" {text}") }
 }
 
+/// What was typed of the folder for `/cd`, once its name is.
+pub fn folder(input: &str) -> Option<&str> {
+    input.strip_prefix("/cd").filter(|rest| rest.starts_with(char::is_whitespace)).map(str::trim)
+}
+
 /// The commands `input` may be the start of, while it is only that: a slash
 /// and the start of a name.
 pub fn matching(input: &str) -> Vec<&'static Entry> {
@@ -124,6 +131,7 @@ mod tests {
         for none in ["", "clear", " /clear", "/clear ", "/claer", "/C"] {
             assert!(matching(none).is_empty(), "{none:?}");
         }
+        assert_eq!(["/cd ", "/cd  my papers", "/cd", "/cdx", " /cd x"].map(folder), [Some(""), Some("my papers"), None, None, None]);
         for c in COMMANDS {
             assert!(c.name.chars().all(|c| c.is_ascii_lowercase()));
             assert_eq!(parse(&c.filled()), Parsed::Command(c.command, None));

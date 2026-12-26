@@ -13,6 +13,7 @@ mod desk;
 #[cfg(test)]
 mod fake;
 pub mod files;
+pub mod folders;
 mod holds;
 pub mod images;
 pub mod os;

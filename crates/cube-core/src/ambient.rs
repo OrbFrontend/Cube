@@ -388,6 +388,11 @@ impl Shared {
         (store.id().into(), store.title().into())
     }
 
+    /// Whether nothing was said in the session open now.
+    pub fn is_new(&self) -> bool {
+        self.said.is_empty() && self.sent.is_empty() && self.session().1.is_empty()
+    }
+
     fn trim_log(&mut self) {
         while self.log.len() > LOG_KEPT {
             self.log.pop_front();
@@ -673,6 +678,9 @@ impl ApprovalScope {
     }
 }
 
+/// Why Cube stays in its folder (`Handle::work_in`).
+pub const NOT_NEW: &str = "The folder can only change in a new session · /clear starts one";
+
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What a `Handle` sends the engine. Pausing isn't a command: it's
@@ -698,6 +706,9 @@ pub enum Cmd {
     /// Go on in a new session from before this look, one of
     /// `Shared::rewind_points`; and the number the next log entry had.
     Rewind { look: u64, asked: u64 },
+    /// Work in this folder, as if Cube had been started there. Only in a
+    /// session nothing was said in.
+    WorkIn(PathBuf),
     /// Summarize the conversation now, keeping this in particular.
     Compact(Option<String>),
     /// Delete the session open now, for a new one; and where to move the
@@ -940,6 +951,16 @@ impl Handle {
     /// keeping that in particular. The log says what came of it.
     pub fn compact(&self, focus: Option<&str>) -> Result<(), String> {
         self.send(Cmd::Compact(focus.map(str::to_string)))
+    }
+
+    /// Work in `folder` (`folders::resolve`), as if Cube had been started
+    /// there, in this session and those after it. Only before anything is
+    /// said in this one: the model is told once where it works.
+    pub fn work_in(&self, folder: &std::path::Path) -> Result<(), String> {
+        if !self.shared.lock().is_new() {
+            return Err(NOT_NEW.into());
+        }
+        self.send(Cmd::WorkIn(folder.into()))
     }
 
     /// Start a new session. The one open now is kept, if sessions are saved.
@@ -1242,6 +1263,18 @@ impl Link {
         self.wanted.store(false, Ordering::SeqCst);
     }
 
+    /// Make `folder` the process's own, so all that asks where Cube was started
+    /// gets it, also after an update. Only for a `new` session. Whether it did.
+    fn move_to(&self, folder: &std::path::Path, new: bool) -> bool {
+        let moved = if new { std::env::set_current_dir(folder).map_err(|e| e.to_string()) } else { Err(NOT_NEW.into()) };
+        let shown = crate::files::shown(folder);
+        match &moved {
+            Ok(()) => self.log_status(Kind::Info, format!("Working in {shown}")),
+            Err(e) => self.log_status(Kind::Error, format!("Not working in {shown}: {e}")),
+        }
+        moved.is_ok()
+    }
+
     /// Whether the Cube that asked for the session still waits, and it can go:
     /// saving may have failed, or been turned off. If not, it stays here.
     fn still_wanted(&self) -> bool {
@@ -1469,6 +1502,10 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
                 Ok(Cmd::Quit) | Err(_) => break None,
                 Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Rewind { .. } | Cmd::Compact(_) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
                 Ok(Cmd::HandOver { id, asked }) => link.hand_over_parked(&id, asked),
+                Ok(Cmd::WorkIn(folder)) => {
+                    let new = link.parked.lock().unwrap().as_ref().is_none_or(|p| p.transcript.is_empty() && p.state.folder.is_none());
+                    link.move_to(&folder, new);
+                }
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(..)) => {}
             }
@@ -2283,6 +2320,7 @@ impl Engine<'_> {
                 Cmd::New(asked) => self.switch(None, asked),
                 Cmd::Open(id, asked) => self.switch(Some(&id), asked),
                 Cmd::Rewind { look, asked } => self.rewind(look, asked),
+                Cmd::WorkIn(folder) => self.move_to(&folder),
                 Cmd::Compact(focus) => self.compact_now(focus.as_deref()),
                 Cmd::HandOver { id, asked } => {
                     if self.link.store(|s| s.id() == id) {
@@ -2311,6 +2349,18 @@ impl Engine<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// Move to `folder` (`Handle::work_in`). The project's instructions are
+    /// read there once you write.
+    fn move_to(&mut self, folder: &std::path::Path) {
+        // Rewound to its start, a session has nothing said, but a past.
+        let new = self.transcript.is_empty() && self.said().is_empty() && self.state().folder.is_none();
+        if self.link.move_to(folder, new) {
+            self.ctx.opts = options(&self.cfg, &self.work);
+            self.project = None;
+            self.set_head();
         }
     }
 
@@ -5451,6 +5501,59 @@ mod tests {
         let Err(why) = shell.approve(&json!({"command": "ls"}), &|_| 'y') else { panic!("the folder is gone") };
         assert!(why.0.contains("working directory is gone"), "{}", why.0);
         assert!(e.work.is_dir());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The folder is the whole process's: this runs in one of its own.
+    #[test]
+    fn a_new_session_can_work_elsewhere() {
+        const ALONE: &str = "CUBE_TEST_WORK_IN";
+        if std::env::var_os(ALONE).is_none() {
+            let me = std::env::current_exe().unwrap();
+            let ran = std::process::Command::new(me).args(["--exact", "ambient::tests::a_new_session_can_work_elsewhere"]).env(ALONE, "1").output().unwrap();
+            let out = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let root = temp("work-in");
+        let (h, link) = started(&root, Session::New);
+        let mut e = engine(&link);
+        e.cfg.set_tool(crate::tools::NAME, true);
+        e.ctx.opts = options(&e.cfg, &e.work);
+        let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
+        let made = |name: &str| {
+            let dir = root.with_file_name(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("AGENTS.md"), format!("rules of {name}")).unwrap();
+            crate::folders::resolve(".", &dir).unwrap()
+        };
+        let (a, b) = (made("a"), made("b"));
+        h.work_in(&a).unwrap();
+        e.handle_cmds();
+        assert_eq!((folder(&e), e.state().folder), (a.clone(), None), "as if started there");
+        assert!(e.wording().1.to_string().contains(&json!(a).to_string().trim_matches('"').to_string()));
+        // Once you write it stays, whoever asks.
+        h.say("hi").unwrap();
+        assert_eq!(h.work_in(&b), Err(NOT_NEW.into()));
+        e.handle_cmds();
+        e.read_project(&crate::tools::launched().unwrap());
+        assert!(e.transcript.head.contains("rules of a"), "{}", e.transcript.head);
+        assert_eq!(h.work_in(&b), Err(NOT_NEW.into()));
+        e.move_to(&b);
+        assert_eq!(folder(&e), a);
+        // The next session starts there too, and can move again.
+        h.new_session().unwrap();
+        e.handle_cmds();
+        assert_eq!(folder(&e), a);
+        h.work_in(&b).unwrap();
+        e.handle_cmds();
+        assert_eq!(folder(&e), b);
+        // Gone by the time it is asked for: it stays.
+        e.move_to(&root.with_file_name("gone"));
+        assert_eq!(folder(&e), b);
+        std::env::set_current_dir(std::env::temp_dir()).unwrap();
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());

@@ -5,8 +5,9 @@
 //! buttons, the keys in the footer, entries that open in the activity log,
 //! a long message of yours, and settings rows; the wheel scrolls what is
 //! under it. A message that starts with "/" may be a command (`commands`):
-//! a list of them opens over the activity log. Dragging over text in a box copies it (`select`). On Windows the
-//! right button pastes (`paste`). Everything else stays keyboard only.
+//! a list of them opens over the activity log, and for `/cd` one of folders.
+//! Dragging over text in a box copies it (`select`). On Windows the right
+//! button pastes (`paste`). Everything else stays keyboard only.
 //! The always-on engine runs on the main thread (AppKit needs it); the TUI
 //! draws and reads keys on its own thread.
 
@@ -38,8 +39,9 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoi
 use cube_core::ambient::Cmd;
 use cube_core::agent::{ApprovalPolicy, Scope, over_ssh};
 use cube_core::config::{Config, KeySource, Role};
+use cube_core::folders::{self, Finder, Folder, Why};
 use cube_core::images::{self, Pasted};
-use cube_core::{clock, sessions};
+use cube_core::{clock, files, sessions};
 
 use crate::commands::{self, COMMANDS, Command, Parsed};
 use crate::markdown;
@@ -778,6 +780,9 @@ struct App {
     help_back: Option<usize>,
     /// What you did in the list of commands.
     slash: SlashList,
+    /// Finds folders for `/cd`.
+    finder: Finder,
+    folders: RefCell<FoldersFound>,
     /// The approval on screen: a new question starts at the top.
     approval: RefCell<Option<Shown>>,
     /// The entry shown in full in the activity log, by its number
@@ -841,7 +846,22 @@ struct Select {
     at: Instant,
 }
 
-/// The list of commands, open while you type the name of one. What you did in
+/// What the list over the activity log offers.
+enum Choice {
+    Command(&'static commands::Entry),
+    Folder(Folder),
+}
+
+/// The folders found for `/cd`, and what for: they are looked up on disk, and
+/// the list is asked for several times a frame.
+#[derive(Default)]
+struct FoldersFound {
+    of: Option<(String, u64, Option<PathBuf>)>,
+    folders: Vec<Folder>,
+}
+
+/// The list of commands, open while you type the name of one, or of folders,
+/// while you type one for `/cd`. What you did in
 /// it is about one text in the message box: with another it starts afresh.
 #[derive(Default)]
 struct SlashList {
@@ -1390,6 +1410,12 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     follow_terminal(cube.clone());
     let mut app = App::new(cube, voice, cfg, log_path);
     app.shared.lock().suggests = true;
+    app.finder = Finder::new();
+    if app.cfg.save_sessions
+        && let Some(folder) = cube_core::tools::launched()
+    {
+        app.finder.remember(&folder);
+    }
     if choose {
         app.screen = Screen::Sessions(SessionPicker::new(&app.cube));
     }
@@ -1710,7 +1736,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), model_panel: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), model_panel: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2362,15 +2388,37 @@ impl App {
         self.pasted.retain(|(n, _)| input.contains(n) || reply.contains(n));
     }
 
-    /// The commands listed over the activity log, and the one selected; none
-    /// while the list is closed.
-    fn slash_list(&self) -> (Vec<&'static commands::Entry>, usize) {
+    /// The folders `typed` may mean.
+    fn folders_for(&self, typed: &str) -> Vec<Folder> {
+        let shared = self.shared.clone();
+        self.finder.look(move || shared.touch());
+        let base = cube_core::tools::launched();
+        let of = Some((typed.to_string(), self.finder.version(), base.clone()));
+        let mut f = self.folders.borrow_mut();
+        if f.of != of {
+            // With the folder gone, only whole paths mean anything.
+            f.folders = self.finder.find(typed, &base.unwrap_or_default());
+            f.of = of;
+        }
+        f.folders.clone()
+    }
+
+    /// The commands or folders listed over the activity log, and the one
+    /// selected; none while the list is closed. `s` is `shared`, which the
+    /// caller may have locked.
+    fn slash_list(&self, s: &Shared) -> (Vec<Choice>, usize) {
         let input = self.input.value();
         let same = self.slash.of == input;
         if !matches!(self.screen, Screen::Home) || same && self.slash.shut {
             return (vec![], 0);
         }
-        let found = commands::matching(&input);
+        // The folder is chosen before you write.
+        let new = s.is_new();
+        let found: Vec<Choice> = match commands::folder(&input) {
+            Some(typed) if new => self.folders_for(typed).into_iter().map(Choice::Folder).collect(),
+            Some(_) => vec![],
+            None => commands::matching(&input).into_iter().filter(|c| new || c.command != Command::Cd).map(Choice::Command).collect(),
+        };
         let sel = if same { self.slash.sel.min(found.len().saturating_sub(1)) } else { 0 };
         (found, sel)
     }
@@ -2383,7 +2431,7 @@ impl App {
         if self.slash.of != input {
             self.slash = SlashList { of: input.clone(), ..Default::default() };
         }
-        let (found, sel) = self.slash_list();
+        let (found, sel) = self.slash_list(&self.shared.lock());
         if found.is_empty() {
             return false;
         }
@@ -2391,6 +2439,10 @@ impl App {
             KeyCode::Up => self.slash.sel = sel.saturating_sub(1),
             KeyCode::Down => self.slash.sel = (sel + 1).min(found.len() - 1),
             KeyCode::Esc => self.slash.shut = true,
+            KeyCode::Enter if let Choice::Folder(f) = &found[sel] => {
+                let folder = files::shown(&f.path);
+                self.command(Command::Cd, Some(&folder));
+            }
             // Typed in full, it runs.
             KeyCode::Enter if matches!(commands::parse(&input), Parsed::Command(..)) => return false,
             KeyCode::Tab | KeyCode::Enter => self.fill_in(sel),
@@ -2399,11 +2451,20 @@ impl App {
         true
     }
 
-    /// Put this one of the commands listed in the message box.
+    /// Put this one of those listed in the message box. After a folder, the
+    /// list goes on with what is in it.
     fn fill_in(&mut self, i: usize) {
-        if let Some(c) = self.slash_list().0.get(i) {
-            self.input.set(&c.filled());
-        }
+        let (found, _) = self.slash_list(&self.shared.lock());
+        let text = match found.get(i) {
+            Some(Choice::Command(c)) => c.filled(),
+            Some(Choice::Folder(f)) => {
+                let folder = files::shown(&f.path);
+                let end = if folder.ends_with(std::path::is_separator) { "" } else { std::path::MAIN_SEPARATOR_STR };
+                format!("/cd {folder}{end}")
+            }
+            None => return,
+        };
+        self.input.set(&text);
     }
 
     /// Send what you wrote, or with `now` have it done now (Ctrl+R); if it is
@@ -2459,6 +2520,7 @@ impl App {
                 self.new_session();
                 true
             }
+            Command::Cd => self.change_folder(text),
             Command::Rewind => self.open_rewind(),
             Command::Agents => self.open_agents(),
             Command::Resume => {
@@ -2480,6 +2542,33 @@ impl App {
         if done {
             self.written();
         }
+    }
+
+    /// Work in the folder `typed`; without one, list some to choose from.
+    fn change_folder(&mut self, typed: Option<&str>) -> bool {
+        if !self.shared.lock().is_new() {
+            self.flash = Some((ambient::NOT_NEW.into(), Color::Yellow));
+            return false;
+        }
+        let Some(typed) = typed else {
+            self.input.set("/cd ");
+            return false;
+        };
+        let base = cube_core::tools::launched().unwrap_or_default();
+        let moved = folders::resolve(typed, &base).and_then(|f| self.cube.work_in(&f).map(|()| f));
+        let folder = match moved {
+            Ok(f) => f,
+            Err(e) => {
+                self.flash = Some((e, Color::Red));
+                return false;
+            }
+        };
+        if self.cfg.save_sessions {
+            self.finder.remember(&folder);
+        }
+        let shell = if self.cfg.tool_on(cube_core::tools::NAME) { "" } else { " · turn on the shell in Settings › Tools to use it" };
+        self.flash = Some((format!("Working in {}{shell}", files::shown(&folder)), Color::Green));
+        true
     }
 
     fn new_session(&mut self) {
@@ -3054,7 +3143,14 @@ impl App {
             _ if self.quitting.is_some() => &[("s", "stop them and quit", None), ("l", "leave them running and quit", None), ("Esc", "don't quit", Some((KeyCode::Esc, NONE)))],
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "dismiss", None)],
             _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), QUIT],
-            Screen::Home if let (found, _) = self.slash_list() && !found.is_empty() => &[
+            Screen::Home if let (found, _) = self.slash_list(s) && matches!(found.first(), Some(Choice::Folder(_))) => &[
+                ("Enter", "work there", Some((KeyCode::Enter, NONE))),
+                CHOOSE,
+                ("Tab", "look inside", Some((KeyCode::Tab, NONE))),
+                ("Esc", "close", Some((KeyCode::Esc, NONE))),
+                QUIT,
+            ],
+            Screen::Home if let (found, _) = self.slash_list(s) && !found.is_empty() => &[
                 ("Enter", if matches!(commands::parse(&self.input.value()), Parsed::Command(..)) { "run" } else { "fill in" }, Some((KeyCode::Enter, NONE))),
                 CHOOSE,
                 ("Tab", "fill in", Some((KeyCode::Tab, NONE))),
@@ -3406,7 +3502,7 @@ impl App {
             self.hit(tip.intersection(activity), Hit::Key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         }
         // The commands cover the end of the log, so nothing moves.
-        let (found, sel) = self.slash_list();
+        let (found, sel) = self.slash_list(s);
         let height = if found.is_empty() { 0 } else { (found.len() as u16 + 2).min(activity.height) };
         let list = Rect { y: activity.bottom() - height, height, ..activity };
         f.render_widget(panel(&log_title), activity);
@@ -3423,8 +3519,8 @@ impl App {
         self.hit(tip.intersection(input), key);
     }
 
-    /// The list of commands. In a short window, those around the selected one.
-    fn draw_slash(&self, f: &mut Frame, area: Rect, found: &[&commands::Entry], sel: usize) {
+    /// The list of commands or folders. In a short window, those around the selected one.
+    fn draw_slash(&self, f: &mut Frame, area: Rect, found: &[Choice], sel: usize) {
         f.render_widget(Clear, area);
         // Nothing under it takes clicks.
         self.hits.borrow_mut().retain(|(h, _)| !h.intersects(area));
@@ -3436,10 +3532,22 @@ impl App {
         for (i, c) in found.iter().enumerate().skip(top).take(room) {
             self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Slash(i));
             let style = if i == sel { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            let text = ellipsize(&format!("{:<usage$}  {}", c.usage(), c.about), inner.width as usize);
+            let width = inner.width as usize;
+            let text = match c {
+                Choice::Command(c) => ellipsize(&format!("{:<usage$}  {}", c.usage(), c.about), width),
+                Choice::Folder(f) => {
+                    let why = match f.why {
+                        Why::Recent => " · recent",
+                        Why::Project => " · project",
+                        Why::Typed | Why::Other => "",
+                    };
+                    ellipsize(&(ellipsize_start(&files::shown(&f.path), width.saturating_sub(why.width())) + why), width)
+                }
+            };
             rows.push(Line::from(Span::styled(text, style)).into());
         }
-        self.boxed(f, area, "Commands", rows);
+        let title = if matches!(found.first(), Some(Choice::Folder(_))) { "Folders · type part of a name" } else { "Commands" };
+        self.boxed(f, area, title, rows);
     }
 
     /// What the Now panel says: label, value and its style. In a `short`
@@ -4047,6 +4155,7 @@ impl App {
             Line::from("After a reply, the empty message box can suggest your next message. → puts it in the box, to change or send. Turn Suggest messages off in Settings to stop that."),
             Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
             Line::from("Cube starts in a new session, saved once you send a message. Ctrl+S opens, renames or deletes older ones, and Ctrl+L starts another new one."),
+            Line::from("Cube works in the folder you start it in: shell commands run there, and it follows the AGENTS.md there. Before your first message, /cd chooses another: type part of a folder’s name to find it, Tab to look inside, Enter to work there."),
             Line::from("You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first."),
             Line::from("Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only."),
             Line::from(""),
@@ -5119,6 +5228,7 @@ mod tests {
     #[test]
     fn the_command_list_takes_its_keys_only_while_open() {
         let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().said.clear();
         let paused = |a: &App| a.shared.lock().pause.is_on();
         let before = render(&a);
         type_text(&mut a, "/");
@@ -5128,7 +5238,7 @@ mod tests {
         let rows = |s: &str| s.lines().take(12).map(String::from).collect::<Vec<_>>();
         assert_eq!(rows(&before), rows(&out));
         press_keys(&mut a, [KeyCode::Down, KeyCode::Up, KeyCode::Up, KeyCode::Down]);
-        assert_eq!((a.slash_list().1, a.expanded), (1, None), "it stops at the top, and no entry opens");
+        assert_eq!((a.slash_list(&a.shared.lock()).1, a.expanded), (1, None), "it stops at the top, and no entry opens");
         press(&mut a, KeyCode::Tab);
         assert!(matches!(a.screen, Screen::Home) && a.input.value() == COMMANDS[1].filled());
         ctrl(&mut a, 'z');
@@ -5156,9 +5266,50 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// Cube works where this test does: in the crate's folder.
+    #[test]
+    fn a_folder_is_chosen_from_a_list() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().said.clear();
+        let here = cube_core::tools::launched().unwrap();
+        let src = folders::resolve("src", &here).unwrap();
+        // Chosen among the commands, it lists folders.
+        type_text(&mut a, "/cd");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.input.value(), "/cd ");
+        let out = render(&a);
+        assert!(out.contains("╭ Folders") && out.contains("Enter work there"), "{out}");
+        type_text(&mut a, "sr");
+        assert_eq!(a.slash_list(&a.shared.lock()).0.len(), 1);
+        press(&mut a, KeyCode::Tab);
+        assert_eq!(a.input.value(), format!("/cd {}{}", files::shown(&src), std::path::MAIN_SEPARATOR));
+        assert!(rx.try_recv().is_err(), "filled in, not gone to");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::WorkIn(f)) if f == src) && a.input.value().is_empty());
+        assert!(render(&a).contains("Working in"));
+        // Nothing found: what you typed stays, with why.
+        a.input = Editor::new("/cd no such folder");
+        press(&mut a, KeyCode::Enter);
+        assert!(rx.try_recv().is_err() && a.input.value() == "/cd no such folder");
+        assert!(render(&a).contains("There is no folder"));
+    }
+
+    #[test]
+    fn the_folder_stays_once_you_wrote() {
+        let (mut a, rx) = app_with(Screen::Home);
+        type_text(&mut a, "/");
+        assert!(!render(&a).contains("/cd"), "not offered");
+        a.input = Editor::new("/cd src");
+        assert!(!render(&a).contains("╭ Folders"));
+        press(&mut a, KeyCode::Enter);
+        assert!(rx.try_recv().is_err() && a.input.value() == "/cd src");
+        assert!(render(&a).contains("only change in a new session"));
+    }
+
     #[test]
     fn a_click_in_the_command_list_stays_there() {
         let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().said.clear();
         // Enough that the log goes on under the list.
         for n in 0..20 {
             a.shared.lock().push_log(ambient::Entry::new("14:03:00", Kind::Tell, format!("line {n}")));
@@ -6118,6 +6269,13 @@ mod tests {
                             sized(&a, width, height);
                             press(&mut a, KeyCode::Down);
                         }
+                        let said = std::mem::take(&mut a.shared.lock().said);
+                        a.input = Editor::new("/cd ");
+                        for _ in 0..3 {
+                            sized(&a, width, height);
+                            press(&mut a, KeyCode::Down);
+                        }
+                        a.shared.lock().said = said;
                         with_points(&mut a);
                         a.shared.lock().rewind_points[1].texts[0] = "a long message ".repeat(40);
                         a.open_rewind();
