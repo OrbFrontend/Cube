@@ -585,8 +585,6 @@ pub struct Approval {
 pub enum ApprovalScope {
     ActionBatch,
     ShellCommand,
-    /// Whether to follow a project's instructions (`project`). The answer is kept.
-    Project,
 }
 
 impl ApprovalScope {
@@ -594,7 +592,6 @@ impl ApprovalScope {
         match self {
             Self::ActionBatch => &[('y', "Allow once"), ('n', "Decline")],
             Self::ShellCommand => &[('y', "Allow once"), ('s', "Allow shell for this session"), ('n', "Decline")],
-            Self::Project => &[('y', "Follow them"), ('n', "Leave them out")],
         }
     }
 
@@ -2049,13 +2046,10 @@ impl Engine<'_> {
                 overlay::pump(0.05);
                 continue;
             }
-            // Before the first look: the answer may take minutes. What you
-            // sent meanwhile comes first.
             if self.project.is_none()
                 && let Some(folder) = crate::tools::launched()
-                && self.read_project(&folder)
             {
-                continue;
+                self.read_project(&folder);
             }
             if now < self.next_check {
                 overlay::pump((self.next_check - now).as_secs_f64().min(0.05));
@@ -2204,33 +2198,19 @@ impl Engine<'_> {
         self.link.log(Kind::Info, "settings applied");
     }
 
-    /// Look for the user's instructions for `folder`, once the shell is on
-    /// and they have written. True if that took a question.
-    fn read_project(&mut self, folder: &std::path::Path) -> bool {
+    /// Read the user's instructions for `folder`, once the shell is on and
+    /// they have written: before the first look that needs them.
+    fn read_project(&mut self, folder: &std::path::Path) {
         let written = !(self.inbox.is_empty() && self.heard.is_empty() && self.earlier.is_empty());
-        if self.project.is_some() || self.ctx.opts.code.is_none() || self.ended.is_some() || !written {
-            return false;
+        if self.project.is_some() || self.ctx.opts.code.is_none() || !written {
+            return;
         }
-        self.ctx.release_cursor();
-        let (link, notify) = (self.link, self.notify(Notice::Approval));
-        let (asked, unanswered) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
-        let root = link.store(|s| s.root());
-        let read = crate::project::read(root.parent().unwrap_or(&root), folder, &self.ctx.opts.guard, &|q| {
-            asked.set(true);
-            let answer = link.ask(ApprovalScope::Project, q, notify);
-            unanswered.set(answer.is_none());
-            answer.map(|c| c == 'y')
-        });
-        // You paused, left or quit instead: asked again when it goes on.
-        if unanswered.get() && (link.pause.is_on() || link.leaving() || link.abort.load(Ordering::SeqCst)) {
-            return true;
-        }
+        let read = crate::project::read(folder, &self.ctx.opts.guard);
         for note in read.notes {
-            link.log(Kind::Info, note);
+            self.link.log(Kind::Info, note);
         }
         self.project = Some(read.text);
         self.set_head();
-        asked.get()
     }
 
     /// What the conversation starts with, and keeps through a summary.
@@ -4561,20 +4541,8 @@ mod tests {
         assert!(!request(&e).contains("Image 1:"));
     }
 
-    /// Answer the next question put by the engine.
-    fn answers(h: &Handle, choice: char) {
-        let open = loop {
-            if let Some(a) = h.shared.lock().pending.clone() {
-                break a;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(open.scope == ApprovalScope::Project, "{}", open.question);
-        h.answer(open.id, choice).unwrap();
-    }
-
-    /// The project's instructions are asked about once, stand at the head of
-    /// the conversation, also after a summary, and go with the shell.
+    /// The project's instructions stand at the head of the conversation, also
+    /// after a summary, and come and go with the shell.
     #[test]
     fn a_projects_instructions_stay_at_the_head() {
         let root = temp("project");
@@ -4582,33 +4550,22 @@ mod tests {
         std::fs::create_dir_all(folder.join(".git")).unwrap();
         std::fs::write(folder.join("AGENTS.md"), "Run the tests with make check.").unwrap();
         let (h, link) = started(&root, Session::Last);
-        h.pause.set(false, "test");
         let mut e = engine(&link);
-        e.cfg.notify = false;
-        assert!(!e.read_project(&folder) && e.project.is_none(), "the shell is off");
         let work = e.work.clone();
         let shell = move || Some(crate::tools::Tools::later(work.clone(), true));
         e.ctx.opts.code = shell();
-        assert!(!e.read_project(&folder) && e.project.is_none(), "nothing written yet");
+        e.read_project(&folder);
+        assert!(e.project.is_none(), "nothing written yet");
         h.say("fix the bug").unwrap();
         e.handle_cmds();
-        // Paused instead of answered: asked again once it goes on.
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                while h.shared.lock().pending.is_none() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                h.pause.set(true, "test");
-            });
-            assert!(e.read_project(&folder) && e.project.is_none());
-        });
-        h.pause.set(false, "test");
-        std::thread::scope(|s| {
-            s.spawn(|| answers(&h, 'y'));
-            assert!(e.read_project(&folder), "a question");
-        });
-        assert!(!e.read_project(&folder), "once a session");
-        assert!(texts(&h).iter().any(|t| t.starts_with("Following ")));
+        e.ctx.opts.code = None;
+        e.read_project(&folder);
+        assert!(e.project.is_none(), "the shell is off");
+        e.ctx.opts.code = shell();
+        e.read_project(&folder);
+        e.read_project(&folder);
+        assert_eq!(texts(&h).iter().filter(|t| t.starts_with("Following ")).count(), 1, "once a session");
+        assert!(h.shared.lock().pending.is_none(), "no question");
         reads(&mut e, "idle");
         let sent = request(&e);
         assert!(sent.find("make check").unwrap() < sent.find("fix the bug").unwrap(), "{sent}");
@@ -4617,23 +4574,27 @@ mod tests {
         e.retired(&gone);
         let at = |e: &Engine, what: &str| e.transcript.head.find(what);
         assert!(at(&e, "make check").unwrap() < at(&e, "Earlier, the user said:").unwrap(), "{}", e.transcript.head);
-        // Another session reads them again, and has no question.
+        // Another session reads them again.
         h.new_session().unwrap();
         h.say("now the docs").unwrap();
         e.handle_cmds();
         e.ctx.opts.code = shell();
         assert!(e.project.is_none() && e.transcript.head.is_empty());
         std::fs::write(folder.join("AGENTS.md"), "Use tabs.").unwrap();
-        assert!(!e.read_project(&folder) && at(&e, "Use tabs.").is_some());
+        e.read_project(&folder);
+        assert!(at(&e, "Use tabs.").is_some());
         // Turned on in settings, then off.
         let mut cfg = e.cfg.clone();
         cfg.api_keys.insert(cfg.endpoint(), "k".into());
         cfg.set_tool(crate::tools::NAME, true);
         e.apply(cfg.clone());
-        assert!(!e.quit && e.project.is_none() && !e.read_project(&folder) && at(&e, "Use tabs.").is_some());
+        assert!(!e.quit && e.project.is_none());
+        e.read_project(&folder);
+        assert!(at(&e, "Use tabs.").is_some());
         cfg.set_tool(crate::tools::NAME, false);
         e.apply(cfg);
-        assert!(!e.read_project(&folder) && e.transcript.head.is_empty());
+        e.read_project(&folder);
+        assert!(e.transcript.head.is_empty());
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());

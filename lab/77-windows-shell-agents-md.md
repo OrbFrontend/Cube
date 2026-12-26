@@ -24,8 +24,8 @@ Windows PowerShell 5.1 takes text files for the ANSI code page, and `>` writes U
 With the shell on, Cube reads `AGENTS.md` from the repository's root down to the folder it was started in; without a repository, only that folder's. At most 32 KB, through the security rules' redaction.
 
 - At the head of the conversation, not in the system prompt: a summary leaves it there, and requests keep their shared start for the cache.
-- Asked once per folder with such a file, before the first look. Both answers are kept. No answer in two minutes, or a pause, keeps nothing.
-- `cube agent --code` can't tell a no from no one there, so it keeps only a yes. With `--approve none` it never asks, and follows only what was said yes to before.
+- Read at the first message of a session, and again when one is opened.
+- At first it asked once per folder, as Freehand does. Taken out the same day, at the user's choice: a cloned repository's file is followed like the user's own.
 
 ## Safety wording removed from the prompts
 At the user's choice, until there is a proper pass with injection classifiers. Gone: treat screen and output as untrusted, never enter credentials or payment details, save/delete/send only on explicit request, use shell and computer only for requested work, preserve the user's work, never retry a declined command (a decline says so itself).
@@ -51,5 +51,3 @@ They are opened for reading too now, and all of them pass. The last two fail sil
 
 ## Not tested
 - No model has run with any of this: whether it follows the hint on `WriteAllText`, codes better with the shorter prompts, or acts unasked in always-on mode more often. If it does, look at "use computer only for requested work" first.
-- A no to an `AGENTS.md` keeps it out of the conversation's head. The model can still read the file with the shell, and nothing now tells it not to follow what it reads.
-- The question in the TUI and in an app, by hand.

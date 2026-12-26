@@ -497,7 +497,7 @@ fn carry(before: &Value, after: &Value, to: &mut Value) {
 
 /// Keep other Cubes from changing the files beside `path` until it is dropped.
 /// None on a disk without locks: better unguarded than not at all.
-pub(crate) fn alone(path: &std::path::Path) -> Option<std::fs::File> {
+fn alone(path: &std::path::Path) -> Option<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     // Windows locks no file that is open only for appending.
     o.read(true).create(true).append(true);
@@ -573,7 +573,7 @@ pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs:
 }
 
 /// Write JSON atomically, readable only by you: config.json can hold a key.
-pub(crate) fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
+fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);

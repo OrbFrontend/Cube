@@ -2387,16 +2387,11 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let mut head = format!("Goal: {goal}");
     if let Some(t) = &ctx.opts.code {
-        let read = crate::project::read(&crate::config::dir(), t.folder(), &ctx.opts.guard, &|q| {
-            // A no can mean that no one is there, so only a yes is kept.
-            let yes = ctx.opts.approval_policy != ApprovalPolicy::Never && ctx.console.choose(q, crate::ambient::ApprovalScope::Project.choices()) == 'y';
-            yes.then_some(true)
-        });
+        let read = crate::project::read(t.folder(), &ctx.opts.guard);
         read.notes.iter().for_each(|n| ctx.console.line(n));
         if !read.text.is_empty() {
             head = format!("{}\n\n{head}", read.text);
         }
-        quiet_since = platform::watch::now(); // the answer is not a takeover
     }
     ctx.retarget()?;
     let b = ctx.bounds();

@@ -128,7 +128,6 @@ fn status(s: &Shared) -> Value {
         let scope = match a.scope {
             ambient::ApprovalScope::ActionBatch => "actions",
             ambient::ApprovalScope::ShellCommand => "shell",
-            ambient::ApprovalScope::Project => "project",
         };
         let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
         json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices})
