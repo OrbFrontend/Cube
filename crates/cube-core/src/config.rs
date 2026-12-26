@@ -26,6 +26,9 @@ pub struct Config {
     /// The model for each endpoint, by URL. None for the one in use: `CUBE_MODEL`,
     /// else the provider's usual one (`route::PRESETS`), else you choose.
     pub models: BTreeMap<String, String>,
+    /// The model of the background agents for each endpoint. None for the one
+    /// in use: the same as Cube's.
+    pub agent_models: BTreeMap<String, String>,
     /// Older configs: one model for whichever endpoint was in use.
     #[serde(rename = "model", skip_serializing)]
     pub legacy_model: Option<String>,
@@ -96,6 +99,7 @@ impl Default for Config {
             api_keys: BTreeMap::new(),
             legacy_api_key: None,
             models: BTreeMap::new(),
+            agent_models: BTreeMap::new(),
             legacy_model: None,
             request_options: BTreeMap::new(),
             allow_cursor: false,
@@ -130,8 +134,9 @@ impl Default for Config {
 pub const DEFAULT_MODEL: &str = cube_llm::route::PRESETS[0].model;
 
 /// The always-on tools, in the order the model is given them, and whether
-/// each is on until you change it.
-pub const TOOLS: [(&str, bool); 6] = [("computer", true), ("ask", true), ("idle", true), ("tell", true), ("end", true), (crate::tools::NAME, false)];
+/// each is on until you change it. `agents` stands for three
+/// (`subagent::main_tools`).
+pub const TOOLS: [(&str, bool); 7] = [("computer", true), ("ask", true), ("idle", true), ("tell", true), ("end", true), (crate::tools::NAME, false), (crate::subagent::TOOL, false)];
 
 /// Where a key in use came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +204,7 @@ impl Config {
         self.added_endpoints.remove(i);
         self.api_keys.remove(&e);
         self.models.remove(&e);
+        self.agent_models.remove(&e);
         self.request_options.remove(&e);
         let all = self.endpoints();
         self.endpoint = all[at.min(all.len() - 1)].clone();
@@ -245,9 +251,32 @@ impl Config {
         };
     }
 
+    /// The background agents' model on the endpoint in use.
+    pub fn agent_model(&self) -> String {
+        let saved = self.agent_models.get(&self.endpoint()).map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        saved.unwrap_or_else(|| self.model())
+    }
+
+    /// Save it; empty: the same as Cube's.
+    pub fn set_agent_model(&mut self, model: &str) {
+        match model.trim() {
+            "" => self.agent_models.remove(&self.endpoint()),
+            m => self.agent_models.insert(self.endpoint(), m.into()),
+        };
+    }
+
     /// The request options for the endpoint and model in use.
     pub fn options(&self) -> cube_llm::options::Options {
-        self.request_options.get(&self.endpoint()).and_then(|m| m.get(&self.model())).cloned().unwrap_or_default()
+        self.options_of(&self.model())
+    }
+
+    /// The background agents'.
+    pub(crate) fn agent_options(&self) -> cube_llm::options::Options {
+        self.options_of(&self.agent_model())
+    }
+
+    fn options_of(&self, model: &str) -> cube_llm::options::Options {
+        self.request_options.get(&self.endpoint()).and_then(|m| m.get(model)).cloned().unwrap_or_default()
     }
 
     /// Set them for the endpoint and model in use; Cube's defaults are not kept.
@@ -268,6 +297,13 @@ impl Config {
     pub fn client(&self) -> cube_llm::Client {
         let mut c = cube_llm::Client::new(&self.endpoint(), &self.api_key().0, &self.model());
         c.options = self.options();
+        c
+    }
+
+    /// The background agents' client.
+    pub(crate) fn agent_client(&self) -> cube_llm::Client {
+        let mut c = cube_llm::Client::new(&self.endpoint(), &self.api_key().0, &self.agent_model());
+        c.options = self.agent_options();
         c
     }
 
@@ -526,6 +562,45 @@ fn take_desk_in(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
         Err(std::fs::TryLockError::WouldBlock) => Err(()),
         Err(_) => Ok(None),
     }
+}
+
+/// Say who has the mouse and keyboard now, and why, for a Cube that finds
+/// them taken: `agent` is a subagent's name, empty for the main one. In a file
+/// of its own, as Windows lets nobody read a locked one.
+pub(crate) fn note_acting(agent: &str, why: &str) {
+    note_acting_in(&dir(), agent, why);
+}
+
+fn note_acting_in(dir: &std::path::Path, agent: &str, why: &str) {
+    let note = serde_json::json!({"who": agent, "why": why.trim(), "since": crate::clock::time(crate::clock::now_ms()), "pid": std::process::id()});
+    // Others do without it if this fails.
+    let _ = write(&dir.join("acting.json"), &note);
+}
+
+/// Before the lock goes.
+pub(crate) fn forget_acting() {
+    let _ = std::fs::remove_file(dir().join("acting.json"));
+}
+
+/// Who has the mouse and keyboard, for the model. Read only while the lock is
+/// taken: a file a crash left behind says nothing.
+pub(crate) fn who_acts() -> String {
+    who_acts_in(&dir())
+}
+
+fn who_acts_in(dir: &std::path::Path) -> String {
+    let note: Value = std::fs::read(dir.join("acting.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let text = |key: &str| note[key].as_str().unwrap_or("").to_string();
+    let here = note["pid"].as_u64() == Some(std::process::id().into());
+    let who = match (text("who"), here) {
+        (name, true) if !name.is_empty() => format!("agent {name}"),
+        (name, false) if !name.is_empty() => format!("agent {name} of another Cube"),
+        (_, true) => "the main agent".into(),
+        _ => "another Cube".into(),
+    };
+    let since = if text("since").is_empty() { String::new() } else { format!(" (since {})", text("since")) };
+    let why = if text("why").is_empty() { String::new() } else { format!(": {}", text("why")) };
+    format!("{who} is using the mouse and keyboard{since}{why}")
 }
 
 /// How big a log in the settings folder grows before a new one starts.
@@ -837,8 +912,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let one = take_desk_in(&dir);
         assert!(matches!(one, Ok(Some(_))) && take_desk_in(&dir).is_err());
+        assert_eq!(who_acts_in(&dir), "another Cube is using the mouse and keyboard", "one from before names nobody");
+        note_acting_in(&dir, "mail-search", " reading the invoice list ");
+        let says = who_acts_in(&dir);
+        assert!(says.starts_with("agent mail-search is using the mouse and keyboard (since ") && says.ends_with("): reading the invoice list"), "{says}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("acting.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(dir.join("acting.json"), r#"{"who":"mail-search","why":"","since":"","pid":0}"#).unwrap();
+        assert_eq!(who_acts_in(&dir), "agent mail-search of another Cube is using the mouse and keyboard");
+        note_acting_in(&dir, "", "opening the menu");
         drop(one);
-        assert!(matches!(take_desk_in(&dir), Ok(Some(_))));
+        // A Cube that crashed leaves its note, but not the lock.
+        assert!(matches!(take_desk_in(&dir), Ok(Some(_))) && dir.join("acting.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -747,7 +747,10 @@ impl Transcript {
             match write(&messages) {
                 Ok(text) if tokens(text.len()) >= replaces => failed = "The summary was too long.".into(),
                 Ok(text) => return Ok((text, *whole)),
-                Err(e) if client.is_stopped() => return Err(NoSummary::Stopped(e)),
+                // Nor is anything lost for want of credits: it is due again
+                // once the provider answers. A server that only fails at
+                // summaries would leave it due for ever, so that counts.
+                Err(e) if client.is_stopped() || client.turned_away() => return Err(NoSummary::Stopped(e)),
                 Err(e) => failed = e,
             }
         }

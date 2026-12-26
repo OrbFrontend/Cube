@@ -28,6 +28,7 @@ use platform::ax;
 use serde_json::{Value, json};
 
 use crate::ahead::{self, Ahead, Early};
+use crate::desk::{Acting, Who};
 use crate::repeats::{Did, Repeats};
 use crate::triage::{self, Failure};
 
@@ -467,23 +468,29 @@ pub(crate) fn look_id() -> u128 {
 /// besides the system prompt (`conversation`, from `Transcript::record`:
 /// each screenshot named `look:<id>`, on disk while its look is among the
 /// newest `LOOKS_KEPT`). `timing`: where the look's time went, in ms
-/// (`look_timing`). Only in debug mode (`config::debug`).
-pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, reply: &Result<cube_llm::ToolCall, String>, model: &str, timing: Value) {
+/// (`look_timing`). Only in debug mode (`config::debug`). A background agent's
+/// (its number and name) go in a folder of its own, `looks/agent-<n>`: the
+/// newest are kept there too, and push out none of the others'.
+pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, reply: &Result<cube_llm::ToolCall, String>, model: &str, timing: Value, agent: Option<(usize, &str)>) {
     if !crate::config::debug() {
         return;
     }
     let conversation = conversation();
     let ms = look.id;
     let reply = match reply {
-        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cut_off": c.cut_off}),
+        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cost": c.cost, "cut_off": c.cut_off}),
         Err(e) => json!({"error": e}),
     };
     let text = conversation.last().and_then(|m| m["content"].as_array()).into_iter().flatten()
         .filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
-    let entry = json!({"ts": ms / 1000, "model": model, "timing": timing, "text": text, "reply": reply, "conversation": conversation});
+    let mut entry = json!({"ts": ms / 1000, "model": model, "timing": timing, "text": text, "reply": reply, "conversation": conversation});
+    let mut dir = crate::config::dir().join("looks");
+    if let Some((n, name)) = agent {
+        entry["agent"] = json!(name);
+        dir.push(format!("agent-{n}"));
+    }
     let jpeg = look.jpeg.clone();
     std::thread::spawn(move || {
-        let dir = crate::config::dir().join("looks");
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
@@ -635,6 +642,13 @@ impl Drop for Ctx {
 impl Ctx {
     /// No app or window chosen yet: call `retarget` (or set both) before use.
     pub(crate) fn new(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
+        let mut ctx = Self::bare(home, opts, ambient, console);
+        ctx.ghost = platform::overlay::Overlay::new();
+        ctx
+    }
+
+    /// Without the ghost cursor: its window needs the main thread on macOS.
+    pub(crate) fn bare(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
         Self {
             console,
             already_settled: None,
@@ -644,7 +658,7 @@ impl Ctx {
             unswitched: false,
             wait_from: None,
             lease: None,
-            ghost: platform::overlay::Overlay::new(),
+            ghost: None,
             home,
             pid: 0,
             win: no_window(0),
@@ -668,7 +682,7 @@ impl Ctx {
     }
 
     /// The open windows Cube may work in, without its own and system prompts.
-    fn open_windows(&self) -> Vec<WindowInfo> {
+    pub(crate) fn open_windows(&self) -> Vec<WindowInfo> {
         screen::windows().into_iter().filter(|w| !self.hidden.contains(&w.pid) && !screen::is_protected(w.pid)).collect()
     }
 
@@ -918,7 +932,7 @@ const TITLE_CHARS: usize = 80;
 
 /// Bring `win` to the front, over its app's other windows too, and wait
 /// until it is there.
-fn bring_window(win: &WindowInfo) -> bool {
+pub(crate) fn bring_window(win: &WindowInfo) -> bool {
     let there = || {
         let t = Instant::now();
         loop {
@@ -1743,7 +1757,8 @@ impl Ctx {
         self.target(pid, screen::pick_window(pid, None, ax::main_window_frame(pid)))
     }
 
-    fn target(&mut self, pid: i32, win: Option<WindowInfo>) -> Result<bool, String> {
+    /// Work in this window. True if it is another one.
+    pub(crate) fn target(&mut self, pid: i32, win: Option<WindowInfo>) -> Result<bool, String> {
         if pid != self.pid {
             wake_web(pid);
         }
@@ -2613,7 +2628,7 @@ impl Task<'_> {
         let t0 = Instant::now();
         let (result, context) = self.client.call_for_look(&messages, &self.tools);
         drop(messages);
-        save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen));
+        save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen), None);
         // Cancelled while the model thought: the answer, if one came, isn't
         // acted on, and the run stops as it would at a turn's start.
         if platform::watch::cancelled() {
@@ -2835,11 +2850,14 @@ impl Task<'_> {
         let waiting = plan.steps.iter().all(|st| st["action"] == "wait");
         self.idle_batches = if waiting { self.idle_batches + 1 } else { 0 };
         if waiting {
-            self.transcript.note(format!("NOTE: you have only waited for {} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.", self.idle_batches));
+            self.transcript.note(only_waited(self.idle_batches));
         }
-        let Some(_desk) = Desk::take(|| !platform::watch::cancelled()) else {
-            self.transcript.note("Not done: another Cube is using the mouse and keyboard. Try again.");
-            return Ok(Flow::Next);
+        let _acting = match Acting::take(&Who::Main, if note.is_empty() { self.goal } else { note }, || !platform::watch::cancelled()) {
+            Ok(a) => a,
+            Err(who) => {
+                self.transcript.note(format!("Not done: {who}. Try again."));
+                return Ok(Flow::Next);
+            }
         };
         let mut log = vec![];
         let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone(), focus: self.look_focus.clone() };
@@ -2874,7 +2892,7 @@ impl Task<'_> {
         }
         self.stalled = if changed { 0 } else { self.stalled + 1 };
         if self.stalled == NUDGE_AFTER && !self.frame.maybe_old {
-            self.transcript.note("NOTE: your last action changed nothing on screen. Pick a different target or method (keyboard, menu, another element), check the right window or field has focus, or use ask if you need the user.");
+            self.transcript.note(format!("{NOTHING_CHANGED}, or use ask if you need the user."));
         }
         if self.stalled < STUCK_AFTER {
             return Ok(Flow::Next);
@@ -2921,16 +2939,24 @@ impl Task<'_> {
     }
 }
 
+/// After a batch without an effect.
+pub(crate) const NOTHING_CHANGED: &str = "NOTE: your last action changed nothing on screen. Pick a different target or method (keyboard, menu, another element), check the right window or field has focus";
+
+/// After batches that were all `wait`.
+pub(crate) fn only_waited(turns: usize) -> String {
+    format!("NOTE: you have only waited for {turns} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.")
+}
+
 /// How many times an invalid `done` may be refused before the task
 /// ends as not verified.
-const DONE_REFUSALS: usize = 2;
+pub(crate) const DONE_REFUSALS: usize = 2;
 
-enum Completion {
+pub(crate) enum Completion {
     Failed,
     Finished(Vec<(usize, String)>),
 }
 
-fn check_done(args: &Value, shown: &[usize], acted: usize) -> Result<Completion, String> {
+pub(crate) fn check_done(args: &Value, shown: &[usize], acted: usize) -> Result<Completion, String> {
     let success = args["success"].as_bool().ok_or("done needs a boolean success")?;
     if args["summary"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err("done needs a nonempty summary".into());
@@ -3292,13 +3318,13 @@ pub(crate) enum OnInput<'a> {
     Ask,
     /// Always-on mode: any click, key, Esc or pausing (the gesture, or Esc
     /// in Cube: `paused` is set) drops the rest of the batch.
-    /// So does a message the user writes or says (`wrote`): the plan is from
-    /// before it.
-    Abort { paused: &'a std::sync::atomic::AtomicBool, wrote: &'a dyn Fn() -> bool },
+    /// So does what `also` finds, such as a message the user writes or says:
+    /// the plan is from before it.
+    Abort { paused: &'a std::sync::atomic::AtomicBool, also: &'a dyn Fn() -> Option<Interruption> },
 }
 
-const NUDGE_AFTER: usize = 1;
-const STUCK_AFTER: usize = 3;
+pub(crate) const NUDGE_AFTER: usize = 1;
+pub(crate) const STUCK_AFTER: usize = 3;
 
 pub(crate) enum BatchEnd {
     Finished(bool), // any successful non-wait step
@@ -3308,7 +3334,7 @@ pub(crate) enum BatchEnd {
     Stop,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interruption {
     Escape,
     /// Cube was paused: the gesture, or Esc in Cube.
@@ -3317,6 +3343,8 @@ pub(crate) enum Interruption {
     Keyboard,
     /// The user wrote to Cube.
     Message,
+    /// The background agent whose batch it was is to stop.
+    Stopped,
     /// The screen locked or went to sleep: input can't reach apps then.
     ScreenLocked,
 }
@@ -3330,6 +3358,7 @@ impl std::fmt::Display for Interruption {
             Self::Mouse => "Mouse click detected",
             Self::Keyboard => "Key press detected",
             Self::Message => "New message from the user",
+            Self::Stopped => "This agent was stopped",
             Self::ScreenLocked => "Screen locked or asleep",
         })
     }
@@ -3397,28 +3426,6 @@ fn focus_moved(steps: &[Value], i: usize, seen: &Seen, now: impl FnOnce() -> Opt
     now().filter(|now| then.left_for(now))
 }
 
-/// The mouse and keyboard, held for a batch: other Cubes wait with theirs.
-pub(crate) struct Desk(#[allow(dead_code)] Option<std::fs::File>);
-
-impl Desk {
-    /// Longer than most batches take.
-    const WITHIN: Duration = Duration::from_secs(30);
-
-    /// None if another Cube has them all that time, or `go_on` ends the wait.
-    pub(crate) fn take(go_on: impl Fn() -> bool) -> Option<Self> {
-        let since = Instant::now();
-        loop {
-            if let Ok(f) = crate::config::take_desk() {
-                return Some(Self(f));
-            }
-            if since.elapsed() >= Self::WITHIN || !go_on() {
-                return None;
-            }
-            platform::overlay::pump(0.1);
-        }
-    }
-}
-
 /// How long after a capture the one that tells what moves by itself comes.
 pub(crate) const MOVING_GAP: Duration = Duration::from_millis(120);
 
@@ -3453,7 +3460,7 @@ pub(crate) fn run_batch(
 ) -> Result<BatchEnd, String> {
     let task = matches!(on_input, OnInput::Ask);
     let took_over = |since: u64| match on_input {
-        OnInput::Abort { paused, wrote } => user_took_over(since, paused).or_else(|| wrote().then_some(Interruption::Message)),
+        OnInput::Abort { paused, also } => user_took_over(since, paused).or_else(also),
         OnInput::Ask => None,
     };
     let mut changed = false;

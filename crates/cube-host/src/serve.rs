@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cube_core::ambient::{self, Board, Character, Entry, Frontend, Handle, Kind, Shared, State};
+use cube_core::clock;
+use cube_core::subagent::{Doing, Status};
 use serde_json::{Value, json};
 
 use crate::sock::{self, BindError, Stream};
@@ -130,8 +132,24 @@ fn status(s: &Shared) -> Value {
             ambient::ApprovalScope::ShellCommand => "shell",
         };
         let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
-        json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices})
+        json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices, "agent": a.agent})
     });
+    let agents: Vec<Value> = s.agents.iter().map(|a| {
+        let (state, detail) = match &a.doing {
+            Doing::Thinking => ("thinking", None),
+            Doing::Running(cmd) => ("running", Some(cmd)),
+            Doing::Waiting(what) => ("waiting", Some(what)),
+            Doing::Approval => ("approval", None),
+            Doing::Acting => ("acting", None),
+            Doing::Held(why, _) => ("held", Some(why)),
+            Doing::Paused => ("paused", None),
+            Doing::Ended(Status::Finished) => ("finished", None),
+            Doing::Ended(Status::Failed) => ("failed", None),
+            Doing::Ended(_) => ("stopped", None),
+        };
+        json!({"name": a.name, "task": a.task, "state": state, "detail": detail, "since": clock::time(a.since), "turns": a.turns, "cost": a.cost})
+    }).collect();
+    let computer = s.computer.as_ref().map(|c| json!({"agent": c.agent, "why": c.why, "since": c.since, "waiting": c.waiting}));
     // One from another day has its date first; `clock` is the time alone.
     let time = |clock: &str| clock.rsplit(' ').next().unwrap_or(clock).to_string();
     let said: Vec<Value> = s.said.iter().chain(&s.sent).map(|(clock, text)| json!({"clock": time(clock), "text": text})).collect();
@@ -150,6 +168,8 @@ fn status(s: &Shared) -> Value {
         "looks": s.looks,
         "commands": s.commands,
         "background": s.background,
+        "agents": agents,
+        "computer": computer,
         "action_batches": s.action_batches,
         "approval": approval,
         "said": said,
@@ -170,6 +190,9 @@ fn log_line(seq: u64, e: &Entry) -> Value {
     let mut line = json!({"type": "log", "seq": seq, "clock": e.clock, "kind": e.kind.label(), "text": e.text});
     if let Some(face) = &e.expression {
         line["expression"] = json!(face);
+    }
+    if let Some(agent) = &e.agent {
+        line["agent"] = json!(agent);
     }
     if e.kind == Kind::Tell {
         // For an app with a voice of its own.
@@ -273,6 +296,7 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         "pause" => _ = cube.pause.set(true, &peer.name),
         "resume" => _ = cube.pause.set(false, &peer.name),
         "forget" => cube.new_session()?,
+        "stop_agent" => cube.stop_agent(v["name"].as_str().ok_or("needs the agent's \"name\"")?)?,
         "listen" => {
             // The first time, listening downloads Whisper (250 MB): only when
             // the app says so. Missing files are turned down here; damaged
@@ -573,7 +597,7 @@ mod tests {
         let mut peer = Peer { id: 1, pid: None, name: "Pet".into() };
         let answer = |id, choice: &str| handle(&json!({"type": "answer", "id": id, "choice": choice}).to_string(), &mut Peer { id: 1, pid: None, name: "Pet".into() }, &r);
         assert_eq!(answer(5, "y"), Err("approval 5 isn't open".into()), "none is open yet: never kept for the next");
-        r.cube.shared.lock().pending = Some(ambient::Approval { id: 5, scope: ambient::ApprovalScope::ActionBatch, question: "Send?".into() });
+        r.cube.shared.lock().pending = Some(ambient::Approval { id: 5, scope: ambient::ApprovalScope::ActionBatch, question: "Send?".into(), agent: None });
         assert_eq!(answer(4, "y"), Err("approval 4 isn't open".into()));
         assert_eq!(answer(5, "stop"), Err("the choice must be one of 'y', 'n'".into()));
         assert_eq!(answer(5, "s"), Err("the choice must be one of 'y', 'n'".into()), "s is for shell commands only");
@@ -600,13 +624,39 @@ mod tests {
     fn status_carries_the_open_approval() {
         let mut s = Shared::default();
         s.state = State::Approval;
-        s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Run ls?".into() });
+        s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
         let v = status(&s);
         assert_eq!((v["state"].as_str(), v["protocol"].as_u64()), (Some("approval"), Some(PROTOCOL as u64)));
         assert_eq!(v["approval"]["id"], 9);
         assert_eq!(v["approval"]["scope"], "shell");
         assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow shell for this session"}));
     }
+
+    /// Apps see the background agents, who has the computer, and which agent
+    /// a request or a log line is from.
+    #[test]
+    fn agents_are_in_the_status() {
+        use cube_core::subagent::{Computer, Shown};
+        let mut s = Shared::default();
+        assert_eq!((&status(&s)["agents"], &status(&s)["computer"]), (&json!([]), &Value::Null));
+        let shown = |name: &str, doing| Shown { name: name.into(), task: "read it".into(), doing, since: 0, turns: 3, cost: 0.25 };
+        s.agents = vec![shown("mail", Doing::Acting), shown("price", Doing::Waiting("the computer".into())), shown("log", Doing::Ended(Status::Failed))];
+        s.computer = Some(Computer { agent: Some("mail".into()), why: "reading the list".into(), since: "14:05:01".into(), waiting: vec!["price".into()] });
+        s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Agent mail: run ls?".into(), agent: Some("mail".into()) });
+        let v = status(&s);
+        assert_eq!((&v["agents"][0]["name"], &v["agents"][0]["state"], &v["agents"][0]["turns"], &v["agents"][0]["cost"]), (&json!("mail"), &json!("acting"), &json!(3), &json!(0.25)));
+        assert_eq!((&v["agents"][1]["state"], &v["agents"][1]["detail"], &v["agents"][2]["state"]), (&json!("waiting"), &json!("the computer"), &json!("failed")));
+        assert_eq!(v["computer"], json!({"agent": "mail", "why": "reading the list", "since": "14:05:01", "waiting": ["price"]}));
+        assert_eq!((&v["approval"]["agent"], &v["protocol"]), (&json!("mail"), &json!(PROTOCOL)));
+        let line = Entry::new("14:00:00", Kind::Shell, "ls");
+        assert!(log_line(1, &line).get("agent").is_none());
+        assert_eq!(log_line(2, &Entry { agent: Some("mail".into()), ..line })["agent"], "mail");
+        let (r, _rx) = reach();
+        let mut peer = Peer { id: 1, pid: None, name: "Pet".into() };
+        assert_eq!(handle(r#"{"type":"stop_agent"}"#, &mut peer, &r), Err("needs the agent's \"name\"".into()));
+        assert!(handle(r#"{"type":"stop_agent","name":"nobody"}"#, &mut peer, &r).is_err_and(|e| e.contains("nobody")));
+    }
+
     #[test]
     fn a_running_command_is_named() {
         let mut s = Shared::default();

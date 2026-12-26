@@ -29,8 +29,14 @@ fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
 }
 
-/// Let AppKit draw for `secs`.
+/// Let AppKit draw for `secs`. Any other thread than the main one only waits:
+/// its run loop has nothing to run and comes back at once, which would make
+/// every wait there a busy loop (lab 79).
 pub fn pump(secs: f64) {
+    if MainThreadMarker::new().is_none() {
+        std::thread::sleep(std::time::Duration::from_secs_f64(secs.max(0.0)));
+        return;
+    }
     let date = NSDate::dateWithTimeIntervalSinceNow(secs);
     NSRunLoop::currentRunLoop().runUntilDate(&date);
 }

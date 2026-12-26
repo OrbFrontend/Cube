@@ -12,6 +12,8 @@
 //!   running        the shell command that runs in it, while one does
 //!   draft          what you wrote and hadn't sent as Cube closed
 //!   work/          for the shell's temporary files, made by its first command
+//!   agents/<n>/    a background agent (`subagent`): its own meta.json,
+//!                  context.jsonl, history.jsonl and work/
 //! ```
 //!
 //! `context.jsonl` is replaced by a new checkpoint after each compaction and
@@ -30,6 +32,9 @@
 //! It removes the file instead if it isn't saving the session: what is only in
 //! its memory can't move.
 //!
+//! An agent's folder is all there is of it on disk: an older Cube takes no
+//! notice of it. The session's lock covers its agents (`AgentStore`).
+//!
 //! No screenshots or listings are saved, in debug mode either. Saving never
 //! stops a run: after a failure the session goes on in memory (`trouble`).
 
@@ -43,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use cube_llm::Ttl;
 use cube_llm::transcript::Transcript;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -50,6 +56,7 @@ use crate::ambient::{Entry, Kind, LOG_KEPT};
 use crate::clock;
 use crate::config::Said;
 use crate::images::{Pasted, marker};
+use crate::subagent::Status;
 
 /// The version of these files. A Cube opens no newer one.
 const VERSION: u64 = 1;
@@ -60,6 +67,9 @@ const LOCK: &str = "lock";
 const TAKE: &str = "take";
 const DRAFT: &str = "draft";
 const RUNNING: &str = "running";
+const WORK: &str = "work";
+const AGENTS: &str = "agents";
+const META: &str = "meta.json";
 /// Why a session can't be opened, renamed or deleted while another Cube has it.
 pub(crate) const HELD: &str = "another Cube has it open";
 /// How long the Cube that has a session gets to let it go: it may be in the
@@ -145,7 +155,7 @@ pub struct Listed {
     /// ms since 1970.
     pub used: u64,
     pub bytes: u64,
-    /// How many files its shell commands left in `work/`.
+    /// How many files its shell commands and its agents' left (`works`).
     pub files: usize,
     /// A Cube has it open, this one or another.
     pub held: bool,
@@ -182,7 +192,7 @@ pub fn list(root: &Path) -> Vec<Listed> {
     ids.map(|(id, saved)| {
         let dir = root.join(&id);
         let meta = read_meta(&dir);
-        let (files, _) = measure(&dir.join("work"));
+        let files = works(&dir).iter().map(|(_, d)| measure(d).0).sum();
         Listed { title: meta.title, used: meta.used.max(saved), bytes: measure(&dir).1, files, held: held(&dir), id }
     })
     .collect()
@@ -191,6 +201,21 @@ pub fn list(root: &Path) -> Vec<Listed> {
 /// The session used last.
 pub(crate) fn last(root: &Path) -> Option<String> {
     ids(root).into_iter().next().map(|(id, _)| id)
+}
+
+/// The folders its shell commands and its agents' left files in, each with
+/// the name it gets among those kept. The session's own comes first.
+fn works(dir: &Path) -> Vec<(String, PathBuf)> {
+    let agents = numbered(&dir.join(AGENTS)).into_iter().map(|(n, d)| (format!("agent-{n}"), d.join(WORK)));
+    std::iter::once((String::new(), dir.join(WORK))).chain(agents).filter(|(_, d)| d.is_dir()).collect()
+}
+
+/// The folders in `dir` whose name is a number, lowest first.
+fn numbered(dir: &Path) -> Vec<(usize, PathBuf)> {
+    let all = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut all: Vec<(usize, PathBuf)> = all.filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path()))).filter(|(_, d)| d.is_dir()).collect();
+    all.sort_unstable();
+    all
 }
 
 /// How many files are in `dir` and what's under it, and their bytes, links not followed.
@@ -369,6 +394,13 @@ struct Saved {
     expression: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     more: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+}
+
+fn saved_line(e: &Entry, at: u64) -> Vec<u8> {
+    let saved = Saved { at, kind: e.kind, text: e.text.clone(), expression: e.expression.clone(), more: e.more.clone(), agent: e.agent.clone() };
+    line(serde_json::to_value(saved).expect("plain data"), at)
 }
 
 /// The session a Cube has open: it takes what changes, and saves it. The
@@ -387,10 +419,7 @@ pub struct Store {
     failed: bool,
     trouble: Option<String>,
     lock: Option<File>,
-    context: Option<File>,
-    history: Option<File>,
-    /// The engine's state as last saved, by field.
-    state: Map<String, Value>,
+    files: Files,
     /// What you sent that the engine hasn't taken in.
     sent: Vec<(u64, String)>,
     /// Activity from before there was a folder.
@@ -403,11 +432,85 @@ pub struct Store {
     leaving: bool,
     /// And what came since, should Cube stay after all.
     later: Vec<(u64, Entry)>,
+}
+
+/// A conversation's two files in a folder, the session's or an agent's.
+#[derive(Default)]
+struct Files {
+    context: Option<File>,
+    history: Option<File>,
+    /// The state as last saved, by field.
+    state: Map<String, Value>,
     /// The context file is damaged: kept beside the next checkpoint.
     damaged: bool,
     /// Bytes in the checkpoint, and in the changes after it.
     base: u64,
     added: u64,
+}
+
+impl Files {
+    fn add_history(&mut self, dir: &Path, lines: &[u8]) -> io::Result<()> {
+        let f = match &mut self.history {
+            Some(f) => f,
+            none => none.insert(open_lines(&dir.join(HISTORY))?),
+        };
+        f.write_all(lines)
+    }
+
+    fn add_context(&mut self, dir: &Path, lines: &[u8]) -> io::Result<()> {
+        let f = match &mut self.context {
+            Some(f) => f,
+            none => none.insert(open_lines(&dir.join(CONTEXT))?),
+        };
+        self.added += lines.len() as u64;
+        f.write_all(lines)
+    }
+
+    /// Add what changed: the transcript's changes, and what differs in the state.
+    fn save(&mut self, dir: &Path, changes: Vec<Value>, state: Map<String, Value>) -> io::Result<()> {
+        let mut news = state.clone();
+        news.retain(|k, v| self.state.get(k) != Some(v));
+        let now = clock::now_ms();
+        let mut lines: Vec<u8> = changes.into_iter().flat_map(|c| line(c, now)).collect();
+        if !news.is_empty() {
+            lines.extend(line(json!({"t": "state", "state": news}), now));
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let added = self.add_context(dir, &lines);
+        self.state = state;
+        added
+    }
+
+    /// The next save must be a checkpoint: there is none yet, or the changes
+    /// have outgrown it.
+    fn wants_checkpoint(&self) -> bool {
+        self.base == 0 || self.added > CHANGES.max(2 * self.base)
+    }
+
+    /// Replace the saved context with this one.
+    fn checkpoint(&mut self, dir: &Path, transcript: &Value, state: Map<String, Value>) -> io::Result<()> {
+        let path = dir.join(CONTEXT);
+        if self.damaged {
+            fs::copy(&path, dir.join(format!("context-damaged-{}.jsonl", clock::now_ms())))?;
+            self.damaged = false;
+        }
+        let whole = line(json!({"t": "checkpoint", "transcript": transcript, "state": state}), clock::now_ms());
+        // Windows doesn't replace an open file on every disk.
+        self.context = None;
+        replace(&path, &whole)?;
+        (self.state, self.base, self.added) = (state, whole.len() as u64, 0);
+        Ok(())
+    }
+}
+
+/// A state's fields, each saved when it changes.
+fn fields(state: &impl Serialize) -> Map<String, Value> {
+    match serde_json::to_value(state) {
+        Ok(Value::Object(fields)) => fields,
+        _ => unreachable!("a struct with named fields"),
+    }
 }
 
 impl Store {
@@ -451,7 +554,7 @@ impl Store {
         loaded.transcript.load_images(|n| fs::read(image_file(&dir, n)).ok().map(Arc::from));
         let last_image = last_image(&dir);
         loaded.log = tail(&dir.join(HISTORY)).unwrap_or_default();
-        let store = Self { id: id.into(), dir: Some(dir), meta, made: true, on, lock: Some(lock), damaged: loaded.damaged.is_some(), last_image, ..Self::default() };
+        let store = Self { id: id.into(), dir: Some(dir), meta, made: true, on, lock: Some(lock), files: Files { damaged: loaded.damaged.is_some(), ..Files::default() }, last_image, ..Self::default() };
         Ok((store, loaded))
     }
 
@@ -474,7 +577,12 @@ impl Store {
 
     /// The shell's folder for temporary files; None when the session isn't saved.
     pub(crate) fn work(&self) -> Option<PathBuf> {
-        self.dir.as_ref().filter(|_| self.on && !self.failed).map(|d| d.join("work"))
+        self.dir.as_ref().filter(|_| self.on && !self.failed).map(|d| d.join(WORK))
+    }
+
+    /// Where its agents are kept; None when the session isn't saved.
+    pub(crate) fn agents(&self) -> Option<PathBuf> {
+        self.dir.as_ref().filter(|_| self.saves()).map(|d| d.join(AGENTS))
     }
 
     pub(crate) fn set_model(&mut self, model: &str) {
@@ -540,18 +648,11 @@ impl Store {
     }
 
     fn add_history(&mut self, lines: &[u8]) -> io::Result<()> {
-        if self.history.is_none() {
-            self.history = self.dir.as_ref().map(|d| open_lines(&d.join(HISTORY))).transpose()?;
-        }
-        self.history.as_mut().map_or(Ok(()), |f| f.write_all(lines))
+        self.dir.as_ref().map_or(Ok(()), |d| self.files.add_history(d, lines))
     }
 
     fn add_context(&mut self, lines: &[u8]) -> io::Result<()> {
-        if self.context.is_none() {
-            self.context = self.dir.as_ref().map(|d| open_lines(&d.join(CONTEXT))).transpose()?;
-        }
-        self.added += lines.len() as u64;
-        self.context.as_mut().map_or(Ok(()), |f| f.write_all(lines))
+        self.dir.as_ref().map_or(Ok(()), |d| self.files.add_context(d, lines))
     }
 
     /// An activity entry, as it is shown. One about this run of Cube
@@ -567,8 +668,7 @@ impl Store {
         if self.leaving && (e.kind == Kind::User || !self.later.is_empty()) {
             return self.later.push((at, e.clone()));
         }
-        let saved = Saved { at, kind: e.kind, text: e.text.clone(), expression: e.expression.clone(), more: e.more.clone() };
-        let line = line(serde_json::to_value(saved).expect("plain data"), at);
+        let line = saved_line(e, at);
         if self.made {
             let added = self.add_history(&line);
             return self.did(added);
@@ -598,7 +698,7 @@ impl Store {
             let added = self.add_context(&line(json!({"t": "sent", "text": text}), at));
             self.did(added);
             // Saved, so that taking it in is a change.
-            self.state.insert("sent".into(), json!(self.sent));
+            self.files.state.insert("sent".into(), json!(self.sent));
             self.save_images();
         }
     }
@@ -710,37 +810,22 @@ impl Store {
     fn fields(&self, state: State) -> Map<String, Value> {
         // While leaving, what you send is for the other session.
         let sent = if self.leaving { vec![] } else { self.sent.clone() };
-        match serde_json::to_value(State { sent, ..state }) {
-            Ok(Value::Object(fields)) => fields,
-            _ => unreachable!("a struct with named fields"),
-        }
+        fields(&State { sent, ..state })
     }
 
     /// Save what changed: the transcript's changes, and what differs in `state`.
     pub(crate) fn save(&mut self, changes: Vec<Value>, state: State) {
-        if !self.saves() {
-            return;
+        if self.saves()
+            && let Some(dir) = self.dir.clone()
+        {
+            let saved = self.files.save(&dir, changes, self.fields(state));
+            self.did(saved);
         }
-        let fields = self.fields(state);
-        let mut news = fields.clone();
-        news.retain(|k, v| self.state.get(k) != Some(v));
-        let now = clock::now_ms();
-        let mut lines: Vec<u8> = changes.into_iter().flat_map(|c| line(c, now)).collect();
-        if !news.is_empty() {
-            lines.extend(line(json!({"t": "state", "state": news}), now));
-        }
-        if lines.is_empty() {
-            return;
-        }
-        let added = self.add_context(&lines);
-        self.did(added);
-        self.state = fields;
     }
 
-    /// The next save must be a checkpoint: there is none yet, or the changes
-    /// have outgrown it.
+    /// See `Files::wants_checkpoint`.
     pub(crate) fn wants_checkpoint(&self) -> bool {
-        self.saves() && (self.base == 0 || self.added > CHANGES.max(2 * self.base))
+        self.saves() && self.files.wants_checkpoint()
     }
 
     /// Replace the saved context with this one.
@@ -754,25 +839,14 @@ impl Store {
 
     fn try_checkpoint(&mut self, transcript: &Value, state: State) -> io::Result<()> {
         let Some(dir) = self.dir.clone() else { return Ok(()) };
-        let path = dir.join(CONTEXT);
-        if self.damaged {
-            fs::copy(&path, dir.join(format!("context-damaged-{}.jsonl", clock::now_ms())))?;
-            self.damaged = false;
-        }
-        let fields = self.fields(state);
-        let whole = line(json!({"t": "checkpoint", "transcript": transcript, "state": fields}), clock::now_ms());
-        // Windows doesn't replace an open file on every disk.
-        self.context = None;
-        replace(&path, &whole)?;
-        (self.state, self.base, self.added) = (fields, whole.len() as u64, 0);
-        Ok(())
+        self.files.checkpoint(&dir, transcript, self.fields(state))
     }
 
     /// Turn saving on or off. Turned on, the next save is a checkpoint: what
     /// happened meanwhile was in memory only.
     pub(crate) fn set_on(&mut self, on: bool) {
         self.on = on;
-        self.base = 0;
+        self.files.base = 0;
         if on && !self.meta.title.is_empty() {
             self.make();
         }
@@ -881,7 +955,7 @@ impl Store {
         if self.on && self.made {
             // The disk may have room again: a whole checkpoint makes up for what is missing.
             // Nor has anything been saved if no engine ran since it was opened.
-            let closed = if self.failed || self.base == 0 && !transcript.is_null() {
+            let closed = if self.failed || self.files.base == 0 && !transcript.is_null() {
                 self.try_checkpoint(transcript, state)
             } else {
                 self.save(vec![], state);
@@ -922,20 +996,38 @@ fn last_image(dir: &Path) -> u32 {
     files.filter_map(|f| f.file_name().to_str()?.strip_suffix(".jpg")?.parse().ok()).max().unwrap_or(0)
 }
 
-/// Read the context file: the checkpoint, and the changes since made again.
+/// Read the session's context file.
 fn load(dir: &Path) -> Result<Loaded, String> {
+    let (transcript, mut state, mut last, damaged) = read_context::<State>(dir, Ttl::Hour, |state, at, v| {
+        state.sent.push((at, v["text"].as_str().ok_or("no text")?.into()));
+        Ok(())
+    })?;
+    if last == 0 {
+        last = fs::metadata(dir.join(CONTEXT)).and_then(|m| m.modified()).map_or_else(|_| read_meta(dir).used, clock::ms_of);
+    }
+    let sent = std::mem::take(&mut state.sent);
+    state.unread.extend(sent);
+    Ok(Loaded { transcript, state, log: vec![], last, damaged })
+}
+
+/// What a line for something sent does to the state.
+type Sent<S> = fn(&mut S, u64, &Value) -> Result<(), String>;
+
+/// Read a context file: the checkpoint, and the changes since made again.
+/// Also when it was last added to (0: never), and what couldn't be read.
+fn read_context<S: Serialize + DeserializeOwned + Default>(dir: &Path, ttl: Ttl, sent: Sent<S>) -> Result<(Transcript, S, u64, Option<String>), String> {
     let bytes = match fs::read(dir.join(CONTEXT)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(e.to_string()),
     };
-    let mut transcript = Transcript::new("", Ttl::Hour);
-    let mut state = State::default();
+    let mut transcript = Transcript::new("", ttl);
+    let mut state = S::default();
     let (mut last, mut damaged) = (0, None);
     for (n, text) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         let read = match serde_json::from_slice::<Value>(text) {
             Ok(v) if v["v"].as_u64().is_some_and(|v| v > VERSION) => return Err(NEWER.into()),
-            Ok(v) => replay(&v, &mut transcript, &mut state).map(|()| last = v["at"].as_u64().unwrap_or(last)),
+            Ok(v) => replay(&v, ttl, &mut transcript, &mut state, sent).map(|()| last = v["at"].as_u64().unwrap_or(last)),
             Err(e) => Err(e.to_string()),
         };
         if let Err(e) = read {
@@ -948,19 +1040,14 @@ fn load(dir: &Path) -> Result<Loaded, String> {
             break;
         }
     }
-    if last == 0 {
-        last = fs::metadata(dir.join(CONTEXT)).and_then(|m| m.modified()).map_or_else(|_| read_meta(dir).used, clock::ms_of);
-    }
-    let sent = std::mem::take(&mut state.sent);
-    state.unread.extend(sent);
-    Ok(Loaded { transcript, state, log: vec![], last, damaged })
+    Ok((transcript, state, last, damaged))
 }
 
 /// Do again what one line says; an Err changes nothing.
-fn replay(v: &Value, transcript: &mut Transcript, state: &mut State) -> Result<(), String> {
-    let read = |v: &Value| State::deserialize(v).map_err(|e| e.to_string());
+fn replay<S: Serialize + DeserializeOwned + Default>(v: &Value, ttl: Ttl, transcript: &mut Transcript, state: &mut S, sent: Sent<S>) -> Result<(), String> {
+    let read = |v: &Value| S::deserialize(v).map_err(|e| e.to_string());
     match v["t"].as_str().unwrap_or("") {
-        "checkpoint" => (*transcript, *state) = (Transcript::restore(&v["transcript"], Ttl::Hour)?, read(&v["state"])?),
+        "checkpoint" => (*transcript, *state) = (Transcript::restore(&v["transcript"], ttl)?, read(&v["state"])?),
         "state" => {
             let mut all = serde_json::to_value(&*state).map_err(|e| e.to_string())?;
             for (k, new) in v["state"].as_object().ok_or("no state")? {
@@ -968,7 +1055,7 @@ fn replay(v: &Value, transcript: &mut Transcript, state: &mut State) -> Result<(
             }
             *state = read(&all)?;
         }
-        "sent" => state.sent.push((v["at"].as_u64().unwrap_or(0), v["text"].as_str().ok_or("no text")?.into())),
+        "sent" => sent(state, v["at"].as_u64().unwrap_or(0), v)?,
         "closed" => {}
         _ => transcript.apply(v)?,
     }
@@ -1005,9 +1092,182 @@ fn tail(path: &Path) -> io::Result<Vec<Entry>> {
             log.push(Entry { restored: true, at: s.at, ..Entry::new(clock::time(s.at), Kind::Info, on.clone()) });
             day = on;
         }
-        log.push(Entry { expression: s.expression, more: s.more, restored: true, at: s.at, ..Entry::new(clock::time(s.at), s.kind, s.text) });
+        log.push(Entry { expression: s.expression, more: s.more, agent: s.agent, restored: true, at: s.at, ..Entry::new(clock::time(s.at), s.kind, s.text) });
     }
     Ok(log)
+}
+
+/// What the hub knows of an agent besides its conversation. Written when it
+/// changes, whole.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AgentMeta {
+    pub v: u64,
+    pub name: String,
+    pub task: String,
+    /// Where its first command starts.
+    pub folder: Option<String>,
+    pub status: Status,
+    /// When that began, in ms since 1970.
+    pub since: u64,
+    /// What the main agent hasn't read: the agent's messages and results.
+    pub unread: Vec<String>,
+    /// The id the provider knows the agent by (`Client::session`).
+    pub route: String,
+}
+
+/// What an agent keeps besides the transcript.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AgentState {
+    /// What it hasn't read.
+    pub inbox: Vec<Message>,
+    /// Where its next shell command starts.
+    pub folder: Option<String>,
+    /// Its turns so far, each with a look of that number.
+    pub turns: usize,
+    /// The looks that showed it the screen.
+    pub shown: Vec<usize>,
+    /// The turn it last acted in, and last on screen.
+    pub acted: usize,
+    pub acted_on_screen: usize,
+    /// Images it opened.
+    pub images: u32,
+    pub cost: f64,
+}
+
+/// A message to an agent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Message {
+    pub at: u64,
+    /// The agent who sent it. Empty: the main one.
+    pub from: String,
+    pub text: String,
+}
+
+/// An agent read back.
+pub(crate) struct LoadedAgent {
+    pub n: usize,
+    pub meta: AgentMeta,
+    pub state: AgentState,
+    pub transcript: Transcript,
+    pub log: Vec<Entry>,
+    pub store: AgentStore,
+    /// When something was last saved.
+    pub last: u64,
+}
+
+/// An agent's folder, for as long as the session is saved. As with the
+/// session, a failure stops nothing: the agent goes on in memory.
+#[derive(Default)]
+pub(crate) struct AgentStore {
+    dir: Option<PathBuf>,
+    files: Files,
+    trouble: Option<String>,
+}
+
+impl AgentStore {
+    /// The folder `n` in `agents` (`Store::agents`), made if it isn't there.
+    pub(crate) fn new(agents: Option<&Path>, n: usize) -> Self {
+        let mut s = Self::default();
+        if let Some(dir) = agents.map(|a| a.join(n.to_string())) {
+            let made = cube_dirs::make_private(dir.parent().unwrap_or(&dir)).and_then(|()| cube_dirs::make_private(&dir));
+            s.dir = Some(dir);
+            s.did(made);
+        }
+        s
+    }
+
+    fn did(&mut self, result: io::Result<()>) {
+        if let Err(e) = result {
+            self.dir = None;
+            self.trouble = Some(e.to_string());
+        }
+    }
+
+    /// Why saving stopped, once.
+    pub(crate) fn trouble(&mut self) -> Option<String> {
+        self.trouble.take()
+    }
+
+    pub(crate) fn saves(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    /// A part of its conversation couldn't be read: until it is saved whole,
+    /// what is added is lost.
+    pub(crate) fn damaged(&self) -> bool {
+        self.files.damaged
+    }
+
+    pub(crate) fn work(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(WORK))
+    }
+
+    pub(crate) fn write_meta(&mut self, meta: &AgentMeta) {
+        let Some(dir) = &self.dir else { return };
+        let bytes = serde_json::to_vec_pretty(&AgentMeta { v: VERSION, ..meta.clone() }).expect("plain data");
+        let written = replace(&dir.join(META), &bytes);
+        self.did(written);
+    }
+
+    pub(crate) fn log(&mut self, e: &Entry) {
+        let Some(dir) = self.dir.clone() else { return };
+        let added = self.files.add_history(&dir, &saved_line(e, e.at));
+        self.did(added);
+    }
+
+    /// Save what changed in the state; the transcript is with the agent.
+    pub(crate) fn save_state(&mut self, state: &AgentState) {
+        let Some(dir) = self.dir.clone() else { return };
+        let saved = self.files.save(&dir, vec![], fields(state));
+        self.did(saved);
+    }
+
+    /// Save what changed since the last time; `whole` after a summary.
+    pub(crate) fn save(&mut self, transcript: &mut Transcript, state: &AgentState, whole: bool) {
+        let Some(dir) = self.dir.clone() else { return };
+        let saved = if whole || self.files.wants_checkpoint() {
+            self.files.checkpoint(&dir, &transcript.checkpoint(), fields(state))
+        } else {
+            self.files.save(&dir, transcript.take_changes(), fields(state))
+        };
+        self.did(saved);
+    }
+}
+
+/// The highest number of an agent in `agents`, readable or not; 0 without any.
+pub(crate) fn last_agent(agents: &Path) -> usize {
+    numbered(agents).last().map_or(0, |(n, _)| *n)
+}
+
+/// The agents saved in `agents`, oldest first, and why some can't be read.
+pub(crate) fn load_agents(agents: &Path) -> (Vec<LoadedAgent>, Vec<String>) {
+    let (mut all, mut damaged) = (vec![], vec![]);
+    for (n, dir) in numbered(agents) {
+        let meta: AgentMeta = match fs::read(dir.join(META)).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+            Ok(meta) => meta,
+            Err(e) => {
+                damaged.push(format!("Agent {n} of this session could not be read: {e}"));
+                continue;
+            }
+        };
+        let none: Sent<AgentState> = |_, _, _| Err("not a line of an agent".into());
+        let (transcript, state, last, hurt) = match read_context(&dir, Ttl::Short, none) {
+            Ok(read) => read,
+            Err(e) => {
+                damaged.push(format!("Agent {} could not be read: {e}", meta.name));
+                continue;
+            }
+        };
+        let files = Files { damaged: hurt.is_some(), ..Files::default() };
+        damaged.extend(hurt.map(|e| format!("Only part of agent {}'s conversation could be read: {e}. The damaged file is kept in its folder.", meta.name)));
+        let log = tail(&dir.join(HISTORY)).unwrap_or_default();
+        let last = if last == 0 { meta.since } else { last };
+        all.push(LoadedAgent { n, meta, state, transcript, log, store: AgentStore { dir: Some(dir), files, trouble: None }, last });
+    }
+    (all, damaged)
 }
 
 /// Name a session no Cube has open.
@@ -1027,10 +1287,11 @@ pub(crate) fn rename(root: &Path, id: &str, title: &str) -> Result<(), String> {
 pub(crate) fn delete(root: &Path, id: &str, keep: Option<&Path>) -> Result<(), String> {
     let dir = folder(root, id)?;
     let lock = hold(&dir)?;
-    let work = dir.join("work");
-    if let Some(keep) = keep.filter(|_| work.is_dir()) {
-        cube_dirs::make_private(keep.parent().unwrap_or(keep)).map_err(|e| e.to_string())?;
-        fs::rename(&work, keep).map_err(|e| format!("its files couldn't be moved to {}: {e}", keep.display()))?;
+    for (name, work) in keep.iter().flat_map(|_| works(&dir)) {
+        let keep = keep.expect("just checked");
+        let to = if name.is_empty() { keep.to_path_buf() } else { keep.join(name) };
+        cube_dirs::make_private(to.parent().unwrap_or(&to)).map_err(|e| e.to_string())?;
+        fs::rename(&work, &to).map_err(|e| format!("its files couldn't be moved to {}: {e}", to.display()))?;
     }
     // Held until it is gone, so no Cube opens it meanwhile. But Windows
     // deletes no open file.

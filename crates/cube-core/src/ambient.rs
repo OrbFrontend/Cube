@@ -61,6 +61,10 @@
 //! The conversation (`Transcript`, lab 32) keeps every look, the model's
 //! call with its reasoning, and what came of the call.
 //!
+//! With `agents` on, the model can hand off tasks to background agents
+//! (`subagent`). Their results and messages come to it as a finished command's
+//! output does. Everyone waits while the provider serves nobody (`holds`).
+//!
 //! Cube looks when the view changes or you write, and when the model's own
 //! timer comes due: `idle` and `computer` take an optional `wake` (minutes,
 //! what to check), so a still screen with a request in progress, like music
@@ -91,8 +95,11 @@ use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
 use crate::clock::{self, now_ms};
 use crate::config::Config;
+use crate::desk::{Acting, Who};
+use crate::holds::Holds;
 use crate::images::{self, Pasted};
 use crate::repeats::Repeats;
+use crate::subagent::{self, Hub};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +122,8 @@ pub enum Kind {
     Yield,
     Hold,
     Pause,
+    /// A background agent started, wrote or ended.
+    Agent,
     /// Something you said to Cube.
     User,
     Error,
@@ -135,6 +144,7 @@ impl Kind {
             Self::Yield => "skip",
             Self::Hold => "hold",
             Self::Pause => "pause",
+            Self::Agent => "agent",
             Self::User => "you",
             Self::Error => "error",
         }
@@ -152,6 +162,8 @@ pub struct Entry {
     pub expression: Option<String>,
     /// What the TUI adds under the text once you open the entry.
     pub more: Option<String>,
+    /// The background agent that did it. None: Cube itself.
+    pub agent: Option<String>,
     /// From before this session was opened here: shown, but no news. It isn't
     /// spoken or sent to apps.
     pub restored: bool,
@@ -162,7 +174,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
-        Self { clock: clock.into(), at: now_ms(), kind, text: text.into(), expression: None, more: None, restored: false, status: false }
+        Self { clock: clock.into(), at: now_ms(), kind, text: text.into(), expression: None, more: None, agent: None, restored: false, status: false }
     }
 
     /// An entry about this run of Cube (`status`).
@@ -248,6 +260,12 @@ pub struct Shared {
     pub context: Option<(u64, u64)>,
     /// An approval question waiting for y / s / n.
     pub pending: Option<Approval>,
+    /// Those that wait for their turn, one shown at a time (`queue`).
+    waiting: VecDeque<Approval>,
+    /// The background agents, in the order they were started.
+    pub agents: Vec<subagent::Shown>,
+    /// Who has the computer, while an agent has it or waits for it.
+    pub computer: Option<subagent::Computer>,
     pub input_closed: bool,
     /// What you told Cube that it still keeps, oldest first.
     pub said: crate::config::Said,
@@ -322,6 +340,38 @@ impl Shared {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Where the session's agents are kept, if it is saved.
+    pub(crate) fn agents_dir(&self) -> Option<PathBuf> {
+        self.store().agents()
+    }
+
+    /// Ask this once it is its turn: `first`, or after those that wait.
+    pub(crate) fn queue(&mut self, a: Approval, first: bool) {
+        if first { self.waiting.push_front(a) } else { self.waiting.push_back(a) }
+        self.next_approval();
+    }
+
+    /// The approval `id` is answered, or no longer wanted.
+    pub(crate) fn withdraw(&mut self, id: u64) {
+        self.waiting.retain(|a| a.id != id);
+        if self.pending.as_ref().is_some_and(|a| a.id == id) {
+            self.pending = None;
+        }
+        self.next_approval();
+    }
+
+    /// Cube's own question comes before any approval: one that is shown goes
+    /// back in line, and none comes until the question is closed.
+    fn next_approval(&mut self) {
+        if matches!(self.state, State::Question(_)) {
+            if let Some(a) = self.pending.take() {
+                self.waiting.push_front(a);
+            }
+        } else if self.pending.is_none() {
+            self.pending = self.waiting.pop_front();
+        }
+    }
+
     /// The id and title of the session open. The title is empty until you say something.
     pub fn session(&self) -> (String, String) {
         let store = self.store();
@@ -392,6 +442,9 @@ impl Shared {
             (true, State::Paused(_) | State::Unavailable(_) | State::Starting) => self.state.clone(),
             (true, _) => State::Pausing,
             (false, State::Paused(_)) => State::Resuming,
+            // A background agent's: Cube itself may be busy with something else.
+            (false, _) if self.pending.is_some() => State::Approval,
+            (false, _) if self.agents.iter().any(|a| a.doing == subagent::Doing::Acting) => State::Acting,
             (false, st) => st.clone(),
         }
     }
@@ -496,7 +549,7 @@ const GESTURE_POLL: Duration = Duration::from_millis(20);
 /// reads it wherever it waits.
 #[derive(Default)]
 pub struct Pause {
-    on: Arc<AtomicBool>,
+    pub(crate) on: Arc<AtomicBool>,
     /// How it was last switched: "Esc in Cube", the gesture, …
     how: Mutex<String>,
     /// How many times it was switched: part of `Board::version`, so what
@@ -578,7 +631,10 @@ pub struct Approval {
     /// Answers name it: one for an approval that has closed is dropped.
     pub id: u64,
     pub scope: ApprovalScope,
+    /// It names the agent too, if it is one's.
     pub question: String,
+    /// The background agent that asks. None: Cube itself.
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -714,6 +770,7 @@ pub struct Handle {
     /// The apps connected now, the last to say hello last.
     pub frontends: Arc<Mutex<Vec<Frontend>>>,
     abort: Arc<AtomicBool>,
+    agents: Arc<Hub>,
 }
 
 /// A new `Handle`, and the commands it sends for `Link::new`.
@@ -721,7 +778,9 @@ pub fn channel() -> (Handle, Receiver<Cmd>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Board::default());
     let pause = shared.lock().pause.clone();
-    (Handle { shared, tx: Arc::new(tx), pause, frontends: Default::default(), abort: Default::default() }, rx)
+    let (frontends, abort): (Arc<Mutex<Vec<Frontend>>>, Arc<AtomicBool>) = Default::default();
+    let agents = Hub::new(shared.clone(), pause.clone(), abort.clone(), frontends.clone());
+    (Handle { shared, tx: Arc::new(tx), pause, frontends, abort, agents }, rx)
 }
 
 impl Handle {
@@ -783,6 +842,7 @@ impl Handle {
                 return Ok(false);
             }
             drop(s);
+            self.agents.you_wrote();
             self.send(Cmd::Run(None, Instant::now(), vec![]))?;
             return Ok(true);
         }
@@ -794,6 +854,7 @@ impl Handle {
 
     /// Log what you sent and show it as sent, stamped with now, which it returns.
     fn show_sent(&self, text: &str) -> Instant {
+        self.agents.you_wrote();
         let at = Instant::now();
         let e = Entry::new(clock_at(at), Kind::User, text);
         let mut s = self.shared.lock();
@@ -839,12 +900,28 @@ impl Handle {
     /// stand for a choice it doesn't offer.
     pub fn answer(&self, id: u64, choice: char) -> Result<(), String> {
         let open = self.shared.lock().pending.clone().filter(|a| a.id == id);
-        let scope = open.ok_or_else(|| format!("approval {id} isn't open"))?.scope;
+        let Approval { scope, agent, .. } = open.ok_or_else(|| format!("approval {id} isn't open"))?;
         let key = scope.key(choice).ok_or_else(|| {
             let keys: Vec<String> = scope.choices().iter().map(|(k, _)| format!("{k:?}")).collect();
             format!("the choice must be one of {}", keys.join(", "))
         })?;
+        self.agents.you_wrote();
+        if agent.is_some() {
+            self.agents.answer(id, key);
+            return Ok(());
+        }
         self.send(Cmd::Answer(id, key))
+    }
+
+    /// Stop a background agent. Its conversation is kept, and Cube hears that
+    /// you did.
+    pub fn stop_agent(&self, name: &str) -> Result<(), String> {
+        self.agents.stop_for_user(name)
+    }
+
+    /// What a background agent did, oldest first: the newest `LOG_KEPT` entries.
+    pub fn agent_log(&self, name: &str) -> Vec<Entry> {
+        self.agents.log_of(name)
     }
 
     /// Summarize the conversation now, not once it is too long; with `focus`,
@@ -980,12 +1057,14 @@ pub struct Link {
     pause: Arc<Pause>,
     /// The apps connected now.
     frontends: Arc<Mutex<Vec<Frontend>>>,
-    /// The last approval's id.
-    asked: AtomicU64,
     /// The open session's conversation while no engine has it.
     parked: Mutex<Option<Parked>>,
     /// Another Cube waits for the session: model calls end at once.
     wanted: Arc<AtomicBool>,
+    /// The models whose provider isn't serving you, for every agent.
+    holds: Arc<Holds>,
+    /// The background agents.
+    pub(crate) agents: Arc<Hub>,
 }
 
 /// A conversation between two engines: read from disk, or left by one that
@@ -1015,7 +1094,7 @@ impl Parked {
 }
 
 /// The result of a call that hadn't ended when Cube did. It is never run again.
-const STOPPED_DURING: &str = "Cube stopped during this call. What it did is unknown: check before repeating it.";
+pub(crate) const STOPPED_DURING: &str = "Cube stopped during this call. What it did is unknown: check before repeating it.";
 
 /// How a run starts.
 #[derive(Clone, Debug)]
@@ -1054,7 +1133,7 @@ impl Link {
         link
     }
 
-    fn without_gesture(handle: &Handle, rx: Receiver<Cmd>) -> Self {
+    pub(crate) fn without_gesture(handle: &Handle, rx: Receiver<Cmd>) -> Self {
         Self {
             shared: handle.shared.clone(),
             rx,
@@ -1062,9 +1141,10 @@ impl Link {
             abort: handle.abort.clone(),
             pause: handle.pause.clone(),
             frontends: handle.frontends.clone(),
-            asked: AtomicU64::new(0),
             parked: Mutex::new(None),
             wanted: Arc::default(),
+            holds: handle.agents.holds.clone(),
+            agents: handle.agents.clone(),
         }
     }
 
@@ -1090,7 +1170,7 @@ impl Link {
 
     /// Open the session Cube starts in. Whatever goes wrong with a saved one,
     /// there is one: a new one.
-    fn open(&self, cfg: &Config, start: &Start) {
+    pub(crate) fn open(&self, cfg: &Config, start: &Start) {
         let root = &start.root;
         if cfg.save_sessions {
             self.import_older(cfg, root);
@@ -1290,20 +1370,25 @@ impl Link {
     /// `APPROVAL_TIMEOUT`, or you paused, quit or left the session instead.
     fn ask(&self, scope: ApprovalScope, question: &str, notify: bool) -> Option<char> {
         let before = self.shared.lock().state.clone();
-        let id = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = self.agents.next_approval();
         {
             let mut s = self.shared.lock();
-            s.pending = Some(Approval { id, scope, question: question.to_string() });
+            // Before those of the agents: you are talking to this one.
+            s.queue(Approval { id, scope, question: question.to_string(), agent: None }, true);
             s.state = State::Approval;
         }
-        if notify {
-            session::notify("Cube requests approval", question.lines().next().unwrap_or(question));
-        }
-        let t = Instant::now();
+        let mut shown: Option<Instant> = None;
         let answer = loop {
             // Pausing, quitting or leaving while asked runs nothing.
-            if self.pause.is_on() || self.leaving() || t.elapsed() >= APPROVAL_TIMEOUT {
+            if self.pause.is_on() || self.leaving() || shown.is_some_and(|t| t.elapsed() >= APPROVAL_TIMEOUT) {
                 break None;
+            }
+            // An agent's may be open: its time starts once it is shown.
+            if shown.is_none() && self.shared.lock().pending.as_ref().is_some_and(|a| a.id == id) {
+                shown = Some(Instant::now());
+                if notify {
+                    session::notify("Cube requests approval", question.lines().next().unwrap_or(question));
+                }
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Cmd::Answer(to, c)) if to == id => break Some(scope.key(c).unwrap_or('n')),
@@ -1319,8 +1404,8 @@ impl Link {
             }
         };
         let mut s = self.shared.lock();
-        s.pending = None;
         s.state = before;
+        s.withdraw(id);
         answer
     }
 
@@ -1436,6 +1521,9 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
         lines.push("Use idle while waiting for an event or when no other tool applies.".into());
     }
     let waking: Vec<_> = ["idle", "computer"].into_iter().filter(|t| has(t)).collect();
+    if has(subagent::TOOL) {
+        lines.push(subagent::PROMPT.into());
+    }
     if !waking.is_empty() {
         lines.push(format!("On {}, you can set wake to check later even if the screen stays still. A new wake replaces the previous one.", waking.join(" or ")));
     }
@@ -1459,7 +1547,7 @@ fn prose_to_show(call: &cube_llm::ToolCall) -> Option<&str> {
 /// said to the user takes one of the character's expressions, if it has any.
 /// `work` is the shell's folder for temporary files.
 fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path) -> Value {
-    let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name)).map(|&(name, _)| match name {
+    let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name) && *name != subagent::TOOL).map(|&(name, _)| match name {
         "computer" => agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto)),
         "ask" => agent::ask_tool(),
         "idle" => json!({"type":"function","function":{"name":"idle","description":"Wait without acting.",
@@ -1474,6 +1562,9 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
     }).collect();
     if on.contains(&crate::tools::NAME) {
         out.push(crate::tools::view_schema());
+    }
+    if on.contains(&subagent::TOOL) {
+        out.extend(subagent::main_tools(on, scope));
     }
     // A timer the model sets on its own call (lab 24: as a separate tool
     // it lost to `idle`; as a field Haiku set it whenever it mattered).
@@ -1539,7 +1630,7 @@ const STALE: f64 = 0.25;
 // Capture pacing (lab note 14). Watching compares small captures; the full
 // 1440 px frame is taken only when a look is due.
 /// Long side of the frames compared to tell whether the window changed.
-const THUMB_SIDE: usize = 720;
+pub(crate) const THUMB_SIDE: usize = 720;
 /// Capture this often while the window keeps changing…
 const CHECK_MIN: Duration = Duration::from_millis(700);
 /// …backing off to this while it stays the same.
@@ -1575,6 +1666,61 @@ fn plan_change(planned: &Frame, fresh: &Frame, whole: Option<(&Frame, &Frame)>, 
     }
     let local = screen::changed_share(planned, fresh, moving[0]);
     whole.map_or(local, |(old, new)| local.max(screen::changed_share(old, new, moving[1])))
+}
+
+/// What a plan is checked against right before it runs.
+pub(crate) struct Fresh {
+    /// The share of the view that changed since the look.
+    moved: f64,
+    pub(crate) frame: Frame,
+    /// The capture right before, with no input since the look: the two tell
+    /// the batch's checks what moves by itself.
+    pub(crate) before: Frame,
+}
+
+impl Fresh {
+    /// Why the plan can't run any more.
+    pub(crate) fn stale(&self) -> Option<String> {
+        (self.moved > STALE).then(|| format!("{:.0}% of the captured view changed", self.moved * 100.0))
+    }
+}
+
+impl Ctx {
+    /// Capture again before a plan made on `planned` runs. While zoomed, both
+    /// the picture used to aim and the whole view count: `baseline` is that
+    /// one, small, as of the look.
+    pub(crate) fn recheck(&mut self, planned: &Frame, baseline: Option<&Frame>) -> Result<Fresh, String> {
+        let zoomed = self.zoomed();
+        let display = self.display.clone();
+        let baseline = baseline.filter(|_| zoomed);
+        let grab = |ctx: &mut Self| -> Result<(Frame, Option<Frame>), String> {
+            if !zoomed {
+                return Ok((ctx.grab()?, None));
+            }
+            let (thumb, frame) = ctx.grab_watch(display.clone(), THUMB_SIDE, |_| true, |_| true)?;
+            Ok((frame.expect("requested a look"), Some(thumb)))
+        };
+        let change = |frame: &Frame, thumb: Option<&Frame>, moving| match (baseline, thumb) {
+            (Some(old), Some(thumb)) => plan_change(planned, frame, Some((old, thumb)), moving),
+            _ if zoomed => 1.0,
+            _ => plan_change(planned, frame, None, moving),
+        };
+        let (before, thumb) = grab(self)?;
+        let moved = change(&before, thumb.as_ref(), [None, None]);
+        if moved <= STALE || zoomed && baseline.is_none() {
+            return Ok(Fresh { moved, frame: before.clone(), before });
+        }
+        // Before giving up, leave out what moves by itself: changed since
+        // the look and again a moment later (lab 55).
+        overlay::pump(agent::MOVING_GAP.as_secs_f64());
+        let (later, later_thumb) = grab(self)?;
+        let local = screen::Moving::between((planned, &before), (&before, &later));
+        let whole = match (baseline, &thumb, &later_thumb) {
+            (Some(old), Some(t), Some(t2)) => screen::Moving::between((old, t), (t, t2)),
+            _ => None,
+        };
+        Ok(Fresh { moved: change(&later, later_thumb.as_ref(), [local.as_ref(), whole.as_ref()]), frame: later, before })
+    }
 }
 
 /// Change tracking for one view: the window (window mode) or one display.
@@ -1651,21 +1797,21 @@ const FAILED_LOOK_RETRIES: u32 = 2;
 
 /// What the model calls cost, where the endpoint says.
 #[derive(Default)]
-struct Spending {
+pub(crate) struct Spending {
     /// The past hour's calls: when, and their cost.
     recent: VecDeque<(Instant, f64)>,
-    total: f64,
+    pub(crate) total: f64,
 }
 
 impl Spending {
-    fn add(&mut self, cost: Option<f64>) {
+    pub(crate) fn add(&mut self, cost: Option<f64>) {
         let cost = cost.unwrap_or(0.0);
         self.recent.push_back((Instant::now(), cost));
         self.total += cost;
     }
 
     /// Spent in the past hour.
-    fn hour(&mut self) -> f64 {
+    pub(crate) fn hour(&mut self) -> f64 {
         while self.recent.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
             self.recent.pop_front();
         }
@@ -1733,7 +1879,6 @@ struct Engine<'a> {
     /// When the next check is due.
     next_check: Instant,
     every: Duration,
-    spending: Spending,
     /// Said once per endpoint: its calls don't report what they cost.
     warned_cost: bool,
     dead: DeadSpots,
@@ -1775,6 +1920,10 @@ struct Engine<'a> {
     target_win: Option<u32>,
     /// A run waiting for its look.
     run: Option<Run>,
+    /// What it is for, for an agent that has the computer then.
+    run_why: String,
+    /// Agents have had the computer since then: their names.
+    lent: Option<(String, Vec<String>)>,
     /// Auto window: where Cube works. None when you write: wherever you are
     /// when it next looks.
     place: Option<Place>,
@@ -1785,14 +1934,19 @@ struct Engine<'a> {
 /// The window Cube works in: the one you were in after you last wrote, then
 /// any it acts in or brings to the front. Times are on the input watch's clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Place {
+pub(crate) struct Place {
     /// (pid, window id).
-    window: (i32, u32),
+    pub(crate) window: (i32, u32),
     /// When it was last seen in front.
-    seen: u64,
+    pub(crate) seen: u64,
     /// When Cube last began to act (0: not since you wrote).
-    acted: u64,
+    pub(crate) acted: u64,
 }
+
+/// How long the background agents get to stop: when you quit, which waits for
+/// little, and when Cube goes on without them.
+const QUITTING: Duration = Duration::from_millis(1000);
+const LEAVING: Duration = Duration::from_secs(8);
 
 /// An app you start can take this long (ms) to show its window.
 const OPENS_WITHIN: u64 = 10_000;
@@ -1803,7 +1957,7 @@ impl Place {
     /// that time) after Cube last acted, up to `OPENS_WITHIN` before its own
     /// window was last in front. Otherwise a step of Cube's or the app itself
     /// opened it, like a dialog.
-    fn left_for(&self, window: (i32, u32), input_since: impl Fn(u64) -> bool) -> bool {
+    pub(crate) fn left_for(&self, window: (i32, u32), input_since: impl Fn(u64) -> bool) -> bool {
         self.window != window && input_since(self.acted.max(self.seen.saturating_sub(OPENS_WITHIN)))
     }
 }
@@ -1825,7 +1979,7 @@ enum Run {
 
 /// How long after you ask for a run Cube may still bring the app forward:
 /// later (Cube was busy, or paused) it would take the screen by surprise.
-const SWITCH_WITHIN: Duration = Duration::from_secs(10);
+pub(crate) const SWITCH_WITHIN: Duration = Duration::from_secs(10);
 
 /// What a look captured and found on it; a chat has none.
 struct Shot {
@@ -1841,6 +1995,9 @@ struct Shot {
 /// answered at once (`Engine::chat`).
 const TERMINAL_IN_FRONT: &str = "Cube’s terminal has focus";
 const APP_IN_FRONT: &str = "An app connected to Cube has focus";
+
+/// How `State::Ready`'s reason starts while a background agent has the computer.
+pub const LENT: &str = "Agent ";
 
 /// Whether a hold is only for Cube's own window in front.
 fn own_window(why: &str) -> bool {
@@ -1906,6 +2063,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
         link.log_status(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
     }
     crate::ahead::warm();
+    link.agents.configure(&cfg, home);
     let Some(parked) = link.parked.lock().unwrap().take() else { return Err("no session is open".into()) };
     link.shared.lock().model = client.model.clone();
     let mut e = Engine::new(cfg, link, client, home);
@@ -1934,6 +2092,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     }
     e.main_loop();
     link.shared.lock().folder = None;
+    e.stop_agents(if e.stopped.is_some() { "Cube can't go on with the settings as they are" } else { "Cube quit" }, QUITTING);
     if let Some((at, job)) = e.take_job() {
         let ended = job.stop("Cube quit");
         e.job_ended(&at, ended);
@@ -1953,7 +2112,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
 
 /// The settings' options. Shell commands start where the user started Cube,
 /// and have `work` for temporary files.
-fn options(cfg: &Config, work: &std::path::Path) -> agent::Options {
+pub(crate) fn options(cfg: &Config, work: &std::path::Path) -> agent::Options {
     let code = cfg.tool_on(crate::tools::NAME).then(|| crate::tools::Tools::later(work.into(), cfg.approval_policy == agent::ApprovalPolicy::Never).starting_in(crate::tools::launched()));
     agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
@@ -1998,7 +2157,6 @@ impl<'a> Engine<'a> {
             refused: None,
             next_check: Instant::now(),
             every: CHECK_MIN,
-            spending: Spending::default(),
             warned_cost: false,
             dead: vec![],
             repeats: Repeats::default(),
@@ -2018,6 +2176,8 @@ impl<'a> Engine<'a> {
             target: None,
             target_win: None,
             run: None,
+            run_why: String::new(),
+            lent: None,
             place: None,
             character: None,
         }
@@ -2034,7 +2194,16 @@ impl Engine<'_> {
             self.publish_folder();
             self.report_trouble();
             self.collect_job();
+            self.collect_agents();
+            self.link.agents.you_are_in(self.target.as_ref().map(|(pid, _)| (*pid, self.target_win)));
             let now = Instant::now();
+            // The model can't say it: Cube does.
+            if let Some(why) = self.link.holds.to_tell(now)
+                && self.cfg.notify
+                && !self.cube_in_front()
+            {
+                session::notify("Cube is on hold", &why);
+            }
             if self.sync_pause() {
                 // Still note the app and window you're in (no capture), so
                 // a run after resuming goes where you were, not where you
@@ -2056,7 +2225,9 @@ impl Engine<'_> {
                 continue;
             }
             self.next_check = now + CHEAP_CHECKS; // tick() may push it further
-            if let Err(e) = self.tick() {
+            let ticked = self.tick();
+            self.link.agents.main_decided();
+            if let Err(e) = ticked {
                 self.ctx.release_cursor();
                 self.link.log(Kind::Error, e);
                 // What failed is over.
@@ -2128,6 +2299,10 @@ impl Engine<'_> {
         }
         let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.scope != self.cfg.scope;
         let opts = changed.then(|| options(&cfg, &self.work));
+        if !cfg.same_endpoint(&self.cfg) || cfg.model() != self.cfg.model() {
+            // What was refused may not be now.
+            self.link.holds.clear();
+        }
         if !cfg.same_endpoint(&self.cfg) {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
@@ -2185,6 +2360,10 @@ impl Engine<'_> {
         if cfg.tools != self.cfg.tools {
             self.refused = None;
         }
+        self.link.agents.configure(&cfg, self.home);
+        if !cfg.tool_on(subagent::TOOL) && self.cfg.tool_on(subagent::TOOL) {
+            self.stop_agents("the user turned agents off", LEAVING);
+        }
         // In Cube's own window that is what tells a hold from being ready:
         // the next check shows which it is now.
         if cfg.tool_on("computer") != self.cfg.tool_on("computer") && self.held.as_deref().is_some_and(own_window) {
@@ -2193,6 +2372,7 @@ impl Engine<'_> {
         if cfg.save_sessions != self.cfg.save_sessions {
             self.link.store(|s| s.set_on(cfg.save_sessions));
             self.save();
+            self.link.agents.save_or_not();
         }
         self.cfg = cfg;
         self.link.log(Kind::Info, "settings applied");
@@ -2228,6 +2408,7 @@ impl Engine<'_> {
         self.refused = None;
         self.repeats.clear();
         self.failed_looks = 0;
+        self.link.holds.try_now(Instant::now());
         self.inbox.push((at, text));
         self.reopen();
         {
@@ -2264,11 +2445,13 @@ impl Engine<'_> {
     /// Run: take in what you wrote, if anything, then bring back the app
     /// you were in and look (`Run`). Asked at `at`.
     fn go(&mut self, text: Option<String>, at: Instant, images: Vec<Pasted>) {
+        self.run_why = text.clone().unwrap_or_else(|| "the user asked for it now".into());
         match text {
             Some(t) => self.hear(t, clock::ms_at(at), images),
             None => {
                 self.refused = None;
                 self.repeats.clear();
+                self.link.holds.try_now(Instant::now());
                 self.reopen();
                 self.save();
                 self.look_now(self.here_key());
@@ -2398,6 +2581,9 @@ impl Engine<'_> {
             let ended = job.stop("the user left this session");
             self.job_ended(&at, ended);
         }
+        // What they say of it stays with them until this session is open again.
+        self.stop_agents("the user left this session", LEAVING);
+        self.link.agents.leave();
         self.save();
         (self.transcript.checkpoint(), self.state())
     }
@@ -2442,7 +2628,7 @@ impl Engine<'_> {
         transcript.note_next(format!(
             "The user rewound this conversation to before their message of {}. Some of what you did is no longer shown here, such as everything after that message, but it did happen. \
              Check the current state before relying on earlier results or repeating an action. \
-             No wake is set now, and no result of an earlier shell command is still to come: one shown as running has ended or was stopped.{folder}",
+             No wake is set now, and no result of an earlier shell command or agent is still to come: one shown as running has ended or was stopped.{folder}",
             dated(look, &clock)
         ));
         let kept = |id: u64| transcript.looks().any(|l| l.id == u128::from(id));
@@ -2509,6 +2695,7 @@ impl Engine<'_> {
             s.route().to_string()
         });
         self.settle_in();
+        self.link.agents.enter();
         self.publish_wake();
         self.publish_said();
         if self.refit {
@@ -2656,19 +2843,13 @@ impl Engine<'_> {
         let system = system_prompt(&on, scope, who);
         // Most looks need no compaction. Build the schemas only for a summary request.
         let mut definitions = None;
-        let (client, spending, work) = (&self.client, &mut self.spending, &self.work);
-        let done = how(&mut self.transcript, client, &system, &mut |m| {
+        let (client, agents, work) = (&self.client, &self.link.agents, &self.work);
+        how(&mut self.transcript, client, &system, &mut |m| {
             let p = client.prose(m, definitions.get_or_insert_with(|| tools(&on, scope, who, work)))?;
-            spending.add(p.cost);
+            // Also for a summary that can't be used.
+            agents.spent(p.cost);
             Ok(p.text)
-        });
-        // Also for a summary that couldn't be used.
-        if definitions.is_some() {
-            let hour = self.spending.hour();
-            let mut s = self.link.shared.lock();
-            (s.spent_hour, s.spent_total) = (hour, self.spending.total);
-        }
-        done
+        })
     }
 
     /// The turns of these looks are in the summary now: keep what the user
@@ -2775,6 +2956,7 @@ impl Engine<'_> {
                 });
             }
             self.held = None;
+            self.link.holds.try_now(Instant::now());
             self.look_now(self.here_key());
             self.link.set_state(State::Watching);
             self.link.log(Kind::Pause, format!("resumed ({how})"));
@@ -2845,9 +3027,10 @@ impl Engine<'_> {
     }
 
     /// Whether `why` holds nothing back: Cube's own window is in front, and
-    /// `computer` is off.
+    /// `computer` is off. Or an agent has the computer, which its own entries
+    /// in the log say.
     fn only_ready(&self, why: &str) -> bool {
-        own_window(why) && !self.cfg.tool_on("computer")
+        own_window(why) && !self.cfg.tool_on("computer") || why.starts_with(LENT)
     }
 
     /// What Cube shows while `why` keeps it from looking.
@@ -2859,6 +3042,13 @@ impl Engine<'_> {
     /// Cube's own window is no hold: it isn't logged.
     fn hold(&mut self, why: Option<String>) {
         if why == self.held {
+            // The same reason, but the next try is later.
+            if let Some((why, until)) = why.zip(self.until.take()) {
+                let state = State::HeldUntil { why, until };
+                if self.link.shared.lock().state != state {
+                    self.link.set_state(state);
+                }
+            }
             return;
         }
         let was_held = self.held.as_ref().is_some_and(|w| !self.only_ready(w));
@@ -2913,7 +3103,7 @@ impl Engine<'_> {
 
     /// The past hour's spending reached the budget, if there is one.
     fn over_budget(&mut self) -> bool {
-        self.cfg.budget_per_hour > 0.0 && self.spending.hour() >= self.cfg.budget_per_hour
+        self.cfg.budget_per_hour > 0.0 && self.link.agents.spent_hour() >= self.cfg.budget_per_hour
     }
 
     /// Seconds since the last look.
@@ -3026,6 +3216,33 @@ impl Engine<'_> {
             self.until = Some(format!("Waiting for hourly spend to drop below ${:.2}.", self.cfg.budget_per_hour));
             return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
         }
+        if let Some(w) = self.link.holds.waits(&self.client, Instant::now()) {
+            self.until = Some(format!("{} {}", w.why, w.then));
+            return Err(w.why);
+        }
+        if let Some((name, why)) = self.link.agents.on_screen() {
+            let since = clock();
+            let lent = self.lent.get_or_insert_with(|| (since, vec![]));
+            if !lent.1.contains(&name) {
+                lent.1.push(name.clone());
+            }
+            // As `note_move`: what you wrote is from wherever you are.
+            if !self.inbox.is_empty() {
+                self.settle_in();
+            }
+            let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+            return Err(format!("{LENT}{name} is using the computer{why}"));
+        }
+        if let Some((since, names)) = self.lent.take() {
+            // The windows it left in front are no move of yours.
+            self.settle_in();
+            self.dead.clear();
+            self.transcript.note_next(format!("From {since} to {} you saw nothing of the screen: the computer was with {}. Windows and what is in them may have changed.", clock(), names.join(", ")));
+            // One look after the last of them, not at every hand-over.
+            if !self.link.agents.in_line() || self.run.is_some() {
+                self.relook();
+            }
+        }
         let front = blocked.map_or_else(|| ax::frontmost_pid().map_err(|e| e.to_string()), |why| Err(why.into()));
         let pid = match front {
             Ok(pid) => pid,
@@ -3121,9 +3338,14 @@ impl Engine<'_> {
             return Ok(());
         }
         if let Err(e) = self.follow_front() {
-            self.hold(Some(e.clone()));
+            // In Cube's own window with the provider due a try: still on hold
+            // until that is answered.
+            if !(own_window(&e) && self.link.holds.on(&self.client)) {
+                self.hold(Some(e.clone()));
+            }
             self.held_up("on hold");
-            let own = own_window(&e) || self.no_desktop;
+            let lent = e.starts_with(LENT);
+            let own = own_window(&e) || self.no_desktop || lent;
             // There is no app to go to, or nothing Cube may do there: a run
             // is answered as a message is.
             if own && !self.tools_on().contains(&"computer") && self.run.take().is_some() && self.no_desktop {
@@ -3132,6 +3354,19 @@ impl Engine<'_> {
             // A run: back to the app you were in, where the look comes at once.
             if own && let Some(Run::Switch(by)) = self.run {
                 self.run = Some(Run::Look);
+                // Your app comes to the front now: no agent's window over it.
+                let why = std::mem::take(&mut self.run_why);
+                self.link.agents.main_acts(&why);
+                let by = if lent {
+                    // The agent's batch ends first.
+                    let _ = Acting::take(&Who::Main, &why, || !self.link.pause.is_on() && !self.link.abort.load(Ordering::SeqCst));
+                    if self.link.pause.is_on() {
+                        return Ok(());
+                    }
+                    by.max(Instant::now() + Duration::from_secs(1))
+                } else {
+                    by
+                };
                 match self.switch_back(by) {
                     Ok(app) => {
                         self.link.log(Kind::Info, format!("Switched to {app} to act on what you wrote"));
@@ -3172,7 +3407,13 @@ impl Engine<'_> {
             }
             return Ok(());
         }
-        self.hold(self.secured.as_ref().map(|s| s.0.clone()));
+        if !self.link.holds.on(&self.client) {
+            self.hold(self.secured.as_ref().map(|s| s.0.clone()));
+        }
+        // An agent that got the computer now would change what this looks at.
+        if !self.link.agents.main_looks() {
+            return Ok(());
+        }
         // A run looks at where you are, changed or not.
         if self.run.is_some() {
             self.relook();
@@ -3307,7 +3548,7 @@ impl Engine<'_> {
                 // The look is still owed, once you pause.
                 self.relook_view(key);
                 self.link.set_state(State::Thinking);
-                self.call(busy_look(self.cfg.tool_on("computer")), vec![], None, Instant::now())?;
+                self.call(busy_look(&self.tools_on()), vec![], None, Instant::now())?;
                 self.compact();
                 return Ok(());
             }
@@ -3462,7 +3703,7 @@ impl Engine<'_> {
         let said = self.unread();
         let on = self.tools_on();
         let mut windows = None;
-        if self.scope() == Scope::Auto && on.contains(&"computer") {
+        if self.scope() == Scope::Auto && on.contains(&"computer") && !why.starts_with(LENT) {
             self.ctx.hidden = self.own_pids();
             windows = Some(if self.ctx.stay { String::new() } else { self.ctx.window_list(false) }).filter(|l| !l.is_empty());
         }
@@ -3505,8 +3746,9 @@ impl Engine<'_> {
             let listed = self.client.context_tokens();
             self.transcript.fit(&self.client, listed);
             self.compact();
-            // Pausing ends a summary: it is due again.
-            self.refit = self.link.pause.is_on();
+            // Pausing ends a summary, and so does a provider that turns you
+            // away: it is due again.
+            self.refit = self.link.pause.is_on() || self.client.turned_away();
         }
     }
 
@@ -3545,15 +3787,24 @@ impl Engine<'_> {
         if let Some((at, _)) = &self.job {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
+        if on.contains(&subagent::TOOL) {
+            look.text.push_str(&self.link.agents.roster(None));
+        }
         look.images = self.pasted(&said);
         self.meet_character();
         let system = system_prompt(&on, scope, self.character.as_ref());
         self.ctx.note_zoom_exit(&mut self.transcript);
+        // Another agent is finding out whether the provider is back.
+        let Some(leave) = self.link.holds.go(&self.client, Instant::now()) else {
+            self.relook_view(view);
+            return Ok(());
+        };
         let messages = self.transcript.messages(&self.client, &system, &look);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
         let (result, context) = self.client.call_for_look(&messages, &tools(&on, scope, self.character.as_ref(), &self.work));
         drop(messages);
+        leave.ended(&self.client, &result, Instant::now());
         let timing = match &shot {
             Some(s) if look.jpeg.is_some() => {
                 let mut timing = agent::look_timing(started, t0, &s.seen);
@@ -3564,7 +3815,7 @@ impl Engine<'_> {
             }
             _ => json!({"model_ms": t0.elapsed().as_millis()}),
         };
-        agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing);
+        agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing, None);
         // Paused while the model thought, even if resumed since: the look is
         // dropped. What you said stays unread, and this view is looked at
         // again after you resume.
@@ -3586,11 +3837,16 @@ impl Engine<'_> {
         // come) rather than only once the view changes; a few times, as a
         // failed call may still have cost something.
         if result.is_err() {
+            // The provider serves nobody now: everything stays as it is, and
+            // the same look is due when Cube tries again (`Holds`). The hold
+            // says why.
+            if self.link.holds.on(&self.client) {
+                self.ctx.release_cursor();
+                self.relook_view(view);
+                return Ok(());
+            }
             self.failed_looks += 1;
-            // A key the endpoint refused is refused again: wait for new settings or a new message.
-            if self.client.auth_refused() {
-                self.failed_looks = FAILED_LOOK_RETRIES + 1;
-            } else if (!self.inbox.is_empty() || self.unread_result || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
+            if (!self.inbox.is_empty() || self.unread_result || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
                 self.relook_view(view);
             }
         }
@@ -3613,8 +3869,7 @@ impl Engine<'_> {
         if call.dropped > 0 {
             self.transcript.note(agent::dropped(&call));
         }
-        self.spending.add(call.cost);
-        let spent = self.spending.hour();
+        self.link.agents.spent(call.cost);
         if call.cost.is_none() && !self.warned_cost {
             self.warned_cost = true;
             self.link.log(Kind::Error, format!("{} doesn’t report what calls cost: spending isn’t counted, and the hourly budget can’t hold Cube", self.client.endpoint));
@@ -3623,11 +3878,9 @@ impl Engine<'_> {
             let mut s = self.link.shared.lock();
             s.cost_unknown = call.cost.is_none();
             s.looks += usize::from(looked);
-            s.spent_hour = spent;
-            s.spent_total = self.spending.total;
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
-        let acts = matches!(call.name.as_str(), "computer" | "ask") || crate::tools::with_shell(&call.name);
+        let acts = matches!(call.name.as_str(), "computer" | "ask") || crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
         let expression = self.character.as_ref().and_then(|c| c.expression(&call.args));
         // What the model wrote outside its tools was said to you too.
         if let Some(text) = prose_to_show(&call) {
@@ -3648,7 +3901,11 @@ impl Engine<'_> {
             return Ok(());
         }
         // Only the tools it was given: one that's off is refused, and it hears why.
-        let setting = if call.name == crate::tools::VIEW { crate::tools::NAME } else { &call.name };
+        let setting = match call.name.as_str() {
+            crate::tools::VIEW => crate::tools::NAME,
+            name if subagent::ours(name) => subagent::TOOL,
+            name => name,
+        };
         if !on.contains(&setting) {
             let why = if self.no_desktop && setting == "computer" {
                 "Not run: there is no desktop to work on from where the user runs Cube now.".into()
@@ -3677,7 +3934,7 @@ impl Engine<'_> {
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {} call", call.name));
             self.transcript.note(PAUSED_BEFORE);
-            self.unread_result = crate::tools::with_shell(&call.name);
+            self.unread_result = crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
             return Ok(());
         }
         // You wrote while the model thought: its answer is from before that.
@@ -3694,6 +3951,7 @@ impl Engine<'_> {
                 if !note.is_empty() {
                     self.link.log(Kind::Idle, line());
                 }
+                self.link.agents.main_done();
                 self.transcript.note("ok");
             }
             "tell" => {
@@ -3707,9 +3965,17 @@ impl Engine<'_> {
             }
             // Its result would never be read.
             "end" if self.job.is_some() => self.transcript.note("Not ended: a shell command is still running. Cube goes on when it ends."),
-            "end" => self.end(call.args["reason"].as_str().unwrap_or("")),
+            "end" if self.link.agents.unfinished().is_some() => {
+                let names = self.link.agents.unfinished().unwrap_or_default();
+                self.transcript.note(format!("Not ended: agents still work or have something to tell you ({names}). You hear from them by themselves. To end now, stop them first."));
+            }
+            "end" => {
+                self.link.agents.main_done();
+                self.end(call.args["reason"].as_str().unwrap_or(""));
+            }
             "ask" => {
                 self.ctx.release_cursor();
+                self.link.agents.main_done();
                 let q = call.args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, expression, view);
             }
@@ -3760,6 +4026,14 @@ impl Engine<'_> {
                 }
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(&call.args, shot, view),
+            name if subagent::ours(name) => {
+                let folder = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
+                let said = self.link.agents.call(name, &call.args, folder.as_deref());
+                audit(json!({"tool": name, "args": call.args, "summary": said}));
+                self.transcript.note(said);
+                // The screen doesn't show it: it goes on at once.
+                self.read_result(shot, view);
+            }
             other => {
                 self.link.log(Kind::Error, format!("model called unknown tool {other}"));
                 self.transcript.note(format!("unknown tool {other}"));
@@ -3891,6 +4165,27 @@ impl Engine<'_> {
         }
     }
 
+    /// What agents wrote or came to: the next turn reads it, as it does a
+    /// command's end. Theirs until it is saved here.
+    fn collect_agents(&mut self) {
+        let news = self.link.agents.unread();
+        if news.is_empty() {
+            return;
+        }
+        for text in news.iter().flat_map(|(_, texts)| texts) {
+            self.transcript.note_next(text);
+        }
+        self.unread_result = true;
+        self.save();
+        self.link.agents.read(news);
+        self.look_now(self.here_key());
+    }
+
+    /// Stop the background agents. They keep what the model should hear of it.
+    fn stop_agents(&mut self, why: &str, within: Duration) {
+        self.link.agents.stop_all(why, within);
+    }
+
     /// The next turn reads what came of the command started at `at`: its own
     /// call was answered long ago.
     fn job_ended(&mut self, at: &str, (summary, mut ran): (String, crate::tools::Ran)) {
@@ -3938,6 +4233,7 @@ impl Engine<'_> {
             chosen = Some((win, name, needs_ok));
         }
         let quiet = input::user_idle_secs() >= self.cfg.quiet_secs;
+        self.run_why = args["note"].as_str().unwrap_or("").into();
         match (chosen, self.target.clone()) {
             // You just said yes to it: that is input too.
             (Some((win, name, asked)), _) if quiet || asked => {
@@ -3979,6 +4275,7 @@ impl Engine<'_> {
     fn put_question(&mut self, q: &str, expression: Option<String>, view: u32) {
         let since = watch::now();
         self.link.set_state(State::Question(q.into()));
+        self.link.shared.lock().next_approval();
         self.link.tell(q, expression);
         if self.notify(Notice::Question) {
             session::notify("Cube has a question", q);
@@ -4013,6 +4310,7 @@ impl Engine<'_> {
             }
         };
         self.link.set_state(State::Watching);
+        self.link.shared.lock().next_approval();
         match reply {
             None if paused => {
                 self.transcript.note("Not answered: the user paused Cube.");
@@ -4116,12 +4414,16 @@ impl Engine<'_> {
             self.not_approved(answer, &steps);
             return Ok(());
         }
+        self.link.agents.main_acts(args["note"].as_str().unwrap_or(""));
         // Another Cube's clicks would land among these. First, as they count
         // as yours in the wait for a quiet moment.
-        let desk = agent::Desk::take(|| !self.link.pause.is_on() && !self.link.wrote() && !self.link.abort.load(Ordering::SeqCst));
-        if desk.is_none() && !self.link.pause.is_on() && !self.link.wrote() {
+        let acting = Acting::take(&Who::Main, args["note"].as_str().unwrap_or(""), || !self.link.pause.is_on() && !self.link.wrote() && !self.link.abort.load(Ordering::SeqCst));
+        if let Err(who) = &acting
+            && !self.link.pause.is_on()
+            && !self.link.wrote()
+        {
             self.relook_view(view);
-            return self.skip(format!("Skipped {steps} (another Cube is using the mouse and keyboard)"), "Not done: another Cube is using the mouse and keyboard. Look again.");
+            return self.skip(format!("Skipped {steps} ({who})"), format!("Not done: {who}. Look again."));
         }
         // Answering an approval means switching to Cube: allow longer to come back.
         match self.wait_for_quiet(Duration::from_secs(if plan.needs_ok { 20 } else { 10 })) {
@@ -4157,43 +4459,14 @@ impl Engine<'_> {
         if seen_view(&self.ctx) != planned_view || planned.zoom.is_some() != self.ctx.zoomed() {
             return self.skip("Skipped the plan after the capture target changed", "Not done: the view changed before acting. Look again.");
         }
-        // While zoomed, check both the whole view and the picture used to aim.
-        let zoomed = self.ctx.zoomed();
-        let display = self.ctx.display.clone();
-        let baseline = zoomed.then(|| self.watches.get(&view_key(display.as_ref())).and_then(|w| w.looked.clone())).flatten();
-        let grab = |ctx: &mut agent::Ctx| -> Result<(Frame, Option<Frame>), String> {
-            if !zoomed {
-                return Ok((ctx.grab()?, None));
-            }
-            let (thumb, frame) = ctx.grab_watch(display.clone(), THUMB_SIDE, |_| true, |_| true)?;
-            Ok((frame.expect("requested a look"), Some(thumb)))
-        };
-        let change = |frame: &Frame, thumb: Option<&Frame>, moving| match (&baseline, thumb) {
-            (Some(old), Some(thumb)) => plan_change(planned, frame, Some((old, thumb)), moving),
-            _ if zoomed => 1.0,
-            _ => plan_change(planned, frame, None, moving),
-        };
-        let (mut frame, thumb) = grab(&mut self.ctx)?;
-        let mut moved = change(&frame, thumb.as_ref(), [None, None]);
-        // The look and this capture, no input between: a sample of what
+        let baseline = self.watches.get(&view_key(self.ctx.display.as_ref())).and_then(|w| w.looked.clone());
+        let fresh = self.ctx.recheck(planned, baseline.as_ref())?;
+        if let Some(why) = fresh.stale() {
+            return self.skip(format!("Skipped the plan after {why}"), "Not done: the screen changed before acting. Look again.");
+        }
+        // The look and that capture, no input between: a sample of what
         // moves by itself for the batch's checks too.
-        let before = frame.clone();
-        if moved > STALE && (baseline.is_some() || !zoomed) {
-            // Before giving up, leave out what moves by itself: changed since
-            // the look and again a moment later (lab 55).
-            overlay::pump(agent::MOVING_GAP.as_secs_f64());
-            let (later, later_thumb) = grab(&mut self.ctx)?;
-            let local = screen::Moving::between((planned, &frame), (&frame, &later));
-            let whole = match (&baseline, &thumb, &later_thumb) {
-                (Some(old), Some(t), Some(t2)) => screen::Moving::between((old, t), (t, t2)),
-                _ => None,
-            };
-            moved = change(&later, later_thumb.as_ref(), [local.as_ref(), whole.as_ref()]);
-            frame = later;
-        }
-        if moved > STALE {
-            return self.skip(format!("Skipped the plan after {:.0}% of the captured view changed", moved * 100.0), "Not done: the screen changed before acting. Look again.");
-        }
+        let (mut frame, sample) = (fresh.frame, Some((planned.clone(), fresh.before)));
         self.link.set_state(State::Acting);
         self.link.shared.lock().action_batches += 1;
         let mut acted = false;
@@ -4206,8 +4479,9 @@ impl Engine<'_> {
         let mut log = vec![];
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
         let link = self.link;
-        let seen = agent::Seen { frame: planned.clone(), sample: Some((planned.clone(), before)), focus: read.focus.clone() };
-        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, wrote: &|| link.wrote() }, &mut acting);
+        let seen = agent::Seen { frame: planned.clone(), sample, focus: read.focus.clone() };
+        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.wrote().then_some(agent::Interruption::Message) }, &mut acting);
+        link.agents.main_acted();
         // Named before you get your app back below: then it's another view.
         let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
         if !matches!(end, Ok(BatchEnd::Finished(_))) {
@@ -4328,7 +4602,7 @@ const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Loo
 const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their message first.";
 
 /// An approval that didn't come: you said no, or (`answer` None) nothing.
-fn not_approved(transcript: &mut Transcript, answer: Option<char>, steps: &str) {
+pub(crate) fn not_approved(transcript: &mut Transcript, answer: Option<char>, steps: &str) {
     if answer.is_some() {
         transcript.note_user(format!("The user declined: {steps}. Don't propose it again for this screen."));
     } else {
@@ -4378,7 +4652,9 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&st
         "Go on from the result above."
     };
     let woke = woke.map(|w| format!(" {w}.")).unwrap_or_default();
-    let desktop = if windows.is_some() {
+    let desktop = if why.starts_with(LENT) && on.contains(&"computer") {
+        " Call computer if you need it yourself: you take it from the agent after its batch, and see the screen on your next look."
+    } else if windows.is_some() {
         " The only available desktop action is window."
     } else if on.contains(&"computer") {
         " Desktop actions must wait until the user returns to an app."
@@ -4396,10 +4672,11 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&st
 
 /// The turn after a shell command while the user is busy in an app: what they
 /// do there is not shown.
-fn busy_look(acts: bool) -> Look {
-    let desktop = if acts { " Desktop actions must wait until they pause, and earlier ids no longer hold." } else { "" };
+fn busy_look(on: &[&str]) -> Look {
+    let works = if on.contains(&crate::tools::NAME) { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
+    let desktop = if on.contains(&"computer") { " Desktop actions must wait until they pause, and earlier ids no longer hold." } else { "" };
     Look {
-        text: format!("Now {}. The user is busy in the front app: no screenshot.{desktop} `{}` works now. Go on from the result above.", clock(), crate::tools::NAME),
+        text: format!("Now {}. The user is busy in the front app: no screenshot.{desktop}{works} Go on from the result above.", clock()),
         id: agent::look_id(),
         ..Look::default()
     }
@@ -4452,6 +4729,7 @@ fn head(earlier: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{self, Answer, Fake};
 
     /// A folder of its own for a test's sessions.
     fn temp(name: &str) -> PathBuf {
@@ -4503,6 +4781,293 @@ mod tests {
 
     fn request(e: &Engine) -> String {
         serde_json::to_string(&e.transcript.messages(&e.client, "sys", &Look::default())).unwrap()
+    }
+
+    /// Out of credits: Cube waits with everything as it was, shows what the
+    /// provider said and when it tries again, and goes on once it answers.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_provider_that_refuses_puts_cube_on_hold() {
+        let root = temp("refused");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let up = Arc::new(AtomicBool::new(false));
+        let serves = up.clone();
+        let fake = Fake::new(move |_| if serves.load(Ordering::SeqCst) { Answer::Call("tell", json!({"message": "Hi."})) } else { Answer::Refused(402) });
+        e.apply(fake.config("m"));
+        h.say("hello").unwrap();
+        e.handle_cmds();
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert_eq!((e.inbox.len(), e.failed_looks, e.transcript.is_empty()), (1, 0, true), "only the call without an answer is gone");
+        let why = e.follow_front().unwrap_err();
+        assert!(why.contains("HTTP 402") && why.contains("refused for a test") && why.contains("credits"), "{why}");
+        e.hold(Some(why.clone()));
+        let shown = || h.shared.lock().state.clone();
+        assert!(matches!(shown(), State::HeldUntil { why: w, until } if w == why && until.contains(" Next try at ")), "{:?}", shown());
+        let calls = fake.asked().len();
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert_eq!(fake.asked().len(), calls, "nothing goes out before its time");
+        // Writing tries at once. It still doesn't answer, then it does.
+        h.say("are you there?").unwrap();
+        e.handle_cmds();
+        assert!(link.holds.waits(&e.client, Instant::now()).is_none());
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(link.holds.waits(&e.client, Instant::now()).is_some() && e.inbox.len() == 2);
+        up.store(true, Ordering::SeqCst);
+        link.pause.set(true, "test");
+        e.sync_pause();
+        link.pause.set(false, "test");
+        e.sync_pause();
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(!link.holds.on(&e.client) && e.inbox.is_empty());
+        assert_eq!(texts(&h).last().unwrap(), "Hi.");
+        let asked = fake::told(fake.asked().last().unwrap());
+        assert_eq!((asked.matches("hello").count(), asked.matches("are you there?").count()), (1, 1));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Settings with a shell and agents that ask nobody.
+    fn with_agents(fake: &Fake) -> Config {
+        let mut c = fake.config("m");
+        c.set_tool(crate::tools::NAME, true);
+        c.set_tool(subagent::TOOL, true);
+        c.approval_policy = agent::ApprovalPolicy::Never;
+        c.budget_per_hour = 0.0;
+        c
+    }
+
+    /// Whether a request is an agent's, and its or the main agent's turn, from 0.
+    fn asker(request: &Value) -> (bool, usize) {
+        let turns = request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").count();
+        (fake::told(request).contains("a background agent of Cube"), turns)
+    }
+
+    fn done(look: usize) -> Answer {
+        Answer::Call("done", json!({"success": true, "summary": "found 42", "evidence": [{"look": look, "shows": "42"}]}))
+    }
+
+    /// What `name` does, as frontends show it.
+    fn doing(h: &Handle, name: &str) -> subagent::Doing {
+        h.shared.lock().agents.iter().find(|a| a.name == name).unwrap().doing.clone()
+    }
+
+    /// The main agent hands off a task, goes on, and hears of the result by
+    /// itself. It can't end the conversation before that.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_agents_result_wakes_cube() {
+        let root = temp("agents");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let ready = Arc::new(AtomicBool::new(false));
+        let answers = ready.clone();
+        let fake = Fake::new(move |r| match asker(r) {
+            (true, _) => {
+                while !answers.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                done(1)
+            }
+            (false, 0) => Answer::Call("start_agent", json!({"name": "look-up", "task": "find the number"})),
+            (false, 1 | 3) => Answer::Call("end", json!({"reason": "nothing left"})),
+            _ => Answer::Call("tell", json!({"message": "It is 42."})),
+        });
+        link.pause.set(false, "test");
+        e.apply(with_agents(&fake));
+        h.say("which number is it?").unwrap();
+        e.handle_cmds();
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(e.unread_result, "it goes on at once");
+        e.collect_agents();
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(!e.quit && request(&e).contains("Not ended: agents still work or have something to tell you (look-up)"), "{}", request(&e));
+        let asked = fake.asked();
+        let mine = asked.iter().rfind(|r| !asker(r).0).map(fake::told).unwrap();
+        assert!(mine.contains("Agents at work: look-up (thinking, turn 1)."), "{mine}");
+        e.unread_result = false;
+        ready.store(true, Ordering::SeqCst);
+        fake::until("the result", || !link.agents.unread().is_empty());
+        e.collect_agents();
+        assert!(e.unread_result && link.agents.unread().is_empty() && link.agents.unfinished().is_none());
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        let told = fake::told(fake.asked().last().unwrap());
+        assert!(told.contains("AGENT look-up finished (") && told.contains("found 42") && told.contains("Agents that ended: look-up (finished)."), "{told}");
+        assert_eq!(texts(&h).last().unwrap(), "It is 42.");
+        assert_eq!(told.matches("FROM THE USER (new):").count(), 1, "only what you wrote is yours");
+        e.stop_agents("over", LEAVING);
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The folder as a crash now would leave it, opened by the next Cube. The
+    /// lock isn't in it: on Windows nobody else can read that one.
+    fn crashed(root: &std::path::Path, name: &str) -> PathBuf {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for f in std::fs::read_dir(from).unwrap().flatten() {
+                let to = to.join(f.file_name());
+                if f.path().is_dir() {
+                    copy(&f.path(), &to);
+                } else if std::fs::copy(f.path(), &to).is_err() {
+                    let _ = std::fs::remove_file(to);
+                }
+            }
+        }
+        let to = temp(name);
+        copy(root, &to);
+        to
+    }
+
+    /// Whatever an agent was at when Cube crashed, the main agent hears of it
+    /// once, nothing runs again by itself, and the agent can go on.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_crash_leaves_agents_that_can_go_on() {
+        let root = temp("agents-crash");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let marks = root.parent().unwrap().join("marks");
+        let slow = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
+        let running = format!("echo x >> '{}'; {slow}", marks.display());
+        let command = running.clone();
+        let fake = Fake::new(move |r| match asker(r) {
+            // Each is told apart by its task.
+            (true, 0) if fake::told(r).contains("the task: command") => Answer::Call(crate::tools::NAME, json!({"command": command, "timeout_s": 90})),
+            (true, _) if fake::told(r).contains("the task: finish") => done(1),
+            (true, _) if !fake::told(r).contains("go on now") => Answer::Silence,
+            (true, n) => done(n + 1),
+            _ => Answer::Call("idle", json!({})),
+        });
+        link.pause.set(false, "test");
+        e.apply(with_agents(&fake));
+        h.say("start them").unwrap();
+        e.handle_cmds();
+        reads(&mut e, "idle");
+        e.transcript.finish();
+        e.save();
+        for name in ["finish", "command", "call"] {
+            link.agents.call("start_agent", &json!({"name": name, "task": format!("the task: {name}")}), None);
+        }
+        fake::until("each is where it should be", || {
+            marks.exists() && !link.agents.unread().is_empty() && matches!(doing(&h, "command"), subagent::Doing::Running(_)) && fake.asked().len() >= 3
+        });
+        let copy = crashed(&root, "agents-crashed");
+        // The first Cube is gone, and with it its command.
+        e.stop_agents("over", LEAVING);
+        drop(e);
+        drop((h, link));
+
+        let (h, link) = started(&copy, Session::Last);
+        let mut e = engine(&link);
+        let sent = fake.asked().len();
+        e.collect_agents();
+        let r = request(&e);
+        assert!(r.contains("AGENT finish finished (") && r.contains("found 42"), "{r}");
+        assert!(r.contains("AGENT command was cut off when Cube stopped, on ") && r.contains("during its shell call: what that did is unknown. It had taken 1 turn."), "{r}");
+        assert!(r.contains("AGENT call was cut off when Cube stopped, on ") && r.contains("It had not begun."), "{r}");
+        assert_eq!(doing(&h, "command"), subagent::Doing::Ended(subagent::Status::Stopped));
+        assert_eq!(fake.asked().len(), sent, "none goes on by itself");
+        // The next crash says it no second time.
+        let again = crashed(&copy, "agents-crashed-again");
+        {
+            let (h, link) = started(&again, Session::Last);
+            let mut e = engine(&link);
+            e.collect_agents();
+            assert_eq!(request(&e).matches("AGENT command was cut off").count(), 1);
+            drop(e);
+            drop((h, link));
+        }
+        // It goes on, knowing that its command may have run.
+        link.pause.set(false, "test");
+        e.apply(with_agents(&fake));
+        link.agents.call("message", &json!({"to": "command", "text": "go on now"}), None);
+        fake::until("it ends", || doing(&h, "command") == subagent::Doing::Ended(subagent::Status::Finished));
+        let told = fake::told(fake.asked().last().unwrap());
+        assert!(told.contains(STOPPED_DURING) && told.contains("): go on now"), "{told}");
+        let ran = std::fs::read(&marks).unwrap().iter().filter(|b| **b == b'x').count();
+        assert_eq!(ran, 1, "the command didn't run twice");
+        drop(e);
+        drop((h, link));
+        for r in [root, copy, again] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
+    /// Going to another session, turning the tool off and quitting stop
+    /// agents. What came of them is there when you are back.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn leaving_a_session_stops_its_agents() {
+        let root = temp("agents-leave");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let fake = Fake::new(|_| Answer::Silence);
+        link.pause.set(false, "test");
+        e.apply(with_agents(&fake));
+        h.say("start one").unwrap();
+        e.handle_cmds();
+        reads(&mut e, "idle");
+        e.transcript.finish();
+        e.save();
+        let begin = |link: &Link, name: &str| {
+            let sent = fake.asked().len();
+            let said = link.agents.call("start_agent", &json!({"name": name, "task": "wait"}), None);
+            assert!(said.starts_with("Started"), "{said}");
+            fake::until("it asks", || fake.asked().len() > sent);
+        };
+        begin(&link, "a");
+        let first = h.session().0;
+        let t = Instant::now();
+        h.new_session().unwrap();
+        e.handle_cmds();
+        assert!(t.elapsed() < Duration::from_secs(5) && h.session().0 != first);
+        assert!(h.shared.lock().agents.is_empty() && link.agents.unread().is_empty(), "they are the other session's");
+        h.open_session(&first).unwrap();
+        e.handle_cmds();
+        assert_eq!(doing(&h, "a"), subagent::Doing::Ended(subagent::Status::Stopped));
+        e.collect_agents();
+        assert!(request(&e).contains("AGENT a was stopped: the user left this session."), "{}", request(&e));
+        // Rewinding goes to a session of its own, without them.
+        link.pause.set(false, "test");
+        begin(&link, "b");
+        let look = h.shared.lock().rewind_points[0].look;
+        h.rewind(look).unwrap();
+        e.handle_cmds();
+        assert!(h.shared.lock().agents.is_empty() && h.session().0 != first);
+        h.open_session(&first).unwrap();
+        e.handle_cmds();
+        assert_eq!(h.shared.lock().agents.len(), 2);
+        // Off.
+        link.pause.set(false, "test");
+        begin(&link, "c");
+        let mut off = with_agents(&fake);
+        off.set_tool(subagent::TOOL, false);
+        e.apply(off);
+        assert_eq!(doing(&h, "c"), subagent::Doing::Ended(subagent::Status::Stopped));
+        e.collect_agents();
+        assert!(request(&e).contains("AGENT c was stopped: the user turned agents off."));
+        // Quitting: soon, and with everything on disk.
+        e.apply(with_agents(&fake));
+        begin(&link, "d");
+        let t = Instant::now();
+        link.abort.store(true, Ordering::SeqCst);
+        e.stop_agents("Cube quit", QUITTING);
+        assert!(t.elapsed() < QUITTING + Duration::from_millis(300), "{:?}", t.elapsed());
+        drop(e);
+        link.close();
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        e.collect_agents();
+        assert!(request(&e).contains("AGENT d was stopped: Cube quit."), "{}", request(&e));
+        assert_eq!(h.shared.lock().agents.len(), 4);
+        // Another Cube deletes the session, agents and all.
+        drop(e);
+        drop((h, link));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     /// A pasted image is there after a crash, is in the look that reads its
@@ -4829,10 +5394,20 @@ mod tests {
         let (h, link) = started(&root, Session::Last);
         let mut e = engine(&link);
         link.pause.set(false, "test");
-        // Nothing answers there: brief notes stand in for the summary.
-        e.client = Client::new("http://127.0.0.1:9/v1", "", "small");
-        e.client.options.context = Some(8_000);
+        let small = || {
+            let mut c = Client::new("http://127.0.0.1:9/v1", "", "small");
+            c.options.context = Some(8_000);
+            c
+        };
         let before = e.transcript.tokens();
+        // Nothing answers there: nothing is lost for it, and it is due again.
+        e.client = small();
+        e.catch_up();
+        assert!(e.transcript.tokens() >= before && e.refit, "{before} → {}", e.transcript.tokens());
+        // No budget for a summary: brief notes stand in for it.
+        e.client = small();
+        e.cfg.budget_per_hour = 0.5;
+        link.agents.spent(Some(1.0));
         e.catch_up();
         assert!(before > 8_000 && e.transcript.tokens() < 8_000 && !e.refit, "{before} → {}", e.transcript.tokens());
         let r = request(&e);
@@ -5155,7 +5730,7 @@ mod tests {
         assert_eq!(texts(&h).last().unwrap(), COMPACT_PAUSED);
         link.pause.set(false, "test");
         e.cfg.budget_per_hour = 0.5;
-        e.spending.add(Some(1.0));
+        e.link.agents.spent(Some(1.0));
         h.compact(None).unwrap();
         e.handle_cmds();
         assert!(texts(&h).last().unwrap().contains("budget"));
@@ -5581,7 +6156,7 @@ mod tests {
     /// What you do in an app while a command runs isn't shown for its result.
     #[test]
     fn a_result_read_while_you_are_busy_brings_no_screenshot() {
-        let look = busy_look(true);
+        let look = busy_look(&["computer", "shell"]);
         assert!(look.jpeg.is_none() && look.detail.is_empty());
         assert!(look.text.contains("Go on from the result above."));
     }
@@ -5617,7 +6192,7 @@ mod tests {
     fn the_handle_checks_what_it_sends() {
         let (h, rx) = channel();
         assert_eq!(h.answer(5, 'y'), Err("approval 5 isn't open".into()), "never kept for the next");
-        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ActionBatch, question: "Send?".into() });
+        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ActionBatch, question: "Send?".into(), agent: None });
         assert_eq!(h.answer(4, 'y'), Err("approval 4 isn't open".into()));
         assert_eq!(h.answer(5, 's'), Err("the choice must be one of 'y', 'n'".into()));
         h.answer(5, 'Y').unwrap();
@@ -6059,7 +6634,7 @@ mod tests {
     #[test]
     fn nothing_is_said_of_a_computer_tool_that_is_off() {
         let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).filter(|t| *t != "computer").collect();
-        let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(false).text, same_look_of("", false).text];
+        let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(&["shell"]).text, same_look_of("", false).text];
         for scope in Scope::ALL {
             sent.push(system_prompt(&on, scope, None));
             sent.push(tools(&on, scope, None, "/scratch".as_ref()).to_string());
@@ -6108,7 +6683,8 @@ mod tests {
         let names = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref()).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let mut all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
         let given = names(&all);
-        all.push(crate::tools::VIEW);
+        assert_eq!(all.pop(), Some(subagent::TOOL), "it stands for three");
+        all.extend([crate::tools::VIEW, "start_agent", "message", "stop_agent"]);
         assert_eq!(given, all);
         assert_eq!(names(&["tell", "computer"]), ["computer", "tell"]);
         assert_eq!(names(&[crate::tools::NAME]), [crate::tools::NAME, crate::tools::VIEW], "one comes with the other");

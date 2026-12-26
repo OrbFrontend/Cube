@@ -80,12 +80,13 @@ unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-static STARTED: OnceLock<bool> = OnceLock::new();
+/// When the hooks were installed, if Windows took them.
+static STARTED: OnceLock<Option<u64>> = OnceLock::new();
 
 /// Install the hooks on a thread of their own (they run in its message
 /// loop). Returns false if Windows refused them. Idempotent.
 pub fn start() -> bool {
-    *STARTED.get_or_init(|| {
+    STARTED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || unsafe {
             let module = GetModuleHandleW(None).ok().map(|m| m.into());
@@ -95,14 +96,14 @@ pub fn start() -> bool {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
         });
-        rx.recv().unwrap_or(false)
-    })
+        rx.recv().unwrap_or(false).then(now)
+    }).is_some()
 }
 
-/// The user's last input as the hooks saw it, when they run and saw some.
-pub(crate) fn last_user_input_ms() -> Option<u64> {
-    let ms = last_input_ms();
-    (STARTED.get() == Some(&true) && ms > 0).then_some(ms)
+/// When the hooks started and the last user input they saw (0: none yet), if
+/// they run.
+pub(crate) fn hook_times() -> Option<(u64, u64)> {
+    STARTED.get().copied().flatten().map(|start| (start, last_input_ms()))
 }
 
 #[cfg(test)]

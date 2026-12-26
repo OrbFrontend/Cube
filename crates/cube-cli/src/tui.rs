@@ -10,6 +10,7 @@
 //! The always-on engine runs on the main thread (AppKit needs it); the TUI
 //! draws and reads keys on its own thread.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -44,6 +45,7 @@ use crate::commands::{self, COMMANDS, Command, Parsed};
 use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
+use cube_core::subagent::Doing as Working;
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
 use cube_llm::route::{PRESETS, Protocol};
@@ -62,22 +64,62 @@ pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
     let (host, link) = cube_host::start(&cfg);
     let offered = crate::update::check();
     let ui = {
-        let (cube, voice, cfg) = (host.cube.clone(), host.voice.clone(), cfg.clone());
-        // However the TUI ends (an error included), the engine ends with it.
-        std::thread::spawn(move || {
-            let ended = ui_main(cube.clone(), voice, cfg, log_path, offered, choose);
-            cube.quit();
-            ended
+        let (cube, voice, cfg, log_path) = (host.cube.clone(), host.voice.clone(), cfg.clone(), log_path.clone());
+        let tui = std::thread::Builder::new().name(TUI.into());
+        tui.spawn(move || {
+            let _ends = Ends(cube.clone());
+            ui_main(cube, voice, cfg, log_path, offered, choose)
         })
+        .map_err(|e| format!("Could not start the terminal UI: {e}"))?
     };
     // No engine (e.g. no API key) keeps the TUI up to show why; changed
     // settings may fix it, and the engine starts again with them.
-    ambient::run_until_quit(cfg, &link, &ambient::Start { paused: true, session, ..Default::default() });
+    let start = ambient::Start { paused: true, session, ..Default::default() };
+    let engine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ambient::run_until_quit(cfg, &link, &start)));
+    // Without an engine the TUI ends too, not to draw over what follows.
+    GONE.fetch_or(engine.is_err(), Ordering::SeqCst);
+    let ui = ui.join();
+    let last = host.cube.session().0;
     drop(host);
-    if let Some(exe) = ui.join().map_err(|_| "the TUI crashed".to_string())?? {
-        restart(&exe);
+    match (engine, ui) {
+        (Ok(()), Ok(ended)) => {
+            if let Some(exe) = ended? {
+                restart(&exe);
+            }
+            Ok(())
+        }
+        // Not to stderr: that goes to the log.
+        _ => {
+            println!("{}", crashed(&last, sessions::root().join(&last).is_dir(), &log_path));
+            Err("Cube crashed".into())
+        }
     }
-    Ok(())
+}
+
+/// The TUI's thread.
+const TUI: &str = "tui";
+
+/// However the TUI ends, an error or a panic included, the engine ends with
+/// it: it would go on, and spend, with no window to stop it from.
+struct Ends(Handle);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.quit();
+    }
+}
+
+/// What the terminal says once Cube has crashed. `saved`: the session is on disk.
+fn crashed(session: &str, saved: bool, log: &str) -> String {
+    let resume = if saved && !session.is_empty() { format!(" Your session is saved. To continue it: cube --resume {session}\n") } else { "\n".into() };
+    format!("Cube crashed.{resume}What happened is at the end of {log}")
+}
+
+/// Whether a panic on this thread takes the terminal down with it: the TUI's
+/// own thread, and the main one, whose end ends Cube. After one on any other
+/// (a subagent's, the voice's) the TUI is still drawing.
+fn ends_the_screen(thread: &std::thread::Thread) -> bool {
+    matches!(thread.name(), Some(TUI | "main"))
 }
 
 /// The terminal's stderr, while the TUI's goes to the log.
@@ -386,6 +428,7 @@ enum Field {
     ApiKey,
     Model,
     Options,
+    AgentModel,
     Screen,
     Cursor,
     Tools,
@@ -403,11 +446,12 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 17] = [
+const FIELDS: [(Field, &str, &str); 18] = [
     (Field::Endpoint, "Endpoint", "Choose a provider or enter an OpenAI-compatible or Anthropic server URL."),
     (Field::ApiKey, "  API key", "Cube saves a separate key for each endpoint. Leave blank to use an environment variable or connect without a key."),
     (Field::Model, "  Model", "Choose a model that can read screenshots, or enter its ID."),
     (Field::Options, "    Request options", "Adjust reply length, conversation history and other settings for this model."),
+    (Field::AgentModel, "  Subagent model", "Background agents use this model, once the agents tool is on. To use the computer they need one that can read screenshots. Del goes back to Cube’s own."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Approval, "Approval", ""),
@@ -425,29 +469,37 @@ const FIELDS: [(Field, &str, &str); 17] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Model and cost", 5), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
-/// Rows in the taller column, with a blank one between groups.
-const COLUMN_ROWS: u16 = 12;
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Model and cost", 6), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
+/// Rows in the taller column, with a blank one between groups. The second
+/// ones start side by side.
+const COLUMN_ROWS: u16 = 13;
 /// The right column's width, and the least the left one is worth having.
 const RIGHT: u16 = 56;
 const LEFT: u16 = 60;
 
+/// Beside what Capture scope says, while it keeps background agents off the
+/// screen (`subagent::on_screen`).
+const SHELL_ONLY: &str = "Cube captures one app window. With this setting background agents don’t use the screen, only the shell. With another they take turns on the computer.";
+/// The model setting of background agents that have none of their own.
+const SAME_MODEL: &str = "Same as Cube’s";
+
 impl Field {
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
-        !matches!(self, Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Security)
+        !matches!(self, Field::ApiKey | Field::Model | Field::AgentModel | Field::Options | Field::Tools | Field::Security)
     }
     /// What the setting does, or what the choice it is on does.
     fn help(self, c: &Config) -> &'static str {
         match self {
             Field::Approval => c.approval_policy.describe(),
+            Field::Screen if c.tool_on(cube_core::subagent::TOOL) && c.scope == Scope::Window => SHELL_ONLY,
             Field::Screen => c.scope.describe(),
             _ => FIELDS.iter().find(|f| f.0 == self).map_or("", |f| f.2),
         }
     }
     /// Every text `help` can give, so the box for it keeps its height.
     fn helps() -> impl Iterator<Item = &'static str> {
-        FIELDS.iter().map(|f| f.2).chain(ApprovalPolicy::ALL.map(ApprovalPolicy::describe)).chain(Scope::ALL.map(Scope::describe))
+        FIELDS.iter().map(|f| f.2).chain(ApprovalPolicy::ALL.map(ApprovalPolicy::describe)).chain(Scope::ALL.map(Scope::describe)).chain([SHELL_ONLY])
     }
     fn value(self, c: &Config) -> String {
         let onoff = |b: bool| if b { "On" } else { "Off" }.to_string();
@@ -471,6 +523,7 @@ impl Field {
             },
             Field::Model => Some(c.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "None chosen · Enter lists the endpoint’s models".into()),
             Field::Options => c.options().summary(),
+            Field::AgentModel => c.agent_models.get(&c.endpoint()).cloned().unwrap_or_else(|| SAME_MODEL.into()),
             Field::Screen => c.scope.label().into(),
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools => {
@@ -528,7 +581,7 @@ impl Field {
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
-            Field::ApiKey | Field::Model | Field::Options | Field::Tools | Field::Security => {}
+            Field::ApiKey | Field::Model | Field::AgentModel | Field::Options | Field::Tools | Field::Security => {}
         }
     }
 }
@@ -540,6 +593,8 @@ enum Screen {
     Sessions(SessionPicker),
     /// Your messages, to go back to before one.
     Rewind(RewindPicker),
+    /// The background agents.
+    Agents(AgentList),
     Help,
     /// A newer release, and whether to install it.
     Update,
@@ -823,9 +878,15 @@ struct Picker {
     filter: Editor,
     /// The highlighted match; None: the model in use, else the first.
     sel: Option<usize>,
+    /// The background agents' model, not Cube's.
+    agents: bool,
 }
 
 impl Picker {
+    fn current(&self, c: &Config) -> String {
+        if self.agents { c.agent_model() } else { c.model() }
+    }
+
     /// Models with every word of the filter in them.
     fn matches<'a>(&self, models: &'a [String]) -> Vec<&'a String> {
         let words: Vec<String> = self.filter.value().split_whitespace().map(str::to_lowercase).collect();
@@ -835,6 +896,16 @@ impl Picker {
     fn selected(&self, matches: &[&String], current: &str) -> usize {
         self.sel.unwrap_or_else(|| matches.iter().position(|m| *m == current).unwrap_or(0)).min(matches.len().saturating_sub(1))
     }
+}
+
+/// The background agents of this session, in the order they were started:
+/// see what one did, or stop it.
+#[derive(Default)]
+struct AgentList {
+    sel: usize,
+    /// The one whose log is open, and which part of that shows.
+    open: Option<String>,
+    log: RefCell<Pane>,
 }
 
 /// The saved sessions: open, rename or delete one.
@@ -999,6 +1070,7 @@ fn tool_help(name: &str) -> &'static str {
         "tell" => "Send you a short message.",
         "end" => "Stop watching when the task is done, until you write again.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
+        cube_core::subagent::TOOL => "Start background agents that work on tasks of their own while Cube goes on. Each makes its own model calls, so this costs more. They have a shell if it is on, and take turns on screen unless Capture scope is Active window. They use at most 80 % of the hourly budget.",
         _ => "",
     }
 }
@@ -1188,6 +1260,8 @@ enum Hit {
     Session(usize),
     /// A message to go back to, by its place in the list: the same.
     Point(usize),
+    /// A background agent: select it; once selected, open its log.
+    Agent(usize),
     /// A request option: select it; once selected, change it.
     Opt(usize),
     /// A tool: select it; once selected, turn it on or off.
@@ -1199,15 +1273,25 @@ enum Hit {
 /// How long quitting waits for the engine to stop on its own.
 const QUIT_GRACE: Duration = Duration::from_millis(1500);
 
-/// An approval can pop up under a click meant for something else: its
-/// buttons ignore clicks until it has been visible this long.
+/// An approval can pop up under a click or a key meant for something else,
+/// such as the request before it: it takes neither until it has been visible
+/// this long.
 const CLICK_GUARD: Duration = Duration::from_millis(600);
 
 /// Whether ↑↓ or a click opens this entry in full: replies, looks and your
 /// messages always, any other where it has more to show or its line is cut at
 /// `width`.
 fn expands(e: &ambient::Entry, width: usize) -> bool {
-    e.more.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User) || one_line(&e.text).width() > entry_room(width)
+    e.more.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User) || one_line(&entry_text(e)).width() > entry_room(width)
+}
+
+/// An entry's text, and the background agent it is about.
+fn entry_text(e: &ambient::Entry) -> Cow<'_, str> {
+    match &e.agent {
+        // Those name it themselves.
+        Some(name) if e.kind != Kind::Agent => format!("{name} · {}", e.text).into(),
+        _ => e.text.as_str().into(),
+    }
 }
 
 /// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
@@ -1226,20 +1310,24 @@ fn one_line(text: &str) -> String {
 /// `offered`: a newer release, if the check at start finds one (`update::check`).
 /// Hands back the updated cube, if quitting was to restart into it.
 fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>, choose: bool) -> Result<Option<PathBuf>, String> {
+    // ratatui's own hook restores the terminal whichever thread panics, and
+    // leaves the mouse captured: this one takes its place.
+    let hook = std::panic::take_hook();
     let mut term = ratatui::init();
-    // ratatui's panic hook restores the terminal but not the mouse.
+    std::panic::set_hook(Box::new(move |info| {
+        if ends_the_screen(&std::thread::current()) {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            #[cfg(unix)]
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+            ratatui::restore();
+        }
+        hook(info);
+    }));
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
     // A paste arrives whole, so a line break in it doesn't send the message.
     // The Windows console has no such mode: there `paste::Reader` sees to it.
     #[cfg(unix)]
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
-        #[cfg(unix)]
-        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-        hook(info);
-    }));
     #[cfg(unix)]
     follow_terminal(cube.clone());
     let mut app = App::new(cube, voice, cfg, log_path);
@@ -1434,6 +1522,7 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         State::Unavailable(why) => ("NOT READY", Color::Yellow, why.split(cube_core::config::KEYS_PAGE).next().unwrap_or(why).into()),
         State::Held(why) => ("ON HOLD", Color::Blue, why.clone()),
         State::HeldUntil { until, .. } => ("ON HOLD", Color::Blue, until.clone()),
+        State::Ready(why) if why.starts_with(ambient::LENT) => ("READY", Color::Green, format!("Ready for your message. {why}.")),
         State::Ready(_) => ("READY", Color::Green, "Ready for your message. Watching goes on when you’re in another app.".into()),
         State::Ended(_) => ("ENDED", Color::Blue, "Waiting for your next message.".into()),
         State::WaitingForApp(app) => ("WAITING FOR APP", Color::Blue, format!("Switch back to {app} to continue the plan.")),
@@ -1467,6 +1556,7 @@ fn kind_style(k: Kind) -> Style {
         Kind::Yield => Style::new().cyan(),
         Kind::Hold => Style::new().blue(),
         Kind::Pause => Style::new().yellow(),
+        Kind::Agent => Style::new().light_blue().bold(),
         Kind::User => Style::new().green().bold(),
         Kind::Error => Style::new().light_red(),
     }
@@ -1599,7 +1689,8 @@ impl App {
         }
     }
 
-    fn open_picker(&mut self) {
+    /// Choose the model, or with `agents` that of the background agents.
+    fn open_picker(&mut self, agents: bool) {
         // A failed list is fetched again each time the picker opens.
         {
             let mut list = self.models.lock().unwrap();
@@ -1608,7 +1699,7 @@ impl App {
             }
         }
         self.models();
-        self.picker = Some(Picker { filter: Editor::default(), sel: None });
+        self.picker = Some(Picker { filter: Editor::default(), sel: None, agents });
     }
 
     fn close_picker(&mut self) {
@@ -1624,7 +1715,7 @@ impl App {
             Models::Ready(m) => m,
             _ => vec![],
         };
-        let current = self.cfg.model();
+        let (current, agents) = (p.current(&self.cfg), p.agents);
         let matches = p.matches(&models);
         let at = p.selected(&matches, &current);
         match k.code {
@@ -1636,7 +1727,7 @@ impl App {
                 self.close_picker();
                 if let Some(model) = chosen {
                     let mut cfg = self.cfg.clone();
-                    cfg.set_model(&model);
+                    if agents { cfg.set_agent_model(&model) } else { cfg.set_model(&model) }
                     self.commit(cfg);
                 }
             }
@@ -1942,7 +2033,10 @@ impl App {
         // An approval answers before anything else, on any screen.
         let pending = self.shared.lock().pending.clone();
         if let Some(q) = pending {
+            let settled = self.settled(&q);
             match k.code {
+                // Typed before you could read it.
+                KeyCode::Char(_) | KeyCode::Esc if !settled => {}
                 // The key alone (Shift aside): Ctrl+Y is an editor's yank, not a yes.
                 KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) && q.scope.key(c).is_some() => {
                     let _ = self.cube.answer(q.id, c);
@@ -1965,6 +2059,7 @@ impl App {
             Screen::Home => self.home_key(k),
             Screen::Sessions(_) => self.sessions_key(k, delete_armed),
             Screen::Rewind(_) => self.rewind_key(k, delete_armed),
+            Screen::Agents(_) => self.agents_key(k),
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
             Screen::Settings { .. } if self.opts.is_some() => self.opts_key(k),
@@ -2274,6 +2369,7 @@ impl App {
                 true
             }
             Command::Rewind => self.open_rewind(),
+            Command::Agents => self.open_agents(),
             Command::Resume => {
                 self.open_sessions();
                 true
@@ -2281,7 +2377,7 @@ impl App {
             Command::Model => {
                 let sel = FIELDS.iter().position(|f| f.0 == Field::Model).unwrap_or(0);
                 self.screen = Screen::Settings { sel, edit: None };
-                self.open_picker();
+                self.open_picker(false);
                 self.picker_only = true;
                 true
             }
@@ -2359,6 +2455,60 @@ impl App {
     fn refresh_rewind(&mut self) {
         let points: Vec<_> = self.shared.lock().rewind_points.iter().rev().cloned().collect();
         self.screen = if points.is_empty() { Screen::Home } else { Screen::Rewind(RewindPicker { sel: points.len() - 1, points }) };
+    }
+
+    /// Show the background agents. False with none: it says why.
+    fn open_agents(&mut self) -> bool {
+        if self.shared.lock().agents.is_empty() {
+            let why = if self.cfg.tool_on(cube_core::subagent::TOOL) { "No background agents in this session · Cube starts them when a task calls for it, or when you ask" } else { "No background agents · turn agents on in Settings › Tools, and Cube can start them" };
+            self.flash = Some((why.into(), Color::Yellow));
+            return false;
+        }
+        self.screen = Screen::Agents(AgentList::default());
+        true
+    }
+
+    fn agents_key(&mut self, k: KeyEvent) {
+        let names: Vec<(String, bool)> = self.shared.lock().agents.iter().map(|a| (a.name.clone(), a.doing.ended())).collect();
+        let Screen::Agents(p) = &mut self.screen else { return };
+        let last = names.len().saturating_sub(1);
+        p.sel = p.sel.min(last);
+        if k.code == KeyCode::Char('d') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            let chosen = match &p.open {
+                Some(name) => names.iter().find(|n| n.0 == *name),
+                None => names.get(p.sel),
+            };
+            self.flash = match chosen {
+                Some((name, true)) => Some((format!("{name} isn’t at work"), Color::Yellow)),
+                Some((name, false)) => Some(match self.cube.stop_agent(name) {
+                    Ok(()) => (format!("Stopping {name} · Cube can let it go on later"), Color::Green),
+                    Err(e) => (e, Color::Red),
+                }),
+                None => None,
+            };
+            return;
+        }
+        if p.open.is_some() {
+            let log = p.log.get_mut();
+            match k.code {
+                KeyCode::Esc => (p.open, *log) = (None, Pane::default()),
+                code => {
+                    if let Some(by) = scroll_step(code, log.rows) {
+                        log.scroll(by);
+                    }
+                }
+            }
+            return;
+        }
+        match k.code {
+            KeyCode::Esc => self.screen = Screen::Home,
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => p.sel = (p.sel + 1).min(last),
+            KeyCode::PageUp => p.sel = p.sel.saturating_sub(10),
+            KeyCode::PageDown => p.sel = (p.sel + 10).min(last),
+            KeyCode::Enter => p.open = names.get(p.sel).map(|n| n.0.clone()),
+            _ => {}
+        }
     }
 
     fn open_sessions(&mut self) {
@@ -2514,7 +2664,13 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => return *sel = (*sel + 1) % FIELDS.len(),
             KeyCode::Char('r') => return self.perms = Perms::check(&self.cfg),
             KeyCode::Delete | KeyCode::Backspace if field == Field::Endpoint => return self.delete_endpoint(delete_armed),
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Model => return self.open_picker(),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Model => return self.open_picker(false),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::AgentModel => return self.open_picker(true),
+            KeyCode::Delete | KeyCode::Backspace if field == Field::AgentModel => {
+                let mut cfg = self.cfg.clone();
+                cfg.set_agent_model("");
+                return self.commit(cfg);
+            }
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Options => return self.opts = Some(OptsPanel { sel: 0, edit: None }),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Security => return self.security = Some(SecurityPanel::default()),
@@ -2610,7 +2766,7 @@ impl App {
             }
             Screen::Help => self.help.get_mut().max() > 0,
             Screen::Sessions(p) => matches!(p.doing, Doing::Choosing),
-            Screen::Rewind(_) => true,
+            Screen::Rewind(_) | Screen::Agents(_) => true,
             Screen::Update => {
                 self.update_view.get_mut().scroll(by);
                 return;
@@ -2636,12 +2792,16 @@ impl App {
         }
     }
 
+    /// Whether this approval has been on screen long enough to be answered.
+    fn settled(&self, q: &Approval) -> bool {
+        self.approval.borrow().as_ref().is_some_and(|v| v.q == *q && v.at.elapsed() >= CLICK_GUARD)
+    }
+
     fn click(&mut self, hit: Hit, pending: Option<Approval>) {
         match hit {
             Hit::Key(code, mods) => _ = self.key(KeyEvent::new(code, mods)),
             Hit::Answer(c) => {
-                let settled = self.approval.borrow().as_ref().is_some_and(|v| Some(&v.q) == pending.as_ref() && v.at.elapsed() >= CLICK_GUARD);
-                if settled {
+                if pending.is_some_and(|q| self.settled(&q)) {
                     self.key(KeyEvent::from(KeyCode::Char(c)));
                 }
             }
@@ -2681,6 +2841,15 @@ impl App {
                 if p.sel != i {
                     self.flash = None;
                     self.delete_armed = false;
+                    p.sel = i;
+                    return;
+                }
+                self.key(KeyEvent::from(KeyCode::Enter));
+            }
+            Hit::Agent(i) => {
+                let Screen::Agents(p @ AgentList { open: None, .. }) = &mut self.screen else { return };
+                if p.sel != i {
+                    self.flash = None;
                     p.sel = i;
                     return;
                 }
@@ -2825,6 +2994,12 @@ impl App {
                 QUIT,
             ],
             Screen::Rewind(_) => &[("Enter", "go back to before it", Some((KeyCode::Enter, NONE))), CHOOSE, BACK],
+            Screen::Agents(p) => &[
+                if p.open.is_some() { SCROLL } else { ("Enter", "open its log", Some((KeyCode::Enter, NONE))) },
+                if p.open.is_some() { ("PgUp PgDn", "page", None) } else { CHOOSE },
+                ("Ctrl+D", "stop it", Some((KeyCode::Char('d'), KeyModifiers::CONTROL))),
+                BACK,
+            ],
             Screen::Sessions(p) => match p.doing {
                 Doing::Renaming(_) => &[SAVE, CANCEL],
                 Doing::Deleting if p.selected().is_some_and(|s| s.files > 0) => &[
@@ -2874,6 +3049,7 @@ impl App {
                 HELP,
                 BACK,
             ],
+            Screen::Settings { sel, .. } if FIELDS[*sel].0 == Field::AgentModel => &[CHOOSE, CHANGE, ("Del", "use Cube’s", Some((KeyCode::Delete, NONE))), RECHECK, HELP, BACK],
             Screen::Settings { .. } => &[CHOOSE, CHANGE, RECHECK, HELP, BACK],
             Screen::Help if self.help.borrow().max() > 0 => &[SCROLL, ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Help => &[ANY],
@@ -2931,6 +3107,11 @@ impl App {
     }
 
     fn draw_screen(&self, f: &mut Frame) {
+        // Before `Shared` is locked: an agent locks it while it holds its own log.
+        let agent_log = match &self.screen {
+            Screen::Agents(AgentList { open: Some(name), .. }) => self.cube.agent_log(name),
+            _ => vec![],
+        };
         let s = self.shared.lock();
         *self.last_asks.borrow_mut() = asks(&s);
         self.hits.borrow_mut().clear();
@@ -3000,6 +3181,7 @@ impl App {
             Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
             Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
             Screen::Rewind(p) => self.draw_rewind(f, body, p, &s),
+            Screen::Agents(p) => self.draw_agents(f, body, p, agent_log, &s),
             Screen::Help => self.draw_help(f, body),
             Screen::Update => self.draw_update(f, body),
         }
@@ -3077,7 +3259,11 @@ impl App {
 
     fn draw_home(&self, f: &mut Frame, area: Rect, s: &Shared) {
         let width = area.width.saturating_sub(4) as usize;
-        let items = self.now(s);
+        let mut items = self.now(s, false);
+        // The rest at its smallest: a message, the log and where you type.
+        if items.len() + 2 + 3 + 5 + 3 > area.height as usize {
+            items = self.now(s, true);
+        }
         // In a short window your messages give up rows before the rest does.
         let most = (area.height as usize).saturating_sub(items.len() + 2 + 2 + 3 + 3).clamp(1, TOLD_ROWS);
         let mut told = told(s, width, most);
@@ -3181,12 +3367,29 @@ impl App {
         self.boxed(f, area, "Commands", rows);
     }
 
-    /// What the Now panel says: label, value and its style.
-    fn now(&self, s: &Shared) -> Vec<(&'static str, String, Style)> {
+    /// What the Now panel says: label, value and its style. In a `short`
+    /// window the background agents share a row.
+    fn now(&self, s: &Shared, short: bool) -> Vec<(&'static str, String, Style)> {
         let (_, color, state) = state_shown(&s.shown_state());
         let mut items = vec![("State", state, Style::new().fg(color))];
         if let Some(cmd) = &s.background {
             items.push(("Shell", format!("Still running: {}", command_line(cmd)), Style::new()));
+        }
+        let working: Vec<_> = s.agents.iter().filter(|a| !a.doing.ended()).collect();
+        if short && !working.is_empty() {
+            let all: Vec<String> = working.iter().map(|a| format!("{} ({})", a.name, a.doing.label())).collect();
+            items.push(("Agents", all.join(", "), Style::new()));
+        } else {
+            for (i, a) in working.iter().enumerate() {
+                let label = if i == 0 { "Agents" } else { "" };
+                items.push((label, format!("{} · {} · since {} · ${:.3} · {}", a.name, a.doing.label(), clock::time(a.since), a.cost, one_line(&a.task)), Style::new()));
+            }
+        }
+        if let Some(c) = &s.computer {
+            let waiting = (!c.waiting.is_empty()).then(|| format!("waiting: {}", c.waiting.join(", ")));
+            let who = c.agent.clone().or_else(|| (!c.since.is_empty()).then(|| "Cube".into()));
+            let parts = [who, Some(c.why.clone()).filter(|w| !w.is_empty()), waiting];
+            items.push(("Computer", parts.into_iter().flatten().collect::<Vec<_>>().join(" · "), Style::new()));
         }
         if let Some((at, check)) = &s.wake {
             items.push(("Wakes", if check.is_empty() { at.clone() } else { format!("{at} · {check}") }, Style::new()));
@@ -3342,7 +3545,8 @@ impl App {
                 let pad = FIELDS[first..last].iter().map(|f| f.1.width()).max().unwrap_or(0) + 3;
                 let mut rows = side.rows();
                 for (n, (heading, count)) in groups.into_iter().enumerate() {
-                    if let Some(row) = rows.nth(usize::from(n > 0)) {
+                    let above = if n > 0 { 1 + COLUMNS[0][0].1.max(COLUMNS[1][0].1) - groups[0].1 } else { 0 };
+                    if let Some(row) = rows.nth(above) {
                         f.render_widget(Line::styled(heading, Style::new().dark_gray().bold()), row);
                     }
                     for (i, row) in (next..next + count).zip(rows.by_ref()) {
@@ -3561,7 +3765,7 @@ impl App {
 
     /// The endpoint's models under the settings, filtered by what you type.
     fn draw_models(&self, f: &mut Frame, area: Rect, p: &Picker) {
-        let current = self.cfg.model();
+        let current = p.current(&self.cfg);
         let room = area.height.saturating_sub(2) as usize;
         let dim = Style::new().dark_gray();
         let (title, lines) = match self.models() {
@@ -3686,6 +3890,66 @@ impl App {
         self.boxed(f, about, "This message", rows);
     }
 
+    /// The background agents, and under them what the selected one is for and
+    /// does; or the `log` of the open one.
+    fn draw_agents(&self, f: &mut Frame, area: Rect, p: &AgentList, log: Vec<ambient::Entry>, s: &Shared) {
+        let width = area.width.saturating_sub(4) as usize;
+        if let Some(name) = &p.open {
+            let label = s.agents.iter().find(|a| a.name == *name).map(|a| format!(" · {}", a.doing.label())).unwrap_or_default();
+            // Its name is in the title.
+            let mut rows: Vec<Row> = log.into_iter().flat_map(|e| entry_lines(&ambient::Entry { agent: None, ..e }, true, width)).collect();
+            if rows.is_empty() {
+                rows.push(Line::styled("Nothing yet.", Style::new().dark_gray()).into());
+            }
+            let mut pane = p.log.borrow_mut();
+            // At the end it stays there as more comes.
+            let end = pane.top >= pane.max();
+            pane.show(name);
+            if end {
+                pane.top = usize::MAX;
+            }
+            return self.text_box(f, area, &format!("{name}{label}"), "", rows, &mut pane);
+        }
+        let at = p.sel.min(s.agents.len().saturating_sub(1));
+        let Some(chosen) = s.agents.get(at) else {
+            return self.boxed(f, area, "Agents", vec![Line::styled("No background agents in this session.", Style::new().dark_gray()).into()]);
+        };
+        let doing = match &chosen.doing {
+            Working::Running(cmd) => format!("Running: {}", command_line(cmd)),
+            Working::Held(why, then) => format!("On hold: {why}. {then}"),
+            Working::Ended(_) => "Not at work. Cube can send it a message to let it go on where it left off.".into(),
+            other => format!("{}.", capitalized(&other.label())),
+        };
+        let doing: Vec<Row> = wrap_rows(&doing, width).into_iter().map(|r| Row::from(r).style(Style::new().dark_gray())).collect();
+        // The task gives up rows first.
+        let most = (area.height as usize).saturating_sub(3 + 2 + doing.len()).min(INPUT_ROWS as usize);
+        let mut rows: Vec<Row> = chosen.task.lines().flat_map(|l| wrap_rows(l, width)).map(Row::from).collect();
+        if rows.len() > most {
+            rows.truncate(most);
+            if let Some(last) = rows.last_mut() {
+                let cut = format!("{} …", last.line);
+                *last = Line::from(ellipsize(&cut, width)).into();
+            }
+        }
+        rows.extend(doing);
+        let [list, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(rows.len() as u16 + 2)]).areas(area);
+        let inner = panel("").inner(list);
+        let room = inner.height as usize;
+        let top = (at + 1).saturating_sub(room);
+        let names = s.agents.iter().map(|a| a.name.width()).max().unwrap_or(0);
+        let mut lines = vec![];
+        for (i, a) in s.agents.iter().enumerate().skip(top).take(room) {
+            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Agent(i));
+            let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            let turns = if a.turns == 1 { "1 turn".into() } else { format!("{} turns", a.turns) };
+            let text = format!("{:<names$}  {} · since {} · {turns} · ${:.3}", a.name, a.doing.label(), clock::time(a.since), a.cost);
+            lines.push(Line::from(Span::styled(ellipsize(&text, inner.width as usize), style)).into());
+        }
+        let total: f64 = s.agents.iter().map(|a| a.cost).sum();
+        self.boxed(f, list, &format!("Agents · {} at work · ${total:.3}", s.agents.iter().filter(|a| !a.doing.ended()).count()), lines);
+        self.boxed(f, about, &chosen.name, rows);
+    }
+
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
         let mut t = vec![
@@ -3707,6 +3971,10 @@ impl App {
             Line::from("Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan."),
             Line::from(cube_core::os::INPUT_STOPS_ACTIONS),
             Line::from("One approval covers all listed desktop actions. You can approve shell commands individually or for the session."),
+            Line::from(""),
+            h("Background agents"),
+            Line::from("With the agents tool on, Cube can hand tasks to agents that work on their own while it goes on with you. They run shell commands, and take turns on the computer if Capture scope isn’t Active window. Nobody acts while you do, and what Cube itself does on screen goes first."),
+            Line::from("They only talk to Cube, which tells you what comes of it. /agents shows what each did, and stops one. Quitting or opening another session stops them all."),
             Line::from(""),
             h("Pause and resume"),
             Line::from(format!("Press Esc on the main screen or {}.", cube_core::os::PAUSE_LONG)),
@@ -3872,9 +4140,9 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let prose = matches!(e.kind, Kind::Tell | Kind::End);
     let body: Vec<Row> = match (open, prose) {
         (true, true) => markdown::rows(&e.text, room),
-        (true, false) => e.text.lines().chain(e.more.iter().flat_map(|m| m.lines())).flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
+        (true, false) => entry_text(e).lines().chain(e.more.iter().flat_map(|m| m.lines())).flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
         (false, _) => {
-            let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&e.text) };
+            let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&entry_text(e)) };
             vec![(Join::Break, ellipsize(&text, room)).into()]
         }
     };
@@ -3889,6 +4157,11 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
             head.iter().rev().fold(row, |row, span| Row { indent: 0, ..row.after(span.clone()) })
         })
         .collect()
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// Cut `text` to `width` columns, marking the cut with "…".
@@ -4030,6 +4303,27 @@ mod tests {
 
     fn app(screen: Screen) -> App {
         app_with(screen).0
+    }
+
+    /// A TUI that panics ends the engine with it. A panic on any other thread
+    /// but the main one leaves the terminal to the TUI.
+    #[test]
+    fn a_crashed_tui_ends_the_engine() {
+        let (cube, rx) = ambient::channel();
+        let ui = std::thread::Builder::new().name(TUI.into()).spawn(move || {
+            assert!(ends_the_screen(&std::thread::current()));
+            let _ends = Ends(cube.clone());
+            // As while drawing: what it shows is locked.
+            let _shown = cube.shared.lock();
+            std::panic::resume_unwind(Box::new("on purpose"));
+        });
+        assert!(ui.unwrap().join().is_err());
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Quit)));
+        let worker = std::thread::Builder::new().name("agent price-check".into()).spawn(|| ends_the_screen(&std::thread::current()));
+        assert!(!worker.unwrap().join().unwrap());
+        assert!(!std::thread::spawn(|| ends_the_screen(&std::thread::current())).join().unwrap());
+        assert_eq!(crashed("a1", true, "cube.log"), "Cube crashed. Your session is saved. To continue it: cube --resume a1\nWhat happened is at the end of cube.log");
+        assert_eq!(crashed("a1", false, "cube.log"), "Cube crashed.\nWhat happened is at the end of cube.log");
     }
 
     /// Quitting asks about what commands left running, over anything else
@@ -4238,10 +4532,13 @@ mod tests {
             id: 7,
             scope: ambient::ApprovalScope::ActionBatch,
             question: "Run these desktop actions in Slack?\nclick t3 \"Send\"".into(),
+            agent: None,
         });
         let shown = render(&a);
         assert!(shown.contains("Approval required") && shown.contains("Allow once"));
         assert!(!shown.contains("this session"), "{shown}");
+        let settle = |a: &App| a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+        settle(&a);
         a.key(KeyEvent::from(KeyCode::Char('s')));
         assert!(rx.try_recv().is_err());
         a.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
@@ -4254,6 +4551,7 @@ mod tests {
             id: 7,
             scope: ambient::ApprovalScope::ShellCommand,
             question: format!("Run this shell command?\n{long}"),
+            agent: None,
         });
         let shown = render(&a);
         assert!(shown.contains("lines 1–") && shown.contains("this session") && !shown.contains("line 80"), "{shown}");
@@ -4263,6 +4561,7 @@ mod tests {
         let narrow = sized(&a, 60, 24);
         assert!(narrow.contains("Allow shell for this session") && narrow.contains("Decline"), "{narrow}");
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
+        settle(&a);
         a.key(KeyEvent::from(KeyCode::Char('s')));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         let row = |join, text: &str| (join, text.to_string());
@@ -4302,14 +4601,14 @@ mod tests {
         (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false);
         screens.push(a);
         let a = app(Screen::Home);
-        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60) });
+        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60), agent: None });
         screens.push(a);
         let mut a = app(Screen::Settings { sel: 0, edit: None });
         a.opts = Some(OptsPanel { sel: 0, edit: None });
         screens.push(a);
         let mut a = app(Screen::Settings { sel: 0, edit: None });
         *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(vec![a.cfg.model()]) };
-        a.picker = Some(Picker { filter: Editor::default(), sel: None });
+        a.picker = Some(Picker { filter: Editor::default(), sel: None, agents: false });
         screens.push(a);
         let mut a = app(Screen::Home);
         a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
@@ -4606,7 +4905,7 @@ mod tests {
         let from = spot(&a, "The guard");
         point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
         let command = format!("Run: {}\nthen\tstop", "abcdefghij".repeat(12));
-        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: command.clone() });
+        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: command.clone(), agent: None });
         a.tend_select();
         assert!(render(&a).contains("Approval required"));
         point(&mut a, MouseEventKind::Up(MouseButton::Left), (from.0 + 5, from.1));
@@ -4614,7 +4913,7 @@ mod tests {
         // One that came up since the last frame, before the button went down.
         a.shared.lock().pending = None;
         render(&a);
-        a.shared.lock().pending = Some(Approval { id: 8, scope: ambient::ApprovalScope::ShellCommand, question: command.clone() });
+        a.shared.lock().pending = Some(Approval { id: 8, scope: ambient::ApprovalScope::ShellCommand, question: command.clone(), agent: None });
         point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
         assert!(render(&a).contains("Approval required"));
         point(&mut a, MouseEventKind::Up(MouseButton::Left), from);
@@ -4797,6 +5096,129 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert!(rx.try_recv().is_err() && render(&a).contains("summarized just now"));
         assert!(matches!(&a.screen, Screen::Rewind(p) if p.points.len() == 1));
+    }
+
+    fn with_agents(a: &mut App) {
+        use cube_core::subagent::{Computer, Shown, Status};
+        let shown = |name: &str, task: &str, doing| Shown { name: name.into(), task: task.into(), doing, since: 0, turns: 3, cost: 0.0125 };
+        let mut s = a.shared.lock();
+        s.agents = vec![
+            shown("mail-search", "Find the invoices\nand list them", Working::Acting),
+            shown("price-check", "Compare three prices", Working::Waiting("the computer".into())),
+            shown("log-reader", "Read the log", Working::Ended(Status::Finished)),
+        ];
+        s.computer = Some(Computer { agent: Some("mail-search".into()), why: "reading the invoice list".into(), since: "14:05:01".into(), waiting: vec!["price-check".into()] });
+    }
+
+    /// A row for each agent at work and one for who has the computer; in a
+    /// short window the agents share theirs.
+    #[test]
+    fn now_panel_shows_agents_and_who_has_the_computer() {
+        let (mut a, _rx) = app_with(Screen::Home);
+        assert!(!render(&a).contains("Computer"));
+        with_agents(&mut a);
+        let out = render(&a);
+        assert!(out.contains("Agents        mail-search · using the computer · since ") && out.contains(" · Find the invoices and list them"), "{out}");
+        assert!(out.contains("price-check · waiting for the computer") && !out.contains("log-reader"), "{out}");
+        assert!(out.contains("Computer      mail-search · reading the invoice list · waiting: price-check"), "{out}");
+        assert!(out.contains("Session"), "{out}");
+        let short = sized(&a, 110, 18);
+        assert!(short.contains("Agents        mail-search (using the computer), price-check (waiting for the computer)") && short.contains("Session"), "{short}");
+        // Cube has it, and why it says nothing of the screen meanwhile.
+        a.shared.lock().computer.as_mut().unwrap().agent = None;
+        assert!(render(&a).contains("Computer      Cube · reading the invoice list · waiting: price-check"));
+        a.shared.lock().agents[0].doing = Working::Thinking;
+        a.shared.lock().state = State::Ready("Agent mail-search is using the computer: reading the invoice list".into());
+        assert!(render(&a).contains("Ready for your message. Agent mail-search is using the computer: reading the invoice list."));
+    }
+
+    #[test]
+    fn the_agent_list_opens_logs_and_stops_agents() {
+        let (mut a, _rx) = app_with(Screen::Home);
+        let run = |a: &mut App| {
+            a.input = Editor::new("/agents");
+            press(a, KeyCode::Enter);
+        };
+        run(&mut a);
+        assert!(matches!(a.screen, Screen::Home) && render(&a).contains("turn agents on in Settings › Tools"), "{}", render(&a));
+        with_agents(&mut a);
+        run(&mut a);
+        let out = render(&a);
+        assert!(out.contains("Agents · 2 at work · $0.0") && out.contains("log-reader   finished · since ") && out.contains("and list them"), "{out}");
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Down, KeyCode::Down]);
+        assert!(render(&a).contains("let it go on where it left off"));
+        ctrl(&mut a, 'd');
+        assert!(render(&a).contains("log-reader isn’t at work"));
+        // By mouse: a click chooses it, the next opens its log.
+        tap(&mut a, "price-check");
+        assert!(render(&a).contains("Compare three prices"));
+        tap(&mut a, "price-check");
+        let out = render(&a);
+        assert!(out.contains("price-check · waiting for the computer") && out.contains("Nothing yet."), "{out}");
+        // The core has none by that name here: it says so.
+        ctrl(&mut a, 'd');
+        assert!(render(&a).contains("no agent \"price-check\" is running"), "{}", render(&a));
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.screen, Screen::Agents(p) if p.open.is_none() && p.sel == 1));
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home));
+    }
+
+    /// What agents do on screen and in the shell has their name in the log.
+    #[test]
+    fn log_entries_say_which_agent_they_are_of() {
+        let e = |kind| ambient::Entry { agent: Some("mail".into()), ..ambient::Entry::new("14:00:00", kind, "mail has the computer") };
+        let line = |kind| entry_lines(&e(kind), false, 100)[0].line.to_string();
+        assert!(line(Kind::Act).ends_with(" mail · mail has the computer"), "{}", line(Kind::Act));
+        assert!(!line(Kind::Agent).contains("mail · "), "{}", line(Kind::Agent));
+    }
+
+    /// Requests of several agents follow each other: a key meant for the one
+    /// before doesn't answer the next.
+    #[test]
+    fn a_key_that_comes_too_early_answers_nothing() {
+        let (mut a, rx) = app_with(Screen::Home);
+        let ask = |a: &App, id, agent: &str| {
+            a.shared.lock().pending = Some(Approval { id, scope: ambient::ApprovalScope::ActionBatch, question: format!("Agent {agent} wants to click Send."), agent: None });
+        };
+        let settle = |a: &App| a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+        ask(&a, 1, "mail");
+        press(&mut a, KeyCode::Char('y'));
+        assert!(rx.try_recv().is_err(), "not even drawn yet");
+        assert!(render(&a).contains("Agent mail wants to click Send."));
+        settle(&a);
+        press(&mut a, KeyCode::Char('y'));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(1, 'y'))));
+        ask(&a, 2, "price");
+        render(&a);
+        press_keys(&mut a, [KeyCode::Char('y'), KeyCode::Esc]);
+        assert!(rx.try_recv().is_err());
+        settle(&a);
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(2, 'n'))));
+    }
+
+    /// Their model is Cube's until you choose another, for each endpoint.
+    #[test]
+    fn background_agents_have_a_model_setting() {
+        let mut a = app(settings(Field::AgentModel));
+        assert!(render(&a).contains("▸   Subagent model") && render(&a).contains("Same as Cube’s"), "{}", render(&a));
+        press(&mut a, KeyCode::Enter);
+        assert!(a.picker.as_ref().is_some_and(|p| p.agents));
+        a.models.lock().unwrap().state = Models::Failed("no list here".into());
+        type_text(&mut a, "small-model");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!((a.cfg.agent_model().as_str(), a.cfg.model() == "small-model"), ("small-model", false));
+        assert!(render(&a).contains("small-model"));
+        press(&mut a, KeyCode::Delete);
+        assert_eq!(a.cfg.agent_model(), a.cfg.model());
+        assert!(render(&a).contains("Same as Cube’s"));
+        // Capture scope says what it means for them, once they are on.
+        a.screen = settings(Field::Screen);
+        a.cfg.scope = Scope::Window;
+        assert!(!render(&a).contains("background agents don’t use the screen"));
+        a.cfg.set_tool(cube_core::subagent::TOOL, true);
+        assert!(render(&a).contains("background agents don’t use the screen"));
     }
 
     #[test]
@@ -4996,7 +5418,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
         // An approval takes clicks only on its buttons, after a moment.
         a.shared.lock().pending =
-            Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into() });
+            Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into(), agent: None });
         let allow = spot(&a, " s  Allow shell");
         tap(&mut a, "Model");
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
@@ -5073,7 +5495,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 17") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 18") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -5083,10 +5505,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 11–17 of 17") && end.contains("▸ Check for updates") && !end.contains("Endpoint"), "{end}");
+        assert!(end.contains("lines 12–18 of 18") && end.contains("▸ Check for updates") && !end.contains("Endpoint"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 11–17 of 17"));
+        assert!(sized(&a, w, h).contains("lines 12–18 of 18"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
@@ -5337,7 +5759,9 @@ mod tests {
         let open = sized(&a, 116, 30);
         assert!(open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
         assert!(open.contains("Control apps with clicks"), "{open}");
-        // Shell, the last row: on.
+        // Agents, the last row, then shell above it: on.
+        press(&mut a, KeyCode::Up);
+        assert!(sized(&a, 116, 30).contains("▸ agents     ‹ Off ›"));
         press_keys(&mut a, [KeyCode::Up, KeyCode::Right]);
         assert!(a.cfg.tool_on(cube_core::tools::NAME));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::tools::NAME)));
@@ -5354,7 +5778,8 @@ mod tests {
             press(&mut a, KeyCode::Enter);
         }
         assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME]);
-        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
+        a.tool_sel = Some(cube_core::config::TOOLS.iter().position(|t| t.0 == cube_core::tools::NAME).unwrap());
+        press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME], "the last tool stays on");
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least one tool")));
         press(&mut a, KeyCode::Esc);
@@ -5495,6 +5920,16 @@ mod tests {
                             sized(&a, width, height);
                             press(&mut a, code);
                         }
+                        with_agents(&mut a);
+                        a.shared.lock().agents[1].task = "a long task ".repeat(60);
+                        a.screen = Screen::Home;
+                        sized(&a, width, height);
+                        a.open_agents();
+                        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Enter, KeyCode::PageDown, KeyCode::Down] {
+                            sized(&a, width, height);
+                            press(&mut a, code);
+                        }
+                        sized(&a, width, height);
                         a.shared.lock().state = State::Question("Which file? ".repeat(30));
                         sized(&a, width, height);
                         press(&mut a, KeyCode::PageDown);
@@ -5628,7 +6063,7 @@ mod tests {
         let key = render(&a);
         assert!(key.contains("…••••") && !key.contains("secret"), "{key}");
         a.screen = Screen::Settings { sel: at(Field::Model), edit: None };
-        a.picker = Some(Picker { filter: Editor::new(&format!("{}the-end", "model-".repeat(20))), sel: None });
+        a.picker = Some(Picker { filter: Editor::new(&format!("{}the-end", "model-".repeat(20))), sel: None, agents: false });
         assert!(render(&a).contains("model-the-end "));
     }
 
@@ -6039,7 +6474,7 @@ mod tests {
         assert_eq!(a.cfg.model(), "google/gemini-3-flash");
         // A list that couldn't be fetched says why.
         a.models.lock().unwrap().state = Models::Failed("http://x/v1/models answered HTTP 404".into());
-        a.picker = Some(Picker { filter: Editor::default(), sel: None });
+        a.picker = Some(Picker { filter: Editor::default(), sel: None, agents: false });
         assert!(render(&a).contains("couldn’t list them") && render(&a).contains("HTTP 404"));
     }
 

@@ -9,12 +9,17 @@ pub mod agent;
 pub mod ambient;
 pub mod clock;
 pub mod config;
+mod desk;
+#[cfg(test)]
+mod fake;
 pub mod files;
+mod holds;
 pub mod images;
 pub mod os;
 mod project;
 mod repeats;
 pub mod security;
 pub mod sessions;
+pub mod subagent;
 pub mod tools;
 pub mod triage;

@@ -6,6 +6,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use cube_core::ambient::{self, Approval, ApprovalScope, Character, Cmd, Entry, Handle, Kind, Notice, State};
+use cube_core::clock;
+use cube_core::subagent::{Computer, Doing, Shown};
 use cube_host::{Voice, serve};
 use platform::{ax, input};
 
@@ -52,7 +54,7 @@ pub fn run() -> Result<(), String> {
     r.play(State::Watching, "a reply", 4);
     r.faces();
 
-    r.cube.shared.lock().pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send in Mail? (a rehearsal: nothing happens)".into() });
+    r.cube.shared.lock().pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send in Mail? (a rehearsal: nothing happens)".into(), agent: None });
     r.start(State::Approval, "an approval · answer it on the pet, and leave the pointer there");
     let answer = r.wait(PATIENCE, |c| matches!(c, Cmd::Answer(1, _)));
     r.cube.shared.lock().pending = None;
@@ -73,6 +75,8 @@ pub fn run() -> Result<(), String> {
     r.wait(Duration::from_secs(1), |_| false);
     r.focused = before;
     checks.push(("Answers a question", if answer { Pass } else { CantTell("nobody answered it".into()) }));
+
+    r.agents();
 
     r.cube.pause.set(true, "the rehearsal");
     r.play(State::Paused("the rehearsal".into()), "paused", 2);
@@ -162,6 +166,30 @@ impl Rehearsal {
             self.cube.shared.lock().push_log(Entry { expression: Some(face.clone()), ..reply });
             self.play(State::Watching, &format!("a reply, {face}"), 3);
         }
+    }
+
+    /// Two background agents: one acts while the other waits for the
+    /// computer, then both end.
+    fn agents(&mut self) {
+        let agent = |name: &str, task: &str, doing| Shown { name: name.into(), task: task.into(), doing, since: clock::now_ms(), turns: 4, cost: 0.02 };
+        {
+            let mut s = self.cube.shared.lock();
+            s.agents = vec![agent("mail-search", "Find the invoices in Mail", Doing::Acting), agent("price-check", "Compare three prices", Doing::Waiting("the computer".into()))];
+            s.computer = Some(Computer { agent: Some("mail-search".into()), why: "reading the invoice list".into(), since: ambient::clock(), waiting: vec!["price-check".into()] });
+            s.push_log(Entry::new(ambient::clock(), Kind::Agent, "mail-search has the computer · reading the invoice list"));
+        }
+        // Clicks go through the app while an agent acts too.
+        self.play(State::Acting, "two background agents, one on the computer", 3);
+        {
+            let mut s = self.cube.shared.lock();
+            for a in &mut s.agents {
+                a.doing = Doing::Ended(cube_core::subagent::Status::Finished);
+            }
+            s.computer = None;
+            s.push_log(Entry { agent: Some("mail-search".into()), ..Entry::new(ambient::clock(), Kind::Agent, "mail-search finished: found 3 invoices") });
+        }
+        self.play(State::Watching, "both finished", 2);
+        self.cube.shared.lock().agents.clear();
     }
 
     fn start(&mut self, state: State, what: &str) {

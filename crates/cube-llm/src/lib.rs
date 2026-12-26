@@ -161,9 +161,13 @@ pub struct Client {
     abort: Arc<AtomicBool>,
     /// Like `abort`, with its own answer: Cube paused, the task cancelled.
     halt: Option<(Halt, String)>,
-    /// The HTTP status the last request ended on, if it failed on one (else 0).
+    /// The HTTP status the last request ended on, if it failed on one, or
+    /// `NO_ANSWER` (else 0).
     failed_status: AtomicU16,
 }
+
+/// In place of a status: the provider couldn't be reached, or hung up.
+const NO_ANSWER: u16 = 1;
 
 /// What a call answers when it was aborted.
 pub const ABORTED: &str = "Model request stopped: Cube is quitting";
@@ -485,7 +489,10 @@ impl Client {
                     self.follow_proxy();
                     self.pause(Duration::from_millis(800 * attempt as u64))?;
                 }
-                Err(e) => return Err(format!("Model request failed: {e}")),
+                Err(e) => {
+                    self.failed_status.store(NO_ANSWER, Ordering::Relaxed);
+                    return Err(format!("Model request failed: {e}"));
+                }
             }
         }
     }
@@ -583,6 +590,7 @@ impl Client {
         let hint = match status {
             401 | 403 if self.api_key.is_empty() => " No API key is set: add one in Settings › API key.",
             401 | 403 => " Check the API key in Settings.",
+            402 => " Your account there may be out of credits.",
             404 | 405 => " Check the endpoint URL and the model in Settings.",
             400 | 422 => " Check the model in Settings, or change what Cube sends in Settings › Request options.",
             _ => "",
@@ -594,6 +602,33 @@ impl Client {
     /// 403): asking again with the same key would be refused again.
     pub fn auth_refused(&self) -> bool {
         matches!(self.failed_status.load(Ordering::Relaxed), 401 | 403)
+    }
+
+    /// Whether the last request failed because the provider isn't serving
+    /// you: it refused the key, the credits ran out, it limits your rate, it
+    /// is down, or nothing answered. By status alone: providers differ in
+    /// which they answer when (out of credits is 402 at OpenRouter and 429 at
+    /// OpenAI), and what to do is the same. Wait, then send it again.
+    pub fn unserved(&self) -> bool {
+        matches!(self.failed_status.load(Ordering::Relaxed), 401..=403 | 429 | 500..=599 | NO_ANSWER)
+    }
+
+    /// Whether it turned you away or wasn't reached, rather than being down itself.
+    pub fn turned_away(&self) -> bool {
+        self.unserved() && !matches!(self.failed_status.load(Ordering::Relaxed), 500..=599)
+    }
+
+    /// For tests of what waits for a provider: as if the last request had
+    /// ended on this status.
+    #[doc(hidden)]
+    pub fn fail_with(&self, status: u16) {
+        self.failed_status.store(status, Ordering::Relaxed);
+    }
+
+    /// Whether the last request was refused for what is in it (HTTP 400 or
+    /// 422): sent again as it is, it is refused again.
+    pub fn unaccepted(&self) -> bool {
+        matches!(self.failed_status.load(Ordering::Relaxed), 400 | 422)
     }
 
     /// One request; the model must answer with exactly one tool call. A model
@@ -1114,6 +1149,33 @@ mod tests {
 
     fn turn() -> Vec<Value> {
         transcript::Transcript::new("Goal: g", Ttl::Short).messages(&Client::new("http://x", "", "m"), "sys", &transcript::Look { text: "now".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn a_refusal_says_whether_waiting_helps() {
+        let c = test_client("http://x".into());
+        for (status, unserved, unaccepted) in [
+            (0, false, false), (400, false, true), (401, true, false), (402, true, false), (403, true, false), (404, false, false),
+            (422, false, true), (429, true, false), (500, true, false), (503, true, false), (529, true, false), (NO_ANSWER, true, false),
+        ] {
+            c.failed_status.store(status, Ordering::Relaxed);
+            assert_eq!((c.unserved(), c.unaccepted()), (unserved, unaccepted), "{status}");
+        }
+        let r = route::candidates("http://x/v1", None).remove(0);
+        assert!(c.describe(&r, 402, r#"{"error":{"message":"Insufficient credits"}}"#).contains("Insufficient credits. Your account there may be out of credits."));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_refused_request_and_a_server_that_is_gone_are_told_apart() {
+        let (addr, server) = serve(vec![(402, "no credits".into()), (400, "bad".into()), (400, "bad without cache markers".into()), (200, tool("idle"))]);
+        let c = test_client(format!("{addr}/v1"));
+        let ask = || c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([]));
+        assert!(ask().is_err() && c.unserved() && !c.unaccepted(), "out of credits");
+        assert!(ask().is_err() && c.unaccepted() && !c.unserved(), "a bad request");
+        assert!(ask().is_ok() && !c.unserved() && !c.unaccepted(), "one that works clears it");
+        server.join().unwrap();
+        assert!(ask().is_err() && c.unserved(), "nobody answers");
     }
 
     #[test]

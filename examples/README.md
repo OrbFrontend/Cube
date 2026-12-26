@@ -35,7 +35,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "model": "anthropic/claude-haiku-5.5",
  "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false,
  "looks": 14, "commands": 3, "action_batches": 2,
- "background": null,
+ "background": null, "agents": [], "computer": null,
  "approval": null,
  "said": [{"clock": "14:02:11", "text": "skip the tutorial"}], "unread": 0,
  "wake": {"at": "14:30:00", "check": "whether the download finished"},
@@ -66,12 +66,25 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 
 ```json
 {"id": 4, "scope": "actions", "question": "Click Send in Mail?",
- "choices": [{"key": "y", "label": "Allow once"}, {"key": "n", "label": "Decline"}]}
+ "choices": [{"key": "y", "label": "Allow once"}, {"key": "n", "label": "Decline"}], "agent": null}
 ```
+
+`agent` names the background agent that asks, or is null for Cube itself. The question names it too. Requests come one at a time: the next has another `id`, so ignore a click or key that comes right after it appears.
 
 `front` is the window Cube last followed. `target` is where a run goes (`say` with `run`): the last app the user was in that Cube may act on, or `""` if there is none yet.
 
 `background` is a shell command that goes on while Cube does what `state` says, because the user wrote while it ran, or null.
+
+`agents` are the background agents of this session, in the order they were started, those that ended included:
+
+```json
+{"name": "price-check", "task": "Compare three prices", "state": "waiting", "detail": "the computer",
+ "since": "14:05:01", "turns": 4, "cost": 0.02}
+```
+
+Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` (for what), `approval`, `acting`, `held` (why), `paused`, `finished`, `failed` or `stopped`. While one is acting, Cube's own `state` is `acting` too. `since` is when it was started, or ended.
+
+`computer` says who has the mouse and keyboard while an agent has them or waits for them, else it is null: `{"agent": "mail-search", "why": "reading the invoice list", "since": "14:05:01", "waiting": ["price-check"]}`. `agent` is null while Cube itself has them, or nobody (then `since` is empty).
 
 `voice.hearing` is `off`, `preparing` (about to listen, or downloading Whisper the first time), `listening` or `transcribing`; `speaking` is true while Cube says a reply aloud.
 
@@ -89,7 +102,7 @@ The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice 
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
-`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `info`, `error`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
+`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `agent` (a background agent started, ended, sent a message, or got or gave back the computer), `info`, `error`. An entry about what a background agent did has its name as `agent`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 
@@ -107,6 +120,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
 | `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
 | `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
+| `{"type": "stop_agent", "name": "price-check"}` | Stops a background agent. Its conversation is kept, and Cube can let it go on. With no such agent at work, an `error` |
 | `{"type": "forget"}` | Starts a new session, as Ctrl+L in the TUI: `said`, the activity log, `note`, `looks`, `commands` and `action_batches` start empty. The session before is kept, and the user can open it again in the TUI. Spending stays, and `seq` counts on. If your app shows the log, clear it when you send this |
 | `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it. The first time, Whisper has to be downloaded (250 MB): until it is, `listen` gets an `error` unless it says `"download": true` |
 | `{"type": "hush"}` | Stop saying what's being said aloud |

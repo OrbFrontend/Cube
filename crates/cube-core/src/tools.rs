@@ -803,6 +803,17 @@ pub struct Ran {
 }
 
 impl Ran {
+    /// Stands for the result: the same for one that is the same.
+    pub(crate) fn digest(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.status.hash(&mut h);
+        if let Some((out, err)) = &self.output {
+            [&out.head, &out.tail, &err.head, &err.tail].iter().for_each(|t| t.hash(&mut h));
+        }
+        h.finish()
+    }
+
     /// `ended` None: the timeout or a halt stopped it.
     fn new(ended: Option<String>, timeout: f64, halted: bool, stdout: Text, stderr: Text) -> Self {
         // Most programs hold back what they write to a pipe until they have a

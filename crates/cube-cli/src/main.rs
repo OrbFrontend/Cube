@@ -1,6 +1,8 @@
 //! Cube’s terminal UI, ambient and task modes, and desktop diagnostics.
 
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 mod commands;
@@ -375,10 +377,11 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     cube.say(&a.rest.join(" "))?;
     // What Cube shows goes to stderr, from what it writes in `shared`.
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let printed = Arc::new(AtomicU64::default());
     let printer = {
-        let (shared, done) = (cube.shared.clone(), done.clone());
+        let (shared, done, printed) = (cube.shared.clone(), done.clone(), printed.clone());
         std::thread::spawn(move || {
-            let mut echo = Echo::default();
+            let mut echo = Echo { printed, ..Echo::default() };
             let mut version = 0;
             loop {
                 let last = done.load(std::sync::atomic::Ordering::SeqCst);
@@ -400,6 +403,8 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let pending = cube.shared.lock().pending.as_ref().map(|a| a.id);
             let sent = match pending {
+                // The one you read may have gone, and another come up.
+                Some(id) if !cube.question_open() && printed.load(Ordering::SeqCst) != id => Err("Another request just came up. Read it, then answer.".into()),
                 Some(id) if !cube.question_open() => cube.answer(id, approval_key(&line)),
                 _ => cube.input(&line),
             };
@@ -434,6 +439,8 @@ struct Echo {
     /// Log entries before this number are printed.
     seen: u64,
     asked: Option<ambient::Approval>,
+    /// The number of the approval printed last.
+    printed: Arc<AtomicU64>,
     question: bool,
 }
 
@@ -443,11 +450,13 @@ impl Echo {
     fn news(&mut self, s: &ambient::Shared) -> String {
         let mut out = String::new();
         for (_, e) in s.entries_from(self.seen).filter(|(_, e)| !e.restored) {
-            out += &format!("{} {:<7} {}\n", e.clock, e.kind.label(), e.text);
+            let agent = e.agent.as_ref().filter(|_| e.kind != ambient::Kind::Agent).map(|a| format!("{a} · ")).unwrap_or_default();
+            out += &format!("{} {:<7} {agent}{}\n", e.clock, e.kind.label(), e.text);
         }
         self.seen = s.log_end();
         if s.pending != self.asked {
             if let Some(a) = &s.pending {
+                self.printed.store(a.id, Ordering::SeqCst);
                 let mins = ambient::APPROVAL_TIMEOUT.as_secs() / 60;
                 out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, a.scope.terminal_choices());
             }
@@ -935,7 +944,7 @@ mod tests {
         let news = echo.news(&s);
         assert_eq!(news.lines().count(), 500, "only what's still in the log");
         assert!(news.lines().next().unwrap().ends_with(" 100") && !news.contains(" one"));
-        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send?".into() });
+        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send?".into(), agent: None });
         let asked = echo.news(&s);
         assert!(asked.contains("Click Send?\n[y] Allow once  [n] Decline\nRequest expires after 2 min"), "{asked}");
         assert_eq!(echo.news(&s), "");

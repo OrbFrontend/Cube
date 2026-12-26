@@ -210,8 +210,14 @@ fn send_keys(inputs: &[INPUT]) -> Result<(), String> {
     Err(format!("input was blocked: Windows accepted {n} of {} keyboard events", inputs.len()))
 }
 
+/// Tap Alt, with a key that means nothing inside it: Alt on its own opens the
+/// menu bar of the window that comes to the front, and the next letter typed
+/// there is lost (10 of 10 times in Notepad, lab note 79).
 pub(crate) fn alt_tap() -> Result<(), String> {
-    send_keys(&[kb(VK_MENU.0, 0, KEYBD_EVENT_FLAGS(0)), kb(VK_MENU.0, 0, KEYEVENTF_KEYUP)])
+    const NO_KEY: u16 = 0xE8; // unassigned
+    let up = KEYEVENTF_KEYUP;
+    let down = KEYBD_EVENT_FLAGS(0);
+    send_keys(&[kb(VK_MENU.0, 0, down), kb(NO_KEY, 0, down), kb(NO_KEY, 0, up), kb(VK_MENU.0, 0, up)])
 }
 
 const MODS: [(u8, VIRTUAL_KEY); 4] = [(CTRL, VK_CONTROL), (SHIFT, VK_SHIFT), (ALT, VK_MENU), (WIN, VK_LWIN)];
@@ -780,21 +786,29 @@ fn mark_our_input() {
 }
 
 /// Seconds since the *user* last touched the mouse or keyboard. The input
-/// hooks know exactly while they run; otherwise the system's last-input time
-/// (which counts Cube's events too) is a lower bound after Cube sent some.
+/// hooks know exactly once they saw some; before that, and without them, the
+/// system's last-input time (which counts Cube's events too) is a lower bound.
 pub fn user_idle_secs() -> f64 {
-    if let Some(ms) = crate::watch::last_user_input_ms() {
-        return crate::watch::now().saturating_sub(ms) as f64 / 1000.0;
-    }
     let mut li = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    if !unsafe { GetLastInputInfo(&mut li) }.as_bool() {
-        return 0.0;
-    }
-    let sys = unsafe { GetTickCount() }.wrapping_sub(li.dwTime) as f64 / 1000.0;
-    // Input newer than Cube's last event is the user's; else the latest was Cube's.
-    match LAST_POST.lock().unwrap().map(|t| t.elapsed().as_secs_f64()) {
-        Some(ours) if ours <= sys + 0.05 => ours.max(sys),
-        _ => sys,
+    let known = unsafe { GetLastInputInfo(&mut li) }.as_bool();
+    let system = if known { unsafe { GetTickCount() }.wrapping_sub(li.dwTime) as f64 / 1000.0 } else { 0.0 };
+    let ours = LAST_POST.lock().unwrap().map(|t| t.elapsed().as_secs_f64());
+    idle_secs(crate::watch::now(), crate::watch::hook_times(), system, ours)
+}
+
+/// `hooks`: when they started and the last input of yours they saw (0: none).
+/// `system`: seconds since any input, Cube's too. `ours`: since Cube's last.
+fn idle_secs(now: u64, hooks: Option<(u64, u64)>, system: f64, ours: Option<f64>) -> f64 {
+    let since = |ms: u64| now.saturating_sub(ms) as f64 / 1000.0;
+    match hooks {
+        Some((_, last)) if last > 0 => since(last),
+        // Nothing of yours since they started, whatever Cube sent.
+        Some((start, _)) => since(start).max(system),
+        // Input newer than Cube's last event is yours; else the latest was Cube's.
+        None => match ours {
+            Some(ours) if ours <= system + 0.05 => ours.max(system),
+            _ => system,
+        },
     }
 }
 
@@ -808,6 +822,18 @@ pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cubes_own_input_is_not_yours_even_before_you_touch_anything() {
+        // The hooks started 60 s ago and saw nothing of yours. Cube typed 1 s ago.
+        assert_eq!(idle_secs(100_000, Some((40_000, 0)), 1.0, Some(1.0)), 60.0);
+        // You left long before that.
+        assert_eq!(idle_secs(100_000, Some((40_000, 0)), 300.0, None), 300.0);
+        assert_eq!(idle_secs(100_000, Some((40_000, 98_000)), 0.0, Some(0.0)), 2.0);
+        // Without the hooks: input after Cube's own is yours.
+        assert_eq!(idle_secs(100_000, None, 1.0, Some(5.0)), 1.0);
+        assert_eq!(idle_secs(100_000, None, 3.0, Some(3.0)), 3.0);
+    }
 
     #[test]
     fn held_modifiers_count_each_pair_once_and_ignore_the_low_bit() {
