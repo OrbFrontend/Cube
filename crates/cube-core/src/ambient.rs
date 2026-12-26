@@ -41,8 +41,8 @@
 //! away; afterwards it stays in the conversation, so an instruction keeps
 //! applying, and when its look is dropped it moves to the conversation's head.
 //!
-//! All of it is a session, kept on disk (`sessions`): the next start goes on
-//! where this one ended, paused, and older ones can be opened again. The
+//! All of it is a session, kept on disk (`sessions`): it can be opened again
+//! and goes on where it ended, paused (`Session` says which one opens). The
 //! engine saves when it takes in a message, after each model call and before
 //! what it calls for runs, and after that. A call Cube stopped during is
 //! never run again: the model hears that what it did is unknown.

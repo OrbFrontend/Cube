@@ -27,8 +27,7 @@ Getting started
   3. Type what you want done, or run one task: cube agent "rename the files on my Desktop by date"
 
 Usage
-  cube                       Open the terminal UI and continue the last session
-  cube --new                 Start a new session instead
+  cube                       Open the terminal UI in a new session (also cube --new)
   cube --resume [ID]         Continue the session ID, or choose one
   cube sessions              List the saved sessions
   cube --version             Print Cube's version
@@ -244,7 +243,8 @@ fn run() -> Result<(), String> {
         if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
             return Err(usage());
         }
-        return tui::run(ambient::Session::Last, false);
+        // On disk only once you say something (`sessions::Store`).
+        return tui::run(ambient::Session::New, false);
     }
     if matches!(a.rest[0].as_str(), "--new" | "--resume") {
         let new = a.flag("--new");
