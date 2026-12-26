@@ -8,6 +8,9 @@
 //!   history.jsonl  what you saw: activity entries, only ever added to
 //!   images/        what you pasted and the model opened, by its number in the session
 //!   lock           held while a Cube has the session open
+//!   take           there while another Cube asks for it
+//!   running        the shell command that runs in it, while one does
+//!   draft          what you wrote and hadn't sent as Cube closed
 //!   work/          for the shell's temporary files, made by its first command
 //! ```
 //!
@@ -21,6 +24,12 @@
 //! with the conversation, the history and the images up to there. The one it
 //! came from stays as it was, and has the `work/` files both speak of.
 //!
+//! One Cube at a time has a session. Another that is to open it makes `take`
+//! and waits for the lock (`Store::take`). The one that has it looks for that
+//! file (`Store::asked_for`), saves everything and goes on in a new session.
+//! It removes the file instead if it isn't saving the session: what is only in
+//! its memory can't move.
+//!
 //! No screenshots or listings are saved, in debug mode either. Saving never
 //! stops a run: after a failure the session goes on in memory (`trouble`).
 
@@ -30,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use cube_llm::Ttl;
 use cube_llm::transcript::Transcript;
@@ -46,6 +56,15 @@ const VERSION: u64 = 1;
 const CONTEXT: &str = "context.jsonl";
 const HISTORY: &str = "history.jsonl";
 const IMAGES: &str = "images";
+const LOCK: &str = "lock";
+const TAKE: &str = "take";
+const DRAFT: &str = "draft";
+const RUNNING: &str = "running";
+/// Why a session can't be opened, renamed or deleted while another Cube has it.
+pub(crate) const HELD: &str = "another Cube has it open";
+/// How long the Cube that has a session gets to let it go: it may be in the
+/// middle of a step, or stopping a command.
+const TAKE_WITHIN: Duration = Duration::from_secs(15);
 /// The changes may grow to this many bytes, or twice their checkpoint, before
 /// a new checkpoint replaces them.
 const CHANGES: u64 = 1 << 20;
@@ -128,6 +147,8 @@ pub struct Listed {
     pub bytes: u64,
     /// How many files its shell commands left in `work/`.
     pub files: usize,
+    /// A Cube has it open, this one or another.
+    pub held: bool,
 }
 
 fn ids(root: &Path) -> Vec<(String, u64)> {
@@ -162,7 +183,7 @@ pub fn list(root: &Path) -> Vec<Listed> {
         let dir = root.join(&id);
         let meta = read_meta(&dir);
         let (files, _) = measure(&dir.join("work"));
-        Listed { title: meta.title, used: meta.used.max(saved), bytes: measure(&dir).1, files, id }
+        Listed { title: meta.title, used: meta.used.max(saved), bytes: measure(&dir).1, files, held: held(&dir), id }
     })
     .collect()
 }
@@ -207,16 +228,70 @@ fn read_meta(dir: &Path) -> Meta {
 
 const NEWER: &str = "a newer version of Cube saved it. Update Cube to open it";
 
+/// Whether a Cube has the session open.
+fn held(dir: &Path) -> bool {
+    File::open(dir.join(LOCK)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
+}
+
+/// The shell command a Cube runs in the session now. One that was killed may
+/// have left the file.
+pub(crate) fn runs(root: &Path, id: &str) -> Option<String> {
+    let dir = folder(root, id).ok().filter(|d| held(d))?;
+    fs::read_to_string(dir.join(RUNNING)).ok()
+}
+
 /// Hold the session: Err while another Cube does.
 fn hold(dir: &Path) -> Result<File, String> {
-    let f = private().create(true).append(true).open(dir.join("lock")).map_err(|e| e.to_string())?;
-    match f.try_lock() {
+    let f = private().create(true).append(true).open(dir.join(LOCK)).map_err(|e| e.to_string())?;
+    let mut locked = f.try_lock();
+    // `held` has the lock for a moment to find out: that is no Cube with it open.
+    for _ in 0..3 {
+        if !matches!(locked, Err(TryLockError::WouldBlock)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        locked = f.try_lock();
+    }
+    match locked {
+        // Deleted between opening the file and locking it.
+        Ok(()) if !dir.join(LOCK).exists() => Err("it was just deleted".into()),
         Ok(()) => Ok(f),
-        Err(TryLockError::WouldBlock) => Err("another Cube has it open".into()),
+        Err(TryLockError::WouldBlock) => Err(HELD.into()),
         // A disk without locks: better unguarded than not saved.
         Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(f),
         Err(TryLockError::Error(e)) => Err(e.to_string()),
     }
+}
+
+/// Hold the session, asking the Cube that has it to let it go. `wait` takes a
+/// moment, and is false once this Cube no longer wants it.
+fn take_over(dir: &Path, mut wait: impl FnMut() -> bool) -> Result<File, String> {
+    match hold(dir) {
+        Err(e) if e == HELD => {}
+        done => return done,
+    }
+    let ask = dir.join(TAKE);
+    private().create(true).append(true).open(&ask).map_err(|e| e.to_string())?;
+    let since = Instant::now();
+    let taken = loop {
+        // Looked for before the lock is tried: whoever gets the lock removes it too.
+        let refused = !ask.exists();
+        match hold(dir) {
+            Err(e) if e == HELD => {}
+            done => break done,
+        }
+        if refused {
+            break Err(format!("{HELD} and can't hand it over"));
+        }
+        if since.elapsed() >= TAKE_WITHIN {
+            break Err(format!("{HELD} and didn't let it go. Quit that one first"));
+        }
+        if !wait() {
+            break Err(HELD.into());
+        }
+    };
+    let _ = fs::remove_file(&ask);
+    taken
 }
 
 /// Open files readable only by you.
@@ -347,12 +422,25 @@ impl Store {
 
     /// Open a session, taking its lock. An Err leaves it as it was.
     pub(crate) fn open(root: &Path, id: &str, on: bool) -> Result<(Self, Loaded), String> {
+        Self::open_with(root, id, on, hold)
+    }
+
+    /// `open`, also a session another Cube has open: that one is asked to save
+    /// it and let it go. `wait` is as in `take_over`.
+    pub(crate) fn take(root: &Path, id: &str, on: bool, wait: impl FnMut() -> bool) -> Result<(Self, Loaded), String> {
+        Self::open_with(root, id, on, |dir| take_over(dir, wait))
+    }
+
+    fn open_with(root: &Path, id: &str, on: bool, hold: impl FnOnce(&Path) -> Result<File, String>) -> Result<(Self, Loaded), String> {
         let dir = folder(root, id)?;
         // Before the lock too: a newer Cube's session isn't touched.
         if read_meta(&dir).v > VERSION {
             return Err(NEWER.into());
         }
         let lock = hold(&dir)?;
+        // One left by a Cube that was killed while it waited.
+        let _ = fs::remove_file(dir.join(TAKE));
+        let _ = fs::remove_file(dir.join(RUNNING));
         let mut meta = read_meta(&dir);
         let mut loaded = load(&dir)?;
         meta.v = VERSION;
@@ -397,7 +485,21 @@ impl Store {
         self.trouble.take()
     }
 
-    fn saves(&self) -> bool {
+    /// Whether another Cube asks for this session. One that isn't saved stays
+    /// here, and the other hears so.
+    pub(crate) fn asked_for(&self) -> bool {
+        let Some(ask) = self.dir.as_ref().filter(|_| self.lock.is_some()).map(|d| d.join(TAKE)) else { return false };
+        if !ask.exists() {
+            return false;
+        }
+        if !self.saves() {
+            let _ = fs::remove_file(ask);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn saves(&self) -> bool {
         self.on && self.made && !self.failed
     }
 
@@ -498,6 +600,38 @@ impl Store {
             self.state.insert("sent".into(), json!(self.sent));
             self.save_images();
         }
+    }
+
+    /// A shell command started, or (None) none runs any more: for other Cubes
+    /// (`runs`), so not worth an error.
+    pub(crate) fn running(&self, command: Option<&str>) {
+        let Some(path) = self.dir.as_ref().filter(|_| self.made).map(|d| d.join(RUNNING)) else { return };
+        let _ = match command {
+            Some(c) if self.saves() => replace(&path, c.as_bytes()),
+            _ => fs::remove_file(path),
+        };
+    }
+
+    /// See `Handle::keep_draft`.
+    pub(crate) fn keep_draft(&mut self, text: &str, new: bool) {
+        if new && !self.made && self.on {
+            self.meta.title = title_of(text);
+            self.make();
+            self.save_images();
+        }
+        if self.saves()
+            && let Some(dir) = &self.dir
+        {
+            let kept = replace(&dir.join(DRAFT), text.as_bytes());
+            self.did(kept);
+        }
+    }
+
+    pub(crate) fn take_draft(&self) -> Option<String> {
+        let path = self.dir.as_ref().filter(|_| self.made)?.join(DRAFT);
+        let text = fs::read_to_string(&path).ok()?;
+        let _ = fs::remove_file(path);
+        Some(text)
     }
 
     /// The number the next image pasted gets.
@@ -745,7 +879,8 @@ impl Store {
         let sent = if self.leaving { std::mem::take(&mut self.sent) } else { vec![] };
         if self.on && self.made {
             // The disk may have room again: a whole checkpoint makes up for what is missing.
-            let closed = if self.failed {
+            // Nor has anything been saved if no engine ran since it was opened.
+            let closed = if self.failed || self.base == 0 && !transcript.is_null() {
                 self.try_checkpoint(transcript, state)
             } else {
                 self.save(vec![], state);
@@ -896,9 +1031,12 @@ pub(crate) fn delete(root: &Path, id: &str, keep: Option<&Path>) -> Result<(), S
         cube_dirs::make_private(keep.parent().unwrap_or(keep)).map_err(|e| e.to_string())?;
         fs::rename(&work, keep).map_err(|e| format!("its files couldn't be moved to {}: {e}", keep.display()))?;
     }
-    // Windows deletes no open file.
+    // Held until it is gone, so no Cube opens it meanwhile. But Windows
+    // deletes no open file.
+    let lock = (!cfg!(windows)).then_some(lock);
+    let deleted = fs::remove_dir_all(&dir).map_err(|e| e.to_string());
     drop(lock);
-    fs::remove_dir_all(&dir).map_err(|e| e.to_string())
+    deleted
 }
 
 /// Make a session of what an older Cube kept: the messages, and why the
@@ -1123,6 +1261,58 @@ mod tests {
         for bad in ["", "..", "../x", "a/b", "nope"] {
             assert!(Store::open(&root, bad, true).is_err() && delete(&root, bad, None).is_err(), "{bad:?}");
         }
+    }
+
+    /// Wait for a lock let go of: a process another test starts just then has
+    /// a copy of it for a moment.
+    fn released(dir: &Path) -> bool {
+        (0..200).any(|_| !held(dir) || { std::thread::sleep(Duration::from_millis(5)); false })
+    }
+
+    #[test]
+    fn others_see_the_command_that_runs() {
+        let root = Temp::new("running");
+        let (id, dir) = crashed(&root);
+        let (s, _) = Store::open(&root, &id, true).unwrap();
+        s.running(Some("cargo test"));
+        assert_eq!(runs(&root, &id).as_deref(), Some("cargo test"));
+        s.running(None);
+        assert_eq!(runs(&root, &id), None);
+        // Killed while it ran: nothing runs.
+        s.running(Some("cargo test"));
+        drop(s);
+        assert!(released(&dir));
+        assert_eq!(runs(&root, &id), None);
+        assert!(Store::open(&root, &id, true).is_ok() && !dir.join(RUNNING).exists());
+    }
+
+    #[test]
+    fn a_session_moves_to_the_cube_that_asks() {
+        let root = Temp::new("take");
+        let (id, dir) = crashed(&root);
+        let (mut s, l) = Store::open(&root, &id, true).unwrap();
+        assert!(held(&dir) && list(&root)[0].held && !s.asked_for());
+        // It saves what it has and lets go: the other one has all of it.
+        let mut state = Some(State { ended: Some("done".into()), ..l.state });
+        let let_go = || {
+            assert!(s.asked_for());
+            s.close(&Value::Null, state.take().unwrap());
+            true
+        };
+        let (mut s, l) = Store::take(&root, &id, true, let_go).unwrap();
+        assert_eq!(l.state.ended.as_deref(), Some("done"));
+        assert!(held(&dir) && !dir.join(TAKE).exists());
+        // One that is only in memory can't move, and says so.
+        s.set_on(false);
+        let refuse = || !s.asked_for();
+        assert!(Store::take(&root, &id, true, refuse).err().unwrap().contains("can't hand it over"));
+        // Given up: nothing is left that asks.
+        s.set_on(true);
+        assert_eq!(Store::take(&root, &id, true, || false).err().unwrap(), HELD);
+        assert!(!s.asked_for() && !dir.join(TAKE).exists());
+        // Finding out who has a session never keeps it from being opened.
+        drop(s);
+        assert!(released(&dir) && Store::open(&root, &id, true).is_ok());
     }
 
     #[test]

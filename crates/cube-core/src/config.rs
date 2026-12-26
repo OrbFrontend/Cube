@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -354,8 +355,29 @@ impl Config {
         Some(c)
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        write(&path(), self)
+    /// Save what changed since `before`, as this Cube last read or saved it.
+    /// Another Cube may have saved its own changes since: those stay.
+    pub fn save(&self, before: &Self) -> Result<(), String> {
+        self.save_to(&path(), before)
+    }
+
+    fn save_to(&self, path: &std::path::Path, before: &Self) -> Result<(), String> {
+        std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(|e| e.to_string())?;
+        let _alone = alone(path);
+        let saved = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return write(path, self),
+            Err(e) => return Err(e.to_string()),
+        };
+        let Some(saved) = Self::parse(&saved) else {
+            // It may hold keys: kept, not written over.
+            std::fs::copy(path, path.with_extension("damaged.json")).map_err(|e| e.to_string())?;
+            return write(path, self);
+        };
+        let json = |c: &Self| serde_json::to_value(c).map_err(|e| e.to_string());
+        let mut all = json(&saved)?;
+        carry(&json(before)?, &json(self)?, &mut all);
+        write(path, &Self::deserialize(all).map_err(|e| e.to_string())?)
     }
 
     /// Whether the always-on tool `name` is on.
@@ -444,6 +466,66 @@ fn debug_mode(asked: Option<&str>, release: bool) -> bool {
     }
 }
 
+/// Make in `to` the changes that lead from `before` to `after`, and no others.
+fn carry(before: &Value, after: &Value, to: &mut Value) {
+    if before == after {
+        return;
+    }
+    match (before, after, &mut *to) {
+        (Value::Object(b), Value::Object(a), Value::Object(t)) => {
+            for k in b.keys().filter(|k| !a.contains_key(*k)) {
+                t.remove(k);
+            }
+            for (k, new) in a {
+                match (b.get(k), t.get_mut(k)) {
+                    (Some(old), Some(at)) => carry(old, new, at),
+                    (Some(old), None) if old == new => {}
+                    (None, Some(at)) if new.is_object() => carry(&Value::Object(Default::default()), new, at),
+                    _ => _ = t.insert(k.clone(), new.clone()),
+                }
+            }
+        }
+        // Lists both changed: what went goes, what came is added.
+        (Value::Array(b), Value::Array(a), Value::Array(t)) if t != b => {
+            t.retain(|v| !b.contains(v) || a.contains(v));
+            let new: Vec<_> = a.iter().filter(|v| !b.contains(v) && !t.contains(v)).cloned().collect();
+            t.extend(new);
+        }
+        _ => *to = after.clone(),
+    }
+}
+
+/// Keep other Cubes from changing the files beside `path` until it is dropped.
+/// None on a disk without locks: better unguarded than not at all.
+fn alone(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(path.with_file_name("lock")).ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+/// Take the mouse and keyboard, which all Cubes share: Err while another has
+/// them, None on a disk without locks.
+pub(crate) fn take_desk() -> Result<Option<std::fs::File>, ()> {
+    take_desk_in(&dir())
+}
+
+fn take_desk_in(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let Ok(f) = o.open(dir.join("acting")) else { return Ok(None) };
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(_) => Ok(None),
+    }
+}
+
 /// How big a log in the settings folder grows before a new one starts.
 const LOG_BYTES: u64 = 1 << 20;
 
@@ -456,7 +538,10 @@ pub fn open_log(name: &str) -> Option<std::fs::File> {
 }
 
 fn open_capped(path: &std::path::Path, cap: u64) -> Option<std::fs::File> {
-    if std::fs::metadata(path).is_ok_and(|m| m.len() >= cap) {
+    let full = || std::fs::metadata(path).is_ok_and(|m| m.len() >= cap);
+    // Looked at again once no other Cube can be doing the same: a second
+    // rename would put the new log over the full one.
+    if full() && let _alone = alone(path) && full() {
         let ext = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
         let _ = std::fs::rename(path, path.with_extension(format!("1{ext}")));
     }
@@ -488,7 +573,6 @@ pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs:
 /// Write JSON atomically, readable only by you: config.json can hold a key.
 fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = create_private(&tmp).map_err(|e| e.to_string())?;
@@ -692,6 +776,53 @@ mod tests {
         assert!(debug_mode(None, false) && !debug_mode(None, true));
         assert!(debug_mode(Some(""), false) && !debug_mode(Some(""), true));
         assert!(debug_mode(Some("1"), true) && !debug_mode(Some("0"), false));
+    }
+
+    #[test]
+    fn two_cubes_keep_each_others_settings() {
+        let dir = std::env::temp_dir().join(format!("cube-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let read = || Config::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let rule = |name: &str| crate::security::Rule { name: name.into(), pattern: name.into(), ..Default::default() };
+        let start = Config { security_rules: vec![rule("old")], ..Config::default() };
+        start.save_to(&path, &start).unwrap();
+        // Both started from the same settings, and neither reads the other's.
+        let mut one = start.clone();
+        one.api_keys.insert("https://one/v1".into(), "key one".into());
+        one.security_rules.push(rule("one"));
+        one.quiet_secs = 3.0;
+        one.save_to(&path, &start).unwrap();
+        let mut two = start.clone();
+        two.api_keys.insert("https://two/v1".into(), "key two".into());
+        two.security_rules = vec![rule("two")];
+        two.notify = false;
+        two.save_to(&path, &start).unwrap();
+        let both = read();
+        assert_eq!(both.api_keys.values().collect::<Vec<_>>(), ["key one", "key two"]);
+        assert_eq!(both.security_rules, [rule("one"), rule("two")]);
+        assert_eq!((both.quiet_secs, both.notify), (3.0, false));
+        // What one takes back goes, and only that.
+        let mut less = one.clone();
+        less.api_keys.clear();
+        less.save_to(&path, &one).unwrap();
+        assert_eq!(read().api_keys.values().collect::<Vec<_>>(), ["key two"]);
+        // One that can't be read is kept.
+        std::fs::write(&path, "{ \"api_keys\": oops").unwrap();
+        less.save_to(&path, &less).unwrap();
+        assert!(read() == less && std::fs::read_to_string(dir.join("config.damaged.json")).unwrap().contains("oops"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_cube_at_a_time_acts() {
+        let dir = std::env::temp_dir().join(format!("cube-desk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = take_desk_in(&dir);
+        assert!(matches!(one, Ok(Some(_))) && take_desk_in(&dir).is_err());
+        drop(one);
+        assert!(matches!(take_desk_in(&dir), Ok(Some(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

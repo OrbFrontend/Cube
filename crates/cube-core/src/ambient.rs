@@ -477,7 +477,10 @@ pub const SECURITY_PAUSE: &str = "a security rule";
 pub const COMPACT_PAUSED: &str = "Resume Cube first, then /compact";
 
 /// What a model call answers when pausing ended it.
-const LOOK_PAUSED: &str = "Model request stopped: Cube was paused";
+const LOOK_PAUSED: &str = "Model request stopped: Cube was paused, or its session opened in another Cube";
+
+/// How often the engine's side looks whether another Cube asks for the session.
+const TAKE_POLL: Duration = Duration::from_millis(250);
 
 /// How often the gesture thread reads the gesture's counter.
 const GESTURE_POLL: Duration = Duration::from_millis(20);
@@ -538,6 +541,30 @@ fn follow_gesture(pause: Weak<Pause>) {
         }
         seen = taps;
     }
+}
+
+/// Tell the engine when another Cube is to open the session, for as long as
+/// anyone can tell it something.
+fn follow_takers(shared: Weak<Board>, tx: Weak<Sender<Cmd>>, wanted: Arc<AtomicBool>) {
+    loop {
+        std::thread::sleep(TAKE_POLL);
+        let (Some(shared), Some(tx)) = (shared.upgrade(), tx.upgrade()) else { return };
+        notice_taker(&shared, &tx, &wanted);
+    }
+}
+
+/// If another Cube asks for the session, what is going on in it ends (`wanted`),
+/// what you send from now on is for a new one, and the engine hands it over.
+fn notice_taker(shared: &Board, tx: &Sender<Cmd>, wanted: &AtomicBool) {
+    let s = shared.lock();
+    let mut store = s.store();
+    // Being left, it is let go anyway.
+    if store.leaving() || !store.asked_for() {
+        return;
+    }
+    store.leave();
+    wanted.store(true, Ordering::SeqCst);
+    let _ = tx.send(Cmd::HandOver { id: store.id().into(), asked: s.log_end() });
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -603,6 +630,9 @@ pub enum Cmd {
     /// Delete the session open now, for a new one; and where to move the
     /// files its commands left, to keep them.
     Delete { id: String, keep: Option<PathBuf>, asked: u64 },
+    /// Another Cube is to open the session `id`: save it, let it go, and go
+    /// on in a new one; and the number the next log entry had.
+    HandOver { id: String, asked: u64 },
 }
 
 /// What a connected app shows the user itself: Cube doesn't notify for it.
@@ -672,7 +702,7 @@ pub struct Frontend {
 #[derive(Clone)]
 pub struct Handle {
     pub shared: Arc<Board>,
-    tx: Sender<Cmd>,
+    tx: Arc<Sender<Cmd>>,
     /// The same switch as `Shared::pause`: flip it where the user asks.
     pub pause: Arc<Pause>,
     /// The apps connected now, the last to say hello last.
@@ -685,7 +715,7 @@ pub fn channel() -> (Handle, Receiver<Cmd>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Board::default());
     let pause = shared.lock().pause.clone();
-    (Handle { shared, tx, pause, frontends: Default::default(), abort: Default::default() }, rx)
+    (Handle { shared, tx: Arc::new(tx), pause, frontends: Default::default(), abort: Default::default() }, rx)
 }
 
 impl Handle {
@@ -822,8 +852,8 @@ impl Handle {
         self.send(Cmd::New(asked))
     }
 
-    /// Open the session `id` instead of this one, paused. If it can't be
-    /// opened, Cube stays in this one and says why in the log.
+    /// Open the session `id` instead of this one, paused. If another Cube has
+    /// it open, that one saves it and lets it go first. If it can't be opened, Cube stays in this one and says why in the log.
     pub fn open_session(&self, id: &str) -> Result<(), String> {
         if self.session().0 == id {
             return Ok(());
@@ -863,6 +893,13 @@ impl Handle {
         self.shared.lock().store().root()
     }
 
+    /// The shell command that another Cube runs in the session `id` now:
+    /// opening the session here stops it.
+    pub fn runs_elsewhere(&self, id: &str) -> Option<String> {
+        let (open, root) = (self.session().0, self.sessions_root());
+        if open == id { None } else { sessions::runs(&root, id) }
+    }
+
     pub fn rename_session(&self, id: &str, title: &str) -> Result<(), String> {
         if title.trim().is_empty() {
             return Err("a session needs a title".into());
@@ -898,6 +935,22 @@ impl Handle {
         self.send(Cmd::Config(Box::new(cfg)))
     }
 
+    /// Keep what you wrote and didn't send, with the images it mentions, for
+    /// whoever opens the session next. Only with `new` does it start a
+    /// session on disk where there is none yet.
+    pub fn keep_draft(&self, text: &str, images: &[Pasted], new: bool) {
+        if text.trim().is_empty() || self.shared.lock().store().leaving() {
+            return;
+        }
+        let (text, _) = self.keep(text, images);
+        self.shared.lock().store().keep_draft(&text, new);
+    }
+
+    /// What `keep_draft` kept in this session, once.
+    pub fn take_draft(&self) -> Option<String> {
+        self.shared.lock().store().take_draft()
+    }
+
     /// Quit: the engine ends what it may be waiting on (a model call, a
     /// desktop dialog) and reads this at once.
     pub fn quit(&self) {
@@ -924,6 +977,8 @@ pub struct Link {
     asked: AtomicU64,
     /// The open session's conversation while no engine has it.
     parked: Mutex<Option<Parked>>,
+    /// Another Cube waits for the session: model calls end at once.
+    wanted: Arc<AtomicBool>,
 }
 
 /// A conversation between two engines: read from disk, or left by one that
@@ -986,7 +1041,10 @@ impl Link {
     pub fn new(handle: &Handle, rx: Receiver<Cmd>) -> Self {
         let gesture = Arc::downgrade(&handle.pause);
         std::thread::spawn(move || follow_gesture(gesture));
-        Self::without_gesture(handle, rx)
+        let link = Self::without_gesture(handle, rx);
+        let (shared, tx, wanted) = (Arc::downgrade(&handle.shared), Arc::downgrade(&handle.tx), link.wanted.clone());
+        std::thread::spawn(move || follow_takers(shared, tx, wanted));
+        link
     }
 
     fn without_gesture(handle: &Handle, rx: Receiver<Cmd>) -> Self {
@@ -999,7 +1057,23 @@ impl Link {
             frontends: handle.frontends.clone(),
             asked: AtomicU64::new(0),
             parked: Mutex::new(None),
+            wanted: Arc::default(),
         }
+    }
+
+    /// Another Cube waits for the session.
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::SeqCst)
+    }
+
+    /// Open a saved session, from another Cube if one has it open. Should one
+    /// ask for the session open here meanwhile, the wait ends, and `crossed` is set.
+    fn take(&self, root: &std::path::Path, id: &str, on: bool, crossed: &mut bool) -> Result<(Store, Loaded), String> {
+        Store::take(root, id, on, || {
+            overlay::pump(0.05);
+            *crossed = self.store(|s| s.asked_for());
+            !self.abort.load(Ordering::SeqCst) && !*crossed
+        })
     }
 
     /// Change the open session. Lock `shared` first if you need both.
@@ -1020,7 +1094,9 @@ impl Link {
             // With saving off a conversation is over once Cube quits.
             Session::Last => sessions::last(root).filter(|_| cfg.save_sessions),
         };
-        let opened = id.map(|id| Store::open(root, &id, cfg.save_sessions));
+        // Only one you name is taken from another Cube.
+        let named = matches!(start.session, Session::Id(_));
+        let opened = id.map(|id| if named { self.take(root, &id, cfg.save_sessions, &mut false) } else { Store::open(root, &id, cfg.save_sessions) });
         let (store, loaded, failed) = match opened {
             Some(Ok((store, loaded))) => (store, Some(loaded), None),
             Some(Err(e)) => (Store::new(root, cfg.save_sessions), None, Some(e)),
@@ -1028,8 +1104,10 @@ impl Link {
         };
         let parked = self.enter(store, loaded, 0, |old| old.close(&Value::Null, Default::default()));
         *self.parked.lock().unwrap() = Some(parked);
-        if let Some(e) = failed {
-            self.log(Kind::Error, format!("Could not open the session: {e}. This is a new one."));
+        match failed {
+            Some(e) if !named && e == sessions::HELD => self.log_status(Kind::Info, "New session: another Cube has your last one open. To go on with that one here, open it from the list of sessions."),
+            Some(e) => self.log(Kind::Error, format!("Could not open the session: {e}. This is a new one.")),
+            None => {}
         }
     }
 
@@ -1061,6 +1139,54 @@ impl Link {
         }
         s.log.iter().for_each(|e| store.log(e));
         *now = store;
+        // That was about the one before.
+        self.wanted.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the Cube that asked for the session still waits, and it can go:
+    /// saving may have failed, or been turned off. If not, it stays here.
+    fn still_wanted(&self) -> bool {
+        let s = self.shared.lock();
+        let mut store = s.store();
+        let wanted = store.asked_for();
+        if !wanted {
+            store.stay();
+            self.wanted.store(false, Ordering::SeqCst);
+        }
+        wanted
+    }
+
+    /// Say where the session `title` went.
+    fn handed_over(&self, title: &str) {
+        self.log_status(Kind::Info, format!("“{title}” was opened in another Cube and goes on there. This is a new session."));
+    }
+
+    /// `Cmd::HandOver` while no engine runs: what waits for one goes along.
+    fn hand_over_parked(&self, id: &str, asked: u64) {
+        if self.store(|s| s.id() != id) || !self.still_wanted() {
+            return;
+        }
+        let Some(Parked { mut transcript, mut state }) = self.parked.lock().unwrap().take() else { return };
+        for c in std::mem::take(&mut *self.deferred.lock().unwrap()) {
+            let (text, at, images) = match c {
+                Cmd::Say(text, at, images) => (text, at, images),
+                Cmd::Run(Some(text), at, images) => (text, clock::ms_at(at), images),
+                _ => continue,
+            };
+            let mut s = self.shared.lock();
+            if !s.sent.is_empty() {
+                s.sent.remove(0);
+            }
+            let mut store = s.store();
+            state.unread.push((at, store.add_images(&text, images)));
+            store.took();
+        }
+        let (title, root, on) = self.store(|s| (s.title().to_string(), s.root(), s.saves()));
+        let from = self.shared.lock().sent_since(asked);
+        let whole = transcript.checkpoint();
+        let parked = self.enter(Store::new(&root, on), None, from, |old| old.close(&whole, state));
+        *self.parked.lock().unwrap() = Some(parked);
+        self.handed_over(&title);
     }
 
     /// End the session: Cube quits.
@@ -1115,8 +1241,9 @@ impl Link {
 
     /// A model client that ends its calls when Cube quits or pauses.
     fn client(&self, cfg: &Config) -> Client {
-        let paused = self.pause.on.clone();
-        let mut client = cfg.client().with_abort(self.abort.clone()).with_halt(move || paused.load(Ordering::SeqCst), LOOK_PAUSED);
+        let (paused, wanted) = (self.pause.on.clone(), self.wanted.clone());
+        let halt = move || paused.load(Ordering::SeqCst) || wanted.load(Ordering::SeqCst);
+        let mut client = cfg.client().with_abort(self.abort.clone()).with_halt(halt, LOOK_PAUSED);
         // The provider that holds the session's cache is found by it again.
         client.session = self.store(|s| s.route().to_string());
         client
@@ -1237,6 +1364,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
                 Ok(Cmd::Config(c)) => break Some(*c),
                 Ok(Cmd::Quit) | Err(_) => break None,
                 Ok(c @ (Cmd::Say(..) | Cmd::Run(..) | Cmd::New(_) | Cmd::Open(..) | Cmd::Rewind { .. } | Cmd::Compact(_) | Cmd::Delete { .. })) => link.deferred.lock().unwrap().push(c),
+                Ok(Cmd::HandOver { id, asked }) => link.hand_over_parked(&id, asked),
                 // Nothing is open to answer.
                 Ok(Cmd::Answer(..) | Cmd::Reply(..)) => {}
             }
@@ -1577,6 +1705,9 @@ struct Engine<'a> {
     watches: std::collections::HashMap<u32, Watch>,
     /// Screen mode: the display your front window is on.
     here: Option<screen::Display>,
+    /// Cube's terminal is on no desktop (SSH), and none can be used from
+    /// here: what you write is answered without one.
+    no_desktop: bool,
     /// The view of the last look (dead spots belong to it).
     last_view: Option<u32>,
     last_look: Option<Instant>,
@@ -1844,6 +1975,7 @@ impl<'a> Engine<'a> {
             answered: vec![],
             watches: Default::default(),
             here: None,
+            no_desktop: false,
             last_view: None,
             last_look: None,
             follow_up: false,
@@ -1937,6 +2069,20 @@ impl Engine<'_> {
                 Cmd::Open(id, asked) => self.switch(Some(&id), asked),
                 Cmd::Rewind { look, asked } => self.rewind(look, asked),
                 Cmd::Compact(focus) => self.compact_now(focus.as_deref()),
+                Cmd::HandOver { id, asked } => {
+                    if self.link.store(|s| s.id() == id) {
+                        // All of it is on disk before it goes.
+                        self.save();
+                        if self.link.still_wanted() {
+                            let title = self.link.store(|s| s.title().to_string());
+                            self.switch(None, asked);
+                            self.link.handed_over(&title);
+                        } else {
+                            self.save();
+                            self.relook();
+                        }
+                    }
+                }
                 Cmd::Delete { id, keep, asked } => {
                     let root = self.link.store(|s| s.root());
                     if self.link.store(|s| s.id() == id) {
@@ -2145,7 +2291,24 @@ impl Engine<'_> {
         let (root, on) = (self.link.store(|s| s.root()), self.cfg.save_sessions);
         let opened = match id {
             None => Ok((Store::new(&root, on), None)),
-            Some(id) => Store::open(&root, id, on).map(|(s, l)| (s, Some(l))),
+            Some(id) => {
+                let mut crossed = false;
+                let mut taken = self.link.take(&root, id, on, &mut crossed);
+                if crossed && taken.is_err() {
+                    self.save();
+                    // Two Cubes that ask for each other's session would both
+                    // wait: this one lets go first, then asks again. The other
+                    // may have done the same, and no longer ask.
+                    if self.link.store(|s| s.saves()) {
+                        self.let_go(&root, asked);
+                        taken = self.link.take(&root, id, on, &mut false);
+                        if taken.is_err() {
+                            self.link.store(|s| s.set_on(on));
+                        }
+                    }
+                }
+                taken.map(|(s, l)| (s, Some(l)))
+            }
         };
         let (store, loaded) = match opened {
             Ok(o) => o,
@@ -2159,6 +2322,17 @@ impl Engine<'_> {
         }
         let parked = self.link.enter(store, loaded, from, |old| old.close(&whole, state));
         self.install(parked);
+    }
+
+    /// Close this session for the Cube that asks for it, on the way to another.
+    /// What the user sent since the log entry `asked` waits in one that isn't
+    /// on disk.
+    fn let_go(&mut self, root: &std::path::Path, asked: u64) {
+        let (whole, state) = self.leave_as_is();
+        let from = self.link.shared.lock().sent_since(asked);
+        let parked = self.link.enter(Store::new(root, false), None, from, |old| old.close(&whole, state));
+        self.install(parked);
+        self.link.store(|s| s.leave());
     }
 
     /// The session asked for can't be had: go on in this one, and say why.
@@ -2563,6 +2737,9 @@ impl Engine<'_> {
         if self.ctx.opts.code.is_none() {
             on.retain(|t| *t != crate::tools::NAME);
         }
+        if self.no_desktop {
+            on.retain(|t| *t != "computer");
+        }
         on
     }
 
@@ -2743,6 +2920,7 @@ impl Engine<'_> {
     /// second pid between the exclusion check and the window lookup.
     fn follow_front(&mut self) -> Result<(), String> {
         self.until = None;
+        self.no_desktop = false;
         if self.inbox.is_empty() && self.earlier.is_empty() && self.heard.is_empty() {
             self.track_target();
             return Err("Waiting for your first message".into());
@@ -2767,18 +2945,25 @@ impl Engine<'_> {
         if self.tools_on().is_empty() {
             return Err("No tools are on · turn one on in Settings › Tools".into());
         }
-        if let Some(why) = session::screen_unavailable() {
+        let blocked = session::screen_unavailable().or_else(|| session::secure_input().then_some("Secure keyboard input is active"));
+        // Over SSH that is another keyboard and screen than yours.
+        if let Some(why) = blocked.filter(|_| self.home.is_some()) {
             return Err(why.into());
-        }
-        if session::secure_input() {
-            return Err("Secure keyboard input is active".into());
         }
         // Before Cube's own window: a chat there spends too.
         if self.over_budget() {
             self.until = Some(format!("Waiting for hourly spend to drop below ${:.2}.", self.cfg.budget_per_hour));
             return Err(format!("Model spending reached ${:.2} over the past hour", self.cfg.budget_per_hour));
         }
-        let pid = ax::frontmost_pid().map_err(|e| e.to_string())?;
+        let front = blocked.map_or_else(|| ax::frontmost_pid().map_err(|e| e.to_string()), |why| Err(why.into()));
+        let pid = match front {
+            Ok(pid) => pid,
+            Err(why) if self.home.is_none() => {
+                self.no_desktop = true;
+                return Err(format!("No desktop to work on from here ({why})"));
+            }
+            Err(why) => return Err(why),
+        };
         if let Some(why) = self.own(pid) {
             return Err(why.into());
         }
@@ -2867,7 +3052,11 @@ impl Engine<'_> {
         if let Err(e) = self.follow_front() {
             self.hold(Some(e.clone()));
             self.held_up("on hold");
-            let own = e == TERMINAL_IN_FRONT || e == APP_IN_FRONT;
+            let own = e == TERMINAL_IN_FRONT || e == APP_IN_FRONT || self.no_desktop;
+            // There is no app to go to: a run is answered as a message is.
+            if self.no_desktop && self.run.take().is_some() {
+                self.link.log(Kind::Error, e.clone());
+            }
             // A run: back to the app you were in, where the look comes at once.
             if own && let Some(Run::Switch(by)) = self.run {
                 self.run = Some(Run::Look);
@@ -3272,7 +3461,8 @@ impl Engine<'_> {
             return Ok(());
         }
         self.catch_up();
-        if self.sync_pause() {
+        // Or another Cube waits for the session.
+        if self.sync_pause() || self.link.wanted() {
             self.relook_view(view);
             return Ok(());
         }
@@ -3311,6 +3501,11 @@ impl Engine<'_> {
             self.ctx.release_cursor();
             self.link.log(Kind::Pause, "Dropped the look in progress");
             self.relook_view(view);
+            return Ok(());
+        }
+        // Ended for the Cube that waits for the session: what you said is read there.
+        if result.is_err() && self.link.wanted() {
+            self.ctx.release_cursor();
             return Ok(());
         }
         self.last_look = Some(Instant::now());
@@ -3383,7 +3578,9 @@ impl Engine<'_> {
         // Only the tools it was given: one that's off is refused, and it hears why.
         let setting = if call.name == crate::tools::VIEW { crate::tools::NAME } else { &call.name };
         if !on.contains(&setting) {
-            let why = if crate::config::TOOLS.iter().any(|t| t.0 == setting) {
+            let why = if self.no_desktop && setting == "computer" {
+                "Not run: there is no desktop to work on from where the user runs Cube now.".into()
+            } else if crate::config::TOOLS.iter().any(|t| t.0 == setting) {
                 format!("The user turned the {setting} tool off in settings: {} was not run. Use only the tools you have.", call.name)
             } else {
                 format!("unknown tool {}", call.name)
@@ -3563,11 +3760,13 @@ impl Engine<'_> {
             self.job_ended(&at, ended);
         }
         let (at, name, whole, shown) = (clock(), ready.name(), ready.whole(), ready.shown());
+        self.link.store(|s| s.running(Some(&shown)));
         // Pausing or quitting stops a command that is running.
         let (pause, abort) = (self.link.pause.clone(), self.link.abort.clone());
         let job = Job::start(move |halt| ready.run(halt), move || pause.is_on() || abort.load(Ordering::SeqCst));
         loop {
             if let Some(ended) = job.wait(Duration::from_millis(50)) {
+                self.link.store(|s| s.running(None));
                 return Some(ended);
             }
             // Paused or quitting, it ends by itself, at once.
@@ -3607,6 +3806,7 @@ impl Engine<'_> {
     fn take_job(&mut self) -> Option<(String, Job)> {
         let job = self.job.take()?;
         self.link.shared.lock().background = None;
+        self.link.store(|s| s.running(None));
         Some(job)
     }
 
@@ -3843,6 +4043,13 @@ impl Engine<'_> {
             self.link.log(Kind::Yield, format!("Skipped desktop actions · {steps}"));
             self.not_approved(answer, &steps);
             return Ok(());
+        }
+        // Another Cube's clicks would land among these. First, as they count
+        // as yours in the wait for a quiet moment.
+        let desk = agent::Desk::take(|| !self.link.pause.is_on() && !self.link.wrote() && !self.link.abort.load(Ordering::SeqCst));
+        if desk.is_none() && !self.link.pause.is_on() && !self.link.wrote() {
+            self.relook_view(view);
+            return self.skip(format!("Skipped {steps} (another Cube is using the mouse and keyboard)"), "Not done: another Cube is using the mouse and keyboard. Look again.");
         }
         // Answering an approval means switching to Cube: allow longer to come back.
         match self.wait_for_quiet(Duration::from_secs(if plan.needs_ok { 20 } else { 10 })) {
@@ -4883,9 +5090,223 @@ mod tests {
         e.handle_cmds();
         let (h2, link2) = started(&root, Session::Last);
         assert_ne!(h.session().0, h2.session().0);
-        assert!(texts(&h2).iter().any(|t| t.contains("another Cube has it open")));
-        assert!(engine(&link2).said().is_empty());
+        assert!(texts(&h2).iter().any(|t| t.contains("another Cube has your last one open")));
+        let e2 = engine(&link2);
+        assert!(e2.said().is_empty());
+        drop(e2);
         drop(e);
+        drop((h, link, h2, link2));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Runs `engine`'s side as `main_loop` and `follow_takers` do, until its session moved.
+    fn hands_over(h: &Handle, e: &mut Engine, id: &str) {
+        let t = Instant::now();
+        while h.session().0 == id {
+            assert!(t.elapsed() < Duration::from_secs(10), "it never moved");
+            notice_taker(&h.shared, &h.tx, &e.link.wanted);
+            e.handle_cmds();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn opening_a_session_another_cube_has_moves_it() {
+        let root = temp("moves");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        talked(&h, &mut e);
+        let a = h.session();
+        let (said, turns, unread) = (said_texts(&e), e.transcript.looks().count(), e.unread().len());
+        // A command still running stops, and the model hears of it there.
+        let halted = |halt: &dyn Fn() -> bool| {
+            while !halt() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("expected in this test")
+        };
+        e.job = Some((clock(), Job::start(halted, || false)));
+        let (go, at, id) = (std::sync::mpsc::channel(), root.clone(), a.0.clone());
+        let other = std::thread::spawn(move || {
+            let (h2, link2) = started(&at, Session::Last);
+            let mut e2 = engine(&link2);
+            h2.open_session(&id).unwrap();
+            // Sent while it waits: for the session it asked for.
+            h2.say("from over here").unwrap();
+            e2.handle_cmds();
+            assert!(request(&e2).contains("has ended"));
+            let got = (h2.session(), said_texts(&e2), e2.transcript.looks().count(), e2.unread().len(), link2.pause.is_on());
+            go.0.send(()).unwrap();
+            got
+        });
+        hands_over(&h, &mut e, &a.0);
+        go.1.recv().unwrap();
+        let (session, said2, turns2, unread2, paused) = other.join().unwrap();
+        assert_eq!((session, turns2, unread2, paused), (a.clone(), turns, unread + 1, true));
+        assert_eq!((&said2[..said.len()], said2.last().unwrap().as_str()), (&said[..], "from over here"));
+        // The one that had it goes on in a new session, and says why.
+        assert!(e.said().is_empty() && !link.wanted() && !link.leaving() && !link.pause.is_on());
+        assert!(texts(&h).last().unwrap().contains("was opened in another Cube"));
+        h.say("something else").unwrap();
+        e.handle_cmds();
+        assert_eq!((h.session().1.as_str(), said_texts(&e)), ("something else", vec!["something else".to_string()]));
+        // And can have it back.
+        h.open_session(&a.0).unwrap();
+        e.handle_cmds();
+        assert_eq!((h.session().0, said_texts(&e)), (a.0, said2));
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The Cube that asks doesn't wait for the model, and what it was asked
+    /// to read is still unread.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_session_moves_during_a_model_call() {
+        let root = temp("moves-thinking");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        h.say("read my mail").unwrap();
+        e.handle_cmds();
+        let a = h.session();
+        // It takes the request and never answers.
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut cfg = Config { endpoint: format!("http://{}/v1", server.local_addr().unwrap()), ..no_model() };
+        cfg.set_tool("computer", false);
+        e.client = link.client(&cfg);
+        e.client.model = "m".into();
+        e.cfg = cfg;
+        let (board, tx, wanted, ask) = (h.shared.clone(), h.tx.clone(), link.wanted.clone(), root.join(&a.0).join("take"));
+        let asks = std::thread::spawn(move || {
+            let call = server.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(ask, "").unwrap();
+            notice_taker(&board, &tx, &wanted);
+            std::thread::sleep(Duration::from_secs(3));
+            drop(call);
+        });
+        let t = Instant::now();
+        e.chat("test").unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2) && link.wanted() && e.unread().len() == 1);
+        e.handle_cmds();
+        assert!(h.session().0 != a.0 && !link.wanted() && e.said().is_empty());
+        let (h2, link2) = started(&root, Session::Id(a.0.clone()));
+        let e2 = engine(&link2);
+        assert_eq!((h2.session(), e2.unread().len()), (a, 1));
+        asks.join().unwrap();
+        drop((e, e2));
+        drop((h, link, h2, link2));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn two_cubes_can_swap_sessions() {
+        let root = temp("swap");
+        let cubes = ["one", "two"].map(|name| {
+            let (h, link) = started(&root, Session::New);
+            h.say(name).unwrap();
+            let mut e = engine(&link);
+            e.handle_cmds();
+            let id = h.session().0;
+            drop(e);
+            (h, link, id, name)
+        });
+        let ids = [cubes[1].2.clone(), cubes[0].2.clone()];
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let t = Instant::now();
+        let swaps: Vec<_> = cubes.into_iter().zip(ids).map(|((h, link, _, name), other)| {
+            let (root, both) = (root.clone(), both.clone());
+            std::thread::spawn(move || {
+                // Its engine again, on this thread.
+                link.close();
+                drop((h, link));
+                let own = sessions::list(&root).into_iter().find(|s| s.title == name).unwrap().id;
+                let (h, link) = started(&root, Session::Id(own));
+                let mut e = engine(&link);
+                both.wait();
+                h.open_session(&other).unwrap();
+                h.say("sent meanwhile").unwrap();
+                e.handle_cmds();
+                let got = (h.session().0 == other, said_texts(&e));
+                both.wait();
+                got
+            })
+        }).collect();
+        let got: Vec<_> = swaps.into_iter().map(|s| s.join().unwrap()).collect();
+        assert_eq!(got, [(true, vec!["two".to_string(), "sent meanwhile".into()]), (true, vec!["one".to_string(), "sent meanwhile".into()])]);
+        assert!(t.elapsed() < Duration::from_secs(10) && sessions::list(&root).len() == 2);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// What can't be saved, or is no longer asked for, stays where it is.
+    #[test]
+    fn a_session_stays_unless_it_can_move_whole() {
+        let root = temp("stays");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        h.say("one").unwrap();
+        e.handle_cmds();
+        let a = h.session();
+        let ask = root.join(&a.0).join("take");
+        std::fs::write(&ask, "").unwrap();
+        notice_taker(&h.shared, &h.tx, &link.wanted);
+        h.say("two").unwrap();
+        // The other one gave up.
+        std::fs::remove_file(&ask).unwrap();
+        e.handle_cmds();
+        assert_eq!((h.session(), said_texts(&e).len(), link.wanted(), link.leaving()), (a.clone(), 2, false, false));
+        // Saving is turned off before the engine gets to it.
+        std::fs::write(&ask, "").unwrap();
+        notice_taker(&h.shared, &h.tx, &link.wanted);
+        link.store(|s| s.set_on(false));
+        e.handle_cmds();
+        assert!(h.session() == a && !ask.exists() && !link.wanted() && !link.leaving());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_draft_waits_in_its_session() {
+        let root = temp("draft");
+        let (h, link) = started(&root, Session::Last);
+        h.keep_draft("half a thou", &[], false);
+        assert!(!root.exists(), "quitting on purpose makes no session of it");
+        let jpeg: Arc<[u8]> = Arc::from(&b"jpeg"[..]);
+        h.keep_draft("look at [Image 1]", &[(1, jpeg.clone())], true);
+        assert!(h.session().1.starts_with("look at"));
+        link.close();
+        drop((h, link));
+        let (h, link) = started(&root, Session::Last);
+        assert_eq!((h.take_draft().as_deref(), h.take_draft()), (Some("look at [Image 1]"), None));
+        assert!(link.store(|s| s.image(1)) == Some(jpeg) && h.shared.lock().said.is_empty());
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Without a key no engine runs, but the session still moves, with what
+    /// was sent and never taken in.
+    #[test]
+    fn a_session_moves_without_an_engine() {
+        let root = temp("moves-parked");
+        let (h, link) = started(&root, Session::Last);
+        h.say("read my mail").unwrap();
+        let a = h.session();
+        link.deferred.lock().unwrap().extend(link.rx.try_iter());
+        std::fs::write(root.join(&a.0).join("take"), "").unwrap();
+        notice_taker(&h.shared, &h.tx, &link.wanted);
+        assert!(link.wanted() && link.leaving());
+        h.say("for the new one").unwrap();
+        let Ok(Cmd::HandOver { id, asked }) = link.rx.try_recv() else { panic!("asked for") };
+        link.hand_over_parked(&id, asked);
+        assert_eq!((h.session().1.as_str(), link.wanted()), ("for the new one", false));
+        assert!(texts(&h).contains(&"for the new one".to_string()) && !texts(&h).contains(&"read my mail".to_string()));
+        assert_eq!(h.shared.lock().sent.len(), 1);
+        let (h2, link2) = started(&root, Session::Id(a.0.clone()));
+        let e2 = engine(&link2);
+        assert_eq!((h2.session(), said_texts(&e2)), (a, vec!["read my mail".to_string()]));
+        drop(e2);
         drop((h, link, h2, link2));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }

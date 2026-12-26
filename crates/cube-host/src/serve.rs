@@ -36,13 +36,68 @@ pub fn path() -> PathBuf {
 /// Open the socket, and say in the activity log whether apps can connect.
 /// Keep the result while Cube runs: dropping it removes the socket.
 pub fn open(cube: Handle, voice: Voice) -> Option<Serving> {
+    open_at(&path(), cube, voice)
+}
+
+fn open_at(path: &Path, cube: Handle, voice: Voice) -> Option<Serving> {
     let shared = cube.shared.clone();
-    let (serving, text) = match start(&path(), Reach { cube, voice }) {
-        Ok(s) => (Some(s), format!("Apps can connect at {}", path().display())),
+    let (serving, text) = match start(path, Reach { cube, voice }) {
+        Ok(s) => (Some(s), format!("Apps can connect at {}", path.display())),
         Err(e) => (None, e),
     };
     shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, text));
     serving
+}
+
+/// The socket for as long as Cube runs: once another Cube that has it ends,
+/// this one takes it, so apps find a Cube again.
+pub struct Door {
+    serving: Arc<Mutex<Option<Serving>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        drop(self.serving.lock().unwrap().take());
+    }
+}
+
+/// How often a Cube without the socket looks whether it is free.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// `open`, now or once no other Cube has the socket.
+pub fn keep_open(cube: Handle, voice: Voice) -> Door {
+    keep_open_at(path(), cube, voice)
+}
+
+fn keep_open_at(path: PathBuf, cube: Handle, voice: Voice) -> Door {
+    let first = open_at(&path, cube.clone(), voice.clone());
+    let waits = first.is_none();
+    let door = Door { serving: Arc::new(Mutex::new(first)), closed: Arc::default() };
+    if waits {
+        let (serving, closed) = (door.serving.clone(), door.closed.clone());
+        std::thread::spawn(move || {
+            for tries in 1u32.. {
+                std::thread::sleep(RETRY);
+                // A Cube that ends removes its file. One that was killed can't:
+                // finding that out means connecting, so not every time.
+                if cfg!(unix) && path.exists() && !tries.is_multiple_of(15) {
+                    continue;
+                }
+                let mut serving = serving.lock().unwrap();
+                if closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(s) = start(&path, Reach { cube: cube.clone(), voice: voice.clone() }) {
+                    *serving = Some(s);
+                    cube.shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, format!("Apps can connect at {}", path.display())));
+                    return;
+                }
+            }
+        });
+    }
+    door
 }
 
 /// How many activity entries a new client gets.
@@ -592,6 +647,27 @@ mod tests {
         let c = BufReader::new(c.try_clone().unwrap());
         std::thread::spawn(move || c.lines().map_while(Result::ok).try_for_each(|l| tx.send(serde_json::from_str(&l).unwrap())));
         move || rx.recv_timeout(Duration::from_secs(5))
+    }
+
+    #[test]
+    fn the_next_cube_takes_the_socket() {
+        let path = a_path("next");
+        let ((one, _rx), (two, _rx2)) = (reach(), reach());
+        let first = keep_open_at(path.clone(), one.cube, one.voice);
+        let second = keep_open_at(path.clone(), two.cube.clone(), two.voice);
+        assert!(first.serving.lock().unwrap().is_some() && second.serving.lock().unwrap().is_none());
+        drop(first);
+        let t = std::time::Instant::now();
+        while second.serving.lock().unwrap().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the socket stays free");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let c = sock::connect(&path).unwrap();
+        assert_eq!(lines(&c)().unwrap()["type"], "status");
+        drop(second);
+        if let Some(dir) = path.parent().filter(|_| cfg!(unix)) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// A new client gets the status and the backlog before anything else,

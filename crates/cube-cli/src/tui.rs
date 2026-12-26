@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoint, Shared, State};
 #[cfg(test)]
 use cube_core::ambient::Cmd;
-use cube_core::agent::{ApprovalPolicy, Scope};
+use cube_core::agent::{ApprovalPolicy, Scope, over_ssh};
 use cube_core::config::{Config, KeySource};
 use cube_core::images::{self, Pasted};
 use cube_core::{clock, sessions};
@@ -81,6 +82,37 @@ pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
 
 /// The terminal's stderr, while the TUI's goes to the log.
 static STDERR: Mutex<Option<Stdio>> = Mutex::new(None);
+/// The session open as Cube quits.
+static LAST: Mutex<String> = Mutex::new(String::new());
+/// The terminal is gone (a dropped SSH connection, a closed window), or
+/// something asks Cube to end.
+static GONE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn gone(_: libc::c_int) {
+    GONE.store(true, Ordering::SeqCst);
+}
+
+/// End as if you quit when the terminal goes, so everything is saved.
+#[cfg(unix)]
+fn follow_terminal(cube: Handle) {
+    let handler = gone as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGHUP, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    // The TUI sees to it, unless it is stuck on the terminal that went.
+    std::thread::spawn(move || {
+        while !GONE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(QUIT_GRACE);
+        cube.quit();
+        std::thread::sleep(QUIT_GRACE);
+        crate::exit(1);
+    });
+}
+
 /// The app Cube runs in, found at start where a restart can't tell (macOS).
 static TERMINAL: OnceLock<Option<i32>> = OnceLock::new();
 
@@ -90,7 +122,10 @@ fn restart(exe: &std::path::Path) {
     // Held until this process ends: the engine's end and the last resort in
     // `ui_main` may both get here.
     let mut stderr = STDERR.lock().unwrap();
-    let e = update::restart(exe, stderr.take().unwrap_or_else(Stdio::inherit), TERMINAL.get().copied().flatten());
+    // Its own session, not the last one used: that may be another Cube's.
+    let id = LAST.lock().unwrap().clone();
+    let args = if sessions::root().join(&id).is_dir() && !id.is_empty() { vec!["--resume".into(), id] } else { vec!["--new".into()] };
+    let e = update::restart(exe, &args, stderr.take().unwrap_or_else(Stdio::inherit), TERMINAL.get().copied().flatten());
     println!("Cube was updated but couldn't restart: {e}. Run cube to open it.");
 }
 
@@ -585,6 +620,10 @@ struct App {
     drawn: Cell<u64>,
     voice: Voice,
     cfg: Config,
+    /// The session whose draft was looked for.
+    draft_of: String,
+    /// As last read or saved: what differs is this Cube's change.
+    saved: Config,
     screen: Screen,
     perms: Perms,
     log_path: String,
@@ -1201,6 +1240,8 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         let _ = execute!(std::io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
+    #[cfg(unix)]
+    follow_terminal(cube.clone());
     let mut app = App::new(cube, voice, cfg, log_path);
     if choose {
         app.screen = Screen::Sessions(SessionPicker::new(&app.cube));
@@ -1214,7 +1255,11 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     #[cfg(windows)]
     let mut reader = crate::paste::Reader::default();
     let r = loop {
+        if GONE.load(Ordering::SeqCst) {
+            break Ok(app.quit());
+        }
         app.forget_stale_reply();
+        input |= app.restore_draft();
         input |= app.tend_select();
         if let Some(Ok((text, set))) = copying.as_ref().map(mpsc::Receiver::try_recv) {
             copying = None;
@@ -1278,16 +1323,15 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         }
         app.settle();
     };
+    if r.is_err() {
+        // The terminal failed: nobody chose to drop this.
+        app.keep_draft(true);
+    }
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     #[cfg(unix)]
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     r
-}
-
-/// Over SSH this machine's clipboard isn't yours: only the terminal reaches it.
-fn over_ssh() -> bool {
-    ["SSH_CONNECTION", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 /// Ctrl+V: terminals paste only text themselves, with other keys. Alt+V is
@@ -1297,6 +1341,7 @@ fn asks_for_image(k: &KeyEvent) -> bool {
 }
 
 fn clipboard_image() -> Result<Option<platform::screen::Frame>, String> {
+    // Over SSH this machine's clipboard isn't yours: only the terminal reaches it.
     if over_ssh() { Err("the clipboard can't be read over SSH".into()) } else { platform::clipboard::image() }
 }
 
@@ -1328,8 +1373,30 @@ fn copied(text: &str, set: Result<(), String>) -> (String, Color) {
     }
 }
 
+/// Wait for a key, or the terminal to go: crossterm reads one that is gone
+/// over and over, and never comes back. Returns how long is left to wait for.
+#[cfg(unix)]
+fn wait_for_input(wait: Duration) -> Duration {
+    let mut stdin = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    // A signal, like a resize, ends it early.
+    unsafe { libc::poll(&mut stdin, 1, wait.as_millis() as libc::c_int) };
+    // Some systems can't wait for a terminal this way.
+    if stdin.revents & libc::POLLNVAL != 0 {
+        return wait;
+    }
+    if stdin.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+        GONE.store(true, Ordering::SeqCst);
+    }
+    Duration::ZERO
+}
+
 /// The terminal's next event, waiting up to `wait` for one.
 fn next_event(wait: Duration) -> std::io::Result<Option<Event>> {
+    #[cfg(unix)]
+    let wait = if event::poll(Duration::ZERO)? { wait } else { wait_for_input(wait) };
+    if GONE.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
     if event::poll(wait)? { event::read().map(Some) } else { Ok(None) }
 }
 
@@ -1493,7 +1560,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
     /// This endpoint's models, fetching them if they aren't in hand.
@@ -1739,7 +1806,10 @@ impl App {
     /// Save settings and show them here; the engine hears of them separately.
     fn save(&mut self, cfg: Config) {
         // Tests change settings here: never over yours.
-        let saved = if cfg!(test) { Ok(()) } else { cfg.save() };
+        let saved = if cfg!(test) { Ok(()) } else { cfg.save(&self.saved) };
+        if saved.is_ok() {
+            self.saved = cfg.clone();
+        }
         let moved = !cfg.same_endpoint(&self.cfg);
         self.flash = Some(match saved {
             Err(e) => (format!("Could not save settings: {e}"), Color::LightRed),
@@ -1771,8 +1841,28 @@ impl App {
         }
     }
 
+    /// Keep what is in the message box for the next time (`Handle::keep_draft`).
+    fn keep_draft(&self, new: bool) {
+        self.cube.keep_draft(&self.input.value(), &self.pasted, new);
+    }
+
+    /// Put the draft of a session just opened in the message box, once that is
+    /// empty. True if there was one.
+    fn restore_draft(&mut self) -> bool {
+        let id = self.cube.session().0;
+        if self.draft_of == id || !self.input.value().is_empty() {
+            return false;
+        }
+        self.draft_of = id;
+        let draft = self.cube.take_draft();
+        draft.iter().for_each(|d| self.input.paste(d));
+        draft.is_some()
+    }
+
     /// Stop the engine: Cube ends, or restarts into the updated cube this hands back.
     fn quit(&mut self) -> Option<PathBuf> {
+        self.keep_draft(GONE.load(Ordering::SeqCst) || self.restart.is_some());
+        *LAST.lock().unwrap() = self.cube.session().0;
         self.cube.quit();
         let updated = self.restart.take();
         // The engine stops within a moment once its waits end. A wait nothing
@@ -1872,7 +1962,7 @@ impl App {
         }
         match self.screen {
             Screen::Home => self.home_key(k),
-            Screen::Sessions(_) => self.sessions_key(k),
+            Screen::Sessions(_) => self.sessions_key(k, delete_armed),
             Screen::Rewind(_) => self.rewind_key(k, delete_armed),
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
@@ -2313,7 +2403,7 @@ impl App {
         }
     }
 
-    fn sessions_key(&mut self, k: KeyEvent) {
+    fn sessions_key(&mut self, k: KeyEvent, armed: bool) {
         let Screen::Sessions(p) = &mut self.screen else { return };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let chosen = p.selected();
@@ -2345,7 +2435,18 @@ impl App {
             (Doing::Choosing, KeyCode::Esc) => self.screen = Screen::Home,
             (Doing::Choosing, KeyCode::Enter) => {
                 if let Some(s) = chosen {
-                    self.flash = self.cube.open_session(&s.id).err().map(|e| (e, Color::Red));
+                    if !armed && let Some(command) = self.cube.runs_elsewhere(&s.id) {
+                        self.delete_armed = true;
+                        let command = ellipsize(&one_line(&command), 40);
+                        self.flash = Some((format!("Press Enter again to open it here · stops what runs there: {command}"), Color::Yellow));
+                        return;
+                    }
+                    let moves = s.held && s.id != self.cube.session().0;
+                    self.flash = match self.cube.open_session(&s.id) {
+                        Err(e) => Some((e, Color::Red)),
+                        Ok(()) if moves => Some(("Moving it here · the other Cube saves it and lets it go".into(), Color::Yellow)),
+                        Ok(()) => None,
+                    };
                     self.log_view.get_mut().hold = None;
                     self.screen = Screen::Home;
                 }
@@ -3516,6 +3617,7 @@ impl App {
             self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Session(i));
             let mark = if s.id == open { cube_core::os::YES } else { " " };
             let facts = format!("{mark} {}  {:>7}  ", clock::stamp(s.used), sessions::size(s.bytes));
+            let facts = if s.held && s.id != open { facts + "In another Cube · " } else { facts };
             let title = ellipsize(title_shown(&s.title), (inner.width as usize).saturating_sub(2 + facts.width()));
             let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
             rows.push(Line::from(Span::styled(facts + &title, style)).into());
@@ -3582,6 +3684,7 @@ impl App {
             Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
             Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
             Line::from("Cube continues your last session when you reopen it, paused. Ctrl+L starts a new session. Ctrl+S opens, renames or deletes older ones."),
+            Line::from("You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first."),
             Line::from("Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only."),
             Line::from(""),
             h("What the model sees"),
@@ -4738,7 +4841,7 @@ mod tests {
     #[test]
     fn the_session_list_opens_renames_and_deletes() {
         let (mut a, rx) = app_with(Screen::Home);
-        let one = |id: &str, title: &str, files| sessions::Listed { id: id.into(), title: title.into(), used: 1_766_664_000_000, bytes: 12_345, files };
+        let one = |id: &str, title: &str, files| sessions::Listed { id: id.into(), title: title.into(), used: 1_766_664_000_000, bytes: 12_345, files, held: id == "b" };
         let all = vec![one("a", "Watch my mail", 0), one("b", "Tidy the desktop", 3), one("c", "", 0)];
         let open = |a: &mut App| {
             let list = Arc::new(Mutex::new(Some(all.clone())));
@@ -4747,11 +4850,13 @@ mod tests {
         open(&mut a);
         let out = render(&a);
         assert!(out.contains("Sessions · 3") && out.contains("12 KB  Watch my mail") && out.contains("(untitled)"), "{out}");
+        assert!(out.contains("In another Cube · Tidy the desktop"), "{out}");
         // The first click selects, the next opens.
         tap(&mut a, "Tidy the desktop");
         assert!(rx.try_recv().is_err());
         tap(&mut a, "Tidy the desktop");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Open(id, _)) if id == "b") && matches!(a.screen, Screen::Home));
+        assert!(a.flash.as_ref().unwrap().0.starts_with("Moving it here"));
         // Typing searches; Enter opens what is left.
         open(&mut a);
         type_text(&mut a, "mail WATCH");

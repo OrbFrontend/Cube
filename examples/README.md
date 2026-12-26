@@ -14,6 +14,8 @@ While `cube` or `cube ambient` runs, it listens on a Unix socket, or a named pip
 
 On Windows, open the pipe for overlapped (asynchronous) I/O, as Node, tokio and Python's `asyncio` do. On a plain handle, such as Python's `open()`, a read that waits for Cube holds up every write. A pipe that is busy is free again in a moment: try again.
 
+With several Cubes running, the first has the socket. When it ends, your connection does too, and within a second or so another Cube takes the socket (up to 15 s if the first was killed): connect again.
+
 Only your user can open it. Anything that connects can do what you can in the TUI, approving shell commands included.
 
 Messages are JSON objects, one per line, both ways. A line you send may be at most 64 KiB (a longer one ends the connection); Cube's own lines can be longer, a `status` with many messages in it. Your app needs no permissions of its own (Screen Recording, Accessibility): Cube has them.

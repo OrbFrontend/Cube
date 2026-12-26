@@ -955,7 +955,12 @@ pub fn own_pids(home: Option<i32>) -> Vec<i32> {
 /// The terminal Cube runs from. None (over SSH, say) is better than a
 /// guess: the app taken for it is one Cube never acts on.
 pub fn home_pid() -> Option<i32> {
-    platform::session::terminal_pid()
+    if over_ssh() { None } else { platform::session::terminal_pid() }
+}
+
+/// Whether you use this Cube from another computer.
+pub fn over_ssh() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 /// Chromium/Electron expose their controls only after this (lab note 07).
@@ -2806,6 +2811,10 @@ impl Task<'_> {
         if waiting {
             self.transcript.note(format!("NOTE: you have only waited for {} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.", self.idle_batches));
         }
+        let Some(_desk) = Desk::take(|| !platform::watch::cancelled()) else {
+            self.transcript.note("Not done: another Cube is using the mouse and keyboard. Try again.");
+            return Ok(Flow::Next);
+        };
         let mut log = vec![];
         let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone(), focus: self.look_focus.clone() };
         let end = run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
@@ -3360,6 +3369,28 @@ fn focus_moved(steps: &[Value], i: usize, seen: &Seen, now: impl FnOnce() -> Opt
     }
     let then = seen.focus.as_ref()?;
     now().filter(|now| then.left_for(now))
+}
+
+/// The mouse and keyboard, held for a batch: other Cubes wait with theirs.
+pub(crate) struct Desk(#[allow(dead_code)] Option<std::fs::File>);
+
+impl Desk {
+    /// Longer than most batches take.
+    const WITHIN: Duration = Duration::from_secs(30);
+
+    /// None if another Cube has them all that time, or `go_on` ends the wait.
+    pub(crate) fn take(go_on: impl Fn() -> bool) -> Option<Self> {
+        let since = Instant::now();
+        loop {
+            if let Ok(f) = crate::config::take_desk() {
+                return Some(Self(f));
+            }
+            if since.elapsed() >= Self::WITHIN || !go_on() {
+                return None;
+            }
+            platform::overlay::pump(0.1);
+        }
+    }
 }
 
 /// How long after a capture the one that tells what moves by itself comes.

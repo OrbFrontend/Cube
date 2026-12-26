@@ -355,7 +355,8 @@ fn list_sessions() {
         println!("No saved sessions.");
     }
     for s in all {
-        println!("{:<24} {}  {:>8}  {}", s.id, clock::stamp(s.used), sessions::size(s.bytes), s.title);
+        let open = if s.held { "(open) " } else { "" };
+        println!("{:<24} {}  {:>8}  {open}{}", s.id, clock::stamp(s.used), sessions::size(s.bytes), s.title);
     }
 }
 

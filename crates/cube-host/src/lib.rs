@@ -19,7 +19,7 @@ pub struct Host {
     /// What every frontend holds: what Cube shows, and how to tell it things.
     pub cube: Handle,
     pub voice: Voice,
-    _serving: Option<serve::Serving>,
+    _serving: serve::Door,
 }
 
 /// Start the voice and the app socket; the `Link` is the engine's end.
@@ -30,7 +30,7 @@ pub fn start(cfg: &Config) -> (Host, Link) {
     }
     let link = Link::new(&cube, rx);
     let voice = voice::start(cube.clone(), cfg);
-    let serving = serve::open(cube.clone(), voice.clone());
+    let serving = serve::keep_open(cube.clone(), voice.clone());
     (Host { cube, voice, _serving: serving }, link)
 }
 

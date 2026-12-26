@@ -372,7 +372,7 @@ pub fn just_updated() -> bool {
 /// Run the new cube in this one's place, with the terminal's own `stderr`.
 /// `terminal`: the app this one runs in, for macOS. Comes back only if that failed.
 #[cfg(unix)]
-pub fn restart(exe: &Path, stderr: Stdio, terminal: Option<i32>) -> std::io::Error {
+pub fn restart(exe: &Path, args: &[String], stderr: Stdio, terminal: Option<i32>) -> std::io::Error {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new(exe);
     // The same process goes on as the new cube: the shell notices nothing.
@@ -382,13 +382,13 @@ pub fn restart(exe: &Path, stderr: Stdio, terminal: Option<i32>) -> std::io::Err
     }
     #[cfg(not(target_os = "macos"))]
     let _ = terminal;
-    c.env(UPDATED_FROM, version()).stderr(stderr).exec()
+    c.args(args).env(UPDATED_FROM, version()).stderr(stderr).exec()
 }
 
 /// Windows can't replace a running program: this one waits for the new cube
 /// and ends as it does, so the shell doesn't take the console back meanwhile.
 #[cfg(windows)]
-pub fn restart(_: &Path, stderr: Stdio, _: Option<i32>) -> std::io::Error {
+pub fn restart(_: &Path, args: &[String], stderr: Stdio, _: Option<i32>) -> std::io::Error {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
@@ -400,7 +400,7 @@ pub fn restart(_: &Path, stderr: Stdio, _: Option<i32>) -> std::io::Error {
     }
     unsafe { SetConsoleCtrlHandler(ignore, 1) };
     // Still the path this one was started from, which the new cube has now.
-    let ran = std::env::current_exe().and_then(|exe| Command::new(exe).env(UPDATED_FROM, version()).stderr(stderr).status());
+    let ran = std::env::current_exe().and_then(|exe| Command::new(exe).args(args).env(UPDATED_FROM, version()).stderr(stderr).status());
     match ran {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(e) => e,
