@@ -2390,9 +2390,9 @@ impl App {
 
     /// The folders `typed` may mean.
     fn folders_for(&self, typed: &str) -> Vec<Folder> {
-        let shared = self.shared.clone();
-        self.finder.look(move || shared.touch());
         let base = cube_core::tools::launched();
+        let shared = self.shared.clone();
+        self.finder.look(base.as_deref().unwrap_or(std::path::Path::new("")), move || shared.touch());
         let of = Some((typed.to_string(), self.finder.version(), base.clone()));
         let mut f = self.folders.borrow_mut();
         if f.of != of {
@@ -4155,7 +4155,7 @@ impl App {
             Line::from("After a reply, the empty message box can suggest your next message. → puts it in the box, to change or send. Turn Suggest messages off in Settings to stop that."),
             Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
             Line::from("Cube starts in a new session, saved once you send a message. Ctrl+S opens, renames or deletes older ones, and Ctrl+L starts another new one."),
-            Line::from("Cube works in the folder you start it in: shell commands run there, and it follows the AGENTS.md there. Before your first message, /cd chooses another: type part of a folder’s name to find it, Tab to look inside, Enter to work there."),
+            Line::from("Cube works in the folder you start it in: shell commands run there, and it follows the AGENTS.md there. Before your first message, /cd chooses another: the list begins with the last five you worked in, then what is in the folder you are in. Type part of a folder’s name to find it, there or in your home folder, Tab to look inside, Enter to work there."),
             Line::from("You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first."),
             Line::from("Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only."),
             Line::from(""),

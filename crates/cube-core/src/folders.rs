@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use crate::files::shown;
 
-/// Folders worked in before that are kept.
-const RECENT: usize = 20;
+/// Folders worked in before that are listed. One more is kept: the folder
+/// Cube works in is among them, and isn't listed.
+const RECENT: usize = 5;
 
 /// Folders listed at most.
 const LISTED: usize = 50;
 
-/// How far a scan goes: this deep in the home folder, for this many folders
-/// and this long. The nearest come first.
+/// How far a scan goes: this deep, for this many folders and this long. The
+/// nearest come first.
 const DEEP: usize = 6;
 const SCANNED: usize = 20_000;
 const SCAN_FOR: Duration = Duration::from_secs(5);
@@ -96,26 +97,31 @@ fn inside(dir: &Path, real: bool) -> Vec<PathBuf> {
     all
 }
 
-/// The folders under `home`, the nearest first. Not those in a repository:
-/// it is the project.
-fn scan(home: &Path) -> Vec<Folder> {
+fn why(path: &Path) -> Why {
+    if path.join(".git").exists() { Why::Project } else { Why::Other }
+}
+
+/// The folders under `root`, the nearest first. Not those in a repository
+/// found there: it is the project.
+fn scan(root: &Path) -> Vec<Folder> {
+    let at_home = std::env::home_dir().is_some_and(|h| h == root);
     let until = Instant::now() + SCAN_FOR;
     let mut found = vec![];
-    let mut next = VecDeque::from([(home.to_path_buf(), 0)]);
+    let mut next = VecDeque::from([(root.to_path_buf(), 0)]);
     while let Some((dir, depth)) = next.pop_front() {
         for path in inside(&dir, true) {
             let n = name(&path);
-            if n.starts_with('.') || SKIPPED.contains(&n.as_str()) || depth == 0 && SKIPPED_AT_HOME.contains(&n.as_str()) {
+            if n.starts_with('.') || SKIPPED.contains(&n.as_str()) || at_home && depth == 0 && SKIPPED_AT_HOME.contains(&n.as_str()) {
                 continue;
             }
             if found.len() >= SCANNED || Instant::now() > until {
                 return found;
             }
-            let project = path.join(".git").exists();
-            if !project && depth + 1 < DEEP {
+            let why = why(&path);
+            if why != Why::Project && depth + 1 < DEEP {
                 next.push_back((path.clone(), depth + 1));
             }
-            found.push(Folder { path, why: if project { Why::Project } else { Why::Other } });
+            found.push(Folder { path, why });
         }
     }
     found
@@ -123,12 +129,16 @@ fn scan(home: &Path) -> Vec<Folder> {
 
 #[derive(Default)]
 struct Scan {
+    /// The folder Cube worked in then, and those under it.
+    base: PathBuf,
+    here: Arc<Vec<Folder>>,
+    /// Those under home.
     found: Arc<Vec<Folder>>,
     /// When the last one started.
     at: Option<Instant>,
     running: bool,
-    /// How many have ended.
-    ended: u64,
+    /// How many times there was more to list.
+    news: u64,
 }
 
 /// Finds the folder you may mean. The default one knows only what is in the
@@ -144,7 +154,8 @@ pub struct Finder {
 }
 
 impl Finder {
-    /// Looks in your home folder, and at the folders worked in before.
+    /// Looks in the folder Cube works in, then in your home folder and at the
+    /// folders worked in before.
     pub fn new() -> Self {
         // Without a home of its own, an account's may be the whole disk.
         let home = std::env::home_dir().filter(|h| h.parent().is_some());
@@ -169,42 +180,54 @@ impl Finder {
         self.recent = read(kept);
         self.recent.retain(|r| r != folder);
         self.recent.insert(0, folder.into());
-        self.recent.truncate(RECENT);
+        self.recent.truncate(RECENT + 1);
         // Losing it costs a few keys.
         let _ = serde_json::to_vec(&self.recent).map(|b| crate::sessions::replace(kept, &b));
     }
 
-    /// The list opens: look again if it's been a while. `done` runs once
-    /// there is more to list.
-    pub fn look(&self, done: impl FnOnce() + Send + 'static) {
+    /// The list opens: look again if it's been a while, or Cube works in
+    /// another folder (`base`) now. `more` runs each time there is more to list.
+    pub fn look(&self, base: &Path, more: impl Fn() + Send + 'static) {
         let Some(home) = self.home.clone() else { return };
         {
             let mut s = self.scan();
-            if s.running || s.at.is_some_and(|at| at.elapsed() < STALE) {
+            if s.running || s.base == base && s.at.is_some_and(|at| at.elapsed() < STALE) {
                 return;
+            }
+            if s.base != base {
+                (s.base, s.here) = (base.into(), Default::default());
             }
             (s.running, s.at) = (true, Some(Instant::now()));
         }
+        // Home, or above it: the scan of home does, not one of the whole disk.
+        let here = (base.parent().is_some() && !home.starts_with(base)).then(|| base.to_path_buf());
         let to = self.scan.clone();
         std::thread::spawn(move || {
-            let found = Arc::new(scan(&home));
-            {
-                let mut s = to.lock().unwrap_or_else(|e| e.into_inner());
-                (s.found, s.running) = (found, false);
-                s.ended += 1;
+            let add = |change: &dyn Fn(&mut Scan)| {
+                {
+                    let mut s = to.lock().unwrap_or_else(|e| e.into_inner());
+                    change(&mut s);
+                    s.news += 1;
+                }
+                more();
+            };
+            if let Some(base) = here {
+                let here = Arc::new(scan(&base));
+                add(&|s| s.here = here.clone());
             }
-            done();
+            let found = Arc::new(scan(&home));
+            add(&|s| (s.found, s.running) = (found.clone(), false));
         });
     }
 
     /// Changes when `find` may have more to say.
     pub fn version(&self) -> u64 {
-        self.scan().ended
+        self.scan().news
     }
 
-    /// The folders `typed` may mean, the likeliest first: what it names, from
-    /// `base`; what is in there; then those worked in before and those under
-    /// home that its words fit.
+    /// The folders `typed` may mean: what it names, from `base`; those worked in
+    /// before; what is in the folder it names; then others under `base`, and
+    /// those under home, by how well its words fit.
     pub fn find(&self, typed: &str, base: &Path) -> Vec<Folder> {
         let typed = typed.trim();
         let mut all: Vec<Folder> = vec![];
@@ -228,34 +251,40 @@ impl Finder {
                 let n = name(p).to_lowercase();
                 n.starts_with(&start) && (start.starts_with('.') || !n.starts_with('.'))
             };
-            inside(&dir, false).into_iter().filter(named).map(|path| Folder { path, why: Why::Other }).collect::<Vec<_>>()
+            inside(&dir, false).into_iter().filter(named).map(|path| Folder { why: why(&path), path }).collect::<Vec<_>>()
         };
-        if !typed.is_empty() {
-            all.extend(children());
-        }
-        let recent = self.recent.iter().filter(|p| *p != base && p.is_dir()).map(|p| Folder { path: p.clone(), why: Why::Recent });
-        let found = self.scan().found.clone();
-        let others = recent.chain(found.iter().cloned());
-        if typed.is_empty() {
-            all.extend(others.filter(|f| f.why != Why::Other));
-            // What is right here shows, however many projects there are.
-            let here = children();
-            all.truncate(LISTED.saturating_sub(here.len()).max(LISTED / 2));
-            all.extend(here);
+        let typed = typed.to_lowercase();
+        let words: Vec<&str> = typed.split_whitespace().collect();
+        let recent = self.recent.iter().filter(|p| *p != base && p.is_dir()).take(RECENT).map(|p| Folder { path: p.clone(), why: Why::Recent });
+        if words.is_empty() { all.extend(recent) } else { all.extend(fitting(recent, &words)) }
+        all.extend(children());
+        let (here, found) = {
+            let s = self.scan();
+            (if s.base == base { s.here.clone() } else { Default::default() }, s.found.clone())
+        };
+        let others: Vec<Folder> = if words.is_empty() {
+            found.iter().filter(|f| f.why == Why::Project).cloned().collect()
         } else {
-            let typed = typed.to_lowercase();
-            let words: Vec<&str> = typed.split_whitespace().collect();
-            let mut ranked: Vec<(u8, Folder)> = others.filter_map(|f| Some((rank(&f, &words)?, f))).collect();
-            // Stable: the nearest stay first.
-            ranked.sort_by_key(|(r, _)| *r);
-            all.extend(ranked.into_iter().map(|(_, f)| f));
-        }
+            all.extend(fitting(here.iter().cloned(), &words));
+            fitting(found.iter().cloned(), &words)
+        };
+        // However much there is here, some of the others show.
+        all.truncate(LISTED.saturating_sub(others.len()).max(LISTED / 2));
+        all.extend(others);
         let mut seen = std::collections::HashSet::new();
         // Going where Cube is already changes nothing, unless you ask for it.
         all.retain(|f| (f.path != base || is_path) && typable(&f.path) && seen.insert(f.path.clone()));
         all.truncate(LISTED);
         all
     }
+}
+
+/// Those the words fit, the best first.
+fn fitting(folders: impl Iterator<Item = Folder>, words: &[&str]) -> Vec<Folder> {
+    let mut ranked: Vec<(u8, Folder)> = folders.filter_map(|f| Some((rank(&f, words)?, f))).collect();
+    // Stable: the nearest stay first.
+    ranked.sort_by_key(|(r, _)| *r);
+    ranked.into_iter().map(|(_, f)| f).collect()
 }
 
 /// How well a folder fits the words, 0 the best. All must be in its path, and
@@ -266,8 +295,8 @@ fn rank(f: &Folder, words: &[&str]) -> Option<u8> {
     // Of `work/cube`, the name is the last part.
     let named = words.iter().map(|w| w.rsplit(std::path::is_separator).next().unwrap_or(w)).filter(|w| !w.is_empty());
     let by_name = named.filter(|w| name.contains(w)).map(|w| if name == *w { 0 } else if name.starts_with(w) { 1 } else { 2 }).min()?;
-    let by_why = match f.why { Why::Recent => 0, Why::Project => 1, _ => 2 };
-    words.iter().all(|w| path.contains(w)).then_some(by_name * 3 + by_why)
+    let by_why = if f.why == Why::Project { 0 } else { 1 };
+    words.iter().all(|w| path.contains(w)).then_some(by_name * 2 + by_why)
 }
 
 fn read(kept: &Path) -> Vec<PathBuf> {
@@ -291,12 +320,14 @@ mod tests {
             Self(resolve(".", &dir).unwrap())
         }
 
-        fn finder(&self) -> Finder {
+        /// After its scans, for a Cube that works in `base`.
+        fn finder(&self, base: &str) -> Finder {
             let f = Finder::on(self.0.join("folders.json"), Some(self.0.clone()));
             let (tx, rx) = std::sync::mpsc::channel();
-            f.look(move || tx.send(()).unwrap());
-            rx.recv().unwrap();
-            assert_eq!(f.version(), 1);
+            let base = if base.is_empty() { self.0.clone() } else { self.0.join(base) };
+            f.look(&base, move || tx.send(()).unwrap());
+            // The scan drops `tx` when it ends.
+            assert_eq!(rx.iter().count() as u64, f.version());
             f
         }
 
@@ -331,7 +362,7 @@ mod tests {
     #[test]
     fn part_of_a_name_finds_it_anywhere() {
         let h = Home::new("find");
-        let mut f = h.finder();
+        let mut f = h.finder("");
         assert_eq!(h.found(&f, "cube", "work/notes"), ["work/Cube", "old/cubes"]);
         assert_eq!(h.found(&f, "papers", ""), ["My Papers"]);
         assert_eq!(h.found(&f, "old cub", ""), ["old/cubes"], "every word counts");
@@ -340,11 +371,31 @@ mod tests {
         assert!(h.found(&f, "crates", "").is_empty(), "it is part of a project");
         // What is in the folder comes before the rest.
         assert_eq!(h.found(&f, "c", "old")[0], "old/cubes");
-        // With nothing typed: where you were, projects, and what is here.
+        // With nothing typed: where you were, what is here, then projects.
         f.remember(&h.0.join("work/notes"));
-        assert_eq!(h.found(&f, "", ""), ["work/notes", "work/Cube", "My Papers", "node_modules", "old", "work"]);
+        assert_eq!(h.found(&f, "", ""), ["work/notes", "My Papers", "node_modules", "old", "work", "work/Cube"]);
         // Where Cube is already isn't one to go to.
         assert_eq!(h.found(&f, "", "work/notes"), ["work/Cube"]);
+    }
+
+    #[test]
+    fn recent_folders_come_first_then_what_is_here() {
+        let h = Home::new("here");
+        std::fs::create_dir_all(h.0.join("work/notes/2026/more papers")).unwrap();
+        let mut f = h.finder("work");
+        assert_eq!(f.version(), 2);
+        assert_eq!(h.found(&f, "papers", "work"), ["work/notes/2026/more papers", "My Papers"], "also further down");
+        f.remember(&h.0.join("old/cubes"));
+        assert_eq!(h.found(&f, "", "work"), ["old/cubes", "work/Cube", "work/notes"]);
+        assert_eq!(h.found(&f, "cub", "work"), ["old/cubes", "work/Cube"], "also by name");
+        assert_eq!(h.found(&f, "Cube", "work")[0], "work/Cube", "it is what you typed");
+        assert_eq!(h.found(&f, "papers", "old")[0], "My Papers", "what was found is for that folder");
+        // Many here leave room for the others.
+        for n in 0..LISTED {
+            std::fs::create_dir_all(h.0.join(format!("work/papers{n}"))).unwrap();
+        }
+        let found = h.found(&f, "papers", "work");
+        assert!(found.len() <= LISTED && found.contains(&"My Papers".to_string()), "{found:?}");
     }
 
     #[test]
@@ -370,6 +421,14 @@ mod tests {
         assert_eq!(read(&kept), [h.0.join("work"), h.0.join("old")]);
         std::fs::remove_dir_all(h.0.join("old")).unwrap();
         assert_eq!(h.found(&a, "", "work/notes"), ["work"], "one that is gone isn't listed");
+        // The last five, besides the one Cube works in.
+        for n in 0..8 {
+            let dir = h.0.join(format!("work/notes/{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            a.remember(&dir);
+        }
+        assert_eq!(h.found(&a, "", "work/notes/7"), [6, 5, 4, 3, 2].map(|n| format!("work/notes/{n}")));
+        assert_eq!(h.found(&a, "", "old").len(), RECENT);
         Finder::default().remember(&h.0);
     }
 }
