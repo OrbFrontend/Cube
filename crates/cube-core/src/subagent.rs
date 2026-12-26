@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cube_llm::transcript::{Image, Look, Transcript};
-use cube_llm::{Client, ToolCall, Ttl};
+use cube_llm::{Client, Piece, ToolCall, Ttl};
 use platform::input::user_idle_secs;
 use platform::screen::{self, Frame, WindowInfo};
 use platform::{ax, session, watch};
@@ -1321,7 +1321,7 @@ impl Worker {
         let (client, tools, hub) = (&self.client, &self.tools, &self.hub);
         let mut cost = 0.0;
         let done = self.transcript.compact(client, &self.system, &mut |m| {
-            let p = client.prose(m, tools)?;
+            let p = client.prose(Piece::Summary, m, tools)?;
             hub.spent(p.cost);
             cost += p.cost.unwrap_or(0.0);
             Ok(p.text)

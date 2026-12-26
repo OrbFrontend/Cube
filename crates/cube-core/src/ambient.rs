@@ -70,6 +70,10 @@
 //! what to check), so a still screen with a request in progress, like music
 //! playing, still gets a look later. One wake at a time; a new one replaces it.
 //!
+//! After a reply, once nothing but you can move things on, the model is asked
+//! in the same conversation for the message you may want to send next
+//! (`Engine::suggest`). The TUI shows it in the empty message box.
+//!
 //! Only the model ends the conversation, by calling `end` with a reason once
 //! every request is finished and nothing is left to watch for. The reason
 //! is shown as a reply, and Cube looks and spends nothing until you write
@@ -85,7 +89,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cube_llm::Client;
+use cube_llm::{Client, Piece};
 use cube_llm::transcript::{Image, Look, Transcript, Write};
 use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
@@ -286,6 +290,11 @@ pub struct Shared {
     pub hearing: Hearing,
     /// Cube's words are being said aloud.
     pub speaking: bool,
+    /// A next message the model wrote for you, to take or leave: Cube waits
+    /// for you to write. Gone once you do.
+    pub suggestion: Option<String>,
+    /// A message box is there to show `suggestion`: without one none is made.
+    pub suggests: bool,
     /// Who the latest replies are from: a connected pet's character, by
     /// name. None: Cube itself.
     pub character: Option<String>,
@@ -416,6 +425,7 @@ impl Shared {
         self.log = restored.into_iter().chain(kept).collect();
         self.trim_log();
         self.note.clear();
+        self.suggestion = None;
         (self.looks, self.commands, self.action_batches, self.context) = (0, 0, 0, None);
     }
 
@@ -862,6 +872,7 @@ impl Handle {
         s.sent.push((e.clock.clone(), e.text.clone()));
         s.store().sent(clock::ms_at(at), text);
         s.push_log(e);
+        s.suggestion = None;
         at
     }
 
@@ -1934,6 +1945,11 @@ struct Engine<'a> {
     place: Option<Place>,
     /// Who Cube wrote to the user as in the last model call.
     character: Option<Character>,
+    /// The model replied to you, and no next message was suggested since.
+    replied: bool,
+    /// One was, since the model last did anything: this ends the call that
+    /// writes it.
+    suggesting: Option<Arc<AtomicBool>>,
 }
 
 /// The window Cube works in: the one you were in after you last wrote, then
@@ -2186,6 +2202,8 @@ impl<'a> Engine<'a> {
             lent: None,
             place: None,
             character: None,
+            replied: false,
+            suggesting: None,
         }
     }
 }
@@ -2240,6 +2258,7 @@ impl Engine<'_> {
                 self.link.settle_state();
                 self.next_check = Instant::now() + Duration::from_secs(1);
             }
+            self.suggest();
         }
     }
 
@@ -2367,6 +2386,9 @@ impl Engine<'_> {
         }
         if cfg.tools != self.cfg.tools {
             self.refused = None;
+        }
+        if !cfg.suggest {
+            self.drop_suggestion();
         }
         self.link.agents.configure(&cfg, self.home);
         if !cfg.tool_on(subagent::TOOL) && self.cfg.tool_on(subagent::TOOL) {
@@ -2676,6 +2698,7 @@ impl Engine<'_> {
         self.settle = None;
         self.run = None;
         self.woke = None;
+        self.drop_suggestion();
         self.transcript = transcript;
         self.transcript.keep_changes();
         self.refit = !self.transcript.is_empty();
@@ -2760,6 +2783,8 @@ impl Engine<'_> {
         (self.wake, self.woke, self.settle) = (None, None, None);
         self.publish_wake();
         self.ended = Some(reason.to_string());
+        // Right after a reply, what that one led to still fits.
+        self.replied |= self.suggesting.is_none();
         let mut entry = crate::triage::Outcome::Finished.json(reason);
         (entry["ts"], entry["mode"], entry["turns"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
         agent::audit(entry);
@@ -2774,6 +2799,61 @@ impl Engine<'_> {
     fn reopen(&mut self) {
         self.settle_in();
         self.ended = None;
+        self.drop_suggestion();
+    }
+
+    /// After a reply, once Cube waits for you and nothing else: have the model
+    /// write what you may want to say next, beside whatever Cube does. It is
+    /// only shown, never sent by itself, and the conversation doesn't have it.
+    /// What you do meanwhile comes first; a call that fails is just no suggestion.
+    fn suggest(&mut self) {
+        if !self.replied {
+            return;
+        }
+        let due = !self.inbox.is_empty() || self.unread_result || self.follow_up || self.after_batch.is_some() || self.woke.is_some() || self.run.is_some();
+        // A command, an agent or the wake goes on by itself.
+        let waits = self.job.is_some() || self.wake.is_some() || self.link.agents.unfinished().is_some();
+        if due || waits || self.paused || self.link.pause.is_on() || self.link.wrote() {
+            return;
+        }
+        self.replied = false;
+        if !self.cfg.suggest || !self.link.shared.lock().suggests || self.over_budget() || self.link.holds.on(&self.client) {
+            return;
+        }
+        // As the reply was asked for, or the prompt cache doesn't hold.
+        let Some((system, tools)) = &self.sent else { return };
+        let (messages, tools) = (self.transcript.suggest(&self.client, system), tools.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        self.suggesting = Some(stop.clone());
+        let halt = stop.clone();
+        let client = self.client.beside(move || halt.load(Ordering::SeqCst));
+        let (shared, agents) = (self.link.shared.clone(), self.link.agents.clone());
+        std::thread::spawn(move || match client.prose(Piece::Message, &messages, &tools) {
+            Ok(p) => {
+                agents.spent(p.cost);
+                let text = suggestion(&p.text);
+                let mut s = shared.lock();
+                // `drop_suggestion` stops it before it takes the lock.
+                if text.is_some() && s.sent.is_empty() && !stop.load(Ordering::SeqCst) {
+                    s.suggestion = text;
+                }
+            }
+            Err(_) if client.is_stopped() => {}
+            Err(e) => eprintln!("No message suggested: {e}"),
+        });
+    }
+
+    /// The conversation went on: what was suggested, or is being written, is
+    /// from before.
+    fn drop_suggestion(&mut self) {
+        self.replied = false;
+        if let Some(stop) = self.suggesting.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let mut s = self.link.shared.lock();
+        if s.suggestion.is_some() {
+            s.suggestion = None;
+        }
     }
 
     /// What the user said that Cube still keeps: read (at the head, then in
@@ -2850,7 +2930,7 @@ impl Engine<'_> {
         let (system, tools) = sent.as_ref().unwrap_or_else(|| new.get_or_init(|| self.wording()));
         let (client, agents) = (&self.client, &self.link.agents);
         let done = how(&mut self.transcript, client, system, &mut |m| {
-            let p = client.prose(m, tools)?;
+            let p = client.prose(Piece::Summary, m, tools)?;
             // Also for a summary that can't be used.
             agents.spent(p.cost);
             Ok(p.text)
@@ -3897,7 +3977,12 @@ impl Engine<'_> {
         let acts = matches!(call.name.as_str(), "computer" | "ask") || crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
         let expression = self.character.as_ref().and_then(|c| c.expression(&call.args));
         // What the model wrote outside its tools was said to you too.
-        if let Some(text) = prose_to_show(&call) {
+        let prose = prose_to_show(&call);
+        if !matches!(call.name.as_str(), "idle" | "end") || prose.is_some() {
+            self.drop_suggestion();
+        }
+        if let Some(text) = prose {
+            self.replied = !acts;
             self.link.tell(text, None);
             if !acts && self.notify(Notice::Reply) {
                 session::notify("Cube", text);
@@ -3971,6 +4056,7 @@ impl Engine<'_> {
             "tell" => {
                 let msg = call.args["message"].as_str().unwrap_or("").to_string();
                 self.link.tell(&msg, expression);
+                self.replied = true;
                 let notify = self.notify(Notice::Reply);
                 if notify {
                     session::notify("Cube", &msg);
@@ -4702,6 +4788,17 @@ fn from_user(said: &[(String, String)]) -> String {
         return String::new();
     }
     format!("FROM THE USER (new):\n{}", said.iter().map(|(at, m)| format!("[{at}] {m}")).collect::<Vec<_>>().join("\n"))
+}
+
+/// The message in what the model wrote when asked for your next one: its
+/// first line, without quotes around it. None if it isn't one to offer: far
+/// too long, or a command for Cube itself.
+fn suggestion(written: &str) -> Option<String> {
+    const LONGEST: usize = 160;
+    let line = written.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let quoted = [('"', '"'), ('“', '”'), ('\'', '\''), ('`', '`')].iter().find_map(|&(a, b)| line.strip_prefix(a)?.strip_suffix(b));
+    let text: String = quoted.unwrap_or(line).trim().chars().filter(|c| !c.is_control()).collect();
+    (!text.is_empty() && !text.starts_with('/') && text.chars().count() <= LONGEST).then_some(text)
 }
 
 /// `n` as you read it: 340, 12k.
@@ -5881,6 +5978,100 @@ mod tests {
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A reply that leaves only you to go on is followed by a message for you,
+    /// which stays out of the conversation; what you write comes first.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_reply_is_followed_by_a_suggested_message() {
+        use std::io::{Read, Write};
+        let root = temp("suggests");
+        let (h, link) = started(&root, Session::Last);
+        link.pause.set(false, "test");
+        let mut e = engine(&link);
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        e.cfg.endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+        e.client = link.client(&e.cfg);
+        e.client.model = "m".into();
+        e.sent = Some(("sys".into(), json!([])));
+        let (asked, requests) = std::sync::mpsc::channel();
+        let (go, answer) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                let (mut request, mut some) = (vec![], [0; 4096]);
+                while let Ok(n @ 1..) = socket.read(&mut some) {
+                    request.extend(&some[..n]);
+                }
+                let _ = asked.send(String::from_utf8_lossy(&request).into_owned());
+                let _ = answer.recv();
+                let body = json!({"choices":[{"message":{"role":"assistant","content":"\"Any gaps left?\""},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"cost":0.25}}).to_string();
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let shown = || h.shared.lock().suggestion.clone();
+        let spent = |usd: f64| {
+            let t = Instant::now();
+            while h.shared.lock().spent_hour < usd {
+                assert!(t.elapsed() < Duration::from_secs(10), "no answer came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let wait = Duration::from_secs(5);
+        h.say("fix the build").unwrap();
+        e.handle_cmds();
+        reads(&mut e, "tell");
+        (e.replied, e.follow_up) = (true, false);
+        // Nobody would see it.
+        e.suggest();
+        assert!(!e.replied && e.suggesting.is_none());
+        h.shared.lock().suggests = true;
+        // A wake moves things on without you.
+        e.replied = true;
+        e.wake = Some(Wake { due: now_ms() + 60_000, check: String::new(), late: false });
+        e.suggest();
+        assert!(e.replied && e.suggesting.is_none());
+        e.wake = None;
+        let before = request(&e);
+        e.suggest();
+        let sent = requests.recv_timeout(wait).unwrap();
+        assert!(sent.contains("fix the build") && sent.contains("Write their next message"), "{sent}");
+        go.send(()).unwrap();
+        spent(0.25);
+        assert_eq!(shown().as_deref(), Some("Any gaps left?"));
+        assert_eq!(request(&e), before);
+        // Ending right after that reply asks for no other.
+        e.end("Done.");
+        assert!(!e.replied && shown().is_some());
+        h.say("and the tests").unwrap();
+        assert_eq!(shown(), None);
+        e.handle_cmds();
+        // You write while the next is on its way: it doesn't show.
+        reads(&mut e, "tell");
+        (e.replied, e.follow_up) = (true, false);
+        e.suggest();
+        requests.recv_timeout(wait).unwrap();
+        let stop = e.suggesting.clone().unwrap();
+        h.say("never mind").unwrap();
+        e.handle_cmds();
+        assert!(stop.load(Ordering::SeqCst) && !e.replied);
+        go.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(shown(), None);
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_message_is_suggested() {
+        assert_eq!(suggestion("\n “Run the tests too” \nBecause they changed.").as_deref(), Some("Run the tests too"));
+        assert_eq!(suggestion("Don't stop at 'main'").as_deref(), Some("Don't stop at 'main'"));
+        for no in ["", " \n", "\"\"", "/clear", &"long ".repeat(60)] {
+            assert_eq!(suggestion(no), None, "{no}");
+        }
     }
 
     #[test]

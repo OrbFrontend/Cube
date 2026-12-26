@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use cube_llm::Client;
+use cube_llm::{Client, Piece};
 use cube_llm::transcript::{Look, Transcript};
 use platform::input::{self, Button, Route};
 use platform::screen::{self, Frame, WindowInfo};
@@ -2629,7 +2629,7 @@ impl Task<'_> {
         let (client, tools, u) = (&self.client, &self.tools, &mut self.usage);
         let t0 = Instant::now();
         let done = self.transcript.compact(client, &self.system, &mut |m| {
-            let p = client.prose(m, tools)?;
+            let p = client.prose(Piece::Summary, m, tools)?;
             u.add(p.cost, p.prompt_tokens, p.cached_tokens);
             Ok(p.text)
         });

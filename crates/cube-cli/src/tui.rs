@@ -435,6 +435,7 @@ enum Field {
     MinLook,
     BusyLook,
     Budget,
+    Suggest,
     Security,
     Notify,
     Speak,
@@ -444,10 +445,11 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 15] = [
+const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Model(Role::Cube), "Model", "Choose where Cube’s requests go: the endpoint, API key, model and request options."),
     (Field::Model(Role::Agents), "Subagent model", "Background agents use this once the agents tool is on. It is the same as Cube’s until you give them an endpoint, model or request options of their own. Del goes back to Cube’s."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
+    (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Approval, "Approval", ""),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
@@ -464,7 +466,7 @@ const FIELDS: [(Field, &str, &str); 15] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 3), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups. The second
 /// ones start side by side.
 const COLUMN_ROWS: u16 = 12;
@@ -525,6 +527,7 @@ impl Field {
                 }
                 counts.join(" · ")
             }
+            Field::Suggest => onoff(c.suggest),
             Field::Notify => onoff(c.notify),
             Field::Speak => onoff(c.speak),
             Field::Sessions => onoff(c.save_sessions),
@@ -539,6 +542,7 @@ impl Field {
             Field::Screen => c.scope = step(&Scope::ALL, &c.scope, way),
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
             Field::Approval => c.approval_policy = step(&ApprovalPolicy::ALL, &c.approval_policy, way),
+            Field::Suggest => c.suggest = !c.suggest,
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
             Field::Sessions => c.save_sessions = !c.save_sessions,
@@ -1385,6 +1389,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     #[cfg(unix)]
     follow_terminal(cube.clone());
     let mut app = App::new(cube, voice, cfg, log_path);
+    app.shared.lock().suggests = true;
     if choose {
         app.screen = Screen::Sessions(SessionPicker::new(&app.cube));
     }
@@ -2335,6 +2340,11 @@ impl App {
         true
     }
 
+    /// The message suggested to you, while the message box is empty.
+    fn suggested<'a>(&self, s: &'a Shared) -> Option<&'a str> {
+        s.suggestion.as_deref().filter(|_| self.input.text.is_empty())
+    }
+
     /// The answer you are writing, else the message.
     fn writing(&mut self) -> &mut Editor {
         if self.reply_for.is_some() { &mut self.reply } else { &mut self.input }
@@ -2608,6 +2618,13 @@ impl App {
             return;
         }
         match k.code {
+            // The message suggested there, to change or send.
+            KeyCode::Right if self.input.text.is_empty() => {
+                let text = self.suggested(&self.shared.lock()).map(str::to_string);
+                if let Some(text) = text {
+                    self.input.set(&text);
+                }
+            }
             // The switch itself, not a message: it takes effect while the
             // engine is busy, and the header shows it at once.
             KeyCode::Esc => {
@@ -3045,7 +3062,7 @@ impl App {
                 QUIT,
             ],
             Screen::Home => &[
-                ("Enter", "send", Some((KeyCode::Enter, NONE))),
+                if self.suggested(s).is_some() { ("→", "use suggestion", Some((KeyCode::Right, NONE))) } else { ("Enter", "send", Some((KeyCode::Enter, NONE))) },
                 ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 ("Tab", "settings", Some((KeyCode::Tab, NONE))),
@@ -3348,7 +3365,11 @@ impl App {
         };
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
-        let (height, rest, message) = input_box(&run, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
+        let suggested = self.suggested(s).map(|text| Editor { at: 0, ..Editor::new(text) });
+        let (height, rest, mut message) = input_box(&run, suggested.as_ref().unwrap_or(&self.input), area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
+        if suggested.is_some() {
+            message = message.into_iter().map(|r| r.style(Style::new().dark_gray())).collect();
+        }
         let mut before = String::new();
         // Where shell commands start, in what the rest of the title leaves:
         // two corners, two spaces and the " · " after it.
@@ -4023,6 +4044,7 @@ impl App {
             h("Messages"),
             Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act."),
             Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction. With the computer tool off, it only sends your message."),
+            Line::from("After a reply, the empty message box can suggest your next message. → puts it in the box, to change or send. Turn Suggest messages off in Settings to stop that."),
             Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
             Line::from("Cube starts in a new session, saved once you send a message. Ctrl+S opens, renames or deletes older ones, and Ctrl+L starts another new one."),
             Line::from("You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first."),
@@ -4528,6 +4550,30 @@ mod tests {
         type_text(&mut a, "go");
         tap(&mut a, "Ctrl+R to execute immediately");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "go"));
+    }
+
+    /// It is only shown until you take it, and typing takes its place.
+    #[test]
+    fn a_suggested_message_is_yours_to_take() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().suggestion = Some("Any gaps left?".into());
+        let out = render(&a);
+        assert!(out.contains("Any gaps left?") && out.contains("→ use suggestion"), "{out}");
+        press(&mut a, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "nothing is sent that you didn't take");
+        type_text(&mut a, "no");
+        assert!(!render(&a).contains("Any gaps left?"));
+        press_keys(&mut a, [KeyCode::Right, KeyCode::Backspace, KeyCode::Backspace]);
+        assert!(render(&a).contains("Any gaps left?") && a.input.value().is_empty());
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.input.value(), "Any gaps left?");
+        assert!(!render(&a).contains("use suggestion"));
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "Any gaps left?"));
+        assert!(a.shared.lock().suggestion.is_none(), "it was for before you wrote");
+        a.shared.lock().suggestion = Some("Run it again".into());
+        tap(&mut a, "use suggestion");
+        assert_eq!(a.input.value(), "Run it again");
     }
 
     #[test]
@@ -5605,7 +5651,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 15") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 16") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -5615,10 +5661,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 9–15 of 15") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
+        assert!(end.contains("lines 10–16 of 16") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 9–15 of 15"));
+        assert!(sized(&a, w, h).contains("lines 10–16 of 16"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");

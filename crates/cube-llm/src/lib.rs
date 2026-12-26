@@ -127,20 +127,55 @@ fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
 
-/// Sent once when a model calls a tool where a summary was asked for.
-const IN_WORDS: &str = "That reply called a tool, which wasn't run. Write the summary itself now, in words, without a tool call.";
-/// Where a tool call is required, what the summary in its arguments starts with.
-pub(crate) const SUMMARY: &str = "SUMMARY:";
-/// How a summary is asked for there.
-pub(crate) const IN_A_CALL: &str = "Call any one tool, and in one of its text arguments write SUMMARY: followed by the whole summary. The call isn't run, only read.";
+/// What `Client::prose` is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Piece {
+    /// Of the conversation, to shorten it.
+    Summary,
+    /// The user's next message, for them to take or leave.
+    Message,
+}
 
-/// The summary in a call's arguments.
-fn summary_in(args: &Value) -> Option<&str> {
-    match args {
-        Value::String(s) => s.split_once(SUMMARY).map(|(_, s)| s),
-        Value::Array(a) => a.iter().find_map(summary_in),
-        Value::Object(o) => o.values().find_map(summary_in),
-        _ => None,
+impl Piece {
+    /// Its name in what the model reads.
+    fn name(self) -> &'static str {
+        match self {
+            Piece::Summary => "summary",
+            Piece::Message => "message",
+        }
+    }
+
+    /// Where a tool call is required, what it starts with in the arguments.
+    pub(crate) fn mark(self) -> &'static str {
+        match self {
+            Piece::Summary => "SUMMARY:",
+            Piece::Message => "MESSAGE:",
+        }
+    }
+
+    /// How it is to be answered. `must_call`: the request makes the model
+    /// call a tool, as every other does.
+    pub(crate) fn how(self, must_call: bool) -> String {
+        if must_call {
+            format!("Call any one tool, and in one of its text arguments write {} followed by the whole {}. The call isn't run, only read.", self.mark(), self.name())
+        } else {
+            "Answer in words. No tool calls: none is run now.".into()
+        }
+    }
+
+    /// Sent once to a reply it isn't in.
+    fn again(self, must_call: bool) -> String {
+        if must_call { self.how(true) } else { format!("That reply called a tool, which wasn't run. Write the {} itself now, in words, without a tool call.", self.name()) }
+    }
+
+    /// It, in a call's arguments.
+    fn find(self, args: &Value) -> Option<&str> {
+        match args {
+            Value::String(s) => s.split_once(self.mark()).map(|(_, s)| s),
+            Value::Array(a) => a.iter().find_map(|v| self.find(v)),
+            Value::Object(o) => o.values().find_map(|v| self.find(v)),
+            _ => None,
+        }
     }
 }
 
@@ -315,6 +350,22 @@ impl Client {
     pub fn with_abort(mut self, abort: Arc<AtomicBool>) -> Self {
         self.abort = abort;
         self
+    }
+
+    /// A client for a call beside this one's: the same endpoint, model and
+    /// options, and what was learned about them, on a connection of its own.
+    /// Its calls end when this one's do, and once `stop` holds. How they end
+    /// says nothing here (`unserved`).
+    pub fn beside(&self, stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let halt = self.halt.as_ref().map(|(h, _)| h.clone());
+        Self {
+            options: self.options.clone(),
+            session: self.session.clone(),
+            facts: Mutex::new(self.facts.lock().unwrap().clone()),
+            ..Self::new(&self.endpoint, &self.api_key, &self.model)
+        }
+        .with_abort(self.abort.clone())
+        .with_halt(move || stop() || halt.as_ref().is_some_and(|h| h()), "Model request stopped: no longer needed")
     }
 
     /// A second test that ends calls the same way while it holds, answering
@@ -532,7 +583,7 @@ impl Client {
     /// 404/405, and as a last resort drop the cache markers. Only status codes
     /// decide; the provider's words go into the error as they are.
     /// Ok: the answer, its protocol and the bytes sent for it, retries included.
-    /// `prose`: a summary, whose time says nothing about a tool call's. It
+    /// `prose`: an answer in words, whose time says nothing about a tool call's. It
     /// changes nothing that is sent.
     fn request(&self, messages: &[Value], tools: &Value, prose: bool) -> Result<(Value, Protocol, usize), String> {
         let model = self.model.clone();
@@ -704,37 +755,38 @@ impl Client {
         })
     }
 
-    /// A summary, answered in words. It is sent like any look, down to the
+    /// A summary, or another `piece`, answered in words. It is sent like any look, down to the
     /// tool choice: some providers drop the prompt cache over a difference,
     /// and some refuse `none`. So the model can call a tool all the same,
     /// which isn't run, and is asked once more. Where it has to call one, the
-    /// summary is in the call. An answer cut off at the token limit is
+    /// piece is in the call. An answer cut off at the token limit is
     /// refused: its end is missing.
-    pub fn prose(&self, messages: &[Value], tools: &Value) -> Result<Prose, String> {
+    pub fn prose(&self, piece: Piece, messages: &[Value], tools: &Value) -> Result<Prose, String> {
         let must_call = self.options.must_call();
         let words = |r: &Reply| match &r.call {
             None => Some(r.text.clone()),
-            Some((_, args)) if must_call => summary_in(args).map(Into::into),
+            Some((_, args)) if must_call => piece.find(args).map(Into::into),
             Some(_) => None,
         };
+        let name = piece.name();
         let (v, protocol, _) = self.request(messages, tools, true)?;
         let mut reply = parse(&v, protocol)?;
         if words(&reply).is_none() && !reply.cut_off {
-            eprintln!("{} called a tool instead of writing the summary; asking again.", self.model);
+            eprintln!("{} called a tool instead of writing the {name}; asking again.", self.model);
             let mut again = messages.to_vec();
-            again.push(json!({"role":"user","content":if must_call { IN_A_CALL } else { IN_WORDS }}));
+            again.push(json!({"role":"user","content":piece.again(must_call)}));
             let (v, protocol, _) = self.request(&again, tools, true)?;
             let second = parse(&v, protocol)?;
             reply = Reply { cost: reply.cost.zip(second.cost).map(|(a, b)| a + b), ..second };
         }
         if reply.cut_off {
-            return Err("The summary reached the model’s output limit. Check its Max output tokens in Settings.".into());
+            return Err(format!("The {name} reached the model’s output limit. Check its Max output tokens in Settings."));
         }
-        eprintln!("Summary: {}/{} tokens cached, {} out.", reply.cached_tokens, reply.prompt_tokens, reply.output_tokens);
-        let Some(text) = words(&reply) else { return Err(format!("{} called a tool instead of writing the summary.", self.model)) };
+        eprintln!("Wrote a {name}: {}/{} tokens cached, {} out.", reply.cached_tokens, reply.prompt_tokens, reply.output_tokens);
+        let Some(text) = words(&reply) else { return Err(format!("{} called a tool instead of writing the {name}.", self.model)) };
         let text = text.trim().to_string();
         if text.is_empty() {
-            return Err(format!("{} returned an empty summary.", self.model));
+            return Err(format!("{} returned an empty {name}.", self.model));
         }
         Ok(Prose { text, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens })
     }
@@ -1501,10 +1553,10 @@ mod tests {
         let (addr, server) = serve(vec![(200, words("stop")), (200, words("length")), (200, json!({"choices":[{"message":{"content":""}}]}).to_string())]);
         let c = test_client(format!("{addr}/v1"));
         let tools = json!([{"type":"function","function":{"name":"idle","parameters":{"type":"object"}}}]);
-        let p = c.prose(&turn(), &tools).unwrap();
+        let p = c.prose(Piece::Summary, &turn(), &tools).unwrap();
         assert_eq!((p.text.as_str(), p.prompt_tokens, p.cost), ("Opened Notes.", 900, Some(0.001)));
-        assert!(c.prose(&turn(), &tools).unwrap_err().contains("Max output tokens"));
-        assert!(c.prose(&turn(), &tools).unwrap_err().contains("empty summary"));
+        assert!(c.prose(Piece::Summary, &turn(), &tools).unwrap_err().contains("Max output tokens"));
+        assert!(c.prose(Piece::Summary, &turn(), &tools).unwrap_err().contains("empty summary"));
         assert_eq!(server.join().unwrap()[0].2["tools"], tools);
     }
 
@@ -1534,7 +1586,7 @@ mod tests {
                 c.options = options;
                 c.update("test", |f| f.context = Some(None));
                 c.one_tool_call(&turn(), &tools).unwrap();
-                let p = c.prose(&turn(), &tools).unwrap();
+                let p = c.prose(Piece::Summary, &turn(), &tools).unwrap();
                 assert_eq!(p.text, "Opened Notes.");
                 let mut seen: Vec<Value> = server.join().unwrap().into_iter().map(|s| s.2).collect();
                 assert_eq!(seen[1], seen[0], "{path}");
@@ -1543,16 +1595,24 @@ mod tests {
                 let first = seen[0]["messages"].as_array().unwrap().last().unwrap().clone();
                 if path.ends_with("completions") {
                     assert_eq!(seen[2], seen[0]);
-                    assert_eq!(asked["content"], if must_call { IN_A_CALL } else { IN_WORDS });
+                    assert_eq!(asked["content"], Piece::Summary.again(must_call));
                 } else {
                     // Messages has one user turn there, with both.
                     assert!(asked["content"].as_array().unwrap().starts_with(first["content"].as_array().unwrap()), "{asked}");
                 }
             }
         }
+        // A message for the user is asked for the same way, by its own name.
+        let (addr, server) = serve(vec![(200, called(json!({"message":"MESSAGE: Any gaps left?"})))]);
+        let mut c = test_client(format!("{addr}/v1"));
+        c.options.tool_choice = options::ToolChoice::Forced;
+        let beside = c.beside(|| false);
+        assert_eq!(beside.prose(Piece::Message, &turn(), &tools).unwrap().text, "Any gaps left?");
+        assert_eq!(server.join().unwrap()[0].2["tool_choice"], "required");
+        assert!(c.beside(|| true).is_stopped() && !c.is_stopped());
         // It won't stop calling tools: no summary, rather than a wrong one.
         let (addr, server) = serve(vec![(200, called(json!({}))), (200, called(json!({})))]);
-        let e = test_client(format!("{addr}/v1")).prose(&turn(), &tools).unwrap_err();
+        let e = test_client(format!("{addr}/v1")).prose(Piece::Summary, &turn(), &tools).unwrap_err();
         assert!(e.contains("called a tool instead"), "{e}");
         server.join().unwrap();
     }

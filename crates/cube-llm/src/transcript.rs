@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::route::Dialect;
-use crate::{ANTHROPIC_THINKING, Client, REASONING_FIELDS, ToolCall, Ttl, cache_control, image_part, system_message};
+use crate::{ANTHROPIC_THINKING, Client, Piece, REASONING_FIELDS, ToolCall, Ttl, cache_control, image_part, system_message};
 
 /// Earlier looks keep their screenshots up to `SHOTS_MAX`; past that only the
 /// newest `SHOTS_MIN` do. With the look being sent, the model sees 3 to 5.
@@ -59,10 +59,17 @@ fn summary_prompt(whole: bool, words: u64, focus: Option<&str>, must_call: bool)
         "Write the next summary paragraph for the turns above, without repeating any earlier summary."
     };
     let focus = focus.map(|f| format!(" The user asked to keep this in particular: {f}")).unwrap_or_default();
-    let how = if must_call { crate::IN_A_CALL } else { "Answer in words. No tool calls: none is run now." };
+    let how = Piece::Summary.how(must_call);
     format!("Cube is shortening this conversation. {task} {how} Use plain prose under {words} words, without headings or preamble. \
              Keep user requests, answers and decisions, actions and results, failed approaches, app and window state, exact details needed later and remaining work. \
              For each completed part, keep its look number and what it showed when available.{focus}")
+}
+
+/// Asks for the user's next message, to offer them in the message box.
+fn suggestion_prompt(must_call: bool) -> String {
+    format!("This is from Cube, not the user. You have replied and it is the user's turn. Write their next message for them: they see it in the empty message box, and use it only if they want to. \
+             If the conversation makes the next step clear, write it as one definite instruction to you. Otherwise ask in general terms whether anything was missed, without naming what (like \"Any gaps left?\"). \
+             Write as the user, in their language and tone: one line, 12 words at most, no quotes, options or explanation. Don't ask for what is already done or was declined. {}", Piece::Message.how(must_call))
 }
 
 fn tokens(chars: usize) -> u64 {
@@ -497,6 +504,20 @@ impl Transcript {
         out
     }
 
+    /// The request for the user's next message, as they may want to write it:
+    /// the conversation so far, then what is asked. Neither that nor the
+    /// answer (`Client::prose`) becomes part of it.
+    pub fn suggest(&self, client: &Client, system: &str) -> Vec<Value> {
+        self.asking(client, system, self.turns.len(), &suggestion_prompt(client.options.must_call()))
+    }
+
+    /// System, the first `upto` turns, then `ask`.
+    fn asking(&self, client: &Client, system: &str, upto: usize, ask: &str) -> Vec<Value> {
+        let mut messages = self.render(client, system, upto, None, &|_, _, jpeg| image_part(jpeg));
+        messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
+        messages
+    }
+
     /// System, the first `upto` turns, then `look` if there is one.
     fn render(&self, client: &Client, system: &str, upto: usize, look: Option<&Look>, image: ImagePart) -> Vec<Value> {
         let me = (client.endpoint.as_str(), client.model.as_str());
@@ -743,8 +764,7 @@ impl Transcript {
         for whole in if whole { &[true, false][..] } else { &[false][..] } {
             let words = if *whole { (self.limit / 16).min(1_500) } else { (retiring / 20).clamp(60, 400) };
             let ask = summary_prompt(*whole, words, focus, client.options.must_call());
-            let mut messages = self.render(client, system, cut, None, &|_, _, jpeg| image_part(jpeg));
-            messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
+            let messages = self.asking(client, system, cut, &ask);
             let replaces = retiring + if *whole { previous } else { 0 };
             match write(&messages) {
                 Ok(text) if tokens(text.len()) >= replaces => failed = "The summary was too long.".into(),
@@ -972,7 +992,7 @@ mod tests {
             assert!(focused.starts_with(&ask) && focused.ends_with("the file names"));
             // Where a call is required, it goes in one.
             let call = summary_prompt(whole, 250, None, true);
-            assert!(call.contains(crate::SUMMARY) && !call.contains("No tool calls"));
+            assert!(call.contains(Piece::Summary.mark()) && !call.contains("No tool calls"));
         }
     }
 

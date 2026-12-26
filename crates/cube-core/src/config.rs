@@ -104,6 +104,9 @@ pub struct Config {
     pub security_rules: Vec<crate::security::Rule>,
     /// Desktop notification for messages and approvals while you're elsewhere.
     pub notify: bool,
+    /// After a reply, have the model write a next message for you to take:
+    /// one more call each time.
+    pub suggest: bool,
     /// Keep the conversation on disk (`sessions`); off, it is in memory only.
     pub save_sessions: bool,
     /// Say aloud what Cube tells you and asks.
@@ -152,6 +155,7 @@ impl Default for Config {
             security: BTreeMap::new(),
             security_rules: Vec::new(),
             notify: true,
+            suggest: true,
             save_sessions: true,
             speak: false,
             speech_url: String::new(),
