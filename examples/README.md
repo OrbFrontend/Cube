@@ -50,6 +50,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `paused` | how | Paused by the user, until they resume |
 | `pausing`, `resuming` | | Switching |
 | `held` | why | Waiting on its own: screen locked, password field, Cube's window in front… |
+| `ready` | why | Cube's or your window is in front and the `computer` tool is off, so nothing is held back: messages are answered, and watching goes on in another app |
 | `ended` | why | The model ended the conversation; Cube looks again when the user writes. The reason is also logged, as `ended` |
 | `watching` | | Waiting for something worth a look |
 | `yielding` | | The user is busy; Cube waits for a quiet moment |
@@ -102,7 +103,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 |---|---|
 | `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are, and can bring a `character` (below). All fields optional; a later hello replaces it. Answered by a `welcome` |
 | `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this |
-| `{"type": "say", "text": "skip the tutorial", "run": true}` | The same, to be done now, as Ctrl+R in the TUI: while your window or Cube's has focus, Cube doesn't answer there first; it brings `target` forward and looks at once. Empty text runs what the user said before (an `error` if they never said anything) |
+| `{"type": "say", "text": "skip the tutorial", "run": true}` | The same, to be done now, as Ctrl+R in the TUI: while your window or Cube's has focus, Cube doesn't answer there first; it brings `target` forward and looks at once. With the `computer` tool off it brings nothing forward, and is answered like any message. Empty text runs what the user said before (an `error` if they never said anything) |
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
 | `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
 | `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |

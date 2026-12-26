@@ -1434,6 +1434,7 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         State::Unavailable(why) => ("NOT READY", Color::Yellow, why.split(cube_core::config::KEYS_PAGE).next().unwrap_or(why).into()),
         State::Held(why) => ("ON HOLD", Color::Blue, why.clone()),
         State::HeldUntil { until, .. } => ("ON HOLD", Color::Blue, until.clone()),
+        State::Ready(_) => ("READY", Color::Green, "Ready for your message. Watching goes on when you’re in another app.".into()),
         State::Ended(_) => ("ENDED", Color::Blue, "Waiting for your next message.".into()),
         State::WaitingForApp(app) => ("WAITING FOR APP", Color::Blue, format!("Switch back to {app} to continue the plan.")),
         State::Switching(app) => ("SWITCHING", Color::Blue, format!("Switching to {app}.")),
@@ -2220,9 +2221,15 @@ impl App {
     }
 
     /// Send what you wrote, or with `now` have it done now (Ctrl+R); if it is
-    /// a command, do that.
+    /// a command, do that. With `computer` off there is no app to do it in:
+    /// it is sent.
     fn submit(&mut self, now: bool) {
         let text = self.input.value();
+        let acts = self.cfg.tool_on("computer");
+        if now && !acts && text.trim().is_empty() {
+            return self.flash = Some(("Ctrl+R needs the computer tool · turn it on in Settings › Tools".into(), Color::Yellow));
+        }
+        let now = now && acts;
         let sent = match commands::parse(&text) {
             Parsed::Message if now => self.cube.run_with(&text, &self.pasted),
             Parsed::Message => self.cube.say_with(&text, &self.pasted),
@@ -3092,7 +3099,13 @@ impl App {
             .collect();
         let now = lines.len() as u16 + 2;
         // Ctrl+R and where it goes, beside where you type: the footer is full.
-        let run = if s.target.is_empty() { "Ctrl+R to execute immediately".to_string() } else { format!("Ctrl+R to execute immediately in {}", s.target) };
+        // With `computer` off it would go nowhere.
+        let (run, key) = if !self.cfg.tool_on("computer") {
+            ("Enter to send".to_string(), Hit::Key(KeyCode::Enter, KeyModifiers::NONE))
+        } else {
+            let to = if s.target.is_empty() { String::new() } else { format!(" in {}", s.target) };
+            (format!("Ctrl+R to execute immediately{to}"), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        };
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
         let (height, rest, message) = input_box(&run, &self.input, area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
@@ -3146,7 +3159,7 @@ impl App {
         self.boxed(f, input, &title, message);
         // The title starts after the corner and a space.
         let tip = Rect { x: input.x + 2 + before.width() as u16, width: run.width() as u16, height: 1, ..input };
-        self.hit(tip.intersection(input), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        self.hit(tip.intersection(input), key);
     }
 
     /// The list of commands. In a short window, those around the selected one.
@@ -3681,7 +3694,7 @@ impl App {
             Line::from(""),
             h("Messages"),
             Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act."),
-            Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction."),
+            Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction. With the computer tool off, it only sends your message."),
             Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
             Line::from("Cube continues your last session when you reopen it, paused. Ctrl+L starts a new session. Ctrl+S opens, renames or deletes older ones."),
             Line::from("You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first."),
@@ -4136,6 +4149,25 @@ mod tests {
         type_text(&mut a, "go");
         tap(&mut a, "Ctrl+R to execute immediately");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "go"));
+    }
+
+    #[test]
+    fn ctrl_r_only_sends_with_computer_off() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.cfg.set_tool("computer", false);
+        a.shared.lock().target = "Firefox".into();
+        a.shared.lock().state = State::Ready("Cube’s terminal has focus".into());
+        let out = render(&a);
+        assert!(out.contains("READY") && !out.contains("ON HOLD") && out.contains("╭ Enter to send ─") && !out.contains("Ctrl+R"), "{out}");
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        a.key(ctrl_r);
+        assert!(rx.try_recv().is_err() && a.flash.is_some(), "nothing to send");
+        type_text(&mut a, "go");
+        a.key(ctrl_r);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "go"));
+        type_text(&mut a, "on");
+        tap(&mut a, "Enter to send");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "on"));
     }
 
     #[test]

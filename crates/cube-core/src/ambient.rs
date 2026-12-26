@@ -55,6 +55,8 @@
 //! (`Handle::run`, Ctrl+R in the TUI): Cube skips the chat, brings back the
 //! last app you were in that it may act on (`Shared::target`) and looks at
 //! once. A chat whose answer is to act does the same, unless you're typing.
+//! With `computer` off there is nothing to do in that app: it stays where it
+//! is, and a run from Cube's own window is answered like any message.
 //!
 //! The conversation (`Transcript`, lab 32) keeps every look, the model's
 //! call with its reasoning, and what came of the call.
@@ -185,6 +187,10 @@ pub enum State {
     Resuming,
     /// Held automatically; resumes when the reason goes away.
     Held(String),
+    /// Cube's own window is in front, for this reason, and there are no
+    /// desktop actions to hold back (`computer` is off): what you write is
+    /// answered, and only watching waits.
+    Ready(String),
     /// Held until something in particular happens: why, and what it waits for.
     HeldUntil { why: String, until: String },
     /// The model ended the conversation, for this reason: no looks until you write.
@@ -762,7 +768,8 @@ impl Handle {
     /// Have it done now: as `say`, but with no answer from Cube's window
     /// first. Cube brings back the app you were in (`Shared::target`) and
     /// looks at once. Blank text runs what you said before. False if
-    /// nothing was ever said.
+    /// nothing was ever said. With `computer` off, Cube's window is answered
+    /// in after all, and no app is brought back.
     pub fn run(&self, text: &str) -> Result<bool, String> {
         self.run_with(text, &[])
     }
@@ -1834,6 +1841,11 @@ struct Shot {
 const TERMINAL_IN_FRONT: &str = "Cube’s terminal has focus";
 const APP_IN_FRONT: &str = "An app connected to Cube has focus";
 
+/// Whether a hold is only for Cube's own window in front.
+fn own_window(why: &str) -> bool {
+    why == TERMINAL_IN_FRONT || why == APP_IN_FRONT
+}
+
 /// How long a message sent from a connected app waits for focus to go back
 /// to the app you were in, before it's answered without a screenshot.
 const FOCUS_BACK: Duration = Duration::from_millis(300);
@@ -2160,6 +2172,11 @@ impl Engine<'_> {
         }
         if cfg.tools != self.cfg.tools {
             self.refused = None;
+        }
+        // In Cube's own window that is what tells a hold from being ready:
+        // the next check shows which it is now.
+        if cfg.tool_on("computer") != self.cfg.tool_on("computer") && self.held.as_deref().is_some_and(own_window) {
+            self.held = None;
         }
         if cfg.save_sessions != self.cfg.save_sessions {
             self.link.store(|s| s.set_on(cfg.save_sessions));
@@ -2792,24 +2809,43 @@ impl Engine<'_> {
         Some(self.ctx.window_list(true)).filter(|l| !l.is_empty()).map(|l| format!("Other open windows: {l}")).unwrap_or_default()
     }
 
-    /// Log only transitions, so a long hold is one line.
+    /// Whether `why` holds nothing back: Cube's own window is in front, and
+    /// `computer` is off.
+    fn only_ready(&self, why: &str) -> bool {
+        own_window(why) && !self.cfg.tool_on("computer")
+    }
+
+    /// What Cube shows while `why` keeps it from looking.
+    fn held_state(&self, why: String) -> State {
+        if self.only_ready(&why) { State::Ready(why) } else { State::Held(why) }
+    }
+
+    /// Log only transitions, so a long hold is one line. Being ready in
+    /// Cube's own window is no hold: it isn't logged.
     fn hold(&mut self, why: Option<String>) {
         if why == self.held {
             return;
         }
+        let was_held = self.held.as_ref().is_some_and(|w| !self.only_ready(w));
         match &why {
             Some(w) => {
                 self.ctx.release_cursor();
                 self.drop_batch_frame();
                 self.link.set_state(match self.until.take() {
                     Some(until) => State::HeldUntil { why: w.clone(), until },
-                    None => State::Held(w.clone()),
+                    None => self.held_state(w.clone()),
                 });
-                self.link.log(Kind::Hold, w.clone());
+                if !self.only_ready(w) {
+                    self.link.log(Kind::Hold, w.clone());
+                } else if was_held && self.secured.is_none() {
+                    self.link.log(Kind::Hold, "Hold cleared");
+                }
             }
             None => {
                 self.link.set_state(State::Watching);
-                self.link.log(Kind::Hold, "Hold cleared");
+                if was_held {
+                    self.link.log(Kind::Hold, "Hold cleared");
+                }
             }
         }
         self.held = why;
@@ -3052,9 +3088,10 @@ impl Engine<'_> {
         if let Err(e) = self.follow_front() {
             self.hold(Some(e.clone()));
             self.held_up("on hold");
-            let own = e == TERMINAL_IN_FRONT || e == APP_IN_FRONT || self.no_desktop;
-            // There is no app to go to: a run is answered as a message is.
-            if self.no_desktop && self.run.take().is_some() {
+            let own = own_window(&e) || self.no_desktop;
+            // There is no app to go to, or nothing Cube may do there: a run
+            // is answered as a message is.
+            if own && !self.tools_on().contains(&"computer") && self.run.take().is_some() && self.no_desktop {
                 self.link.log(Kind::Error, e.clone());
             }
             // A run: back to the app you were in, where the look comes at once.
@@ -3067,7 +3104,7 @@ impl Engine<'_> {
                     }
                     Err(why) => {
                         self.place = None;
-                        self.link.set_state(State::Held(e));
+                        self.link.set_state(self.held_state(e));
                         self.link.log(Kind::Error, why);
                     }
                 }
@@ -3094,7 +3131,7 @@ impl Engine<'_> {
                 self.compact();
                 // Unless the chat ended the conversation, or you paused meanwhile.
                 if self.ended.is_none() && !self.paused {
-                    self.link.set_state(State::Held(e));
+                    self.link.set_state(self.held_state(e));
                 }
                 chatted?;
             }
@@ -4964,6 +5001,40 @@ mod tests {
         h.rewind(7).unwrap();
         e.handle_cmds();
         assert!(texts(&h).last().unwrap().contains("Could not go back") && said_texts(&e).len() == 3 && !link.leaving());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// With `computer` off, Cube's own window in front holds nothing back:
+    /// it isn't shown or logged as a hold, also when that is turned off there.
+    #[test]
+    fn cubes_own_window_is_no_hold_with_computer_off() {
+        let root = temp("ready");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let holds = || h.shared.lock().log().iter().filter(|e| e.kind == Kind::Hold).map(|e| e.text.clone()).collect::<Vec<_>>();
+        let state = || h.shared.lock().state.clone();
+        let own = || Some(TERMINAL_IN_FRONT.to_string());
+        e.hold(own());
+        assert_eq!(state(), State::Held(TERMINAL_IN_FRONT.into()));
+        assert_eq!(holds(), [TERMINAL_IN_FRONT]);
+        e.cfg.api_keys.insert(e.cfg.endpoint(), "k".into());
+        let mut off = e.cfg.clone();
+        off.set_tool("computer", false);
+        e.apply(off);
+        e.hold(own());
+        assert_eq!(state(), State::Ready(TERMINAL_IN_FRONT.into()));
+        e.hold(None);
+        assert_eq!(state(), State::Watching);
+        e.hold(own());
+        assert_eq!(holds(), [TERMINAL_IN_FRONT], "coming and going says nothing");
+        // Other reasons still hold, and end.
+        e.hold(Some("The screen is locked".into()));
+        assert_eq!(state(), State::Held("The screen is locked".into()));
+        e.hold(own());
+        assert_eq!(state(), State::Ready(TERMINAL_IN_FRONT.into()));
+        assert_eq!(holds(), [TERMINAL_IN_FRONT, "The screen is locked", "Hold cleared"]);
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());

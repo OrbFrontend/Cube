@@ -113,6 +113,7 @@ fn status(s: &Shared) -> Value {
         State::Pausing => ("pausing", None),
         State::Resuming => ("resuming", None),
         State::Held(why) | State::HeldUntil { why, .. } => ("held", Some(why)),
+        State::Ready(why) => ("ready", Some(why)),
         State::Ended(why) => ("ended", Some(why)),
         State::Watching => ("watching", None),
         State::Yielding => ("yielding", None),
