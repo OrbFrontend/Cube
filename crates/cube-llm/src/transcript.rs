@@ -51,14 +51,16 @@ const LINE_CHARS: usize = 400;
 
 /// A summary replaces either the retiring turns alone or the entire prefix.
 /// `focus`: what the user asked to keep, besides what is always kept.
-fn summary_prompt(whole: bool, words: u64, focus: Option<&str>) -> String {
+/// `must_call`: the request makes the model call a tool, as every other does.
+fn summary_prompt(whole: bool, words: u64, focus: Option<&str>, must_call: bool) -> String {
     let task = if whole {
         "Combine the earlier summary and subsequent turns into one replacement summary."
     } else {
         "Write the next summary paragraph for the turns above, without repeating any earlier summary."
     };
     let focus = focus.map(|f| format!(" The user asked to keep this in particular: {f}")).unwrap_or_default();
-    format!("Cube is shortening this conversation. {task} No tool calls. Use plain prose under {words} words, without headings or preamble. \
+    let how = if must_call { crate::IN_A_CALL } else { "Answer in words. No tool calls: none is run now." };
+    format!("Cube is shortening this conversation. {task} {how} Use plain prose under {words} words, without headings or preamble. \
              Keep user requests, answers and decisions, actions and results, failed approaches, app and window state, exact details needed later and remaining work. \
              For each completed part, keep its look number and what it showed when available.{focus}")
 }
@@ -740,7 +742,7 @@ impl Transcript {
         let mut failed = String::new();
         for whole in if whole { &[true, false][..] } else { &[false][..] } {
             let words = if *whole { (self.limit / 16).min(1_500) } else { (retiring / 20).clamp(60, 400) };
-            let ask = summary_prompt(*whole, words, focus);
+            let ask = summary_prompt(*whole, words, focus, client.options.must_call());
             let mut messages = self.render(client, system, cut, None, &|_, _, jpeg| image_part(jpeg));
             messages.push(json!({"role":"user","content":[{"type":"text","text":ask,"cache_control":cache_control(self.ttl)}]}));
             let replaces = retiring + if *whole { previous } else { 0 };
@@ -960,15 +962,49 @@ mod tests {
     #[test]
     fn both_summary_modes_preserve_numbered_evidence() {
         for whole in [false, true] {
-            let ask = summary_prompt(whole, 250, None);
+            let ask = summary_prompt(whole, 250, None, false);
             assert!(ask.contains("look number") && ask.contains("what it showed"));
             assert!(ask.contains("No tool calls") && ask.contains("250 words"));
             assert_eq!(ask.contains("replacement summary"), whole);
             assert_eq!(ask.contains("next summary paragraph"), !whole);
             // What the user wants kept comes on top.
-            let focused = summary_prompt(whole, 250, Some("the file names"));
+            let focused = summary_prompt(whole, 250, Some("the file names"), false);
             assert!(focused.starts_with(&ask) && focused.ends_with("the file names"));
+            // Where a call is required, it goes in one.
+            let call = summary_prompt(whole, 250, None, true);
+            assert!(call.contains(crate::SUMMARY) && !call.contains("No tool calls"));
         }
+    }
+
+    /// Not only the first summary: each one repeats the look before it, byte
+    /// for byte and cache marks aside, up to what it is asked.
+    #[test]
+    fn every_summary_repeats_what_was_sent() {
+        fn plain(m: &Value) -> Value {
+            match m {
+                Value::Object(o) => o.iter().filter(|(k, _)| *k != "cache_control").map(|(k, v)| (k.clone(), plain(v))).collect::<serde_json::Map<_, _>>().into(),
+                Value::Array(a) => a.iter().map(plain).collect(),
+                _ => m.clone(),
+            }
+        }
+        let c = client("m");
+        let mut t = Transcript::new("Goal: g", Ttl::Hour);
+        t.fit(&c, Some(8_000));
+        let (mut sent, mut summaries) = (vec![], 0);
+        for n in 1..=40 {
+            t.compact(&c, "sys", &mut |m| {
+                summaries += 1;
+                let (ask, repeated) = m.split_last().unwrap();
+                assert!(ask["content"][0]["text"].as_str().unwrap().starts_with("Cube is shortening") && repeated.len() > 3);
+                assert_eq!(plain(&repeated.into()).to_string(), plain(&sent[..repeated.len()].into()).to_string(), "summary {summaries}");
+                Ok("It went on. ".repeat(20))
+            });
+            let look = Look { text: format!("Now {n}."), ..Default::default() };
+            sent = t.messages(&c, "sys", &look);
+            t.push(&c, look, &call("shell", &format!("c{n}"), "hm"));
+            t.note("x".repeat(2_000));
+        }
+        assert!(summaries > 4, "{summaries}");
     }
 
     #[test]

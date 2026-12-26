@@ -76,6 +76,7 @@
 //! again. Without it every change on screen would cost a
 //! look for good.
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::PathBuf;
@@ -1824,6 +1825,10 @@ struct Engine<'a> {
     link: &'a Link,
     ctx: Ctx,
     client: Client,
+    /// The system prompt and tools of the last look this model answered. A
+    /// summary sends them as they were, also if the settings changed since:
+    /// it reads the conversation from the prompt cache, which they begin.
+    sent: Option<(String, Value)>,
     /// Paused, as far as the engine has caught up with `link.pause`.
     paused: bool,
     /// Since when, and how (clock time, how).
@@ -2132,6 +2137,7 @@ impl<'a> Engine<'a> {
             link,
             ctx,
             client,
+            sent: None,
             paused: false,
             paused_at: None,
             quit: false,
@@ -2306,6 +2312,7 @@ impl Engine<'_> {
         if !cfg.same_endpoint(&self.cfg) {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
+            self.sent = None;
             self.warned_cost = false;
             // Looks that failed on the old endpoint or key say nothing about this one.
             self.failed_looks = 0;
@@ -2313,6 +2320,7 @@ impl Engine<'_> {
             self.link.log(Kind::Info, format!("endpoint {} · model {}", self.client.endpoint, self.client.model));
         } else if cfg.model() != self.client.model {
             self.failed_looks = 0;
+            self.sent = None;
             self.client.model = cfg.model();
             self.link.shared.lock().model = self.client.model.clone();
         }
@@ -2837,19 +2845,24 @@ impl Engine<'_> {
     /// Shorten the conversation with `how`, which has the model write the
     /// summary with what it is given: the system prompt and a model call.
     fn summarize<T>(&mut self, how: impl FnOnce(&mut Transcript, &Client, &str, &mut Write) -> T) -> T {
-        let on = self.tools_on();
-        let scope = self.scope();
-        let who = self.character.as_ref();
-        let system = system_prompt(&on, scope, who);
-        // Most looks need no compaction. Build the schemas only for a summary request.
-        let mut definitions = None;
-        let (client, agents, work) = (&self.client, &self.link.agents, &self.work);
-        how(&mut self.transcript, client, &system, &mut |m| {
-            let p = client.prose(m, definitions.get_or_insert_with(|| tools(&on, scope, who, work)))?;
+        // Nothing sent yet: what the next look will send.
+        let (sent, new) = (self.sent.take(), OnceCell::new());
+        let (system, tools) = sent.as_ref().unwrap_or_else(|| new.get_or_init(|| self.wording()));
+        let (client, agents) = (&self.client, &self.link.agents);
+        let done = how(&mut self.transcript, client, system, &mut |m| {
+            let p = client.prose(m, tools)?;
             // Also for a summary that can't be used.
             agents.spent(p.cost);
             Ok(p.text)
-        })
+        });
+        self.sent = sent;
+        done
+    }
+
+    /// The system prompt and tools, by the settings as they are.
+    fn wording(&self) -> (String, Value) {
+        let (on, scope, who) = (self.tools_on(), self.scope(), self.character.as_ref());
+        (system_prompt(&on, scope, who), tools(&on, scope, who, &self.work))
     }
 
     /// The turns of these looks are in the summary now: keep what the user
@@ -3782,17 +3795,15 @@ impl Engine<'_> {
         }
         // Looks can be minutes apart: the transcript keeps the cache for an hour.
         // A chat sends the same system prompt and tools, so the cache holds.
-        let on = self.tools_on();
-        let scope = self.scope();
         if let Some((at, _)) = &self.job {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
-        if on.contains(&subagent::TOOL) {
+        if self.tools_on().contains(&subagent::TOOL) {
             look.text.push_str(&self.link.agents.roster(None));
         }
         look.images = self.pasted(&said);
         self.meet_character();
-        let system = system_prompt(&on, scope, self.character.as_ref());
+        let (system, tools) = self.wording();
         self.ctx.note_zoom_exit(&mut self.transcript);
         // Another agent is finding out whether the provider is back.
         let Some(leave) = self.link.holds.go(&self.client, Instant::now()) else {
@@ -3802,9 +3813,12 @@ impl Engine<'_> {
         let messages = self.transcript.messages(&self.client, &system, &look);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        let (result, context) = self.client.call_for_look(&messages, &tools(&on, scope, self.character.as_ref(), &self.work));
+        let (result, context) = self.client.call_for_look(&messages, &tools);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
+        if result.is_ok() {
+            self.sent = Some((system, tools));
+        }
         let timing = match &shot {
             Some(s) if look.jpeg.is_some() => {
                 let mut timing = agent::look_timing(started, t0, &s.seen);
@@ -3906,7 +3920,7 @@ impl Engine<'_> {
             name if subagent::ours(name) => subagent::TOOL,
             name => name,
         };
-        if !on.contains(&setting) {
+        if !self.tools_on().contains(&setting) {
             let why = if self.no_desktop && setting == "computer" {
                 "Not run: there is no desktop to work on from where the user runs Cube now.".into()
             } else if crate::config::TOOLS.iter().any(|t| t.0 == setting) {
@@ -4851,6 +4865,54 @@ mod tests {
     /// What `name` does, as frontends show it.
     fn doing(h: &Handle, name: &str) -> subagent::Doing {
         h.shared.lock().agents.iter().find(|a| a.name == name).unwrap().doing.clone()
+    }
+
+    /// The prompt cache holds only for what was sent before, so a summary
+    /// repeats it, also right after a tool was turned off.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_summary_sends_what_the_look_before_it_sent() {
+        let root = temp("same-request");
+        let (h, link) = started(&root, Session::Last);
+        let mut e = engine(&link);
+        let fake = Fake::new(|r| if fake::told(r).contains("Cube is shortening this conversation") { Answer::Words("The user said hi.") } else { Answer::Call("tell", json!({"message": "Hi."})) });
+        link.pause.set(false, "test");
+        let mut cfg = with_agents(&fake);
+        e.apply(cfg.clone());
+        for said in ["one", "two"] {
+            h.say(said).unwrap();
+            e.handle_cmds();
+            e.chat(TERMINAL_IN_FRONT).unwrap();
+        }
+        cfg.set_tool(crate::tools::NAME, false);
+        e.apply(cfg.clone());
+        h.compact(None).unwrap();
+        e.handle_cmds();
+        assert_eq!(e.transcript.looks().count(), 1, "{:?}", texts(&h));
+        h.say("three").unwrap();
+        e.handle_cmds();
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        // A new model has read nothing yet: as the settings are.
+        cfg.set_tool(crate::tools::NAME, true);
+        cfg.set_model("n");
+        e.apply(cfg);
+        h.compact(None).unwrap();
+        e.handle_cmds();
+        let mut asked = fake.asked();
+        assert_eq!(asked.len(), 5);
+        let messages: Vec<Value> = asked.iter_mut().map(|r| r["messages"].take()).collect();
+        assert_eq!(asked[2], asked[1]);
+        assert!(asked[3] != asked[1] && asked[4]["model"] == "n" && asked[4]["tools"] == asked[1]["tools"]);
+        // What it reads is what was sent, cache marks aside, then what it is asked.
+        let plain = |m: &Value| m.to_string().replace(r#","cache_control":{"ttl":"1h","type":"ephemeral"}"#, "").replace(r#""cache_control":{"ttl":"1h","type":"ephemeral"},"#, "");
+        let (look, summary) = (messages[1].as_array().unwrap(), messages[2].as_array().unwrap());
+        assert!(summary.len() > 2);
+        for (was, is) in look.iter().zip(&summary[..summary.len() - 1]) {
+            assert_eq!(plain(is), plain(was));
+        }
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The main agent hands off a task, goes on, and hears of the result by

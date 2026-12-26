@@ -58,8 +58,9 @@ use crate::config::Said;
 use crate::images::{Pasted, marker};
 use crate::subagent::Status;
 
-/// The version of these files. A Cube opens no newer one.
-const VERSION: u64 = 1;
+/// The version of these files. A Cube opens no newer one. 2 is 1 as builds
+/// from source wrote it for a while.
+const VERSION: u64 = 2;
 const CONTEXT: &str = "context.jsonl";
 const HISTORY: &str = "history.jsonl";
 const IMAGES: &str = "images";
@@ -1498,13 +1499,13 @@ mod tests {
         let (id, dir) = crashed(&root);
         let path = dir.join(CONTEXT);
         let old = fs::read_to_string(&path).unwrap();
-        let newer = old.clone() + "{\"v\":2,\"at\":1,\"t\":\"hologram\"}\n";
+        let newer = old.clone() + &format!("{{\"v\":{},\"at\":1,\"t\":\"hologram\"}}\n", VERSION + 1);
         fs::write(&path, &newer).unwrap();
         assert!(Store::open(&root, &id, true).err().unwrap().contains("newer"));
         assert_eq!(fs::read_to_string(&path).unwrap(), newer);
         fs::write(&path, &old).unwrap();
         let _ = fs::remove_file(dir.join("lock"));
-        fs::write(dir.join("meta.json"), r#"{"v":2,"title":"t"}"#).unwrap();
+        fs::write(dir.join("meta.json"), format!(r#"{{"v":{},"title":"t"}}"#, VERSION + 1)).unwrap();
         assert!(Store::open(&root, &id, true).err().unwrap().contains("newer"));
         assert!(rename(&root, &id, "x").is_err() && !dir.join("lock").exists());
     }

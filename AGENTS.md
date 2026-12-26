@@ -10,7 +10,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 - `cube-core/src/desk.rs`: who has the computer. A turn covers many batches; `Acting` is the lock for one batch, shared with other Cubes. `holds.rs`: when a provider that refuses is tried again, for every agent on it.
 - `cube-core/src/project.rs`: the user's project's `AGENTS.md`, put at the head of the conversation while the shell is on.
 - `cube-cli`: the TUI and commands. `cube-host`: voice and the app socket (protocol in `examples/README.md`).
-- `cube-llm`: OpenAI-compatible and Anthropic requests, and the transcript.
+- `cube-llm`: OpenAI-compatible and Anthropic requests, and the transcript. A request carries what the user set in Request options and what the protocol needs, no values of ours (`options.rs`). Summaries are sent with the tools, system prompt and fields of the look before them: some providers drop the prompt cache over any difference.
 - `cube-platform`: picks `cube-mac` / `cube-linux` / `cube-windows`; `contract.rs` is the interface, shared types are in `cube-frame`.
 - `cube-ocr`, `cube-voice` (on `cube-onnx`), `cube-dirs` (where files live), `cube-http` (certificates and proxy: every HTTP agent starts there). `lab/`: dated spike notes and throwaway probes, not product code.
 - Debug mode (`config::debug`) keeps the last 50 looks (screenshot, conversation, reply, timings) in `looks/` in the settings folder. On in builds from source, off in GitHub releases; `CUBE_DEBUG=1` or `0` overrides.

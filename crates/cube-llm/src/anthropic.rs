@@ -204,8 +204,7 @@ mod tests {
                     {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9g="}},
                     {"type":"text","text":"Answer with a tool."}
                 ]}],
-                "tools":[{"name":"idle","description":"Nothing to do.","input_schema":{"type":"object","properties":{"note":{"type":"string"}}}}],
-                "tool_choice":{"type":"auto","disable_parallel_tool_use":true}
+                "tools":[{"name":"idle","description":"Nothing to do.","input_schema":{"type":"object","properties":{"note":{"type":"string"}}}}]
             })
         );
         // Without markers: plain system text, no breakpoints.

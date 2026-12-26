@@ -127,6 +127,23 @@ fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
 
+/// Sent once when a model calls a tool where a summary was asked for.
+const IN_WORDS: &str = "That reply called a tool, which wasn't run. Write the summary itself now, in words, without a tool call.";
+/// Where a tool call is required, what the summary in its arguments starts with.
+pub(crate) const SUMMARY: &str = "SUMMARY:";
+/// How a summary is asked for there.
+pub(crate) const IN_A_CALL: &str = "Call any one tool, and in one of its text arguments write SUMMARY: followed by the whole summary. The call isn't run, only read.";
+
+/// The summary in a call's arguments.
+fn summary_in(args: &Value) -> Option<&str> {
+    match args {
+        Value::String(s) => s.split_once(SUMMARY).map(|(_, s)| s),
+        Value::Array(a) => a.iter().find_map(summary_in),
+        Value::Object(o) => o.values().find_map(summary_in),
+        _ => None,
+    }
+}
+
 /// What the retry says to a reply without a call. One that reached its length
 /// limit hears so, or it would think as long again under the same limit.
 fn nudge(reply: &Reply) -> String {
@@ -412,20 +429,33 @@ impl Client {
         h
     }
 
-    /// `max_tokens` where the route requires one and you set none: Cube's, or
-    /// the model's own maximum where that is known to be lower.
+    /// `max_tokens` where the route requires one and you set none: the most
+    /// the model writes, as far as the endpoint's model list said. One that
+    /// gives the whole context leaves no room for a conversation.
     fn max_tokens(&self, r: &Route) -> Option<u64> {
-        let needed = r.protocol == Protocol::Anthropic && self.options.max_tokens.is_none();
-        needed.then(|| self.load(&self.model).output.unwrap_or(u64::MAX).min(options::MAX_TOKENS))
+        self.needs_maximum(r).then(|| {
+            let known = self.load(&self.model);
+            known.output.filter(|o| known.context.flatten().is_none_or(|c| *o < c)).unwrap_or(options::MAX_TOKENS)
+        })
+    }
+
+    fn needs_maximum(&self, r: &Route) -> bool {
+        r.protocol == Protocol::Anthropic && self.options.max_tokens.is_none()
+    }
+
+    /// The routes to try, best first.
+    fn routes(&self) -> Vec<Route> {
+        let learned = self.load(&self.model).route.or_else(|| self.load("").route);
+        route::candidates(&self.endpoint, learned.as_ref())
     }
 
     /// The request body for this route, with or without cache markers.
     /// `max_tokens` is sent where you set none.
-    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, prose: bool, max_tokens: Option<u64>) -> Result<Vec<u8>, String> {
+    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, max_tokens: Option<u64>) -> Result<Vec<u8>, String> {
         let has_tools = tools.as_array().is_some_and(|t| !t.is_empty());
         let dialect = Dialect::of(&self.endpoint);
         let o = Options { max_tokens: self.options.max_tokens.or(max_tokens), ..self.options.clone() };
-        let fields = if prose { o.prose_fields(r.protocol, dialect, has_tools) } else { o.fields(r.protocol, dialect, has_tools) };
+        let fields = o.fields(r.protocol, dialect, has_tools);
         let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
         match r.protocol {
             Protocol::OpenAi => {
@@ -502,16 +532,20 @@ impl Client {
     /// 404/405, and as a last resort drop the cache markers. Only status codes
     /// decide; the provider's words go into the error as they are.
     /// Ok: the answer, its protocol and the bytes sent for it, retries included.
+    /// `prose`: a summary, whose time says nothing about a tool call's. It
+    /// changes nothing that is sent.
     fn request(&self, messages: &[Value], tools: &Value, prose: bool) -> Result<(Value, Protocol, usize), String> {
         let model = self.model.clone();
         if model.is_empty() {
             return Err("No model is selected. Pick one in Settings › Model.".into());
         }
         self.failed_status.store(0, Ordering::Relaxed);
-        let facts = self.load(&model);
-        let learned = facts.route.or_else(|| self.load("").route);
-        let routes = route::candidates(&self.endpoint, learned.as_ref());
-        let mut markers = !facts.cache_markers_refused;
+        let routes = self.routes();
+        // Known before the first request, so that every one says the same.
+        if matches!(&routes[..], [r] if self.needs_maximum(r)) {
+            self.context_tokens();
+        }
+        let mut markers = !self.load(&model).cache_markers_refused;
         let mut withdrawn = false;
         // The configured URL's own answer: the one to show if no route works.
         let mut first: Option<String> = None;
@@ -520,7 +554,7 @@ impl Client {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
                 let max_tokens = self.max_tokens(r);
-                let body = self.body(r, messages, tools, markers, prose, max_tokens)?;
+                let body = self.body(r, messages, tools, markers, max_tokens)?;
                 let (status, text) = self.post(r, auth, body, &mut sent, prose)?;
                 let (status, text) = if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -558,8 +592,8 @@ impl Client {
                     first.get_or_insert_with(|| self.describe(r, status, &text));
                     continue 'routes;
                 }
-                // Messages refuses more `max_tokens` than the model writes: ask
-                // the model list, and send again if it says less than was sent.
+                // Messages refuses more `max_tokens` than the model writes.
+                // While probing it was sent before the model list was asked.
                 if max_tokens.is_some() && (status == 400 || status == 422) {
                     self.context_tokens();
                     if self.max_tokens(r) != max_tokens {
@@ -670,16 +704,35 @@ impl Client {
         })
     }
 
-    /// One request answered in words, with the same tools sent (they are
-    /// part of the cached prefix) and none allowed. An answer cut off at the
-    /// token limit is refused: its end is missing.
+    /// A summary, answered in words. It is sent like any look, down to the
+    /// tool choice: some providers drop the prompt cache over a difference,
+    /// and some refuse `none`. So the model can call a tool all the same,
+    /// which isn't run, and is asked once more. Where it has to call one, the
+    /// summary is in the call. An answer cut off at the token limit is
+    /// refused: its end is missing.
     pub fn prose(&self, messages: &[Value], tools: &Value) -> Result<Prose, String> {
+        let must_call = self.options.must_call();
+        let words = |r: &Reply| match &r.call {
+            None => Some(r.text.clone()),
+            Some((_, args)) if must_call => summary_in(args).map(Into::into),
+            Some(_) => None,
+        };
         let (v, protocol, _) = self.request(messages, tools, true)?;
-        let reply = parse(&v, protocol)?;
+        let mut reply = parse(&v, protocol)?;
+        if words(&reply).is_none() && !reply.cut_off {
+            eprintln!("{} called a tool instead of writing the summary; asking again.", self.model);
+            let mut again = messages.to_vec();
+            again.push(json!({"role":"user","content":if must_call { IN_A_CALL } else { IN_WORDS }}));
+            let (v, protocol, _) = self.request(&again, tools, true)?;
+            let second = parse(&v, protocol)?;
+            reply = Reply { cost: reply.cost.zip(second.cost).map(|(a, b)| a + b), ..second };
+        }
         if reply.cut_off {
             return Err("The summary reached the model’s output limit. Check Max output tokens in Request options.".into());
         }
-        let text = reply.text.trim().to_string();
+        eprintln!("Summary: {}/{} tokens cached, {} out.", reply.cached_tokens, reply.prompt_tokens, reply.output_tokens);
+        let Some(text) = words(&reply) else { return Err(format!("{} called a tool instead of writing the summary.", self.model)) };
+        let text = text.trim().to_string();
         if text.is_empty() {
             return Err(format!("{} returned an empty summary.", self.model));
         }
@@ -692,10 +745,11 @@ impl Client {
     }
 
     /// Only trimming needs the context, so the first look can ask for it
-    /// while the model answers.
+    /// while the model answers, unless the request itself waits for that list.
     pub fn call_for_look(&self, messages: &[Value], tools: &Value) -> (Result<ToolCall, String>, Option<u64>) {
-        if let Some(known) = self.load(&self.model).context {
-            return (self.one_tool_call(messages, tools), known);
+        if self.load(&self.model).context.is_some() || matches!(&self.routes()[..], [r] if self.needs_maximum(r)) {
+            let reply = self.one_tool_call(messages, tools);
+            return (reply, self.load(&self.model).context.flatten());
         }
         std::thread::scope(|s| {
             let context = s.spawn(|| self.context_tokens());
@@ -984,7 +1038,6 @@ mod tests {
                     json!({
                         "model": "test", "messages": [{"role":"user","content":turn.to_string()}], "tools": [],
                         "stream": true, "stream_options": {"include_usage": true},
-                        "tool_choice": "auto", "parallel_tool_calls": false, "temperature": 0.2,
                         "chat_template_kwargs": {"preserve_thinking": true, "clear_thinking": false}
                     })
                 );
@@ -1202,15 +1255,16 @@ mod tests {
         let refusal = json!({"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model.","param":"temperature"}});
         let (addr, server) = serve(vec![(400, refusal.to_string()), (400, refusal.to_string()), (200, tool("idle"))]);
         let mut c = test_client(format!("{addr}/v1/chat/completions"));
+        c.options.temperature = Some(0.2);
         let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
         assert!(err.contains("HTTP 400") && err.contains("'temperature' is not supported") && err.contains("Request options"), "{err}");
-        c.options = serde_json::from_value(json!({"temperature":null,"reasoning":"low","extra":{"parallel_tool_calls":null}})).unwrap();
+        c.options = serde_json::from_value(json!({"reasoning":"low","tool_choice":"auto","extra":{"parallel_tool_calls":false}})).unwrap();
         c.one_tool_call(&turn(), &json!([])).unwrap();
         let seen = server.join().unwrap();
         // The refusal isn't read: the field stays until you change it.
         assert_eq!((seen[0].2["temperature"].clone(), seen[1].2["temperature"].clone()), (json!(0.2), json!(0.2)));
         let b = &seen[2].2;
-        assert!(b.get("temperature").is_none() && b.get("parallel_tool_calls").is_none());
+        assert!(b.get("temperature").is_none() && b["parallel_tool_calls"] == false);
         assert_eq!((&b["tool_choice"], &b["reasoning_effort"]), (&json!("auto"), &json!("low")));
     }
 
@@ -1234,33 +1288,56 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn anthropic_route() {
         let reply = json!({"content":[{"type":"tool_use","id":"t","name":"tell","input":{"text":"hi"}}],"usage":{"input_tokens":5,"cache_read_input_tokens":100}});
-        let (addr, server) = serve(vec![(200, reply.to_string())]);
-        let c = test_client(format!("{addr}/v1/messages"));
+        let (addr, server) = serve(vec![(404, "{}".into()), (200, reply.to_string())]);
+        let mut c = test_client(format!("{addr}/v1/messages"));
+        c.options.tool_choice = options::ToolChoice::Auto;
         let call = c.one_tool_call(&turn(), &json!([{"type":"function","function":{"name":"tell","parameters":{"type":"object"}}}])).unwrap();
         assert_eq!((call.name.as_str(), call.args, call.cost, call.prompt_tokens, call.cached_tokens), ("tell", json!({"text":"hi"}), None, 105, 100));
         let seen = server.join().unwrap();
-        assert_eq!(seen[0].0, "POST /v1/messages HTTP/1.1");
-        assert!(seen[0].1.contains("x-api-key: local-test") && !seen[0].1.contains("authorization"));
-        assert_eq!(seen[0].2["tool_choice"]["type"], "auto");
-        assert!(seen[0].2.get("temperature").is_none());
-        assert_eq!(seen[0].2["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(seen[0].0.starts_with("GET /v1/models"));
+        assert_eq!(seen[1].0, "POST /v1/messages HTTP/1.1");
+        assert!(seen[1].1.contains("x-api-key: local-test") && !seen[1].1.contains("authorization"));
+        assert_eq!((&seen[1].2["tool_choice"], &seen[1].2["max_tokens"]), (&json!({"type":"auto"}), &json!(options::MAX_TOKENS)), "the list didn't say");
+        assert!(seen[1].2.get("temperature").is_none());
+        assert_eq!(seen[1].2["system"][0]["cache_control"]["type"], "ephemeral");
     }
 
-    /// The markers aren't blamed for it, and later requests know.
+    /// From the first request on, and never one of Cube's own.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn messages_gets_the_models_own_maximum() {
+        for (listed, sent) in [(700, 700), (300_000, 300_000), (400_000, options::MAX_TOKENS)] {
+            let list = json!({"data":[{"id":"test","max_input_tokens":400_000,"max_tokens":listed}]}).to_string();
+            let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
+            let (addr, server) = serve(vec![(200, list), (200, reply.clone()), (200, reply)]);
+            let mut c = test_client(format!("{addr}/v1/messages"));
+            let (call, context) = c.call_for_look(&turn(), &json!([]));
+            assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(400_000)));
+            // Yours comes before it.
+            c.options.max_tokens = Some(900);
+            c.one_tool_call(&turn(), &json!([])).unwrap();
+            let seen = server.join().unwrap();
+            assert!(seen[0].0.starts_with("GET /v1/models"));
+            assert_eq!((&seen[1].2["max_tokens"], &seen[2].2["max_tokens"]), (&json!(sent), &json!(900)));
+        }
+    }
+
+    /// Found only by probing, it is sent before the list was asked. The
+    /// markers aren't blamed for the refusal, and later requests know.
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_model_that_writes_less_gets_its_own_maximum() {
         let refusal = json!({"error":{"message":"max_tokens: too many"}}).to_string();
         let list = json!({"data":[{"id":"test","max_input_tokens":9000,"max_tokens":700}]}).to_string();
         let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
-        let (addr, server) = serve(vec![(400, refusal), (200, list), (200, reply.clone()), (200, reply)]);
-        let c = test_client(format!("{addr}/v1/messages"));
+        let (addr, server) = serve(vec![(404, "{}".into()), (400, refusal), (200, list), (200, reply.clone()), (200, reply)]);
+        let c = test_client(format!("{addr}/v1"));
         c.one_tool_call(&turn(), &json!([])).unwrap();
         c.one_tool_call(&turn(), &json!([])).unwrap();
         assert_eq!(c.context_tokens(), Some(9000));
         let seen = server.join().unwrap();
-        assert!(seen[0].2["max_tokens"].as_u64() > Some(700) && seen[1].0.starts_with("GET /v1/models"));
-        for (_, _, body) in &seen[2..] {
+        assert!(seen[1].2["max_tokens"].as_u64() > Some(700) && seen[2].0.starts_with("GET /v1/models"));
+        for (_, _, body) in &seen[3..] {
             assert_eq!(body["max_tokens"], 700);
             assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         }
@@ -1363,7 +1440,7 @@ mod tests {
         let sent = |endpoint: &str, markers| {
             let c = Client::new(endpoint, "", "m");
             let route = route::candidates(endpoint, None).remove(0);
-            let body = c.body(&route, &messages, &json!([]), markers, false, None).unwrap();
+            let body = c.body(&route, &messages, &json!([]), markers, None).unwrap();
             serde_json::from_slice::<Value>(&body).unwrap()["messages"].clone()
         };
         for markers in [false, true] {
@@ -1428,8 +1505,56 @@ mod tests {
         assert_eq!((p.text.as_str(), p.prompt_tokens, p.cost), ("Opened Notes.", 900, Some(0.001)));
         assert!(c.prose(&turn(), &tools).unwrap_err().contains("Max output tokens"));
         assert!(c.prose(&turn(), &tools).unwrap_err().contains("empty summary"));
-        let seen = server.join().unwrap();
-        assert_eq!((&seen[0].2["tool_choice"], &seen[0].2["tools"]), (&json!("none"), &tools));
+        assert_eq!(server.join().unwrap()[0].2["tools"], tools);
+    }
+
+    /// Whatever a look sends, its summary sends: anything else can cost the
+    /// prompt cache, or be refused.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_summary_is_sent_like_a_look() {
+        let said = json!({"choices":[{"message":{"content":"Opened Notes."}}],"content":[{"type":"text","text":"Opened Notes."}]}).to_string();
+        let called = |args: Value| {
+            let chat = json!([{"message":{"tool_calls":[{"id":"a","function":{"name":"tell","arguments":args.to_string()}}]}}]);
+            json!({"choices":chat,"content":[{"type":"tool_use","id":"a","name":"tell","input":args}],"usage":{"cost":0.001}}).to_string()
+        };
+        let tools = json!([{"type":"function","function":{"name":"tell","parameters":{"type":"object"}}}]);
+        let extra = json!({"tool_choice":{"type":"any"},"seed":7}).as_object().unwrap().clone();
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            for options in [
+                Options::default(),
+                Options { tool_choice: options::ToolChoice::Off, reasoning: Some("low".into()), ..Default::default() },
+                Options { tool_choice: options::ToolChoice::Forced, max_tokens: Some(900), ..Default::default() },
+                Options { extra: extra.clone(), ..Default::default() },
+            ] {
+                let must_call = options.must_call();
+                let summary = called(json!({"to":[{"message":"SUMMARY: Opened Notes."}]}));
+                let (addr, server) = serve(vec![(200, called(json!({}))), (200, called(json!({"message":"Next."}))), (200, if must_call { summary } else { said.clone() })]);
+                let mut c = test_client(format!("{addr}{path}"));
+                c.options = options;
+                c.update("test", |f| f.context = Some(None));
+                c.one_tool_call(&turn(), &tools).unwrap();
+                let p = c.prose(&turn(), &tools).unwrap();
+                assert_eq!(p.text, "Opened Notes.");
+                let mut seen: Vec<Value> = server.join().unwrap().into_iter().map(|s| s.2).collect();
+                assert_eq!(seen[1], seen[0], "{path}");
+                // The second time too, after what is already there.
+                let asked = seen[2]["messages"].as_array_mut().unwrap().pop().unwrap();
+                let first = seen[0]["messages"].as_array().unwrap().last().unwrap().clone();
+                if path.ends_with("completions") {
+                    assert_eq!(seen[2], seen[0]);
+                    assert_eq!(asked["content"], if must_call { IN_A_CALL } else { IN_WORDS });
+                } else {
+                    // Messages has one user turn there, with both.
+                    assert!(asked["content"].as_array().unwrap().starts_with(first["content"].as_array().unwrap()), "{asked}");
+                }
+            }
+        }
+        // It won't stop calling tools: no summary, rather than a wrong one.
+        let (addr, server) = serve(vec![(200, called(json!({}))), (200, called(json!({})))]);
+        let e = test_client(format!("{addr}/v1")).prose(&turn(), &tools).unwrap_err();
+        assert!(e.contains("called a tool instead"), "{e}");
+        server.join().unwrap();
     }
 
     #[test]

@@ -47,7 +47,7 @@ use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
 use cube_core::subagent::Doing as Working;
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
-use cube_llm::options::{Options, Param, RESERVED, ToolChoice};
+use cube_llm::options::{Options, RESERVED, ToolChoice};
 use cube_llm::route::{PRESETS, Protocol};
 use cube_llm::transcript::CONTEXT;
 
@@ -1075,12 +1075,12 @@ fn tool_help(name: &str) -> &'static str {
     }
 }
 
-const TEMPERATURES: [Param<f64>; 6] = [Param::Cube, Param::Off, Param::Set(0.0), Param::Set(0.5), Param::Set(0.7), Param::Set(1.0)];
+const TEMPERATURES: [Option<f64>; 5] = [None, Some(0.0), Some(0.5), Some(0.7), Some(1.0)];
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
 const MAX_TOKENS: [Option<u64>; 9] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384), Some(32_000), Some(64_000), Some(cube_llm::options::MAX_TOKENS)];
 const CONTEXTS: [u64; 8] = [8_000, 16_000, 32_000, 64_000, CONTEXT, 200_000, 400_000, 1_000_000];
 const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
-const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off];
+const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Off, ToolChoice::Auto, ToolChoice::Forced];
 
 fn tool_choice_help(choice: ToolChoice) -> &'static str {
     match choice {
@@ -1115,11 +1115,6 @@ fn typed_tokens(v: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(scale)
 }
 
-/// `max_tokens` when none is set: Messages requires one, so Cube sends its own.
-fn unset_max_tokens(protocol: Protocol) -> Option<u64> {
-    (protocol == Protocol::Anthropic).then_some(cube_llm::options::MAX_TOKENS)
-}
-
 impl Opt {
     /// What the option does, or what the choice it is on does.
     fn help(self, o: &Options) -> &'static str {
@@ -1134,13 +1129,11 @@ impl Opt {
     }
     fn value(self, o: &Options, protocol: Protocol) -> String {
         match self {
-            Opt::Temperature => match &o.temperature {
-                Param::Cube => o.cube_temperature(protocol).map_or_else(|| "Cube default".into(), |t| format!("Cube default ({t})")),
-                Param::Off => "Provider default".into(),
-                Param::Set(t) => num(*t),
-            },
+            Opt::Temperature => o.temperature.map_or("Provider default".into(), num),
             Opt::TopP => o.top_p.map_or("Provider default".into(), num),
-            Opt::MaxTokens => o.max_tokens.or(unset_max_tokens(protocol)).map_or("Provider default".into(), tokens),
+            // Messages requires one.
+            Opt::MaxTokens if o.max_tokens.is_none() && protocol == Protocol::Anthropic => "The model’s maximum".into(),
+            Opt::MaxTokens => o.max_tokens.map_or("Provider default".into(), tokens),
             Opt::Context => tokens(o.context.unwrap_or(CONTEXT)),
             Opt::Reasoning => o.reasoning.clone().unwrap_or_else(|| "Provider default".into()),
             Opt::ToolChoice => match o.tool_choice {
@@ -1160,7 +1153,7 @@ impl Opt {
     /// What typing starts from: the value you set, else nothing.
     fn edit_value(self, o: &Options) -> String {
         match self {
-            Opt::Temperature => if let Param::Set(t) = o.temperature { num(t) } else { String::new() },
+            Opt::Temperature => o.temperature.map(num).unwrap_or_default(),
             Opt::TopP => o.top_p.map(num).unwrap_or_default(),
             Opt::MaxTokens => o.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
             Opt::Context => o.context.map(|n| n.to_string()).unwrap_or_default(),
@@ -1170,16 +1163,11 @@ impl Opt {
             Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
         }
     }
-    fn adjust(self, o: &mut Options, protocol: Protocol, dir: i32) {
+    fn adjust(self, o: &mut Options, dir: i32) {
         match self {
             Opt::Temperature => o.temperature = step(&TEMPERATURES, &o.temperature, dir),
             Opt::TopP => o.top_p = step(&TOP_PS, &o.top_p, dir),
-            Opt::MaxTokens => {
-                // Where unset already is one of the counts, it is one step, not two.
-                let unset = unset_max_tokens(protocol);
-                let list = &MAX_TOKENS[usize::from(unset.is_some())..];
-                o.max_tokens = step(list, &o.max_tokens.or(unset), dir).filter(|&n| Some(n) != unset);
-            }
+            Opt::MaxTokens => o.max_tokens = step(&MAX_TOKENS, &o.max_tokens, dir),
             Opt::Context => {
                 let current = o.context.unwrap_or(CONTEXT);
                 let next = if dir < 0 {
@@ -1197,12 +1185,12 @@ impl Opt {
             Opt::Extra => {}
         }
     }
-    /// Read what was typed; empty goes back to Cube's.
+    /// Read what was typed; empty is as if never set.
     fn set_text(self, o: &mut Options, v: &str) -> Result<(), String> {
         let v = v.trim();
         let number = || v.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| format!("“{v}” isn’t a number"));
         match self {
-            Opt::Temperature => o.temperature = if v.is_empty() { Param::Cube } else { Param::Set(number()?) },
+            Opt::Temperature => o.temperature = if v.is_empty() { None } else { Some(number()?) },
             Opt::TopP => o.top_p = if v.is_empty() { None } else { Some(number()?) },
             Opt::MaxTokens => o.max_tokens = if v.is_empty() { None } else { Some(typed_tokens(v).ok_or_else(|| format!("“{v}” isn’t a whole number"))?) },
             Opt::Context if v.is_empty() => o.context = None,
@@ -1746,7 +1734,6 @@ impl App {
         let Some(p) = &mut self.opts else { return };
         let row = OPTS[p.sel].0;
         let mut o = self.cfg.options();
-        let protocol = cube_llm::route::deterministic(&self.cfg.endpoint()).protocol;
         if let Some(ed) = &mut p.edit {
             match k.code {
                 KeyCode::Esc => p.edit = None,
@@ -1765,9 +1752,9 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => return self.opts = None,
             KeyCode::Up | KeyCode::Char('k') => return p.sel = (p.sel + OPTS.len() - 1) % OPTS.len(),
             KeyCode::Down | KeyCode::Char('j') => return p.sel = (p.sel + 1) % OPTS.len(),
-            KeyCode::Left | KeyCode::Char('h') if row.steps() => row.adjust(&mut o, protocol, -1),
-            KeyCode::Right | KeyCode::Char('l') if row.steps() => row.adjust(&mut o, protocol, 1),
-            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => row.adjust(&mut o, protocol, 1),
+            KeyCode::Left | KeyCode::Char('h') if row.steps() => row.adjust(&mut o, -1),
+            KeyCode::Right | KeyCode::Char('l') if row.steps() => row.adjust(&mut o, 1),
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => row.adjust(&mut o, 1),
             KeyCode::Enter | KeyCode::Char(' ') => return p.edit = Some(Editor::new(&row.edit_value(&o))),
             KeyCode::Delete | KeyCode::Backspace => _ = row.set_text(&mut o, ""),
             _ => return,
@@ -3646,7 +3633,10 @@ impl App {
             }
         }
         let dim = Style::new().dark_gray();
-        let sends = o.fields(route.protocol, cube_llm::route::Dialect::of(&endpoint), true);
+        let mut sends = o.fields(route.protocol, cube_llm::route::Dialect::of(&endpoint), true);
+        if route.protocol == Protocol::Anthropic && o.max_tokens.is_none() && !o.extra.contains_key("max_tokens") {
+            sends["max_tokens"] = "the model’s maximum".into();
+        }
         let shape = match route.protocol {
             Protocol::OpenAi => "chat/completions",
             Protocol::Anthropic => "Messages",
@@ -5403,12 +5393,12 @@ mod tests {
         tap(&mut a, "settings");
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }));
         // A setting: the first click chooses it, the next changes it.
-        let notify = FIELDS.iter().position(|&(f, _, _)| f == Field::Notify).unwrap();
-        let row = spot(&a, "Desktop notifications");
+        let cursor = FIELDS.iter().position(|&(f, _, _)| f == Field::Cursor).unwrap();
+        let row = spot(&a, "Borrow cursor");
         click(&mut a, row);
-        assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel == notify) && a.cfg.notify);
+        assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel == cursor) && !a.cfg.allow_cursor);
         click(&mut a, row);
-        assert!(!a.cfg.notify);
+        assert!(a.cfg.allow_cursor);
         tap(&mut a, "Idle time");
         tap(&mut a, "‹ 1.5 s");
         assert_eq!(a.cfg.quiet_secs, 1.0);
@@ -5616,16 +5606,19 @@ mod tests {
         assert!(open.contains("▸     Request options") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
         press(&mut a, KeyCode::Esc);
         assert_eq!(sized(&a, 116, 23), list, "the list comes back as it was");
+        let mut cfg = a.cfg.clone();
+        cfg.set_options(Options { tool_choice: ToolChoice::Auto, temperature: Some(0.5), top_p: Some(0.9), reasoning: Some("high".into()), ..Default::default() });
+        a.commit(cfg);
         press(&mut a, KeyCode::Enter);
         for (_, label, _) in OPTS {
             let out = sized(&a, 60, 16);
             assert!(out.contains(&format!("▸ {label}")) && out.contains("Request options · lines "), "{label}:\n{out}");
             press(&mut a, KeyCode::Down);
         }
-        assert!(!sized(&a, 60, 16).contains(":0.2}"));
+        assert!(!sized(&a, 60, 16).contains(r#""high"}}"#));
         press_keys(&mut a, [KeyCode::PageDown; 10]);
         let end = sized(&a, 60, 16);
-        assert!(end.contains(":0.2}") && end.contains("▸ Temperature"), "{end}");
+        assert!(end.contains(r#""high"}}"#) && end.contains("▸ Temperature"), "{end}");
         // A long value wraps, and the row with the cursor stays on screen.
         press_keys(&mut a, [KeyCode::Up, KeyCode::Enter]);
         type_text(&mut a, &format!("{{\"note\":\"{}the end", "word ".repeat(60)));
@@ -6485,11 +6478,11 @@ mod tests {
         assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Defaults")), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
         let open = tall(&a);
-        assert!(open.contains("‹ Cube default (0.2) ›"), "{open}");
-        assert!(open.contains(r#"Sends (chat/completions): {"tool_choice":"auto","parallel_tool_calls":false,"temperature":0.2}"#), "{open}");
-        // ←→ steps: temperature not sent.
+        assert!(open.contains("‹ Provider default ›") && open.contains("Sends (chat/completions): {}"), "{open}");
+        // ←→ steps.
         press(&mut a, KeyCode::Right);
-        assert_eq!(a.cfg.options().temperature, Param::Off);
+        assert_eq!(a.cfg.options().temperature, Some(0.0));
+        assert!(tall(&a).contains(r#"Sends (chat/completions): {"temperature":0.0}"#), "{}", tall(&a));
         // Typed values, and a bad one is said and kept for fixing.
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         type_text(&mut a, "x");
@@ -6514,9 +6507,9 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.options().context, Some(40_000));
         // Tool choice: Enter steps too.
-        assert!(open.lines().any(|line| line.contains("Tool choice") && line.contains("Auto")), "{open}");
+        assert!(open.lines().any(|line| line.contains("Tool choice") && line.contains("Provider default")), "{open}");
         press_keys(&mut a, [KeyCode::Down; 2]);
-        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::Enter; 2]);
         assert_eq!(a.cfg.options().tool_choice, ToolChoice::Forced);
         let shown = tall(&a);
         for choice in TOOL_CHOICES {
@@ -6533,14 +6526,14 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("“model”")));
         press_keys(&mut a, [KeyCode::Esc, KeyCode::Enter]);
-        type_text(&mut a, r#"{"parallel_tool_calls":null}"#);
+        type_text(&mut a, r#"{"parallel_tool_calls":false}"#);
         press(&mut a, KeyCode::Enter);
         let shown = tall(&a);
-        assert!(shown.contains(r#"Sends (chat/completions): {"tool_choice":"required","top_p":0.9}"#), "{shown}");
-        // Del goes back to Cube's; the row sums up what differs.
+        assert!(shown.contains(r#"{"tool_choice":"required","temperature":0.0,"top_p":0.9,"parallel_tool_calls":false}"#), "{shown}");
+        // Del takes it back out; the row sums up what you set.
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Esc]);
         assert!(a.opts.is_none());
-        assert!(render(&a).contains("temperature provider default · Top P 0.9 · tool choice required"), "{}", render(&a));
+        assert!(render(&a).contains("temperature 0 · Top P 0.9 · tool choice required"), "{}", render(&a));
         // Another model has its own.
         let mut cfg = a.cfg.clone();
         cfg.set_model("openai/gpt-5.2");
@@ -6556,7 +6549,7 @@ mod tests {
                 let mut shown = vec![];
                 loop {
                     shown.push(Opt::MaxTokens.value(&o, protocol));
-                    Opt::MaxTokens.adjust(&mut o, protocol, dir);
+                    Opt::MaxTokens.adjust(&mut o, dir);
                     if o.is_default() {
                         break;
                     }

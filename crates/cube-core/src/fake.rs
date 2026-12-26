@@ -14,6 +14,8 @@ use crate::config::Config;
 pub(crate) enum Answer {
     /// A call to this tool, which cost a cent.
     Call(&'static str, Value),
+    /// An answer without a call, as a summary is.
+    Words(&'static str),
     Refused(u16),
     /// Nothing, for as long as the caller waits.
     Silence,
@@ -112,6 +114,7 @@ fn serve(socket: TcpStream, seen: &Mutex<Vec<Value>>, answer: &dyn Fn(&Value) ->
             let call = json!({"id": "c1", "type": "function", "function": {"name": name, "arguments": args.to_string()}});
             send(200, message(json!({"role": "assistant", "tool_calls": [call]}), "tool_calls"));
         }
+        Answer::Words(text) => send(200, message(json!({"role": "assistant", "content": text}), "stop")),
         Answer::Refused(status) => send(status, json!({"error": {"message": "refused for a test"}})),
         // Until the caller hangs up.
         Answer::Silence => _ = socket.read(&mut [0; 1]),
