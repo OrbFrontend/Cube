@@ -6,6 +6,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 
 - `cube-core`: the task loop (`agent`), always-on mode (`ambient`), settings, per-OS wording (`os.rs`). Frontends talk to it only through `ambient::Handle`.
 - `cube-core/src/sessions.rs`: the conversation on disk, one folder per session. `context.jsonl` is what the model needs, `history.jsonl` what the user saw. `Transcript` queues its own changes; `Engine::save` writes them, before a call runs and after it. Tests give `Start::root` a temporary folder, never the settings folder. A change that an older Cube would misread raises `VERSION` there.
+- `cube-core/src/project.rs`: the user's project's `AGENTS.md`, put at the head of the conversation once they say yes to its folder. The answers are in `projects.json` in the settings folder.
 - `cube-cli`: the TUI and commands. `cube-host`: voice and the app socket (protocol in `examples/README.md`).
 - `cube-llm`: OpenAI-compatible and Anthropic requests, and the transcript.
 - `cube-platform`: picks `cube-mac` / `cube-linux` / `cube-windows`; `contract.rs` is the interface, shared types are in `cube-frame`.

@@ -12,6 +12,7 @@ pub mod config;
 pub mod files;
 pub mod images;
 pub mod os;
+mod project;
 mod repeats;
 pub mod security;
 pub mod sessions;

@@ -585,6 +585,8 @@ pub struct Approval {
 pub enum ApprovalScope {
     ActionBatch,
     ShellCommand,
+    /// Whether to follow a project's instructions (`project`). The answer is kept.
+    Project,
 }
 
 impl ApprovalScope {
@@ -592,6 +594,7 @@ impl ApprovalScope {
         match self {
             Self::ActionBatch => &[('y', "Allow once"), ('n', "Decline")],
             Self::ShellCommand => &[('y', "Allow once"), ('s', "Allow shell for this session"), ('n', "Decline")],
+            Self::Project => &[('y', "Follow them"), ('n', "Leave them out")],
         }
     }
 
@@ -1427,10 +1430,7 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
         lines.push(agent::ASK.into());
     }
     if has("computer") {
-        lines.push(format!("Use computer only for requested work. Preserve the user's work. {}", agent::POINTING));
-    }
-    if has(crate::tools::NAME) {
-        lines.push(agent::SHELL.into());
+        lines.push(agent::POINTING.into());
     }
     if has("end") {
         lines.push("Use end once all requests are complete. Never end while anything remains to watch, maintain or wait for.".into());
@@ -1698,8 +1698,12 @@ struct Engine<'a> {
     secured: Option<(String, Instant)>,
     /// The conversation: looks, the model's calls, what came of them.
     transcript: Transcript,
+    /// The user's instructions for the project Cube was started in
+    /// (`read_project`): kept at the conversation's head. None until this
+    /// session has looked for them, empty when there are none to follow.
+    project: Option<String>,
     /// What the user said (clock time, words) in looks no longer in the
-    /// conversation, or before this run: kept at its head.
+    /// conversation, or before this run: kept at its head too.
     earlier: Vec<(String, String)>,
     /// What the user said in looks still in the conversation, by look id.
     heard: Vec<(u128, String, String)>,
@@ -1981,6 +1985,7 @@ impl<'a> Engine<'a> {
             until: None,
             secured: None,
             transcript: Transcript::new("", cube_llm::Ttl::Hour),
+            project: None,
             earlier: vec![],
             heard: vec![],
             inbox: vec![],
@@ -2042,6 +2047,14 @@ impl Engine<'_> {
                     self.track_target();
                 }
                 overlay::pump(0.05);
+                continue;
+            }
+            // Before the first look: the answer may take minutes. What you
+            // sent meanwhile comes first.
+            if self.project.is_none()
+                && let Some(folder) = crate::tools::launched()
+                && self.read_project(&folder)
+            {
                 continue;
             }
             if now < self.next_check {
@@ -2167,6 +2180,11 @@ impl Engine<'_> {
             let ended = job.stop("the user turned the shell off");
             self.job_ended(&at, ended);
         }
+        // The project's instructions come and go with the shell.
+        if cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) {
+            self.project = None;
+            self.set_head();
+        }
         if !cfg.tool_on("computer") {
             self.ctx.leave_zoom("the user turned the computer tool off");
         }
@@ -2184,6 +2202,41 @@ impl Engine<'_> {
         }
         self.cfg = cfg;
         self.link.log(Kind::Info, "settings applied");
+    }
+
+    /// Look for the user's instructions for `folder`, once the shell is on
+    /// and they have written. True if that took a question.
+    fn read_project(&mut self, folder: &std::path::Path) -> bool {
+        let written = !(self.inbox.is_empty() && self.heard.is_empty() && self.earlier.is_empty());
+        if self.project.is_some() || self.ctx.opts.code.is_none() || self.ended.is_some() || !written {
+            return false;
+        }
+        self.ctx.release_cursor();
+        let (link, notify) = (self.link, self.notify(Notice::Approval));
+        let (asked, unanswered) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let root = link.store(|s| s.root());
+        let read = crate::project::read(root.parent().unwrap_or(&root), folder, &self.ctx.opts.guard, &|q| {
+            asked.set(true);
+            let answer = link.ask(ApprovalScope::Project, q, notify);
+            unanswered.set(answer.is_none());
+            answer.map(|c| c == 'y')
+        });
+        // You paused, left or quit instead: asked again when it goes on.
+        if unanswered.get() && (link.pause.is_on() || link.leaving() || link.abort.load(Ordering::SeqCst)) {
+            return true;
+        }
+        for note in read.notes {
+            link.log(Kind::Info, note);
+        }
+        self.project = Some(read.text);
+        self.set_head();
+        asked.get()
+    }
+
+    /// What the conversation starts with, and keeps through a summary.
+    fn set_head(&mut self) {
+        let parts = [self.project.clone().unwrap_or_default(), head(&self.earlier)];
+        self.transcript.head = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     }
 
     /// Queue a message for the next look, and make that look due now.
@@ -2451,9 +2504,11 @@ impl Engine<'_> {
         self.woke = None;
         self.transcript = transcript;
         self.transcript.keep_changes();
-        self.transcript.head = head(&state.earlier);
         self.refit = !self.transcript.is_empty();
+        // Read again: the files may have changed since.
+        self.project = None;
         self.earlier = state.earlier;
+        self.set_head();
         self.heard = state.heard.into_iter().map(|(id, at, m)| (id.into(), at, m)).collect();
         self.inbox = state.unread;
         self.answered = state.images;
@@ -2640,7 +2695,7 @@ impl Engine<'_> {
     /// said in them, and save the shorter conversation.
     fn retired(&mut self, looks: &[Look]) {
         if keep_earlier(&mut self.earlier, &mut self.heard, looks) {
-            self.transcript.head = head(&self.earlier);
+            self.set_head();
             self.publish_said();
         }
         let (whole, state) = (self.transcript.checkpoint(), self.state());
@@ -4506,6 +4561,84 @@ mod tests {
         assert!(!request(&e).contains("Image 1:"));
     }
 
+    /// Answer the next question put by the engine.
+    fn answers(h: &Handle, choice: char) {
+        let open = loop {
+            if let Some(a) = h.shared.lock().pending.clone() {
+                break a;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(open.scope == ApprovalScope::Project, "{}", open.question);
+        h.answer(open.id, choice).unwrap();
+    }
+
+    /// The project's instructions are asked about once, stand at the head of
+    /// the conversation, also after a summary, and go with the shell.
+    #[test]
+    fn a_projects_instructions_stay_at_the_head() {
+        let root = temp("project");
+        let folder = root.parent().unwrap().join("repo");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        std::fs::write(folder.join("AGENTS.md"), "Run the tests with make check.").unwrap();
+        let (h, link) = started(&root, Session::Last);
+        h.pause.set(false, "test");
+        let mut e = engine(&link);
+        e.cfg.notify = false;
+        assert!(!e.read_project(&folder) && e.project.is_none(), "the shell is off");
+        let work = e.work.clone();
+        let shell = move || Some(crate::tools::Tools::later(work.clone(), true));
+        e.ctx.opts.code = shell();
+        assert!(!e.read_project(&folder) && e.project.is_none(), "nothing written yet");
+        h.say("fix the bug").unwrap();
+        e.handle_cmds();
+        // Paused instead of answered: asked again once it goes on.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while h.shared.lock().pending.is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                h.pause.set(true, "test");
+            });
+            assert!(e.read_project(&folder) && e.project.is_none());
+        });
+        h.pause.set(false, "test");
+        std::thread::scope(|s| {
+            s.spawn(|| answers(&h, 'y'));
+            assert!(e.read_project(&folder), "a question");
+        });
+        assert!(!e.read_project(&folder), "once a session");
+        assert!(texts(&h).iter().any(|t| t.starts_with("Following ")));
+        reads(&mut e, "idle");
+        let sent = request(&e);
+        assert!(sent.find("make check").unwrap() < sent.find("fix the bug").unwrap(), "{sent}");
+        // A summary took the message's look: the instructions stay, above it.
+        let gone: Vec<Look> = e.transcript.looks().map(|l| Look { id: l.id, ..Look::default() }).collect();
+        e.retired(&gone);
+        let at = |e: &Engine, what: &str| e.transcript.head.find(what);
+        assert!(at(&e, "make check").unwrap() < at(&e, "Earlier, the user said:").unwrap(), "{}", e.transcript.head);
+        // Another session reads them again, and has no question.
+        h.new_session().unwrap();
+        h.say("now the docs").unwrap();
+        e.handle_cmds();
+        e.ctx.opts.code = shell();
+        assert!(e.project.is_none() && e.transcript.head.is_empty());
+        std::fs::write(folder.join("AGENTS.md"), "Use tabs.").unwrap();
+        assert!(!e.read_project(&folder) && at(&e, "Use tabs.").is_some());
+        // Turned on in settings, then off.
+        let mut cfg = e.cfg.clone();
+        cfg.api_keys.insert(cfg.endpoint(), "k".into());
+        cfg.set_tool(crate::tools::NAME, true);
+        e.apply(cfg.clone());
+        assert!(!e.quit && e.project.is_none() && !e.read_project(&folder) && at(&e, "Use tabs.").is_some());
+        cfg.set_tool(crate::tools::NAME, false);
+        e.apply(cfg);
+        assert!(!e.read_project(&folder) && e.transcript.head.is_empty());
+        drop(e);
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
     /// An image the model opened is in its next turn, also when Cube stops
     /// before that, and only there.
     #[test]
@@ -5948,12 +6081,11 @@ mod tests {
     fn ambient_rules_follow_enabled_tools_and_scope() {
         for scope in Scope::ALL {
             let shell = system_prompt(&[crate::tools::NAME], scope, None);
-            assert!(shell.contains("Never enter credentials") && shell.contains("command output"));
-            assert!(shell.contains(agent::SHELL) && !shell.contains(agent::POINTING));
+            assert!(shell.contains(agent::RULES) && !shell.contains(agent::POINTING));
             assert!(!shell.contains("Use window") && !shell.contains("wake"));
             let desktop = system_prompt(&["computer"], scope, None);
             assert!(desktop.contains(agent::RULES) && desktop.contains(agent::POINTING));
-            assert!(!desktop.contains(agent::SHELL) && !desktop.contains(agent::ASK));
+            assert!(!desktop.contains(agent::ASK));
             assert_eq!(desktop.contains("Use window"), scope == Scope::Auto);
             assert!(desktop.contains("On computer,") && desktop.contains("replaces the previous"));
             let schema = tools(&["computer"], scope, None, "/scratch".as_ref()).to_string();

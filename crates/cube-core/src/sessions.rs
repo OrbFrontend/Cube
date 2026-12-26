@@ -242,7 +242,8 @@ pub(crate) fn runs(root: &Path, id: &str) -> Option<String> {
 
 /// Hold the session: Err while another Cube does.
 fn hold(dir: &Path) -> Result<File, String> {
-    let f = private().create(true).append(true).open(dir.join(LOCK)).map_err(|e| e.to_string())?;
+    // Windows locks no file that is open only for appending.
+    let f = private().read(true).create(true).append(true).open(dir.join(LOCK)).map_err(|e| e.to_string())?;
     let mut locked = f.try_lock();
     // `held` has the lock for a moment to find out: that is no Cube with it open.
     for _ in 0..3 {

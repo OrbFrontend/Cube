@@ -497,9 +497,10 @@ fn carry(before: &Value, after: &Value, to: &mut Value) {
 
 /// Keep other Cubes from changing the files beside `path` until it is dropped.
 /// None on a disk without locks: better unguarded than not at all.
-fn alone(path: &std::path::Path) -> Option<std::fs::File> {
+pub(crate) fn alone(path: &std::path::Path) -> Option<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
+    // Windows locks no file that is open only for appending.
+    o.read(true).create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let f = o.open(path.with_file_name("lock")).ok()?;
@@ -515,7 +516,8 @@ pub(crate) fn take_desk() -> Result<Option<std::fs::File>, ()> {
 
 fn take_desk_in(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
     let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
+    // Windows locks no file that is open only for appending.
+    o.read(true).create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let Ok(f) = o.open(dir.join("acting")) else { return Ok(None) };
@@ -571,7 +573,7 @@ pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs:
 }
 
 /// Write JSON atomically, readable only by you: config.json can hold a key.
-fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -811,6 +813,21 @@ mod tests {
         std::fs::write(&path, "{ \"api_keys\": oops").unwrap();
         less.save_to(&path, &less).unwrap();
         assert!(read() == less && std::fs::read_to_string(dir.join("config.damaged.json")).unwrap().contains("oops"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `alone` goes on without a lock where there are none, so only this
+    /// shows that it takes one.
+    #[test]
+    fn one_cube_at_a_time_changes_the_files() {
+        let dir = std::env::temp_dir().join(format!("cube-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = alone(&dir.join("config.json"));
+        let other = std::fs::File::open(dir.join("lock")).unwrap();
+        assert!(one.is_some() && matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(one);
+        assert!(other.try_lock().is_ok());
+        drop(other);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

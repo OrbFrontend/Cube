@@ -194,7 +194,13 @@ pub fn launched() -> Option<PathBuf> {
 
 /// `start`: where the first command starts; `scratch`: the work dir.
 pub fn schema(start: &Path, scratch: &Path) -> Value {
-    let scripting = if cfg!(target_os = "macos") { " `osascript` scripts apps directly (AppleScript or JXA)." } else { "" };
+    let scripting = if cfg!(target_os = "macos") {
+        " `osascript` scripts apps directly (AppleScript or JXA)."
+    } else if cfg!(windows) {
+        " Text files are read as UTF-8. Write them with [IO.File]::WriteAllText and a full path: Set-Content, Out-File and > add a BOM."
+    } else {
+        ""
+    };
     let folders = if start == scratch {
         format!("The first starts in {}, an empty directory for temporary files.", scratch.display())
     } else {

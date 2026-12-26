@@ -7,10 +7,11 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -92,12 +93,68 @@ fn encoded(cmd: &str) -> String {
     s
 }
 
-/// The command line: UTF-8 output (pipes would get the OEM code page), no
-/// profile, no prompts, scripts allowed (they're approved one by one).
-/// PowerShell starts in the process's current directory, the work dir.
-fn command_line(cmd: &str) -> String {
-    let script = format!("$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$ProgressPreference = 'SilentlyContinue'\n{cmd}");
-    format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", powershell().display(), encoded(&script))
+/// Runs before each command: UTF-8 output (pipes would get the OEM code
+/// page), no progress records, and text files read and written as UTF-8. On its
+/// own Windows PowerShell takes them for the ANSI code page, garbling what
+/// isn't ASCII, and `>` writes UTF-16. The UTF-8 it writes has a BOM: it knows
+/// no other (lab 77). Named one by one, as `*:Encoding` would reach cmdlets
+/// whose `-Encoding` means something else.
+const PRELUDE: &str = "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$ProgressPreference = 'SilentlyContinue'
+'Get-Content','Set-Content','Add-Content','Out-File','Import-Csv','Export-Csv' | ForEach-Object { $PSDefaultParameterValues[\"${_}:Encoding\"] = 'utf8' }
+";
+
+/// The most UTF-16 units `CreateProcessW` takes, with the 0 at the end.
+const LINE_MAX: usize = 32_767;
+
+/// The command line: no profile, no prompts, scripts allowed (they're
+/// approved one by one). PowerShell starts in the process's current
+/// directory, the work dir.
+fn command_line(script: &str) -> String {
+    format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", powershell().display(), encoded(script))
+}
+
+/// A script too long for a command line, in a file that goes when this does.
+struct ScriptFile(PathBuf);
+
+impl ScriptFile {
+    fn new(script: &str) -> std::io::Result<Self> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let name = format!("cube-command-{}-{since}-{}.ps1", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        // The user's own temporary folder. Never through a file already there.
+        let path = std::env::temp_dir().join(name);
+        let mut f = File::create_new(&path)?;
+        let file = Self(path);
+        // PowerShell takes its exit code from the last statement, which is
+        // now the one that runs this: it can't tell that something in here failed.
+        write!(f, "{script}\nif (-not $?) {{ exit 1 }}")?;
+        Ok(file)
+    }
+
+    /// Runs it as if it were the command itself: same scope and exit code.
+    fn command(&self) -> String {
+        format!(". ([ScriptBlock]::Create([IO.File]::ReadAllText('{}')))", self.0.to_string_lossy().replace('\'', "''"))
+    }
+}
+
+impl Drop for ScriptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What to start for `cmd`, and the file to keep until it has ended if the
+/// command is too long for the line: base64 of UTF-16 makes it 2.7 times as
+/// long, so about 12,000 characters fill it.
+fn launch(cmd: &str) -> Result<(String, Option<ScriptFile>), String> {
+    let script = format!("{PRELUDE}{cmd}");
+    let line = command_line(&script);
+    if line.encode_utf16().count() < LINE_MAX {
+        return Ok((line, None));
+    }
+    let file = ScriptFile::new(&script).map_err(|e| format!("Could not write the command to a file, as its length needs: {e}"))?;
+    Ok((command_line(&file.command()), Some(file)))
 }
 
 /// Windows PowerShell writes a redirected stderr as CLIXML when the command
@@ -176,6 +233,7 @@ pub fn plain_path(p: &Path) -> PathBuf {
 /// or `halt` holds.
 pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
     let workdir = &plain_path(workdir);
+    let (line, _script) = launch(cmd)?;
     // One job for the whole tree: a timeout ends every process it started.
     let job = unsafe { CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("job: {e}"))? };
     let (out_r, out_w) = pipe()?;
@@ -196,7 +254,7 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
         si.StartupInfo.hStdOutput = out_w;
         si.StartupInfo.hStdError = err_w;
         si.lpAttributeList = attrs;
-        let mut line = wide(&command_line(cmd));
+        let mut line = wide(&line);
         let dir = wide(&workdir.to_string_lossy());
         let mut pi = PROCESS_INFORMATION::default();
         let r = CreateProcessW(
@@ -313,7 +371,7 @@ mod tests {
         assert_eq!(o.code, Some(1), "{o:?}");
         let lines: Vec<&str> = o.stdout.head.lines().collect();
         assert_eq!(lines, ["hi", real.as_str(), real.as_str()], "PowerShell and native programs start in the work dir: {o:?}");
-        assert_eq!(wrote.unwrap().trim(), "there", "writes outside the work dir land: {o:?}");
+        assert_eq!(wrote.unwrap().trim_start_matches('\u{feff}').trim(), "there", "writes outside the work dir land: {o:?}");
         assert!(o.stderr.head.contains("boom") && !o.stderr.head.contains("CLIXML"), "{:?}", o.stderr);
     }
 
@@ -335,5 +393,72 @@ mod tests {
         assert_eq!(encoded("dir"), "ZABpAHIA");
         assert_eq!(encoded("a"), "YQA=");
         assert!(command_line("echo hi").contains("-EncodedCommand "));
+    }
+
+    /// A command too long for a command line runs from a file, with the same
+    /// output, folder and exit code, and the file doesn't stay.
+    #[test]
+    fn a_long_command_runs_from_a_file() {
+        let dir = std::env::temp_dir().join(format!("cube-shell-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |cmd: &str| run(cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
+        let text = "caf\u{e9} \u{2713} ".repeat(5_000);
+        let (line, file) = launch(&format!("'{text}'")).unwrap();
+        let path = file.as_ref().unwrap().0.clone();
+        assert!(line.len() < 1_000 && path.exists());
+        drop(file);
+        assert!(!path.exists());
+        assert!(launch("'short'").unwrap().1.is_none());
+
+        let end = |tail: &str| format!("$t = '{text}'\n{tail}");
+        let o = sh(&end("$t.Length; (Get-Location).Path; $t.Substring(0, 6)"));
+        let lines: Vec<&str> = o.stdout.head.lines().collect();
+        assert_eq!((o.code, &lines[..]), (Some(0), &["35000", dir.display().to_string().as_str(), "caf\u{e9} \u{2713}"][..]), "{o:?}");
+        assert_eq!(sh(&end("exit 3")).code, Some(3));
+        let o = sh(&end("Get-Item nowhere"));
+        assert!(o.code == Some(1) && o.stderr.head.contains("nowhere"), "{o:?}");
+        let o = sh(&end("if ("));
+        assert!(o.code == Some(1) && !o.stderr.head.is_empty(), "a parse error: {o:?}");
+        let start = Instant::now();
+        let o = run(&end("Start-Sleep 60"), &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
+        assert!(o.halted && o.code.is_none(), "{o:?}");
+        // The longest command that still fits a line runs, as does the next one.
+        let sized = |n: usize| format!("'ok' #{}", "x".repeat(n));
+        let first = (10_000..13_000).find(|n| launch(&sized(*n)).unwrap().1.is_some()).unwrap();
+        for n in [first - 1, first] {
+            let o = sh(&sized(n));
+            assert!(o.code == Some(0) && o.stdout.head.trim() == "ok", "{n}: {o:?}");
+        }
+        let mine = format!("cube-command-{}-", std::process::id());
+        let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, 0, "no script stays behind");
+    }
+
+    /// Text files are UTF-8, also what a command writes: nothing is garbled,
+    /// and an edit keeps the rest of the file as it was.
+    #[test]
+    fn text_files_are_utf_8() {
+        let dir = std::env::temp_dir().join(format!("cube-shell-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "caf\u{e9} \u{2713}\nz\n";
+        let bom = |s: &str| format!("\u{feff}{s}");
+        for f in ["read", "edit", "append", "exact"] {
+            std::fs::write(dir.join(f), text).unwrap();
+        }
+        let cmd = "(Get-Content -Raw read).Trim(); gc read | Select-Object -First 1
+(Get-Content -Raw edit).Replace('z', '\u{17e}') | Set-Content -NoNewline edit
+Add-Content append '\u{2713}'
+$p = Join-Path (Get-Location) exact; [IO.File]::WriteAllText($p, [IO.File]::ReadAllText($p).Replace('z', '\u{17e}'))
+'\u{2713}' > redirected
+(Get-Content env:CUBE_NOT_SET -ErrorAction SilentlyContinue); (Get-Content env:SystemRoot).Length -gt 0; (Get-Content -Encoding Byte read).Count";
+        let o = run(cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        let files = ["edit", "append", "exact", "redirected"].map(read);
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = o.stdout.head.lines().collect();
+        assert_eq!(lines, ["caf\u{e9} \u{2713}", "z", "caf\u{e9} \u{2713}", "True", "12"], "{o:?}");
+        let edited = "caf\u{e9} \u{2713}\n\u{17e}\n";
+        assert_eq!(files, [bom(edited), format!("{text}\u{2713}\r\n"), edited.into(), bom("\u{2713}\r\n")]);
     }
 }
