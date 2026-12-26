@@ -44,7 +44,7 @@ impl Fake {
     /// Settings that use it, with this model.
     pub(crate) fn config(&self, model: &str) -> Config {
         let mut c = Config { settings_only: true, endpoint: self.url.clone(), notify: false, ..Config::default() };
-        c.set_model(model);
+        c.set_model(crate::config::Role::Cube, model);
         c
     }
 

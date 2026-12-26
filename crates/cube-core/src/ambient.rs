@@ -95,7 +95,7 @@ use crate::sessions::{self, Loaded, Store};
 use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
 use crate::clock::{self, now_ms};
-use crate::config::Config;
+use crate::config::{Config, Role};
 use crate::desk::{Acting, Who};
 use crate::holds::Holds;
 use crate::images::{self, Pasted};
@@ -2305,7 +2305,7 @@ impl Engine<'_> {
         }
         let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.scope != self.cfg.scope;
         let opts = changed.then(|| options(&cfg, &self.work));
-        if !cfg.same_endpoint(&self.cfg) || cfg.model() != self.cfg.model() {
+        if [Role::Cube, Role::Agents].iter().any(|r| cfg.line(*r) != self.cfg.line(*r)) {
             // What was refused may not be now.
             self.link.holds.clear();
         }
@@ -3205,8 +3205,8 @@ impl Engine<'_> {
                 MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row · write to go on")),
                 LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished · check the screen, then write to go on".into()),
                 CUT_OFF => (
-                    "Waiting for your message or a higher Max output tokens in Request options.".into(),
-                    format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Request options or write to go on"),
+                    "Waiting for your message or a higher Max output tokens in Settings › Model.".into(),
+                    format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Settings › Model or write to go on"),
                 ),
                 name => (
                     format!("Waiting for your message or {name} turned on in Settings › Tools."),
@@ -4894,7 +4894,7 @@ mod tests {
         e.chat(TERMINAL_IN_FRONT).unwrap();
         // A new model has read nothing yet: as the settings are.
         cfg.set_tool(crate::tools::NAME, true);
-        cfg.set_model("n");
+        cfg.set_model(Role::Cube, "n");
         e.apply(cfg);
         h.compact(None).unwrap();
         e.handle_cmds();

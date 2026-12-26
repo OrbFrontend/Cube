@@ -15,6 +15,7 @@ mod tui;
 mod update;
 mod voice;
 
+use cube_core::config::Role;
 use cube_core::{agent, ambient, clock, config, sessions, tools};
 #[cfg(not(target_os = "macos"))]
 use cube_core::os;
@@ -25,7 +26,8 @@ const USAGE: &str = r#"Cube operates desktop apps through screenshots, accessibi
 
 Getting started
 {START}
-  2. Run cube, press Tab for Settings, and choose an endpoint, API key and model.
+  2. Run cube, press Tab for Settings, and choose an endpoint, API key and model
+     under Model.
   3. Type what you want done, or run one task: cube agent "rename the files on my Desktop by date"
 
 Usage
@@ -60,7 +62,8 @@ Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
 Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
 variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
 or CUBE_API_KEY, and CUBE_MODEL. cube agent uses only Settings, never these
-variables; --model overrides the model for one task.{SETUP}
+variables; --model overrides the model for one task. Background agents can
+have an endpoint and model of their own.{SETUP}
 
 Voice
   cube hear [FILE.wav]       Print what Whisper hears: what you say now (until you
@@ -494,7 +497,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     // Tasks use what Settings shows, not the environment.
     let mut cfg = config::Config { settings_only: true, ..config::Config::load() };
     if let Some(m) = model {
-        cfg.set_model(&m);
+        cfg.set_model(Role::Cube, &m);
     }
     if let Some(e) = cfg.not_ready() {
         return Err(e);
@@ -715,11 +718,19 @@ fn setup() -> Result<(), String> {
     }
     // Tasks never read the environment: a key found only there isn't theirs.
     if matches!(source, config::KeySource::Env(_)) {
-        println!("    cube agent needs the key saved in Settings › API key (Tab in cube)");
+        println!("    cube agent needs the key saved in Settings › Model (Tab in cube)");
     }
-    match cfg.missing_model() {
+    match cfg.missing_model(Role::Cube) {
         None => println!("{} Model {model}", os::YES),
         Some(e) => println!("{} No model\n    {e}", os::NO),
+    }
+    // Cube works without it: said, but not counted as missing.
+    let role = Role::Agents;
+    if cfg.tool_on(cube_core::subagent::TOOL) && !cfg.agents_follow() {
+        match cfg.not_ready_of(role) {
+            None => println!("{} {} {} at {}", os::YES, role.label(), cfg.model_of(role), cfg.endpoint_of(role)),
+            Some(e) => println!("{} {}\n    {e}", os::NO, role.label()),
+        }
     }
     println!("Settings and logs · {}", config::dir().display());
     let ready = key && !model.is_empty();

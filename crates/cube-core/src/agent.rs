@@ -2735,7 +2735,7 @@ impl Task<'_> {
 
         if call.cut_off {
             self.bad_replies += 1;
-            let why = format!("the model's {} call was cut off at its output limit (Settings › Request options › Max output tokens)", call.name);
+            let why = format!("the model's {} call was cut off at its output limit (Max output tokens in Settings)", call.name);
             if self.bad_replies > 2 {
                 self.give_up(format!("{} unusable model replies in a row: {why}", self.bad_replies));
                 return Err(why);

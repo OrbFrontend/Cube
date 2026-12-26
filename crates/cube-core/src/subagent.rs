@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use crate::agent::{self, BatchEnd, Completion, Ctx, DeadSpots, Gate, Interruption, MarkUse, Observation, OnInput, Plan, Scope};
 use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE};
 use crate::clock;
-use crate::config::Config;
+use crate::config::{Config, Role};
 use crate::desk::{Acting, Desk, Turn, Who};
 use crate::holds::Holds;
 use crate::repeats::Repeats;
@@ -688,9 +688,7 @@ impl Hub {
         if task.is_empty() {
             return Err("`task` is empty".into());
         }
-        if abilities(&self.cfg()).is_empty() {
-            return Err(NOTHING_TO_DO.into());
-        }
+        self.able()?;
         let folder = match folder {
             "" => own.map(Path::to_path_buf),
             f => {
@@ -725,6 +723,17 @@ impl Hub {
         self.log(&agent, Entry::new(clock::time(now), Kind::Agent, format!("{name} started · {task}")));
         self.launch(&agent);
         Ok(format!("Started agent {name}. Its result comes in a later turn, by itself: go on with something else, or idle."))
+    }
+
+    /// Whether an agent could do anything, with the settings as they are.
+    fn able(&self) -> Result<(), String> {
+        if abilities(&self.cfg()).is_empty() {
+            return Err(NOTHING_TO_DO.into());
+        }
+        if let Some(why) = self.cfg().not_ready_of(Role::Agents) {
+            return Err(format!("the agents' model isn't set up, tell the user: {why}"));
+        }
+        Ok(())
     }
 
     fn room(&self) -> Result<(), String> {
@@ -774,9 +783,7 @@ impl Hub {
             self.deliver(&agent, "", text);
             return Ok(format!("Sent. {} reads it in its next turn.", agent.name));
         }
-        if abilities(&self.cfg()).is_empty() {
-            return Err(NOTHING_TO_DO.into());
-        }
+        self.able()?;
         self.room()?;
         if agent.book().parked.is_none() {
             return Err(format!("{} is still ending the call it was stopped in. Try again in a moment", agent.name));
@@ -1082,6 +1089,8 @@ struct Worker {
     /// Turns left until it has to report.
     left: usize,
     failures: u32,
+    /// Said once: its calls don't report what they cost.
+    warned_cost: bool,
     refused_done: usize,
     images: Vec<Image>,
     paused_at: Option<String>,
@@ -1155,6 +1164,7 @@ impl Worker {
             hub, agent, run, cfg, client, ctx, files: work, transcript,
             left: TURNS,
             failures: 0,
+            warned_cost: false,
             refused_done: 0,
             images: vec![],
             paused_at: None,
@@ -1286,7 +1296,7 @@ impl Worker {
             return;
         }
         let was = std::mem::replace(&mut self.cfg, cfg);
-        if !self.cfg.same_endpoint(&was) || self.cfg.agent_model() != was.agent_model() || self.cfg.agent_options() != was.agent_options() {
+        if self.cfg.line(Role::Agents) != was.line(Role::Agents) || self.cfg.options_of(Role::Agents) != was.options_of(Role::Agents) {
             let route = self.client.session.clone();
             self.client = client(&self.hub, &self.agent, &self.cfg, &route);
             self.failures = 0;
@@ -1634,6 +1644,11 @@ impl Worker {
             Ok(call) => {
                 self.transcript.fit(&self.client, context);
                 self.hub.spent(call.cost);
+                // Where Cube's calls go too, it says so itself.
+                if call.cost.is_none() && !self.warned_cost && self.cfg.endpoint_of(Role::Agents) != self.cfg.endpoint() {
+                    self.warned_cost = true;
+                    self.log(Kind::Error, format!("{} doesn’t report what calls cost: what agents spend there isn’t counted, and the hourly budget can’t hold them", self.client.endpoint));
+                }
                 self.note(Kind::Look, format!("{} · {} ms, {}", call.name, t0.elapsed().as_millis(), call.usage_note()));
                 Ok(Some(call))
             }
@@ -2139,7 +2154,7 @@ impl Worker {
 /// agent is stopped.
 fn client(hub: &Hub, agent: &Arc<Agent>, cfg: &Config, route: &str) -> Client {
     let (pause, me) = (hub.pause.clone(), agent.clone());
-    let mut client = cfg.agent_client().with_abort(hub.abort.clone()).with_halt(move || pause.is_on() || me.stopping(), "Model request stopped");
+    let mut client = cfg.client_of(Role::Agents).with_abort(hub.abort.clone()).with_halt(move || pause.is_on() || me.stopping(), "Model request stopped");
     client.session = route.into();
     client
 }
@@ -2408,6 +2423,25 @@ mod tests {
         over(dir, h, link);
     }
 
+    /// On an endpoint of their own nothing of theirs goes to Cube's, and they
+    /// don't start before it is set up.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn agents_can_have_an_endpoint_of_their_own() {
+        let (cubes, theirs) = (Fake::new(|_| Answer::Refused(500)), Fake::new(|_| done(1, "from the other server")));
+        let mut c = cfg(&cubes);
+        c.set_endpoint(Role::Agents, &theirs.url);
+        let (dir, h, link) = cube("own-endpoint", &c);
+        let refused = link.agents.call(START, &json!({"name": "a", "task": "t"}), None);
+        assert!(refused.starts_with("Not done") && refused.contains("No model chosen") && refused.contains("Subagent model"), "{refused}");
+        c.set_model(Role::Agents, "small");
+        link.agents.configure(&c, None);
+        start(&link, "a");
+        assert!(result(&link, "a", Status::Finished).contains("from the other server"));
+        assert!(cubes.asked().is_empty() && theirs.asked().iter().all(|r| r["model"] == "small"));
+        over(dir, h, link);
+    }
+
     /// Out of credits, then a limited rate: everyone on the model waits, one
     /// asks again, and all go on with nothing lost.
     #[test]
@@ -2421,7 +2455,7 @@ mod tests {
             s => Answer::Refused(s as u16),
         });
         let mut c = cfg(&fake);
-        c.set_agent_model("cheap");
+        c.set_model(Role::Agents, "cheap");
         let (dir, h, link) = cube("refused", &c);
         status.store(402, Ordering::SeqCst);
         start(&link, "a");

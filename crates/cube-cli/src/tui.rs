@@ -37,7 +37,7 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoi
 #[cfg(test)]
 use cube_core::ambient::Cmd;
 use cube_core::agent::{ApprovalPolicy, Scope, over_ssh};
-use cube_core::config::{Config, KeySource};
+use cube_core::config::{Config, KeySource, Role};
 use cube_core::images::{self, Pasted};
 use cube_core::{clock, sessions};
 
@@ -50,6 +50,7 @@ use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, RESERVED, ToolChoice};
 use cube_llm::route::{PRESETS, Protocol};
 use cube_llm::transcript::CONTEXT;
+use cube_llm::Client;
 
 use cube_host::Voice;
 
@@ -424,11 +425,8 @@ impl Editor {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
-    Endpoint,
-    ApiKey,
-    Model,
-    Options,
-    AgentModel,
+    /// Opens the panel with the endpoint, key, model and options (`Part`).
+    Model(Role),
     Screen,
     Cursor,
     Tools,
@@ -446,12 +444,9 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 18] = [
-    (Field::Endpoint, "Endpoint", "Choose a provider or enter an OpenAI-compatible or Anthropic server URL."),
-    (Field::ApiKey, "  API key", "Cube saves a separate key for each endpoint. Leave blank to use an environment variable or connect without a key."),
-    (Field::Model, "  Model", "Choose a model that can read screenshots, or enter its ID."),
-    (Field::Options, "    Request options", "Adjust reply length, conversation history and other settings for this model."),
-    (Field::AgentModel, "  Subagent model", "Background agents use this model, once the agents tool is on. To use the computer they need one that can read screenshots. Del goes back to Cube’s own."),
+const FIELDS: [(Field, &str, &str); 15] = [
+    (Field::Model(Role::Cube), "Model", "Choose where Cube’s requests go: the endpoint, API key, model and request options."),
+    (Field::Model(Role::Agents), "Subagent model", "Background agents use this once the agents tool is on. It is the same as Cube’s until you give them an endpoint, model or request options of their own. Del goes back to Cube’s."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Approval, "Approval", ""),
@@ -469,10 +464,10 @@ const FIELDS: [(Field, &str, &str); 18] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Model and cost", 6), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 3), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups. The second
 /// ones start side by side.
-const COLUMN_ROWS: u16 = 13;
+const COLUMN_ROWS: u16 = 12;
 /// The right column's width, and the least the left one is worth having.
 const RIGHT: u16 = 56;
 const LEFT: u16 = 60;
@@ -480,13 +475,13 @@ const LEFT: u16 = 60;
 /// Beside what Capture scope says, while it keeps background agents off the
 /// screen (`subagent::on_screen`).
 const SHELL_ONLY: &str = "Cube captures one app window. With this setting background agents don’t use the screen, only the shell. With another they take turns on the computer.";
-/// The model setting of background agents that have none of their own.
+/// What background agents use where they have nothing of their own.
 const SAME_MODEL: &str = "Same as Cube’s";
 
 impl Field {
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
-        !matches!(self, Field::ApiKey | Field::Model | Field::AgentModel | Field::Options | Field::Tools | Field::Security)
+        !matches!(self, Field::Model(_) | Field::Tools | Field::Security)
     }
     /// What the setting does, or what the choice it is on does.
     fn help(self, c: &Config) -> &'static str {
@@ -504,26 +499,7 @@ impl Field {
     fn value(self, c: &Config) -> String {
         let onoff = |b: bool| if b { "On" } else { "Off" }.to_string();
         match self {
-            Field::Endpoint => {
-                let e = c.endpoint();
-                let from = if c.endpoint.trim().is_empty() && std::env::var_os("CUBE_LLM_URL").is_some() { " (CUBE_LLM_URL)" } else { "" };
-                match PRESETS.iter().find(|p| p.url == e) {
-                    Some(p) => format!("{} · {e}{from}", p.name),
-                    None => format!("{e}{from}"),
-                }
-            }
-            Field::ApiKey => match c.api_key() {
-                (k, KeySource::Settings) => format!("Saved · ••••{}", k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
-                (_, KeySource::Env(var)) => format!("From {var}"),
-                (_, KeySource::NotNeeded) => "None (endpoint on this machine)".into(),
-                (_, KeySource::Missing) => match cube_llm::route::preset(&c.endpoint()).map(|p| p.keys_page).filter(|u| !u.is_empty()) {
-                    Some(page) => format!("Not set · make one at {page}"),
-                    None => "Not set".into(),
-                },
-            },
-            Field::Model => Some(c.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "None chosen · Enter lists the endpoint’s models".into()),
-            Field::Options => c.options().summary(),
-            Field::AgentModel => c.agent_models.get(&c.endpoint()).cloned().unwrap_or_else(|| SAME_MODEL.into()),
+            Field::Model(role) => model_line(c, role),
             Field::Screen => c.scope.label().into(),
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools => {
@@ -560,16 +536,6 @@ impl Field {
         let d = if dir == 0 { 1.0 } else { dir as f64 };
         let way = if dir < 0 { -1 } else { 1 };
         match self {
-            Field::Endpoint => {
-                c.keep_endpoint();
-                let all = c.endpoints();
-                let n = all.len() as i32;
-                let next = match all.iter().position(|e| *e == c.endpoint()) {
-                    Some(i) => (i as i32 + way).rem_euclid(n),
-                    None => 0,
-                };
-                c.endpoint = all[next as usize].clone();
-            }
             Field::Screen => c.scope = step(&Scope::ALL, &c.scope, way),
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
             Field::Approval => c.approval_policy = step(&ApprovalPolicy::ALL, &c.approval_policy, way),
@@ -581,7 +547,108 @@ impl Field {
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
-            Field::ApiKey | Field::Model | Field::AgentModel | Field::Options | Field::Tools | Field::Security => {}
+            Field::Model(_) | Field::Tools | Field::Security => {}
+        }
+    }
+}
+
+/// An endpoint by its provider's name, else by its URL.
+fn endpoint_name(url: &str) -> &str {
+    PRESETS.iter().find(|p| p.url == url).map_or(url, |p| p.name)
+}
+
+/// One line on the model for `role`, or on what it still needs.
+fn model_line(c: &Config, role: Role) -> String {
+    if role == Role::Agents && c.agents_follow() {
+        return SAME_MODEL.into();
+    }
+    let url = c.endpoint_of(role);
+    let at = endpoint_name(&url);
+    if c.missing_key(role).is_some() {
+        return format!("No API key for {at} · Enter to set it up");
+    }
+    if c.missing_model(role).is_some() {
+        return format!("No model chosen for {at} · Enter to set it up");
+    }
+    let o = c.options_of(role);
+    let options = if o.is_default() { String::new() } else { format!(" · {}", o.summary()) };
+    format!("{} · {at}{options}", c.model_of(role))
+}
+
+/// A row in the panel of a model.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Endpoint,
+    ApiKey,
+    Model,
+    Opt(Opt),
+}
+
+impl Part {
+    fn all() -> Vec<Part> {
+        [Part::Endpoint, Part::ApiKey, Part::Model].into_iter().chain(OPTS.map(|o| Part::Opt(o.0))).collect()
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Part::Endpoint => "Endpoint",
+            Part::ApiKey => "API key",
+            Part::Model => "Model",
+            Part::Opt(opt) => OPTS.iter().find(|x| x.0 == opt).map_or("", |x| x.1),
+        }
+    }
+    fn help(self, c: &Config, role: Role) -> &'static str {
+        match (self, role) {
+            (Part::Opt(opt), _) => opt.help(&c.options_of(role)),
+            _ => self.fixed_help(role),
+        }
+    }
+    fn fixed_help(self, role: Role) -> &'static str {
+        match (self, role) {
+            (Part::Endpoint, _) => "Choose a provider or enter an OpenAI-compatible or Anthropic server URL.",
+            (Part::ApiKey, _) => "Cube saves one key for each endpoint, for every model used there. Leave blank to use an environment variable or connect without a key.",
+            (Part::Model, Role::Cube) => "Choose a model that can read screenshots, or enter its ID.",
+            (Part::Model, Role::Agents) => "Choose a model, or enter its ID. To use the computer it must read screenshots.",
+            (Part::Opt(_), _) => "",
+        }
+    }
+    /// Every text `help` can give, so the space for it stays the same.
+    fn helps(role: Role) -> impl Iterator<Item = &'static str> {
+        Part::all().into_iter().map(move |p| p.fixed_help(role)).chain(Opt::helps())
+    }
+    /// ←→ step through values.
+    fn steps(self) -> bool {
+        match self {
+            Part::Endpoint => true,
+            Part::ApiKey | Part::Model => false,
+            Part::Opt(opt) => opt.steps(),
+        }
+    }
+    fn value(self, c: &Config, role: Role) -> String {
+        let e = c.endpoint_of(role);
+        match self {
+            Part::Endpoint if role == Role::Agents && c.agent_endpoint.trim().is_empty() => format!("{SAME_MODEL} · {}", endpoint_name(&e)),
+            Part::Endpoint => {
+                let from = if role == Role::Cube && c.endpoint.trim().is_empty() && std::env::var_os("CUBE_LLM_URL").is_some() { " (CUBE_LLM_URL)" } else { "" };
+                match endpoint_name(&e) {
+                    name if name == e => format!("{e}{from}"),
+                    name => format!("{name} · {e}{from}"),
+                }
+            }
+            Part::ApiKey => match c.key_of(role) {
+                (k, KeySource::Settings) => format!("Saved · ••••{}", k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+                (_, KeySource::Env(var)) => format!("From {var}"),
+                (_, KeySource::NotNeeded) => "None (endpoint on this machine)".into(),
+                (_, KeySource::Missing) => match cube_llm::route::preset(&e).map(|p| p.keys_page).filter(|u| !u.is_empty()) {
+                    Some(page) => format!("Not set · make one at {page}"),
+                    None => "Not set".into(),
+                },
+            },
+            Part::Model => match c.model_of(role) {
+                m if m.is_empty() => "None chosen · Enter lists the endpoint’s models".into(),
+                m if role == Role::Agents && c.own_model(role).is_none() && e == c.endpoint() => format!("{SAME_MODEL} · {m}"),
+                m => m,
+            },
+            Part::Opt(opt) => opt.value(&c.options_of(role), cube_llm::route::deterministic(&e).protocol),
         }
     }
 }
@@ -589,7 +656,7 @@ impl Field {
 enum Screen {
     /// What you told Cube, what it does, and the input.
     Home,
-    Settings { sel: usize, edit: Option<Editor> },
+    Settings { sel: usize },
     Sessions(SessionPicker),
     /// Your messages, to go back to before one.
     Rewind(RewindPicker),
@@ -743,8 +810,8 @@ struct App {
     picker_only: bool,
     /// The endpoint's model list, fetched in the background.
     models: Arc<Mutex<ModelList>>,
-    /// Request options for the endpoint and model in use.
-    opts: Option<OptsPanel>,
+    /// The endpoint, key, model and options of one role.
+    model_panel: Option<ModelPanel>,
     /// The tools panel, open at this row of `config::TOOLS`.
     tool_sel: Option<usize>,
     security: Option<SecurityPanel>,
@@ -859,10 +926,12 @@ struct LogView {
     width: usize,
 }
 
-/// The model list and the endpoint and key it was fetched with.
+/// The endpoint and key a model list was fetched with.
+type ListOf = (String, String);
+
 #[derive(Default)]
 struct ModelList {
-    from: (String, String),
+    from: ListOf,
     state: Models,
 }
 
@@ -878,15 +947,11 @@ struct Picker {
     filter: Editor,
     /// The highlighted match; None: the model in use, else the first.
     sel: Option<usize>,
-    /// The background agents' model, not Cube's.
-    agents: bool,
+    /// Whose model it chooses.
+    role: Role,
 }
 
 impl Picker {
-    fn current(&self, c: &Config) -> String {
-        if self.agents { c.agent_model() } else { c.model() }
-    }
-
     /// Models with every word of the filter in them.
     fn matches<'a>(&self, models: &'a [String]) -> Vec<&'a String> {
         let words: Vec<String> = self.filter.value().split_whitespace().map(str::to_lowercase).collect();
@@ -973,8 +1038,9 @@ fn title_shown(title: &str) -> &str {
     if title.is_empty() { "(untitled)" } else { title }
 }
 
-/// The request options panel: a row selected, maybe one being typed.
-struct OptsPanel {
+/// The panel of a model: a row of `Part::all` selected, maybe one being typed.
+struct ModelPanel {
+    role: Role,
     sel: usize,
     edit: Option<Editor>,
 }
@@ -1250,8 +1316,8 @@ enum Hit {
     Point(usize),
     /// A background agent: select it; once selected, open its log.
     Agent(usize),
-    /// A request option: select it; once selected, change it.
-    Opt(usize),
+    /// A row in the panel of a model: select it; once selected, change it.
+    Part(usize),
     /// A tool: select it; once selected, turn it on or off.
     Tool(usize),
     /// A security rule: select it, then change its action or edit it.
@@ -1639,20 +1705,25 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), opts: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), model_panel: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
     }
 
-    /// This endpoint's models, fetching them if they aren't in hand.
-    fn models(&self) -> Models {
-        let from = (self.cfg.endpoint(), self.cfg.api_key().0);
+    fn list_of(&self, role: Role) -> ListOf {
+        (self.cfg.endpoint_of(role), self.cfg.key_of(role).0)
+    }
+
+    /// The models at `role`'s endpoint, fetching them if they aren't in hand.
+    fn models(&self, role: Role) -> Models {
+        let from = self.list_of(role);
         let mut list = self.models.lock().unwrap();
         if list.from == from {
             return list.state.clone();
         }
         *list = ModelList { from: from.clone(), state: Models::Loading };
-        let (client, models, shared) = (self.cfg.client(), self.models.clone(), self.shared.clone());
+        let (models, shared) = (self.models.clone(), self.shared.clone());
         std::thread::spawn(move || {
-            let state = match client.list_models() {
+            let (endpoint, key) = &from;
+            let state = match Client::new(endpoint, key, "").list_models() {
                 Ok(ids) if ids.is_empty() => Models::Failed("the endpoint listed no models".into()),
                 Ok(ids) => Models::Ready(ids),
                 Err(e) => Models::Failed(e),
@@ -1668,17 +1739,16 @@ impl App {
 
     /// Why the endpoint refused to list its models with the key saved for it:
     /// a key that may be wrong, found without sending a screenshot.
-    fn key_trouble(&self) -> Option<String> {
+    fn key_trouble(&self, role: Role) -> Option<String> {
         let list = self.models.lock().unwrap();
-        let from = (self.cfg.endpoint(), self.cfg.api_key().0);
         match &list.state {
-            Models::Failed(e) if list.from == from && self.cfg.api_key().1 == KeySource::Settings => Some(e.clone()),
+            Models::Failed(e) if list.from == self.list_of(role) && self.cfg.key_of(role).1 == KeySource::Settings => Some(e.clone()),
             _ => None,
         }
     }
 
-    /// Choose the model, or with `agents` that of the background agents.
-    fn open_picker(&mut self, agents: bool) {
+    /// Choose the model of `role`.
+    fn open_picker(&mut self, role: Role) {
         // A failed list is fetched again each time the picker opens.
         {
             let mut list = self.models.lock().unwrap();
@@ -1686,8 +1756,8 @@ impl App {
                 list.from = Default::default();
             }
         }
-        self.models();
-        self.picker = Some(Picker { filter: Editor::default(), sel: None, agents });
+        self.models(role);
+        self.picker = Some(Picker { filter: Editor::default(), sel: None, role });
     }
 
     fn close_picker(&mut self) {
@@ -1703,7 +1773,8 @@ impl App {
             Models::Ready(m) => m,
             _ => vec![],
         };
-        let (current, agents) = (p.current(&self.cfg), p.agents);
+        let role = p.role;
+        let current = self.cfg.model_of(role);
         let matches = p.matches(&models);
         let at = p.selected(&matches, &current);
         match k.code {
@@ -1715,7 +1786,7 @@ impl App {
                 self.close_picker();
                 if let Some(model) = chosen {
                     let mut cfg = self.cfg.clone();
-                    if agents { cfg.set_agent_model(&model) } else { cfg.set_model(&model) }
+                    cfg.set_model(role, &model);
                     self.commit(cfg);
                 }
             }
@@ -1730,36 +1801,67 @@ impl App {
         }
     }
 
-    fn opts_key(&mut self, k: KeyEvent) {
-        let Some(p) = &mut self.opts else { return };
-        let row = OPTS[p.sel].0;
-        let mut o = self.cfg.options();
+    fn panel_key(&mut self, k: KeyEvent, delete_armed: bool) {
+        let Some(p) = &mut self.model_panel else { return };
+        let (role, parts) = (p.role, Part::all());
+        let part = parts[p.sel];
+        let mut cfg = self.cfg.clone();
+        let mut o = cfg.options_of(role);
         if let Some(ed) = &mut p.edit {
             match k.code {
                 KeyCode::Esc => p.edit = None,
-                KeyCode::Enter => match row.set_text(&mut o, &ed.value()) {
-                    Ok(()) => {
-                        p.edit = None;
-                        return self.set_options(o);
+                KeyCode::Enter => {
+                    match part {
+                        // Left as it was, they still follow Cube's.
+                        Part::Endpoint if role == Role::Agents && ed.value().trim() == cfg.endpoint_of(role) => {}
+                        Part::Endpoint => cfg.set_endpoint(role, &ed.value()),
+                        Part::ApiKey => cfg.set_key(role, &ed.value()),
+                        Part::Opt(opt) => match opt.set_text(&mut o, &ed.value()) {
+                            Ok(()) => cfg.set_options(role, o),
+                            Err(e) => return self.flash = Some((e, Color::LightRed)),
+                        },
+                        Part::Model => {}
                     }
-                    Err(e) => self.flash = Some((e, Color::LightRed)),
-                },
+                    p.edit = None;
+                    self.commit(cfg);
+                }
                 _ => ed.key(k),
             }
             return;
         }
-        match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return self.opts = None,
-            KeyCode::Up | KeyCode::Char('k') => return p.sel = (p.sel + OPTS.len() - 1) % OPTS.len(),
-            KeyCode::Down | KeyCode::Char('j') => return p.sel = (p.sel + 1) % OPTS.len(),
-            KeyCode::Left | KeyCode::Char('h') if row.steps() => row.adjust(&mut o, -1),
-            KeyCode::Right | KeyCode::Char('l') if row.steps() => row.adjust(&mut o, 1),
-            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Opt::ToolChoice | Opt::KeepReasoning) => row.adjust(&mut o, 1),
-            KeyCode::Enter | KeyCode::Char(' ') => return p.edit = Some(Editor::new(&row.edit_value(&o))),
-            KeyCode::Delete | KeyCode::Backspace => _ = row.set_text(&mut o, ""),
+        let enter = matches!(k.code, KeyCode::Enter | KeyCode::Char(' '));
+        let way = match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return self.model_panel = None,
+            KeyCode::Up | KeyCode::Char('k') => return p.sel = (p.sel + parts.len() - 1) % parts.len(),
+            KeyCode::Down | KeyCode::Char('j') => return p.sel = (p.sel + 1) % parts.len(),
+            KeyCode::Left | KeyCode::Char('h') if part.steps() => -1,
+            KeyCode::Right | KeyCode::Char('l') if part.steps() => 1,
+            KeyCode::Delete | KeyCode::Backspace => 0,
+            _ if enter => 1,
             _ => return,
+        };
+        match part {
+            Part::Endpoint if enter => return p.edit = Some(Editor::new(&cfg.endpoint_of(role))),
+            Part::Endpoint if way == 0 => return self.delete_endpoint(role, delete_armed),
+            Part::Endpoint => {
+                cfg.step_endpoint(role, way);
+                return self.browse(cfg);
+            }
+            // A key is typed afresh.
+            Part::ApiKey if enter => return p.edit = Some(Editor::default()),
+            Part::ApiKey => return,
+            Part::Model if enter => return self.open_picker(role),
+            Part::Model => cfg.set_model(role, ""),
+            Part::Opt(opt) => {
+                match way {
+                    0 => _ = opt.set_text(&mut o, ""),
+                    _ if enter && !matches!(opt, Opt::ToolChoice | Opt::KeepReasoning) => return p.edit = Some(Editor::new(&opt.edit_value(&o))),
+                    _ => opt.adjust(&mut o, way),
+                }
+                cfg.set_options(role, o);
+            }
         }
-        self.set_options(o);
+        self.commit(cfg);
     }
 
     fn tools_key(&mut self, k: KeyEvent) {
@@ -1844,12 +1946,6 @@ impl App {
         self.commit(cfg);
     }
 
-    fn set_options(&mut self, o: Options) {
-        let mut cfg = self.cfg.clone();
-        cfg.set_options(o);
-        self.commit(cfg);
-    }
-
     /// Whether what Cube shows changed since the last draw.
     fn needs_draw(&self) -> bool {
         let version = self.shared.version();
@@ -1866,7 +1962,7 @@ impl App {
 
     /// Send a stepped-to endpoint once its row is left (or settings closed).
     fn settle(&mut self) {
-        let browsing = matches!(self.screen, Screen::Settings { sel, edit: None } if FIELDS[sel].0 == Field::Endpoint);
+        let browsing = self.model_panel.as_ref().is_some_and(|p| p.edit.is_none() && Part::all()[p.sel] == Part::Endpoint);
         if self.unsent && !browsing {
             self.unsent = false;
             let _ = self.cube.configure(self.cfg.clone());
@@ -1889,22 +1985,21 @@ impl App {
         if saved.is_ok() {
             self.saved = cfg.clone();
         }
-        let moved = !cfg.same_endpoint(&self.cfg);
+        // Whose settings these are: a key can be shared.
+        let role = self.model_panel.as_ref().map_or(Role::Cube, |p| p.role);
+        let (moved, new_key) = (cfg.endpoint_of(role) != self.cfg.endpoint_of(role), cfg.key_of(role).0 != self.cfg.key_of(role).0);
         self.flash = Some(match saved {
             Err(e) => (format!("Could not save settings: {e}"), Color::LightRed),
-            // A new key counts as a new endpoint (the models depend on it), but say which.
-            Ok(()) if moved && cfg.endpoint() == self.cfg.endpoint() => ("API key saved".into(), Color::Green),
-            Ok(()) if moved && cfg.model().is_empty() => ("Endpoint saved. Choose a model for it under Model.".into(), Color::Yellow),
-            Ok(()) if moved => (format!("Endpoint saved · model {}", cfg.model()), Color::Green),
+            Ok(()) if moved && cfg.model_of(role).is_empty() => ("Endpoint saved. Choose a model for it under Model.".into(), Color::Yellow),
+            Ok(()) if moved => (format!("Endpoint saved · model {}", cfg.model_of(role)), Color::Green),
+            Ok(()) if new_key => ("API key saved".into(), Color::Green),
             Ok(()) => ("Settings saved".into(), Color::Green),
         });
-        if moved {
-            self.perms.key = cfg.api_key().1;
-        }
-        if moved && cfg.endpoint() == self.cfg.endpoint() && cfg.api_key().1 == KeySource::Settings {
+        self.perms.key = cfg.api_key().1;
+        if new_key && !moved && cfg.key_of(role).1 == KeySource::Settings {
             // A new key: try it on the model list, which sends nothing of yours.
             self.cfg = cfg.clone();
-            self.models();
+            self.models(role);
         }
         self.voice.set(&cfg);
         self.cfg = cfg;
@@ -2049,16 +2144,16 @@ impl App {
             Screen::Agents(_) => self.agents_key(k),
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
-            Screen::Settings { .. } if self.opts.is_some() => self.opts_key(k),
+            Screen::Settings { .. } if self.model_panel.is_some() => self.panel_key(k, delete_armed),
             Screen::Settings { .. } if self.tool_sel.is_some() => self.tools_key(k),
             Screen::Settings { .. } if self.security.is_some() => self.security_key(k, delete_armed),
-            Screen::Settings { .. } => self.settings_key(k, delete_armed),
+            Screen::Settings { .. } => self.settings_key(k),
             Screen::Help => {
                 let help = self.help.get_mut();
                 match scroll_step(k.code, help.rows).filter(|_| help.max() > 0) {
                     Some(by) => _ = help.scroll(by),
                     // Back to the setting you were on, if it opened from there.
-                    None => self.screen = self.help_back.map_or(Screen::Home, |sel| Screen::Settings { sel, edit: None }),
+                    None => self.screen = self.help_back.map_or(Screen::Home, |sel| Screen::Settings { sel }),
                 }
             }
             Screen::Update => self.update_key(k),
@@ -2173,9 +2268,8 @@ impl App {
                 p.filter.paste(text);
                 p.sel = Some(0);
             }
-            Screen::Settings { .. } if let Some(OptsPanel { edit: Some(ed), .. }) = &mut self.opts => ed.paste(text),
+            Screen::Settings { .. } if let Some(ModelPanel { edit: Some(ed), .. }) = &mut self.model_panel => ed.paste(text),
             Screen::Settings { .. } if let Some(SecurityPanel { edit: Some(edit), .. }) = &mut self.security => edit.ed.paste(text),
-            Screen::Settings { edit: Some(ed), .. } => ed.paste(text),
             Screen::Home => self.input.paste(text),
             Screen::Sessions(SessionPicker { doing: Doing::Renaming(ed), .. }) => ed.paste(text),
             Screen::Sessions(p) if matches!(p.doing, Doing::Choosing) => {
@@ -2362,9 +2456,9 @@ impl App {
                 true
             }
             Command::Model => {
-                let sel = FIELDS.iter().position(|f| f.0 == Field::Model).unwrap_or(0);
-                self.screen = Screen::Settings { sel, edit: None };
-                self.open_picker(false);
+                let sel = FIELDS.iter().position(|f| f.0 == Field::Model(Role::Cube)).unwrap_or(0);
+                self.screen = Screen::Settings { sel };
+                self.open_picker(Role::Cube);
                 self.picker_only = true;
                 true
             }
@@ -2529,7 +2623,7 @@ impl App {
             KeyCode::Tab => {
                 self.perms = Perms::check(&self.cfg);
                 self.setup.take();
-                self.screen = Screen::Settings { sel: 0, edit: None };
+                self.screen = Screen::Settings { sel: 0 };
             }
             // Do it now: no answer here first; Cube goes back to your app.
             KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit(true),
@@ -2622,25 +2716,9 @@ impl App {
         }
     }
 
-    fn settings_key(&mut self, k: KeyEvent, delete_armed: bool) {
-        let Screen::Settings { sel, edit } = &mut self.screen else { return };
+    fn settings_key(&mut self, k: KeyEvent) {
+        let Screen::Settings { sel } = &mut self.screen else { return };
         let field = FIELDS[*sel].0;
-        if let Some(ed) = edit {
-            match k.code {
-                KeyCode::Esc => *edit = None,
-                KeyCode::Enter => {
-                    let mut cfg = self.cfg.clone();
-                    match field {
-                        Field::Endpoint => cfg.set_endpoint(&ed.value()),
-                        _ => cfg.set_api_key(&ed.value()),
-                    }
-                    *edit = None;
-                    self.commit(cfg);
-                }
-                _ => ed.key(k),
-            }
-            return;
-        }
         let dir = match k.code {
             KeyCode::Esc | KeyCode::Char('q') => return self.screen = Screen::Home,
             KeyCode::Tab => {
@@ -2650,20 +2728,14 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => return *sel = (*sel + FIELDS.len() - 1) % FIELDS.len(),
             KeyCode::Down | KeyCode::Char('j') => return *sel = (*sel + 1) % FIELDS.len(),
             KeyCode::Char('r') => return self.perms = Perms::check(&self.cfg),
-            KeyCode::Delete | KeyCode::Backspace if field == Field::Endpoint => return self.delete_endpoint(delete_armed),
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Model => return self.open_picker(false),
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::AgentModel => return self.open_picker(true),
-            KeyCode::Delete | KeyCode::Backspace if field == Field::AgentModel => {
+            KeyCode::Enter | KeyCode::Char(' ') if let Field::Model(role) = field => return self.model_panel = Some(ModelPanel { role, sel: 0, edit: None }),
+            KeyCode::Delete | KeyCode::Backspace if field == Field::Model(Role::Agents) => {
                 let mut cfg = self.cfg.clone();
-                cfg.set_agent_model("");
+                cfg.follow_cube();
                 return self.commit(cfg);
             }
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Options => return self.opts = Some(OptsPanel { sel: 0, edit: None }),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Security => return self.security = Some(SecurityPanel::default()),
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Endpoint => return *edit = Some(Editor::new(&self.cfg.endpoint())),
-            // A key is typed afresh.
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::ApiKey => return *edit = Some(Editor::default()),
             KeyCode::Enter | KeyCode::Char(' ') => 0,
             KeyCode::Left | KeyCode::Char('h') => -1,
             KeyCode::Right | KeyCode::Char('l') => 1,
@@ -2671,22 +2743,20 @@ impl App {
         };
         let mut cfg = self.cfg.clone();
         field.adjust(&mut cfg, dir);
-        if field == Field::Endpoint {
-            return self.browse(cfg);
-        }
         self.commit(cfg);
     }
 
-    /// Forget the selected endpoint if it's one you added; providers stay.
-    fn delete_endpoint(&mut self, armed: bool) {
+    /// Forget `role`'s endpoint if it's one you added; providers stay.
+    fn delete_endpoint(&mut self, role: Role, armed: bool) {
         let mut cfg = self.cfg.clone();
-        if !cfg.delete_endpoint() {
-            self.flash = Some(("Providers can’t be deleted: Del forgets a URL you added".into(), Color::Green));
-        } else if armed {
-            self.commit(cfg);
-        } else {
-            self.delete_armed = true;
-            self.flash = Some((format!("Press Del again to forget {}", self.cfg.endpoint.trim()), Color::Yellow));
+        let url = cfg.endpoint_of(role);
+        match cfg.delete_endpoint(role) {
+            Err(why) => self.flash = Some((why.into(), Color::Yellow)),
+            Ok(()) if armed => self.commit(cfg),
+            Ok(()) => {
+                self.delete_armed = true;
+                self.flash = Some((format!("Press Del again to forget {url}"), Color::Yellow));
+            }
         }
     }
 
@@ -2764,8 +2834,8 @@ impl App {
                     pane.scroll(by);
                     return;
                 }
-                let (sel, all, list) = match (&self.opts, self.tool_sel, &self.security) {
-                    (Some(p), _, _) => (p.sel, OPTS.len(), self.opt_list.get_mut()),
+                let (sel, all, list) = match (&self.model_panel, self.tool_sel, &self.security) {
+                    (Some(p), _, _) => (p.sel, Part::all().len(), self.opt_list.get_mut()),
                     (_, Some(t), _) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
                     (_, _, Some(p)) => (p.sel, BUILTIN.len() + self.cfg.security_rules.len() + 1, self.opt_list.get_mut()),
                     _ => (*sel, FIELDS.len(), self.list.get_mut()),
@@ -2842,14 +2912,16 @@ impl App {
                 }
                 self.key(KeyEvent::from(KeyCode::Enter));
             }
-            Hit::Opt(i) => {
-                let Some(p) = &mut self.opts else { return };
+            Hit::Part(i) => {
+                let Some(p) = &mut self.model_panel else { return };
                 if p.edit.is_some() || p.sel != i {
+                    self.flash = None;
+                    self.delete_armed = false;
                     p.edit = None;
                     p.sel = i;
                     return;
                 }
-                self.opts_key(KeyEvent::from(KeyCode::Enter));
+                self.key(KeyEvent::from(KeyCode::Enter));
             }
             Hit::Tool(i) => {
                 let Some(sel) = &mut self.tool_sel else { return };
@@ -2873,7 +2945,7 @@ impl App {
                 self.key(KeyEvent::from(KeyCode::Enter));
             }
             Hit::Field(i, dir) => {
-                let Screen::Settings { sel, edit: None } = &mut self.screen else { return };
+                let Screen::Settings { sel } = &mut self.screen else { return };
                 if *sel != i {
                     self.flash = None;
                     *sel = i;
@@ -3010,10 +3082,13 @@ impl App {
                 ("type", "filter", None),
                 CANCEL,
             ],
-            Screen::Settings { edit: Some(_), .. } => &[SAVE, CANCEL],
-            Screen::Settings { .. } if self.opts.as_ref().is_some_and(|p| p.edit.is_some()) => {
-                &[SAVE, ("Blank", "use default", None), CANCEL]
-            }
+            Screen::Settings { .. } if let Some(p) = &self.model_panel => match (Part::all()[p.sel], &p.edit) {
+                (Part::Opt(_), Some(_)) => &[SAVE, ("Blank", "use default", None), CANCEL],
+                (_, Some(_)) => &[SAVE, CANCEL],
+                (Part::Endpoint, _) => &[CHOOSE, ("←→", "change", None), ("Enter", "type a URL", Some((KeyCode::Enter, NONE))), ("Del", "delete", Some((KeyCode::Delete, NONE))), BACK],
+                (Part::ApiKey, _) => &[CHOOSE, CHANGE, BACK],
+                _ => &[CHOOSE, CHANGE, RESET, BACK],
+            },
             Screen::Settings { .. } if self.tool_sel.is_some() => &[CHOOSE, ("←→ Enter", "on/off", None), BACK],
             Screen::Settings { .. } if let Some(p) = &self.security => match &p.edit {
                 Some(edit) => &[("Enter", if edit.field == RuleField::Until { "save" } else { "next" }, Some((KeyCode::Enter, NONE))), CANCEL],
@@ -3027,16 +3102,7 @@ impl App {
                     BACK,
                 ],
             },
-            Screen::Settings { .. } if self.opts.is_some() => &[CHOOSE, CHANGE, RESET, BACK],
-            Screen::Settings { sel, .. } if FIELDS[*sel].0 == Field::Endpoint => &[
-                CHOOSE,
-                CHANGE,
-                ("Del", "delete", Some((KeyCode::Delete, NONE))),
-                RECHECK,
-                HELP,
-                BACK,
-            ],
-            Screen::Settings { sel, .. } if FIELDS[*sel].0 == Field::AgentModel => &[CHOOSE, CHANGE, ("Del", "use Cube’s", Some((KeyCode::Delete, NONE))), RECHECK, HELP, BACK],
+            Screen::Settings { sel } if FIELDS[*sel].0 == Field::Model(Role::Agents) => &[CHOOSE, CHANGE, ("Del", "use Cube’s", Some((KeyCode::Delete, NONE))), RECHECK, HELP, BACK],
             Screen::Settings { .. } => &[CHOOSE, CHANGE, RECHECK, HELP, BACK],
             Screen::Help if self.help.borrow().max() > 0 => &[SCROLL, ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Help => &[ANY],
@@ -3165,7 +3231,7 @@ impl App {
         }
         match &self.screen {
             Screen::Home => self.draw_home(f, body, &s),
-            Screen::Settings { sel, edit } => self.draw_settings(f, body, *sel, edit.as_ref()),
+            Screen::Settings { sel } => self.draw_settings(f, body, *sel),
             Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
             Screen::Rewind(p) => self.draw_rewind(f, body, p, &s),
             Screen::Agents(p) => self.draw_agents(f, body, p, agent_log, &s),
@@ -3441,7 +3507,7 @@ impl App {
         (title, lines, hits)
     }
 
-    fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize, edit: Option<&Editor>) {
+    fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize) {
         let width = area.width.saturating_sub(4) as usize;
         let full = FIELDS.len() as u16 + 2;
         // Side by side where they fit, or else one list, which scrolls.
@@ -3449,9 +3515,11 @@ impl App {
         let columns = width as u16 >= LEFT + RIGHT;
         let mut about = self.about.borrow_mut();
         type Panel = (OptsText, String, fn(usize) -> Hit);
-        let opts: Option<Panel> = if let Some(p) = &self.opts {
-            about.show(OPTS[p.sel].0.help(&self.cfg.options()));
-            Some((self.opts_text(p, width), "Request options{}".into(), Hit::Opt))
+        let opts: Option<Panel> = if self.picker.is_some() {
+            None
+        } else if let Some(p) = &self.model_panel {
+            about.show(Part::all()[p.sel].help(&self.cfg, p.role));
+            Some((self.model_text(p, width), format!("{}{{}}", p.role.label()), Hit::Part))
         } else if let Some(i) = self.tool_sel {
             about.show(tool_help(cube_core::config::TOOLS[i].0));
             Some((self.tools_text(i, width), "Tools{}".into(), Hit::Tool))
@@ -3494,14 +3562,9 @@ impl App {
             let label = Span::raw(format!(" {} {label:<pad$}", if on { "▸" } else { " " }));
             let room = (row.width as usize).saturating_sub(label.width());
             let arrows = on && fl.steps();
-            let mut value = fl.value(&self.cfg);
-            if fl == Field::ApiKey
-                && let Some(e) = self.key_trouble()
-            {
-                value += &format!(" · model list failed: {e}");
-            }
+            let value = fl.value(&self.cfg);
             let shown = ellipsize(&value, room.saturating_sub(if arrows { 4 } else { 0 }));
-            if edit.is_none() && self.picker.is_none() && opts.is_none() {
+            if self.picker.is_none() && opts.is_none() {
                 if arrows {
                     // The ‹ › arrows around the value step it down and up.
                     let x = row.x + label.width() as u16;
@@ -3511,10 +3574,8 @@ impl App {
                 }
                 self.hit(row, Hit::Field(i, 0));
             }
-            let value = match (on, edit, &self.picker) {
-                (true, Some(ed), _) if fl == Field::ApiKey => ed.masked().scrolled(room).spans,
-                (true, Some(ed), _) => ed.scrolled(room).spans,
-                (true, None, Some(p)) => p.filter.scrolled(room).spans,
+            let value = match &self.picker {
+                Some(p) if on => p.filter.scrolled(room).spans,
                 _ => vec![Span::raw(if arrows { format!("‹ {shown} ›") } else { shown })],
             };
             let mut spans = vec![label];
@@ -3598,27 +3659,30 @@ impl App {
         lines.iter().flat_map(|l| wrap_line(l, width)).collect()
     }
 
-    /// The request options, wrapped to `width` columns.
-    fn opts_text(&self, p: &OptsPanel, width: usize) -> OptsText {
+    /// A model's endpoint, key, ID and options, wrapped to `width` columns.
+    fn model_text(&self, p: &ModelPanel, width: usize) -> OptsText {
         const LABEL: usize = 23;
-        let o = self.cfg.options();
-        let endpoint = self.cfg.endpoint();
-        let route = cube_llm::route::deterministic(&endpoint);
+        let (c, role, parts) = (&self.cfg, p.role, Part::all());
         let room = width.saturating_sub(LABEL).max(1);
         let mut rows = vec![];
         let mut at = 0..0;
-        for (i, &(row, label, _)) in OPTS.iter().enumerate() {
+        for (i, part) in parts.iter().enumerate() {
             let on = i == p.sel;
             let first = rows.len();
             let value: Vec<Line> = match &p.edit {
                 Some(ed) if on => {
-                    let (lines, cursor) = ed.wrapped(room);
+                    let (lines, cursor) = if *part == Part::ApiKey { ed.masked().wrapped(room) } else { ed.wrapped(room) };
                     at = first + cursor..first + cursor + 1;
                     lines
                 }
                 _ => {
-                    let value = row.value(&o, route.protocol);
-                    let value = wrap(&if on && row.steps() { format!("‹ {value} ›") } else { value }, room);
+                    let mut value = part.value(c, role);
+                    if *part == Part::ApiKey
+                        && let Some(e) = self.key_trouble(role)
+                    {
+                        value += &format!(" · model list failed: {e}");
+                    }
+                    let value = wrap(&if on && part.steps() { format!("‹ {value} ›") } else { value }, room);
                     if on {
                         at = first..first + value.len();
                     }
@@ -3626,13 +3690,25 @@ impl App {
                 }
             };
             for (n, value) in value.into_iter().enumerate() {
-                let label = if n == 0 { format!(" {} {label:<20}", if on { "▸" } else { " " }) } else { " ".repeat(LABEL) };
+                let label = if n == 0 { format!(" {} {:<20}", if on { "▸" } else { " " }, part.label()) } else { " ".repeat(LABEL) };
                 let mut spans = vec![Span::raw(label)];
                 spans.extend(value.spans.into_iter().map(|span| span.patch_style(Style::new().cyan())));
                 rows.push((i, Line::from(spans)));
             }
         }
         let dim = Style::new().dark_gray();
+        let sends = wrap_line(&self.sends(role), width);
+        let most = tallest(Part::helps(role), width) + 1 + sends.len();
+        let mut about: Vec<Row> = wrap_rows(parts[p.sel].help(c, role), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
+        about.push(Line::default().into());
+        about.extend(sends);
+        OptsText { rows, at, about, most }
+    }
+
+    /// What `role`'s requests send besides the conversation.
+    fn sends(&self, role: Role) -> Line<'static> {
+        let (endpoint, o) = (self.cfg.endpoint_of(role), self.cfg.options_of(role));
+        let route = cube_llm::route::deterministic(&endpoint);
         let mut sends = o.fields(route.protocol, cube_llm::route::Dialect::of(&endpoint), true);
         if route.protocol == Protocol::Anthropic && o.max_tokens.is_none() && !o.extra.contains_key("max_tokens") {
             sends["max_tokens"] = "the model’s maximum".into();
@@ -3641,13 +3717,7 @@ impl App {
             Protocol::OpenAi => "chat/completions",
             Protocol::Anthropic => "Messages",
         };
-        let sends = Line::from(vec![Span::styled(format!("Sends ({shape}): "), dim), Span::raw(serde_json::Value::Object(sends).to_string())]);
-        let sends = wrap_line(&sends, width);
-        let most = tallest(Opt::helps(), width) + 1 + sends.len();
-        let mut about: Vec<Row> = wrap_rows(OPTS[p.sel].0.help(&o), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
-        about.push(Line::default().into());
-        about.extend(sends);
-        OptsText { rows, at, about, most }
+        Line::from(vec![Span::styled(format!("Sends ({shape}): "), Style::new().dark_gray()), Span::raw(serde_json::Value::Object(sends).to_string())])
     }
 
     /// The tools, on or off, wrapped to `width` columns.
@@ -3740,6 +3810,13 @@ impl App {
         pane.fit(list, list.height as usize, t.rows.len());
         pane.follow(t.at);
         for ((i, line), row) in t.rows.into_iter().skip(pane.top).zip(list.rows()) {
+            // The arrows around the selected value step it, as in the settings.
+            if line.spans.get(1).is_some_and(|s| s.content.starts_with("‹ ")) {
+                self.hit(Rect { x: row.x + line.spans[0].width() as u16, width: 2, ..row }.intersection(row), Hit::Key(KeyCode::Left, KeyModifiers::NONE));
+            }
+            if line.spans.last().is_some_and(|s| s.content.ends_with(" ›")) {
+                self.hit(Rect { x: row.x + line.width().saturating_sub(2) as u16, width: 2, ..row }.intersection(row), Hit::Key(KeyCode::Right, KeyModifiers::NONE));
+            }
             self.hit(row, hit(i));
             f.render_widget(line, row);
         }
@@ -3755,10 +3832,10 @@ impl App {
 
     /// The endpoint's models under the settings, filtered by what you type.
     fn draw_models(&self, f: &mut Frame, area: Rect, p: &Picker) {
-        let current = p.current(&self.cfg);
+        let current = self.cfg.model_of(p.role);
         let room = area.height.saturating_sub(2) as usize;
         let dim = Style::new().dark_gray();
-        let (title, lines) = match self.models() {
+        let (title, lines) = match self.models(p.role) {
             Models::Loading => ("Models · loading".into(), vec![Line::from(Span::styled("Enter uses what you type.", dim))]),
             Models::Failed(e) => {
                 let lines = [Line::from(e), Line::from(""), Line::styled("Type a model ID and press Enter.", dim)];
@@ -4385,7 +4462,28 @@ mod tests {
     }
 
     fn settings(field: Field) -> Screen {
-        Screen::Settings { sel: FIELDS.iter().position(|f| f.0 == field).unwrap(), edit: None }
+        Screen::Settings { sel: FIELDS.iter().position(|f| f.0 == field).unwrap() }
+    }
+
+    /// The panel of `role`'s model, at `part`.
+    fn open_part(a: &mut App, role: Role, part: Part) {
+        a.screen = settings(Field::Model(role));
+        a.model_panel = Some(ModelPanel { role, sel: Part::all().iter().position(|p| *p == part).unwrap(), edit: None });
+    }
+
+    fn at_part(role: Role, part: Part) -> App {
+        let mut a = app(Screen::Home);
+        open_part(&mut a, role, part);
+        a
+    }
+
+    /// `role`'s model list, as if fetched.
+    fn list(a: &App, role: Role, models: &[&str]) {
+        *a.models.lock().unwrap() = ModelList { from: a.list_of(role), state: Models::Ready(models.iter().map(|m| m.to_string()).collect()) };
+    }
+
+    fn typing(a: &App) -> bool {
+        a.model_panel.as_ref().is_some_and(|p| p.edit.is_some())
     }
 
     fn press_keys(a: &mut App, codes: impl IntoIterator<Item = KeyCode>) {
@@ -4571,7 +4669,7 @@ mod tests {
         let empty = render(&empty);
         assert!(empty.contains("Your messages") && empty.contains("Send an instruction or a question"));
         if std::env::var("SHOW").is_ok() {
-            for s in [Screen::Home, Screen::Settings { sel: 7, edit: None }, Screen::Help] {
+            for s in [Screen::Home, Screen::Settings { sel: 7 }, Screen::Help] {
                 println!("{}", render(&app(s)));
             }
             println!("{say}\n{empty}");
@@ -4586,19 +4684,20 @@ mod tests {
     fn screens_use_characters_the_console_has() {
         const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’ ·•…–—";
         let mut screens = vec![app(Screen::Home), app(Screen::Help)];
-        screens.extend((0..FIELDS.len()).map(|sel| app(Screen::Settings { sel, edit: None })));
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        screens.extend((0..FIELDS.len()).map(|sel| app(Screen::Settings { sel })));
+        let mut a = app(Screen::Settings { sel: 0 });
         (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false);
         screens.push(a);
         let a = app(Screen::Home);
         a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60), agent: None });
         screens.push(a);
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
-        a.opts = Some(OptsPanel { sel: 0, edit: None });
+        let mut a = app(Screen::Settings { sel: 0 });
+        a.model_panel = Some(ModelPanel { role: Role::Cube, sel: 0, edit: None });
         screens.push(a);
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
-        *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(vec![a.cfg.model()]) };
-        a.picker = Some(Picker { filter: Editor::default(), sel: None, agents: false });
+        screens.push(at_part(Role::Agents, Part::Endpoint));
+        let mut a = app(Screen::Settings { sel: 0 });
+        list(&a, Role::Cube, &[&a.cfg.model()]);
+        a.picker = Some(Picker { filter: Editor::default(), sel: None, role: Role::Cube });
         screens.push(a);
         let mut a = app(Screen::Home);
         a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
@@ -5188,21 +5287,43 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(2, 'n'))));
     }
 
-    /// Their model is Cube's until you choose another, for each endpoint.
+    /// Their model is Cube's until you give them another, on any endpoint.
     #[test]
-    fn background_agents_have_a_model_setting() {
-        let mut a = app(settings(Field::AgentModel));
-        assert!(render(&a).contains("▸   Subagent model") && render(&a).contains("Same as Cube’s"), "{}", render(&a));
+    fn background_agents_have_a_model_of_their_own() {
+        let mut a = app(settings(Field::Model(Role::Agents)));
+        a.cfg.set_key(Role::Cube, "k");
+        let line = |a: &App| render(a).lines().find(|l| l.contains("Subagent model")).unwrap().to_string();
+        assert!(line(&a).contains("▸ Subagent model") && line(&a).contains("Same as Cube’s"), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
-        assert!(a.picker.as_ref().is_some_and(|p| p.agents));
+        let open = sized(&a, 110, 44);
+        assert!(open.contains("‹ Same as Cube’s · OpenRouter ›") && open.contains("Same as Cube’s · anthropic/claude") && open.contains("Temperature"), "{open}");
+        // Looking at the URL doesn't pin it.
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Enter]);
+        assert!(!typing(&a) && a.cfg.agents_follow());
+        // A model of their own at Cube's endpoint.
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        assert!(a.picker.as_ref().is_some_and(|p| p.role == Role::Agents));
         a.models.lock().unwrap().state = Models::Failed("no list here".into());
         type_text(&mut a, "small-model");
         press(&mut a, KeyCode::Enter);
-        assert_eq!((a.cfg.agent_model().as_str(), a.cfg.model() == "small-model"), ("small-model", false));
-        assert!(render(&a).contains("small-model"));
+        assert_eq!((a.cfg.model_of(Role::Agents).as_str(), a.cfg.model() == "small-model"), ("small-model", false));
+        // Options of their own.
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Right]);
+        assert_eq!((a.cfg.options_of(Role::Agents).temperature, a.cfg.options().temperature), (Some(0.0), None));
+        press(&mut a, KeyCode::Esc);
+        assert!(line(&a).contains("small-model · OpenRouter · temperature 0"), "{}", line(&a));
+        // An endpoint of their own, with its own key and model.
+        open_part(&mut a, Role::Agents, Part::Endpoint);
+        press_keys(&mut a, [KeyCode::Right, KeyCode::Right]);
+        assert_eq!((a.cfg.endpoint_of(Role::Agents).as_str(), a.cfg.endpoint().as_str()), (PRESETS[1].url, PRESETS[0].url));
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
+        type_text(&mut a, "sk-agents");
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
+        assert_eq!((a.cfg.key_of(Role::Agents).0.as_str(), a.cfg.api_key().0.as_str()), ("sk-agents", "k"));
+        assert!(line(&a).contains(&format!("{} · Anthropic", PRESETS[1].model)), "{}", line(&a));
+        // Del goes back to all of Cube's.
         press(&mut a, KeyCode::Delete);
-        assert_eq!(a.cfg.agent_model(), a.cfg.model());
-        assert!(render(&a).contains("Same as Cube’s"));
+        assert!(a.cfg.agents_follow() && line(&a).contains("Same as Cube’s"));
         // Capture scope says what it means for them, once they are on.
         a.screen = settings(Field::Screen);
         a.cfg.scope = Scope::Window;
@@ -5247,7 +5368,7 @@ mod tests {
         assert!(render(&a).contains("Using Cube"));
         press(&mut a, KeyCode::Esc);
         assert!(matches!(a.screen, Screen::Home));
-        *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(vec!["one".into(), "two".into()]) };
+        list(&a, Role::Cube, &["one", "two"]);
         run(&mut a, "/model");
         assert!(render(&a).contains("Models · 2"));
         press(&mut a, KeyCode::Esc);
@@ -5259,11 +5380,13 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(_))));
         run(&mut a, "/resume");
         assert!(matches!(a.screen, Screen::Sessions(_)));
-        a.screen = settings(Field::Model);
+        open_part(&mut a, Role::Cube, Part::Model);
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
-        assert!(matches!(a.screen, Screen::Settings { .. }) && a.picker.is_none());
+        assert!(a.model_panel.is_some() && a.picker.is_none());
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Settings { .. }) && a.model_panel.is_none());
         press_keys(&mut a, [KeyCode::Tab, KeyCode::Esc]);
-        assert!(matches!(a.screen, Screen::Settings { sel, .. } if FIELDS[sel].0 == Field::Model));
+        assert!(matches!(a.screen, Screen::Settings { sel, .. } if FIELDS[sel].0 == Field::Model(Role::Cube)));
     }
 
     #[test]
@@ -5430,7 +5553,7 @@ mod tests {
     /// key, or any key when it all fits, goes back.
     #[test]
     fn help_scrolls() {
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let mut a = app(Screen::Settings { sel: 0 });
         let at = |a: &App, height| sized(a, 110, height);
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
@@ -5451,7 +5574,7 @@ mod tests {
         assert_ne!(at(&a, 19), end, "one press up from the end moves at once");
         // Back to the settings, and it opens at the top again.
         press(&mut a, KeyCode::Enter);
-        assert!(matches!(a.screen, Screen::Settings { sel: 0, edit: None }));
+        assert!(matches!(a.screen, Screen::Settings { sel: 0 }));
         press(&mut a, KeyCode::Tab);
         assert_eq!(at(&a, 19), start);
         // It all fits: the wheel does nothing, and ↓ is any key.
@@ -5481,11 +5604,11 @@ mod tests {
     #[test]
     fn settings_scroll_in_a_short_window() {
         let (w, h) = (116, 22);
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let mut a = app(Screen::Settings { sel: 0 });
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 18") && top.contains("▸ Endpoint") && !top.contains("Security"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 15") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -5495,10 +5618,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 12–18 of 18") && end.contains("▸ Check for updates") && !end.contains("Endpoint"), "{end}");
+        assert!(end.contains("lines 9–15 of 15") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 12–18 of 18"));
+        assert!(sized(&a, w, h).contains("lines 9–15 of 15"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
@@ -5509,24 +5632,27 @@ mod tests {
         assert!(sized(&a, w, h).contains("Setup · lines 1–4 of "));
 
         // A text longer than its box comes first; another setting's starts at its top.
-        a.screen = Screen::Settings { sel: 1, edit: None };
-        let key = sized(&a, 34, 23);
-        assert!(key.contains("About this setting · lines 1–3") && !key.contains("key."), "{key}");
-        press(&mut a, KeyCode::PageDown);
+        a.screen = Screen::Settings { sel: 1 };
+        let long = sized(&a, 34, 23);
+        assert!(long.contains("About this setting · lines 1–3") && !long.contains("Cube’s."), "{long}");
+        press_keys(&mut a, [KeyCode::PageDown; 2]);
         let rest = sized(&a, 34, 23);
-        assert!(rest.contains("key.") && rest.contains("Setup · lines 1–4 of "), "{rest}");
+        assert!(rest.contains("Cube’s.") && rest.contains("Setup · lines 1–4 of "), "{rest}");
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, 34, 23).contains("Choose a provider"));
+        assert!(sized(&a, 34, 23).contains("Choose where Cube"));
         // While a value is typed too, and the keys don't reach it.
-        a.screen = Screen::Settings { sel: 1, edit: Some(Editor::new("sk")) };
-        sized(&a, 34, 23);
+        open_part(&mut a, Role::Cube, Part::ApiKey);
+        press(&mut a, KeyCode::Enter);
+        type_text(&mut a, "sk");
+        let before = sized(&a, 34, 17);
         press(&mut a, KeyCode::PageDown);
-        assert!(matches!(&a.screen, Screen::Settings { edit: Some(e), .. } if e.value() == "sk"));
-        assert!(!sized(&a, 34, 23).contains("About this setting · lines 1–"));
+        assert!(typing(&a) && sized(&a, 34, 17) != before, "{before}");
+        press_keys(&mut a, [KeyCode::Esc, KeyCode::Esc]);
+        a.screen = Screen::Settings { sel: 1 };
 
         // With the room, nothing scrolls and all of it shows.
         let tall = sized(&a, 80, 44);
-        assert!(!tall.contains("· lines") && tall.contains("key.") && tall.contains("cube.log"), "{tall}");
+        assert!(!tall.contains("· lines") && tall.contains("goes back to Cube") && tall.contains("cube.log"), "{tall}");
     }
 
     /// In a wide window the settings are two columns of groups, and a click
@@ -5534,22 +5660,22 @@ mod tests {
     #[test]
     fn settings_take_two_columns_in_a_wide_window() {
         assert_eq!(COLUMNS.iter().flatten().map(|g| g.1).sum::<usize>(), FIELDS.len());
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let mut a = app(Screen::Settings { sel: 0 });
         a.perms = Perms { ax: true, screen: true, input: true, key: KeySource::Settings, capture_fix: None };
         let size = (142, 32);
         let out = sized(&a, size.0, size.1);
-        for (heads, rows) in [(["Model and cost", "Looks and actions"], ["Endpoint", "Capture scope"]), (["Safety", "App"], ["Tools", "Desktop notifications"])] {
+        for (heads, rows) in [(["Models and cost", "Looks and actions"], ["Model", "Capture scope"]), (["Safety", "App"], ["Tools", "Desktop notifications"])] {
             let at = out.lines().position(|l| heads.iter().all(|h| l.contains(h))).unwrap_or_else(|| panic!("{heads:?}:\n{out}"));
             assert!(rows.iter().all(|r| out.lines().nth(at + 1).unwrap().contains(r)), "{rows:?}:\n{out}");
         }
-        assert!(out.contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"), "{out}");
+        assert!(out.contains("OpenRouter") && out.contains("Same as Cube’s"), "{out}");
         assert!(out.contains(&format!("{} Ready", cube_core::os::YES)) && !out.contains(cube_core::os::PERM_AX), "{out}");
         let at = spot_in(&a, "Safety", size);
         click(&mut a, at);
         assert!(matches!(a.screen, Screen::Settings { sel: 0, .. }), "headings ignore clicks");
         // Every setting is on screen, marked once chosen, and takes a click.
         for (i, (_, label, _)) in FIELDS.iter().enumerate() {
-            a.screen = Screen::Settings { sel: (i + 1) % FIELDS.len(), edit: None };
+            a.screen = Screen::Settings { sel: (i + 1) % FIELDS.len() };
             let at = spot_in(&a, &format!("  {label} "), size);
             click(&mut a, (at.0 + 2, at.1));
             assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel == i), "{label}");
@@ -5568,12 +5694,12 @@ mod tests {
     fn settings_take_the_mouse_when_scrolled() {
         let size = (116, 23);
         let (w, h) = size;
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let mut a = app(Screen::Settings { sel: 0 });
         let sel = |a: &App| match a.screen {
             Screen::Settings { sel, .. } => sel,
             _ => panic!("not in settings"),
         };
-        wheel_over(&mut a, "Endpoint", size, MouseEventKind::ScrollUp);
+        wheel_over(&mut a, "Subagent model", size, MouseEventKind::ScrollUp);
         assert_eq!(sel(&a), 0, "the wheel stops at the ends");
         for _ in 0..20 {
             wheel_over(&mut a, "Settings ·", size, MouseEventKind::ScrollDown);
@@ -5592,33 +5718,33 @@ mod tests {
         assert_ne!(Field::BusyLook.value(&a.cfg), before);
         // Where it all fits the wheel changes nothing.
         let before = sized(&a, 116, 50);
-        wheel_over(&mut a, "Endpoint", (116, 50), MouseEventKind::ScrollDown);
+        wheel_over(&mut a, "Subagent model", (116, 50), MouseEventKind::ScrollDown);
         assert_eq!(sized(&a, 116, 50), before);
     }
 
     /// Request options take rows from the list, then scroll like it.
     #[test]
     fn request_options_scroll_in_a_short_window() {
-        let mut a = app(settings(Field::Options));
+        let mut a = app(settings(Field::Model(Role::Cube)));
         let list = sized(&a, 116, 23);
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 23);
-        assert!(open.contains("▸     Request options") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
+        assert!(open.contains("▸ Endpoint") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
         press(&mut a, KeyCode::Esc);
         assert_eq!(sized(&a, 116, 23), list, "the list comes back as it was");
         let mut cfg = a.cfg.clone();
-        cfg.set_options(Options { tool_choice: ToolChoice::Auto, temperature: Some(0.5), top_p: Some(0.9), reasoning: Some("high".into()), ..Default::default() });
+        cfg.set_options(Role::Cube, Options { tool_choice: ToolChoice::Auto, temperature: Some(0.5), top_p: Some(0.9), reasoning: Some("high".into()), ..Default::default() });
         a.commit(cfg);
         press(&mut a, KeyCode::Enter);
-        for (_, label, _) in OPTS {
-            let out = sized(&a, 60, 16);
-            assert!(out.contains(&format!("▸ {label}")) && out.contains("Request options · lines "), "{label}:\n{out}");
+        for part in Part::all() {
+            let (label, out) = (part.label(), sized(&a, 60, 16));
+            assert!(out.contains(&format!("▸ {label}")) && out.contains("Model · lines "), "{label}:\n{out}");
             press(&mut a, KeyCode::Down);
         }
         assert!(!sized(&a, 60, 16).contains(r#""high"}}"#));
         press_keys(&mut a, [KeyCode::PageDown; 10]);
         let end = sized(&a, 60, 16);
-        assert!(end.contains(r#""high"}}"#) && end.contains("▸ Temperature"), "{end}");
+        assert!(end.contains(r#""high"}}"#) && end.contains("▸ Endpoint"), "{end}");
         // A long value wraps, and the row with the cursor stays on screen.
         press_keys(&mut a, [KeyCode::Up, KeyCode::Enter]);
         type_text(&mut a, &format!("{{\"note\":\"{}the end", "word ".repeat(60)));
@@ -5885,13 +6011,13 @@ mod tests {
                 s.spawn(move || {
                     for width in [1, 12, 30, 116] {
                         for sel in [0, 6, FIELDS.len() - 1] {
-                            let mut a = app(Screen::Settings { sel, edit: None });
+                            let mut a = app(Screen::Settings { sel });
                             for code in [KeyCode::PageDown, KeyCode::Down, KeyCode::PageUp, KeyCode::Up] {
                                 let out = sized(&a, width, height);
                                 assert!(width < 30 || height < 8 || out.contains('▸'), "{width}×{height}:\n{out}");
                                 press(&mut a, code);
                             }
-                            a.opts = Some(OptsPanel { sel: sel.min(OPTS.len() - 1), edit: None });
+                            a.model_panel = Some(ModelPanel { role: Role::Cube, sel: sel.min(Part::all().len() - 1), edit: None });
                             sized(&a, width, height);
                             press(&mut a, KeyCode::PageDown);
                             sized(&a, width, height);
@@ -6037,26 +6163,26 @@ mod tests {
     #[test]
     fn long_settings_show_where_you_type() {
         let url = format!("https://llm.example.com/{}/v1", "team/".repeat(20));
-        let at = |field| FIELDS.iter().position(|&(f, _, _)| f == field).unwrap();
-        let mut a = app(Screen::Settings { sel: at(Field::Endpoint), edit: Some(Editor::new(&url)) });
+        let mut a = at_part(Role::Cube, Part::Endpoint);
+        a.model_panel.as_mut().unwrap().edit = Some(Editor::new(&url));
         let end = render(&a);
-        assert!(end.contains("team//v1 ") && end.contains("…") && !end.contains("llm.example"), "{end}");
-        press(&mut a, KeyCode::Home);
-        let start = render(&a);
-        assert!(start.contains("https://llm.example.com/team/") && start.contains("…") && !start.contains("/v1"), "{start}");
-        // Not being edited: cut with a mark, and both arrows still take clicks.
-        a.screen = Screen::Settings { sel: at(Field::Endpoint), edit: None };
-        a.cfg.endpoint = url.clone();
-        let (x, y) = spot(&a, "… ›");
-        a.cfg.keep_endpoint();
-        click(&mut a, (x + 2, y));
-        assert_ne!(a.cfg.endpoint(), url);
+        assert!(end.contains("team//v1 "), "{end}");
+        // Not being edited: both arrows take clicks, wherever the value ends.
+        a.model_panel.as_mut().unwrap().edit = None;
+        a.cfg.set_endpoint(Role::Cube, &url);
+        let (x, y) = spot(&a, "v1 ›");
+        click(&mut a, (x + 3, y));
+        assert_eq!(a.cfg.endpoint(), PRESETS[0].url);
+        let left = spot(&a, "‹ OpenRouter");
+        click(&mut a, left);
+        assert_eq!(a.cfg.endpoint(), url);
         // A key stays hidden, and so does a filter's start once it's long.
-        a.screen = Screen::Settings { sel: at(Field::ApiKey), edit: Some(Editor::new(&"secret".repeat(20))) };
+        open_part(&mut a, Role::Cube, Part::ApiKey);
+        a.model_panel.as_mut().unwrap().edit = Some(Editor::new(&"secret".repeat(20)));
         let key = render(&a);
-        assert!(key.contains("…••••") && !key.contains("secret"), "{key}");
-        a.screen = Screen::Settings { sel: at(Field::Model), edit: None };
-        a.picker = Some(Picker { filter: Editor::new(&format!("{}the-end", "model-".repeat(20))), sel: None, agents: false });
+        assert!(key.contains("••••") && !key.contains("secret"), "{key}");
+        open_part(&mut a, Role::Cube, Part::Model);
+        a.picker = Some(Picker { filter: Editor::new(&format!("{}the-end", "model-".repeat(20))), sel: None, role: Role::Cube });
         assert!(render(&a).contains("model-the-end "));
     }
 
@@ -6230,7 +6356,7 @@ mod tests {
         assert!(a.flash.take().unwrap().0.contains("Could not attach"));
         std::fs::remove_file(&file).unwrap();
         // Into the answer to a question, on any screen; else not in settings.
-        a.screen = settings(Field::Model);
+        a.screen = settings(Field::Model(Role::Cube));
         assert!(!a.takes_images());
         a.shared.lock().state = State::Question("Which one?".into());
         assert!(a.takes_images());
@@ -6259,7 +6385,7 @@ mod tests {
     /// No leaves it uninstalled until the next start.
     #[test]
     fn offers_an_update_once() {
-        let mut a = app(Screen::Settings { sel: 0, edit: None });
+        let mut a = app(Screen::Settings { sel: 0 });
         a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked, yes: true, shown: None });
         assert!(!a.tend_offer() && matches!(a.screen, Screen::Settings { .. }), "not over the settings");
         press(&mut a, KeyCode::Esc);
@@ -6358,7 +6484,8 @@ mod tests {
     /// one chosen once you leave the row, and never of those passed on the way.
     #[test]
     fn passing_a_provider_does_not_switch_to_it() {
-        let (mut a, rx) = app_with(settings(Field::Endpoint));
+        let (mut a, rx) = app_with(Screen::Home);
+        open_part(&mut a, Role::Cube, Part::Endpoint);
         a.cfg.endpoint = PRESETS[0].url.into();
         for _ in 0..3 {
             press(&mut a, KeyCode::Right);
@@ -6370,7 +6497,7 @@ mod tests {
         a.settle();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[3].url));
         assert!(rx.try_recv().is_err(), "once");
-        // Leaving settings from the row sends it too.
+        // Closing the panel from the row sends it too.
         press_keys(&mut a, [KeyCode::Up, KeyCode::Left, KeyCode::Esc]);
         a.settle();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[2].url));
@@ -6378,7 +6505,7 @@ mod tests {
 
     #[test]
     fn endpoint_steps_through_presets_and_takes_any_url() {
-        let mut a = app(settings(Field::Endpoint));
+        let mut a = at_part(Role::Cube, Part::Endpoint);
         a.cfg.endpoint = PRESETS[0].url.into();
         assert!(render(&a).contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"));
         press(&mut a, KeyCode::Right);
@@ -6424,7 +6551,7 @@ mod tests {
 
     #[test]
     fn api_key_is_typed_hidden_and_shown_by_its_end() {
-        let mut a = app(settings(Field::ApiKey));
+        let mut a = at_part(Role::Cube, Part::ApiKey);
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, "sk-secret-1234");
         let typing = render(&a);
@@ -6441,9 +6568,8 @@ mod tests {
 
     #[test]
     fn model_picker_filters_the_endpoints_list() {
-        let mut a = app(settings(Field::Model));
-        let models: Vec<String> = ["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5", "google/gemini-3-flash", "openai/gpt-5.2"].map(String::from).to_vec();
-        *a.models.lock().unwrap() = ModelList { from: (a.cfg.endpoint(), a.cfg.api_key().0), state: Models::Ready(models) };
+        let mut a = at_part(Role::Cube, Part::Model);
+        list(&a, Role::Cube, &["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5", "google/gemini-3-flash", "openai/gpt-5.2"]);
         press(&mut a, KeyCode::Enter);
         let open = render(&a);
         assert!(open.contains("Models · 4 ") && open.contains(&format!("{} anthropic/claude-haiku-5.5", cube_core::os::YES)) && open.contains("Esc cancel"), "{open}");
@@ -6467,16 +6593,15 @@ mod tests {
         assert_eq!(a.cfg.model(), "google/gemini-3-flash");
         // A list that couldn't be fetched says why.
         a.models.lock().unwrap().state = Models::Failed("http://x/v1/models answered HTTP 404".into());
-        a.picker = Some(Picker { filter: Editor::default(), sel: None, agents: false });
+        a.picker = Some(Picker { filter: Editor::default(), sel: None, role: Role::Cube });
         assert!(render(&a).contains("couldn’t list them") && render(&a).contains("HTTP 404"));
     }
 
     #[test]
     fn request_options_open_under_the_model() {
-        let mut a = app(settings(Field::Options));
+        let mut a = at_part(Role::Cube, Part::Opt(Opt::Temperature));
+        a.cfg.set_key(Role::Cube, "k");
         let tall = |a: &App| sized(a, 110, 44);
-        assert!(render(&a).lines().any(|l| l.contains("Request options") && l.contains("Defaults")), "{}", render(&a));
-        press(&mut a, KeyCode::Enter);
         let open = tall(&a);
         assert!(open.contains("‹ Provider default ›") && open.contains("Sends (chat/completions): {}"), "{open}");
         // ←→ steps.
@@ -6487,7 +6612,7 @@ mod tests {
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         type_text(&mut a, "x");
         press(&mut a, KeyCode::Enter);
-        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("isn’t a number")) && a.opts.as_ref().unwrap().edit.is_some());
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("isn’t a number")) && typing(&a));
         press(&mut a, KeyCode::Backspace);
         type_text(&mut a, "0.9");
         press(&mut a, KeyCode::Enter);
@@ -6501,7 +6626,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, "1");
         press(&mut a, KeyCode::Enter);
-        assert!(a.flash.is_some() && a.opts.as_ref().unwrap().edit.is_some(), "too small");
+        assert!(a.flash.is_some() && typing(&a), "too small");
         press(&mut a, KeyCode::Backspace);
         type_text(&mut a, "40k");
         press(&mut a, KeyCode::Enter);
@@ -6532,11 +6657,11 @@ mod tests {
         assert!(shown.contains(r#"{"tool_choice":"required","temperature":0.0,"top_p":0.9,"parallel_tool_calls":false}"#), "{shown}");
         // Del takes it back out; the row sums up what you set.
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Esc]);
-        assert!(a.opts.is_none());
-        assert!(render(&a).contains("temperature 0 · Top P 0.9 · tool choice required"), "{}", render(&a));
+        assert!(a.model_panel.is_none());
+        assert!(model_line(&a.cfg, Role::Cube).contains(" · OpenRouter · temperature 0 · Top P 0.9 · tool choice required"));
         // Another model has its own.
         let mut cfg = a.cfg.clone();
-        cfg.set_model("openai/gpt-5.2");
+        cfg.set_model(Role::Cube, "openai/gpt-5.2");
         a.commit(cfg);
         assert!(a.cfg.options().is_default());
     }

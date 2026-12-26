@@ -1,6 +1,6 @@
 //! What a request asks of the model besides the conversation: sampling,
 //! output length, reasoning effort, tool choice and any extra fields. Set for
-//! each endpoint and model in Settings › Request options. What you didn't set
+//! each endpoint and model in Settings. What you didn't set
 //! isn't sent, so the provider's own default holds. Nothing here is guessed
 //! from a provider's error text: a refusal shows the provider's words, and you
 //! change the field here.

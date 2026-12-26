@@ -6,7 +6,7 @@
 //! set for each model, `anthropic` translates the request. Ported from Orb's
 //! inference layer; see lab notes 21 and 23. A provider's refusal is never
 //! read for what to change: its words reach you, and you change the field in
-//! Settings › Request options.
+//! Settings › Model.
 //!
 //! Conversation: `transcript` keeps a run's looks, the model's calls (with
 //! the reasoning it streamed) and their results, and builds each request
@@ -166,7 +166,7 @@ pub struct Client {
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
-    /// The fields set for this model in Settings › Request options.
+    /// The fields set for this model in Settings.
     pub options: Options,
     /// One id per run: OpenRouter keeps a session on the provider holding its
     /// cache. Without it, routing keys on the first user message, which
@@ -537,7 +537,7 @@ impl Client {
     fn request(&self, messages: &[Value], tools: &Value, prose: bool) -> Result<(Value, Protocol, usize), String> {
         let model = self.model.clone();
         if model.is_empty() {
-            return Err("No model is selected. Pick one in Settings › Model.".into());
+            return Err("No model is selected. Pick one in Settings.".into());
         }
         self.failed_status.store(0, Ordering::Relaxed);
         let routes = self.routes();
@@ -622,11 +622,11 @@ impl Client {
     fn describe(&self, r: &Route, status: u16, text: &str) -> String {
         let said = errors::sentence(&errors::redact(text, &self.api_key));
         let hint = match status {
-            401 | 403 if self.api_key.is_empty() => " No API key is set: add one in Settings › API key.",
+            401 | 403 if self.api_key.is_empty() => " No API key is set: add one in Settings.",
             401 | 403 => " Check the API key in Settings.",
             402 => " Your account there may be out of credits.",
             404 | 405 => " Check the endpoint URL and the model in Settings.",
-            400 | 422 => " Check the model in Settings, or change what Cube sends in Settings › Request options.",
+            400 | 422 => " Check the model in Settings, or the request options set for it there.",
             _ => "",
         };
         format!("Model provider returned HTTP {status} for {} at {}: {said}.{hint}", self.model, r.url)
@@ -693,7 +693,7 @@ impl Client {
         }
         let Some((name, args)) = reply.call else {
             if reply.cut_off {
-                return Err(format!("{} reached its output limit before it called a tool. Check Max output tokens in Settings › Request options.", self.model));
+                return Err(format!("{} reached its output limit before it called a tool. Check its Max output tokens in Settings.", self.model));
             }
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
@@ -728,7 +728,7 @@ impl Client {
             reply = Reply { cost: reply.cost.zip(second.cost).map(|(a, b)| a + b), ..second };
         }
         if reply.cut_off {
-            return Err("The summary reached the model’s output limit. Check Max output tokens in Request options.".into());
+            return Err("The summary reached the model’s output limit. Check its Max output tokens in Settings.".into());
         }
         eprintln!("Summary: {}/{} tokens cached, {} out.", reply.cached_tokens, reply.prompt_tokens, reply.output_tokens);
         let Some(text) = words(&reply) else { return Err(format!("{} called a tool instead of writing the summary.", self.model)) };
@@ -1257,7 +1257,7 @@ mod tests {
         let mut c = test_client(format!("{addr}/v1/chat/completions"));
         c.options.temperature = Some(0.2);
         let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
-        assert!(err.contains("HTTP 400") && err.contains("'temperature' is not supported") && err.contains("Request options"), "{err}");
+        assert!(err.contains("HTTP 400") && err.contains("'temperature' is not supported") && err.contains("request options"), "{err}");
         c.options = serde_json::from_value(json!({"reasoning":"low","tool_choice":"auto","extra":{"parallel_tool_calls":false}})).unwrap();
         c.one_tool_call(&turn(), &json!([])).unwrap();
         let seen = server.join().unwrap();

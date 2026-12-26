@@ -9,6 +9,34 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use cube_llm::options::Options;
+use cube_llm::route;
+
+/// What a model is for. Each has an endpoint, a model and request options of
+/// its own; keys belong to the endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Cube itself.
+    Cube,
+    /// The background agents: the same as Cube's in whatever you didn't set.
+    Agents,
+}
+
+impl Role {
+    pub const ALL: [Role; 2] = [Role::Cube, Role::Agents];
+
+    /// Its row in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Cube => "Model",
+            Role::Agents => "Subagent model",
+        }
+    }
+}
+
+/// Request options by endpoint, then model.
+type OptionsBy = BTreeMap<String, BTreeMap<String, Options>>;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -26,14 +54,19 @@ pub struct Config {
     /// The model for each endpoint, by URL. None for the one in use: `CUBE_MODEL`,
     /// else the provider's usual one (`route::PRESETS`), else you choose.
     pub models: BTreeMap<String, String>,
+    /// Where the background agents' requests go. Empty: where Cube's do.
+    pub agent_endpoint: String,
     /// The model of the background agents for each endpoint. None for the one
-    /// in use: the same as Cube's.
+    /// in use: the same as Cube's if that is there too, else the provider's
+    /// usual one.
     pub agent_models: BTreeMap<String, String>,
     /// Older configs: one model for whichever endpoint was in use.
     #[serde(rename = "model", skip_serializing)]
     pub legacy_model: Option<String>,
     /// Request options by endpoint, then model: only those that differ from Cube's.
-    pub request_options: BTreeMap<String, BTreeMap<String, cube_llm::options::Options>>,
+    pub request_options: OptionsBy,
+    /// The background agents': only those that differ from `request_options`.
+    pub agent_options: OptionsBy,
     /// Tier 3: borrow the real cursor when nothing gentler works.
     pub allow_cursor: bool,
     /// What Cube looks at, and whether it may change windows itself.
@@ -99,9 +132,11 @@ impl Default for Config {
             api_keys: BTreeMap::new(),
             legacy_api_key: None,
             models: BTreeMap::new(),
+            agent_endpoint: String::new(),
             agent_models: BTreeMap::new(),
             legacy_model: None,
             request_options: BTreeMap::new(),
+            agent_options: BTreeMap::new(),
             allow_cursor: false,
             scope: Default::default(),
             legacy_whole_screen: None,
@@ -131,7 +166,7 @@ impl Default for Config {
 }
 
 /// The model on the default endpoint until you choose one.
-pub const DEFAULT_MODEL: &str = cube_llm::route::PRESETS[0].model;
+pub const DEFAULT_MODEL: &str = route::PRESETS[0].model;
 
 /// The always-on tools, in the order the model is given them, and whether
 /// each is on until you change it. `agents` stands for three
@@ -155,13 +190,26 @@ impl KeySource {
             KeySource::Settings => "API key saved in settings".into(),
             KeySource::Env(var) => format!("API key from {var}"),
             KeySource::NotNeeded => "No API key needed (endpoint on this machine)".into(),
-            KeySource::Missing => "No API key: add one in Settings › API key (Tab in cube)".into(),
+            KeySource::Missing => "No API key: add one in Settings › Model (Tab in cube)".into(),
         }
     }
 }
 
 fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var(name).ok().and_then(|v| set(&v))
+}
+
+/// What a setting says, unless it is blank.
+fn set(value: &str) -> Option<String> {
+    Some(value.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Keep a value for an endpoint; a blank one is forgotten.
+fn put(all: &mut BTreeMap<String, String>, endpoint: String, value: &str) {
+    match set(value) {
+        None => all.remove(&endpoint),
+        Some(v) => all.insert(endpoint, v),
+    };
 }
 
 impl Config {
@@ -171,173 +219,255 @@ impl Config {
 
     /// The endpoint in use: settings, else `CUBE_LLM_URL`, else OpenRouter.
     pub fn endpoint(&self) -> String {
-        Some(self.endpoint.trim().to_string()).filter(|e| !e.is_empty()).or_else(|| self.env("CUBE_LLM_URL")).unwrap_or_else(|| cube_llm::route::DEFAULT_ENDPOINT.into())
+        set(&self.endpoint).or_else(|| self.env("CUBE_LLM_URL")).unwrap_or_else(|| route::DEFAULT_ENDPOINT.into())
+    }
+
+    /// The endpoint `role` uses.
+    pub fn endpoint_of(&self, role: Role) -> String {
+        match role {
+            Role::Cube => self.endpoint(),
+            Role::Agents => set(&self.agent_endpoint).unwrap_or_else(|| self.endpoint()),
+        }
+    }
+
+    /// The one chosen for it in settings; empty when none is.
+    fn chosen(&mut self, role: Role) -> &mut String {
+        match role {
+            Role::Cube => &mut self.endpoint,
+            Role::Agents => &mut self.agent_endpoint,
+        }
     }
 
     /// The endpoints to step through: the presets, then the ones you added.
     pub fn endpoints(&self) -> Vec<String> {
-        cube_llm::route::PRESETS.iter().map(|p| p.url.to_string()).chain(self.added_endpoints.iter().cloned()).collect()
+        route::PRESETS.iter().map(|p| p.url.to_string()).chain(self.added_endpoints.iter().cloned()).collect()
+    }
+
+    /// Step `role` to the next endpoint, or with `way` -1 the one before. The
+    /// background agents' start with none of their own: the same as Cube's.
+    pub fn step_endpoint(&mut self, role: Role, way: i32) {
+        self.keep_endpoint(role);
+        let mut all = self.endpoints();
+        let now = if role == Role::Agents {
+            all.insert(0, String::new());
+            self.agent_endpoint.trim().to_string()
+        } else {
+            self.endpoint_of(role)
+        };
+        let next = all.iter().position(|e| *e == now).map_or(0, |i| (i as i32 + way).rem_euclid(all.len() as i32));
+        *self.chosen(role) = all.swap_remove(next as usize);
     }
 
     /// Use an endpoint you typed, keeping it among the ones to step through.
-    pub fn set_endpoint(&mut self, url: &str) {
-        self.endpoint = url.trim().to_string();
-        self.keep_endpoint();
+    pub fn set_endpoint(&mut self, role: Role, url: &str) {
+        *self.chosen(role) = url.trim().to_string();
+        self.keep_endpoint(role);
     }
 
     /// Keep the endpoint in settings among the ones to step through (older
     /// configs saved one without adding it).
-    pub fn keep_endpoint(&mut self) {
-        let e = self.endpoint.trim();
-        if !e.is_empty() && !self.endpoints().iter().any(|x| x == e) {
-            self.added_endpoints.push(e.to_string());
+    fn keep_endpoint(&mut self, role: Role) {
+        let e = self.chosen(role).trim().to_string();
+        if !e.is_empty() && !self.endpoints().contains(&e) {
+            self.added_endpoints.push(e);
         }
     }
 
-    /// Forget the endpoint in settings if it's one you added, moving to the
-    /// one that takes its place in the list, else the one before it. False
-    /// when it's a preset (or the default), which stays.
-    pub fn delete_endpoint(&mut self) -> bool {
-        let e = self.endpoint.trim().to_string();
-        let Some(i) = self.added_endpoints.iter().position(|x| *x == e) else { return false };
-        let at = cube_llm::route::PRESETS.len() + i;
+    /// Forget the endpoint `role` has in settings if it's one you added,
+    /// moving to the one that takes its place in the list, else the one
+    /// before it. The background agents go back to Cube's. Err: why it stays.
+    pub fn delete_endpoint(&mut self, role: Role) -> Result<(), &'static str> {
+        let e = self.chosen(role).trim().to_string();
+        let Some(i) = self.added_endpoints.iter().position(|x| *x == e) else {
+            return Err("Providers can’t be deleted: Del forgets a URL you added");
+        };
+        if role == Role::Agents && self.endpoint() == e {
+            return Err("Cube uses this endpoint too: forget it under Model");
+        }
         self.added_endpoints.remove(i);
         self.api_keys.remove(&e);
         self.models.remove(&e);
         self.agent_models.remove(&e);
         self.request_options.remove(&e);
-        let all = self.endpoints();
-        self.endpoint = all[at.min(all.len() - 1)].clone();
-        true
+        self.agent_options.remove(&e);
+        if self.agent_endpoint.trim() == e {
+            self.agent_endpoint.clear();
+        }
+        if role == Role::Cube {
+            let all = self.endpoints();
+            self.endpoint = all[(route::PRESETS.len() + i).min(all.len() - 1)].clone();
+        }
+        Ok(())
     }
 
-    /// The key in use and where it came from. An environment key goes only
-    /// to the provider it's named for; `CUBE_API_KEY` to any endpoint.
+    /// The key in use and where it came from.
     pub fn api_key(&self) -> (String, KeySource) {
-        let endpoint = self.endpoint();
-        if let Some(k) = self.api_keys.get(&endpoint).map(|k| k.trim()).filter(|k| !k.is_empty()) {
-            return (k.into(), KeySource::Settings);
+        self.key_of(Role::Cube)
+    }
+
+    /// The key for `role`'s endpoint. An environment key goes only to the
+    /// provider it's named for; `CUBE_API_KEY` to any endpoint, but only the
+    /// one Cube uses: another role's can be another company's.
+    pub fn key_of(&self, role: Role) -> (String, KeySource) {
+        let endpoint = self.endpoint_of(role);
+        if let Some(k) = self.api_keys.get(&endpoint).and_then(|k| set(k)) {
+            return (k, KeySource::Settings);
         }
-        let named = cube_llm::route::preset(&endpoint).map(|p| p.key_var).filter(|v| !v.is_empty());
-        for var in named.into_iter().chain(["CUBE_API_KEY"]) {
+        let named = route::preset(&endpoint).map(|p| p.key_var).filter(|v| !v.is_empty());
+        for var in named.into_iter().chain((endpoint == self.endpoint()).then_some("CUBE_API_KEY")) {
             if let Some(k) = self.env(var) {
                 return (k, KeySource::Env(var));
             }
         }
-        (String::new(), if cube_llm::route::is_local(&endpoint) { KeySource::NotNeeded } else { KeySource::Missing })
+        (String::new(), if route::is_local(&endpoint) { KeySource::NotNeeded } else { KeySource::Missing })
     }
 
-    /// Save a key for the endpoint in use; empty forgets it.
-    pub fn set_api_key(&mut self, key: &str) {
-        match key.trim() {
-            "" => self.api_keys.remove(&self.endpoint()),
-            k => self.api_keys.insert(self.endpoint(), k.into()),
-        };
+    /// Save a key for `role`'s endpoint, whoever else uses that; empty forgets it.
+    pub fn set_key(&mut self, role: Role, key: &str) {
+        let endpoint = self.endpoint_of(role);
+        put(&mut self.api_keys, endpoint, key);
     }
 
     /// The model in use: the one saved for this endpoint, else `CUBE_MODEL`,
     /// else the provider's usual one. Empty: none chosen yet.
     pub fn model(&self) -> String {
-        let endpoint = self.endpoint();
-        let saved = self.models.get(&endpoint).map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-        saved.or_else(|| self.env("CUBE_MODEL")).unwrap_or_else(|| cube_llm::route::preset(&endpoint).map_or("", |p| p.model).into())
+        self.model_of(Role::Cube)
     }
 
-    /// Save the model for the endpoint in use; empty forgets it.
-    pub fn set_model(&mut self, model: &str) {
-        match model.trim() {
-            "" => self.models.remove(&self.endpoint()),
-            m => self.models.insert(self.endpoint(), m.into()),
-        };
-    }
-
-    /// The background agents' model on the endpoint in use.
-    pub fn agent_model(&self) -> String {
-        let saved = self.agent_models.get(&self.endpoint()).map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-        saved.unwrap_or_else(|| self.model())
-    }
-
-    /// Save it; empty: the same as Cube's.
-    pub fn set_agent_model(&mut self, model: &str) {
-        match model.trim() {
-            "" => self.agent_models.remove(&self.endpoint()),
-            m => self.agent_models.insert(self.endpoint(), m.into()),
-        };
-    }
-
-    /// The request options for the endpoint and model in use.
-    pub fn options(&self) -> cube_llm::options::Options {
-        self.options_of(&self.model())
-    }
-
-    /// The background agents'.
-    pub(crate) fn agent_options(&self) -> cube_llm::options::Options {
-        self.options_of(&self.agent_model())
-    }
-
-    fn options_of(&self, model: &str) -> cube_llm::options::Options {
-        self.request_options.get(&self.endpoint()).and_then(|m| m.get(model)).cloned().unwrap_or_default()
-    }
-
-    /// Set them for the endpoint and model in use; Cube's defaults are not kept.
-    pub fn set_options(&mut self, o: cube_llm::options::Options) {
-        let (e, m) = (self.endpoint(), self.model());
-        if o.is_default() {
-            if let Some(models) = self.request_options.get_mut(&e) {
-                models.remove(&m);
-                if models.is_empty() {
-                    self.request_options.remove(&e);
-                }
-            }
-        } else {
-            self.request_options.entry(e).or_default().insert(m, o);
+    /// The model `role` uses. Empty: none chosen yet.
+    pub fn model_of(&self, role: Role) -> String {
+        if let Some(m) = self.own_model(role) {
+            return m;
+        }
+        let endpoint = self.endpoint_of(role);
+        let usual = || route::preset(&endpoint).map_or("", |p| p.model).to_string();
+        match role {
+            Role::Cube => self.env("CUBE_MODEL").unwrap_or_else(usual),
+            Role::Agents if endpoint == self.endpoint() => self.model(),
+            Role::Agents => usual(),
         }
     }
 
+    /// The model you chose for `role` on its endpoint.
+    pub fn own_model(&self, role: Role) -> Option<String> {
+        let models = match role {
+            Role::Cube => &self.models,
+            Role::Agents => &self.agent_models,
+        };
+        models.get(&self.endpoint_of(role)).and_then(|m| set(m))
+    }
+
+    /// Save the model for `role`'s endpoint; empty forgets it.
+    pub fn set_model(&mut self, role: Role, model: &str) {
+        let endpoint = self.endpoint_of(role);
+        let models = match role {
+            Role::Cube => &mut self.models,
+            Role::Agents => &mut self.agent_models,
+        };
+        put(models, endpoint, model);
+    }
+
+    /// The request options for the endpoint and model in use.
+    pub fn options(&self) -> Options {
+        self.options_of(Role::Cube)
+    }
+
+    /// `role`'s request options. The background agents' are what you set for
+    /// Cube on the same endpoint and model, until you change theirs.
+    pub fn options_of(&self, role: Role) -> Options {
+        let (e, m) = (self.endpoint_of(role), self.model_of(role));
+        let of = |all: &OptionsBy| all.get(&e).and_then(|o| o.get(&m)).cloned();
+        match role {
+            Role::Cube => of(&self.request_options).unwrap_or_default(),
+            Role::Agents => of(&self.agent_options).or_else(|| of(&self.request_options)).unwrap_or_default(),
+        }
+    }
+
+    /// Set them for the endpoint and model in use; what would hold anyway is
+    /// not kept.
+    pub fn set_options(&mut self, role: Role, o: Options) {
+        let (e, m) = (self.endpoint_of(role), self.model_of(role));
+        let (all, otherwise) = match role {
+            Role::Cube => (&mut self.request_options, Options::default()),
+            Role::Agents => {
+                let cubes = self.request_options.get(&e).and_then(|o| o.get(&m)).cloned();
+                (&mut self.agent_options, cubes.unwrap_or_default())
+            }
+        };
+        if o != otherwise {
+            all.entry(e).or_default().insert(m, o);
+        } else if let Some(models) = all.get_mut(&e) {
+            models.remove(&m);
+            if models.is_empty() {
+                all.remove(&e);
+            }
+        }
+    }
+
+    /// Whether the background agents use what Cube does in every way.
+    pub fn agents_follow(&self) -> bool {
+        self.agent_endpoint.trim().is_empty() && self.own_model(Role::Agents).is_none() && self.options_of(Role::Agents) == self.options()
+    }
+
+    /// Let them: what you set for them on this endpoint goes.
+    pub fn follow_cube(&mut self) {
+        self.agent_endpoint.clear();
+        self.set_model(Role::Agents, "");
+        self.set_options(Role::Agents, self.options());
+    }
+
     pub fn client(&self) -> cube_llm::Client {
-        let mut c = cube_llm::Client::new(&self.endpoint(), &self.api_key().0, &self.model());
-        c.options = self.options();
+        self.client_of(Role::Cube)
+    }
+
+    /// A client for Cube's model or the background agents'.
+    pub fn client_of(&self, role: Role) -> cube_llm::Client {
+        let mut c = cube_llm::Client::new(&self.endpoint_of(role), &self.key_of(role).0, &self.model_of(role));
+        c.options = self.options_of(role);
         c
     }
 
-    /// The background agents' client.
-    pub(crate) fn agent_client(&self) -> cube_llm::Client {
-        let mut c = cube_llm::Client::new(&self.endpoint(), &self.api_key().0, &self.agent_model());
-        c.options = self.agent_options();
-        c
+    /// What a provider can refuse: the endpoint, the key and the model.
+    pub(crate) fn line(&self, role: Role) -> (String, String, String) {
+        (self.endpoint_of(role), self.key_of(role).0, self.model_of(role))
     }
 
     /// Why requests can't go out yet: no key for an endpoint that needs one,
     /// or no model chosen.
     pub fn not_ready(&self) -> Option<String> {
-        self.missing_key().or_else(|| self.missing_model())
+        self.not_ready_of(Role::Cube)
+    }
+
+    /// The same for `role`'s.
+    pub fn not_ready_of(&self, role: Role) -> Option<String> {
+        self.missing_key(role).or_else(|| self.missing_model(role))
     }
 
     /// No key for an endpoint that needs one: what to do about it.
-    pub fn missing_key(&self) -> Option<String> {
-        if self.api_key().1 != KeySource::Missing {
+    pub fn missing_key(&self, role: Role) -> Option<String> {
+        if self.key_of(role).1 != KeySource::Missing {
             return None;
         }
-        let e = self.endpoint();
-        let p = cube_llm::route::preset(&e);
+        let (e, row) = (self.endpoint_of(role), role.label());
+        let p = route::preset(&e);
         let page = p.map(|p| p.keys_page).filter(|u| !u.is_empty()).map(|u| format!("{KEYS_PAGE}{u}.")).unwrap_or_default();
-        let var = p.map(|p| p.key_var).filter(|v| !v.is_empty()).unwrap_or("CUBE_API_KEY");
+        let var = p.map(|p| p.key_var).filter(|v| !v.is_empty()).or((e == self.endpoint()).then_some("CUBE_API_KEY"));
         if self.settings_only {
             // Tasks don't read the environment: say so when the key is there.
-            let ignored = [var, "CUBE_API_KEY"].into_iter().find(|v| env(v).is_some());
+            let ignored = var.into_iter().chain(["CUBE_API_KEY"]).find(|v| env(v).is_some());
             return Some(match ignored {
-                Some(v) => format!("No API key saved for {e}. Tasks use only Settings, not {v}: save the key in Settings › API key (Tab in cube)."),
-                None => format!("No API key for {e}. Set one in Settings › API key (Tab in cube).{page}"),
+                Some(v) => format!("No API key saved for {e}. Tasks use only Settings, not {v}: save the key in Settings › {row} (Tab in cube)."),
+                None => format!("No API key for {e}. Set one in Settings › {row} (Tab in cube).{page}"),
             });
         }
-        Some(format!("No API key for {e}. Set one in Settings › API key (Tab), or in {var}.{page}"))
+        let var = var.map(|v| format!(", or in {v}")).unwrap_or_default();
+        Some(format!("No API key for {e}. Set one in Settings › {row} (Tab){var}.{page}"))
     }
 
-    /// No model chosen for this endpoint (one with no usual model).
-    pub fn missing_model(&self) -> Option<String> {
-        let e = self.endpoint();
+    /// No model chosen for the endpoint (one with no usual model).
+    pub fn missing_model(&self, role: Role) -> Option<String> {
         let tab = if self.settings_only { "Tab in cube" } else { "Tab" };
-        self.model().is_empty().then(|| format!("No model chosen for {e}. Choose one in Settings › Model ({tab})."))
+        self.model_of(role).is_empty().then(|| format!("No model chosen for {}. Choose one in Settings › {} ({tab}).", self.endpoint_of(role), role.label()))
     }
 
     /// Setting the endpoint or key in use changes, which needs a new client.
@@ -666,8 +796,8 @@ mod tests {
     #[test]
     fn request_options_per_endpoint_and_model() {
         let mut c = Config::default();
-        let o = cube_llm::options::Options { top_p: Some(0.9), ..Default::default() };
-        c.set_options(o.clone());
+        let o = Options { top_p: Some(0.9), ..Default::default() };
+        c.set_options(Role::Cube, o.clone());
         assert_eq!(c.options(), o);
         let saved = serde_json::to_value(&c).unwrap();
         assert_eq!(saved["request_options"], serde_json::json!({"https://openrouter.ai/api/v1": {DEFAULT_MODEL: {"top_p": 0.9}}}));
@@ -675,7 +805,7 @@ mod tests {
         c.endpoint = "https://api.openai.com/v1".into();
         assert!(c.options().is_default());
         c.endpoint = String::new();
-        c.set_options(Default::default());
+        c.set_options(Role::Cube, Default::default());
         assert!(c.request_options.is_empty());
     }
 
@@ -709,10 +839,45 @@ mod tests {
     }
 
     #[test]
+    fn background_agents_follow_cube_until_told_otherwise() {
+        let [router, anthropic, openai, ..] = route::PRESETS;
+        let gpu = "http://gpu-box:9000/v1";
+        let warm = |t| Options { temperature: Some(t), ..Default::default() };
+        let mut c = Config { settings_only: true, ..Config::default() };
+        c.set_key(Role::Cube, "cubes");
+        c.set_model(Role::Cube, "big");
+        c.set_options(Role::Cube, warm(0.1));
+        assert!(c.agents_follow() && c.line(Role::Agents) == c.line(Role::Cube) && c.options_of(Role::Agents) == warm(0.1));
+        // Other options for the same model, and back.
+        c.set_options(Role::Agents, Options::default());
+        assert!(!c.agents_follow() && c.options_of(Role::Agents).is_default() && c.options() == warm(0.1));
+        c.set_options(Role::Agents, warm(0.1));
+        assert!(c.agents_follow() && c.agent_options.is_empty());
+        // Another endpoint has its own key and model, never Cube's.
+        c.set_endpoint(Role::Agents, anthropic.url);
+        assert_eq!(c.line(Role::Agents), (anthropic.url.into(), String::new(), anthropic.model.into()));
+        assert!(c.not_ready_of(Role::Agents).is_some_and(|e| e.contains("Settings › Subagent model")) && c.not_ready().is_none());
+        c.set_endpoint(Role::Cube, openai.url);
+        assert_eq!(c.endpoint_of(Role::Agents), anthropic.url, "it stays when Cube moves");
+        // Stepping starts with the same as Cube's.
+        c.step_endpoint(Role::Agents, -1);
+        assert_eq!(c.endpoint_of(Role::Agents), router.url);
+        c.step_endpoint(Role::Agents, -1);
+        assert!(c.agents_follow() && c.endpoint_of(Role::Agents) == openai.url);
+        // A URL both use isn't forgotten under Cube; forgotten by Cube, they
+        // follow it again.
+        c.set_endpoint(Role::Cube, gpu);
+        c.set_endpoint(Role::Agents, gpu);
+        assert!(c.delete_endpoint(Role::Agents).is_err());
+        c.delete_endpoint(Role::Cube).unwrap();
+        assert!(c.agent_endpoint.is_empty() && c.added_endpoints.is_empty());
+    }
+
+    #[test]
     fn keys_go_only_where_they_belong() {
         // Settings win; environment keys are named for one provider.
         let mut c = Config { endpoint: "https://api.anthropic.com/v1/messages".into(), ..Config::default() };
-        c.set_api_key(" sk-x ");
+        c.set_key(Role::Cube, " sk-x ");
         assert_eq!(c.api_key(), ("sk-x".into(), KeySource::Settings));
         let local = Config { endpoint: "http://localhost:11434/v1".into(), ..Config::default() };
         if std::env::var_os("CUBE_API_KEY").is_none() {
@@ -730,35 +895,35 @@ mod tests {
         // Whatever this shell has set, none of it counts.
         let mut c = Config { endpoint: "https://llm.example.com/v1".into(), settings_only: true, ..Config::default() };
         assert_eq!((c.api_key().1, c.model()), (KeySource::Missing, String::new()));
-        let said = c.missing_key().unwrap();
-        assert!(said.contains("Settings › API key"), "{said}");
+        let said = c.missing_key(Role::Cube).unwrap();
+        assert!(said.contains("Settings › Model"), "{said}");
         assert_eq!(c.not_ready(), Some(said));
-        c.set_api_key("sk-saved");
-        assert_eq!((c.api_key(), c.missing_key()), (("sk-saved".into(), KeySource::Settings), None));
+        c.set_key(Role::Cube, "sk-saved");
+        assert_eq!((c.api_key(), c.missing_key(Role::Cube)), (("sk-saved".into(), KeySource::Settings), None));
         assert!(c.not_ready().is_some_and(|e| e.contains("Settings › Model")));
-        c.set_model("my/model");
+        c.set_model(Role::Cube, "my/model");
         assert_eq!(c.not_ready(), None);
         let local = Config { endpoint: "http://localhost:11434/v1".into(), settings_only: true, ..Config::default() };
-        assert_eq!(local.missing_key(), None);
+        assert_eq!(local.missing_key(Role::Cube), None);
     }
 
     #[test]
     fn each_endpoint_keeps_its_own_key() {
-        let a = cube_llm::route::PRESETS[0].url;
+        let a = route::PRESETS[0].url;
         let mut c = Config::default();
-        c.set_endpoint(a);
-        c.set_api_key("sk-a");
-        c.set_endpoint("http://gpu-box:9000/v1");
-        c.set_api_key("sk-b");
+        c.set_endpoint(Role::Cube, a);
+        c.set_key(Role::Cube, "sk-a");
+        c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
+        c.set_key(Role::Cube, "sk-b");
         assert_eq!(c.api_key(), ("sk-b".into(), KeySource::Settings));
-        c.set_endpoint(a);
+        c.set_endpoint(Role::Cube, a);
         assert_eq!(c.api_key().0, "sk-a");
         // Forgetting an added endpoint forgets its key; empty forgets one.
-        c.set_endpoint("http://gpu-box:9000/v1");
-        assert!(c.delete_endpoint());
+        c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
+        c.delete_endpoint(Role::Cube).unwrap();
         assert_eq!(c.api_keys.keys().collect::<Vec<_>>(), [a]);
-        c.set_endpoint(a);
-        c.set_api_key(" ");
+        c.set_endpoint(Role::Cube, a);
+        c.set_key(Role::Cube, " ");
         assert!(c.api_keys.is_empty());
         // An older config's one key goes to the endpoint it was used with.
         let old = Config::parse(br#"{"endpoint": "https://api.anthropic.com/v1/messages", "api_key": "sk-old"}"#).unwrap();
@@ -771,23 +936,23 @@ mod tests {
         if std::env::var_os("CUBE_MODEL").is_some() {
             return;
         }
-        let [router, anthropic, openai, ..] = cube_llm::route::PRESETS;
+        let [router, anthropic, openai, ..] = route::PRESETS;
         let mut c = Config::default();
         assert_eq!(c.model(), router.model);
         // A provider's usual model until you choose; none where it has none.
-        c.set_endpoint(anthropic.url);
+        c.set_endpoint(Role::Cube, anthropic.url);
         assert_eq!(c.model(), anthropic.model);
-        c.set_endpoint(openai.url);
-        assert_eq!((c.model(), c.missing_model().is_some()), (String::new(), true));
-        c.set_model("gpt-x");
-        c.set_endpoint(router.url);
+        c.set_endpoint(Role::Cube, openai.url);
+        assert_eq!((c.model(), c.missing_model(Role::Cube).is_some()), (String::new(), true));
+        c.set_model(Role::Cube, "gpt-x");
+        c.set_endpoint(Role::Cube, router.url);
         assert_eq!(c.model(), router.model);
-        c.set_endpoint(openai.url);
+        c.set_endpoint(Role::Cube, openai.url);
         assert_eq!(c.model(), "gpt-x");
         // Forgetting an added endpoint forgets its model.
-        c.set_endpoint("http://gpu-box:9000/v1");
-        c.set_model("local/m");
-        assert!(c.delete_endpoint());
+        c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
+        c.set_model(Role::Cube, "local/m");
+        c.delete_endpoint(Role::Cube).unwrap();
         assert!(!c.models.contains_key("http://gpu-box:9000/v1"));
         // An older config's one model goes to the endpoint it was used with.
         let old = Config::parse(br#"{"endpoint": "http://localhost:11434/v1", "model": "qwen"}"#).unwrap();
@@ -797,28 +962,28 @@ mod tests {
 
     #[test]
     fn typed_endpoints_are_added_after_the_presets() {
-        let n = cube_llm::route::PRESETS.len();
+        let n = route::PRESETS.len();
         let mut c = Config::default();
-        c.set_endpoint(" http://gpu-box:9000/v1 ");
-        c.set_endpoint(cube_llm::route::PRESETS[1].url);
-        c.set_endpoint("http://gpu-box:9000/v1");
+        c.set_endpoint(Role::Cube, " http://gpu-box:9000/v1 ");
+        c.set_endpoint(Role::Cube, route::PRESETS[1].url);
+        c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
         assert_eq!(c.added_endpoints, ["http://gpu-box:9000/v1"]);
         assert_eq!((c.endpoints().len(), c.endpoints()[n].as_str()), (n + 1, "http://gpu-box:9000/v1"));
         let back = Config::parse(serde_json::to_string(&c).unwrap().as_bytes()).unwrap();
         assert_eq!(back.added_endpoints, c.added_endpoints);
         // Only the selected one goes; the next added one takes its place,
         // else the one before it.
-        c.set_endpoint("http://b/v1");
-        c.set_endpoint("http://c/v1");
-        c.set_endpoint("http://b/v1");
-        assert!(c.delete_endpoint());
+        c.set_endpoint(Role::Cube, "http://b/v1");
+        c.set_endpoint(Role::Cube, "http://c/v1");
+        c.set_endpoint(Role::Cube, "http://b/v1");
+        c.delete_endpoint(Role::Cube).unwrap();
         assert_eq!((c.added_endpoints.clone(), c.endpoint.as_str()), (vec!["http://gpu-box:9000/v1".to_string(), "http://c/v1".into()], "http://c/v1"));
-        assert!(c.delete_endpoint());
+        c.delete_endpoint(Role::Cube).unwrap();
         assert_eq!(c.endpoint, "http://gpu-box:9000/v1");
-        assert!(c.delete_endpoint());
-        assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, cube_llm::route::PRESETS[n - 1].url));
-        assert!(!c.delete_endpoint());
-        assert_eq!(c.endpoint, cube_llm::route::PRESETS[n - 1].url);
+        c.delete_endpoint(Role::Cube).unwrap();
+        assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, route::PRESETS[n - 1].url));
+        assert!(c.delete_endpoint(Role::Cube).is_err());
+        assert_eq!(c.endpoint, route::PRESETS[n - 1].url);
     }
 
     #[test]
