@@ -19,12 +19,14 @@ mod holds;
 pub mod images;
 pub mod os;
 mod project;
-// Only commands that are held to a plan go through it: not on Windows yet.
+// Windows can't make a command go through it.
 #[cfg_attr(windows, allow(dead_code))]
 mod proxy;
 mod repeats;
 #[cfg(all(test, unix))]
 mod sandbox_tests;
+#[cfg(all(test, windows))]
+mod sandbox_tests_windows;
 pub mod security;
 pub mod sessions;
 pub mod subagent;

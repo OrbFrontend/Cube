@@ -558,23 +558,38 @@ impl Field {
     }
 }
 
-/// Rows in Shell access: a level for each privilege and what is open besides,
-/// or only whether to ask, where commands can't be limited.
-fn access_rows() -> usize {
-    if access::limited().is_ok() { Privilege::ALL.len() + ALSO.len() } else { 1 }
+/// A row of Shell access.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AccessRow {
+    /// Whether every command asks, where not all they do can be limited.
+    Each,
+    Level(Privilege),
+    /// What is open besides: one of `ALSO`.
+    List(usize),
 }
 
-/// Whether every command asks, where they can't be limited.
-fn each_command(c: &Config) -> Level {
-    if c.ask_commands { Level::Ask } else { Level::Allow }
+/// The rows of Shell access. A privilege that can't be limited here has one,
+/// too, which says so.
+fn access_rows() -> Vec<AccessRow> {
+    let each = (!access::all_limited()).then_some(AccessRow::Each);
+    let lists = (0..ALSO.len()).filter(|i| access::limited(ALSO[*i].0).is_ok()).map(AccessRow::List);
+    each.into_iter().chain(Privilege::ALL.map(AccessRow::Level)).chain(lists).collect()
+}
+
+/// What a row is set to, if it has a level.
+fn level_of(c: &Config, row: AccessRow) -> Option<Level> {
+    match row {
+        AccessRow::Each if c.ask_commands => Some(Level::Ask),
+        AccessRow::Each => Some(Level::Allow),
+        AccessRow::Level(p) => access::limited(p).is_ok().then(|| c.shell_access.get(p)),
+        AccessRow::List(_) => None,
+    }
 }
 
 /// One line on what commands may do.
 fn access_line(c: &Config) -> String {
-    if access::limited().is_err() {
-        return format!("Run commands · {}", each_command(c).label());
-    }
-    let count = |l| (l, Privilege::ALL.iter().filter(|p| c.shell_access.get(**p) == l).count());
+    let levels: Vec<Level> = access_rows().into_iter().filter_map(|r| level_of(c, r)).collect();
+    let count = |l| (l, levels.iter().filter(|x| **x == l).count());
     let counts: Vec<_> = Level::ALL.map(count).into_iter().filter(|(_, n)| *n > 0).collect();
     match counts[..] {
         [(l, _)] => format!("All set to {}", l.label()),
@@ -582,13 +597,20 @@ fn access_line(c: &Config) -> String {
     }
 }
 
+/// What a privilege is set to that can't be limited here.
+const NOT_LIMITED: &str = if cfg!(windows) { "Not limited on Windows" } else { "Not limited here" };
+
 /// What a row of Shell access is about, and what its choice does.
-fn access_help(c: &Config, sel: usize) -> String {
-    if let Err(why) = access::limited() {
-        let asks = if c.ask_commands { "Cube asks before each one, unless you allow all for the session." } else { "Cube runs them without asking." };
-        return format!("{why}. They run with your permissions. {asks}");
+fn access_help(c: &Config, row: AccessRow) -> String {
+    let p = match row {
+        AccessRow::Each if c.ask_commands => return "Cube asks before each command, unless you allow all for the session. Windows can’t limit everything below, so read what a command does.".into(),
+        AccessRow::Each => return "Commands start without asking. Cube still asks before one goes past what is set below.".into(),
+        AccessRow::List(i) => return ALSO[i].2.into(),
+        AccessRow::Level(p) => p,
+    };
+    if let Err(why) = access::limited(p) {
+        return why.into();
     }
-    let Some(&p) = Privilege::ALL.get(sel) else { return ALSO[sel - Privilege::ALL.len()].1.into() };
     let lead = match c.shell_access.get(p) {
         Level::Block => "Commands can’t",
         Level::Ask => "Cube asks before a command can",
@@ -609,12 +631,12 @@ fn access_help(c: &Config, sel: usize) -> String {
 type AlsoList = fn(&mut access::Also) -> &mut Vec<String>;
 
 /// What is open to commands besides: each list of `shell_also`, after the
-/// privileges in the panel.
-const ALSO: [(&str, &str, AlsoList); 4] = [
-    ("Writable paths", "Commands can read and edit these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~/Reports, /data/out.", |a| &mut a.write),
-    ("Readable paths", "Commands can read these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~/Documents, ~/data.", |a| &mut a.read),
-    ("Allowed hosts", "Allow connections on ports 80 and 443 even if Network is set to Block. Separate hosts with commas, e.g. github.com, *.crates.io.", |a| &mut a.hosts),
-    ("Shared variables", "Share these variables with commands even when other variables are blocked. Separate names with commas, e.g. EDITOR, PAGER.", |a| &mut a.env),
+/// privileges in the panel, and the one it is about.
+const ALSO: [(Privilege, &str, &str, AlsoList); 4] = [
+    (Privilege::Write, "Writable paths", if cfg!(windows) { "Commands can read and edit these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~\\Reports, D:\\data." } else { "Commands can read and edit these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~/Reports, /data/out." }, |a| &mut a.write),
+    (Privilege::Read, "Readable paths", if cfg!(windows) { "Commands can read these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~\\Documents, ~\\data." } else { "Commands can read these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~/Documents, ~/data." }, |a| &mut a.read),
+    (Privilege::Network, "Allowed hosts", "Allow connections on ports 80 and 443 even if Network is set to Block. Separate hosts with commas, e.g. github.com, *.crates.io.", |a| &mut a.hosts),
+    (Privilege::Env, "Shared variables", "Share these variables with commands even when other variables are blocked. Separate names with commas, e.g. EDITOR, PAGER.", |a| &mut a.env),
 ];
 
 /// An endpoint by its provider's name, else by its URL.
@@ -1129,8 +1151,8 @@ struct ModelPanel {
     edit: Option<Editor>,
 }
 
-/// The panel of Shell access: a row of `Privilege::ALL` or `ALSO` selected,
-/// maybe a list being typed.
+/// The panel of Shell access: one of `access_rows` selected, maybe a list
+/// being typed.
 #[derive(Default)]
 struct AccessPanel {
     sel: usize,
@@ -1988,8 +2010,9 @@ impl App {
 
     fn access_key(&mut self, k: KeyEvent) {
         let Some(p) = &mut self.access else { return };
-        let (sel, all) = (p.sel, access_rows());
-        let list = sel.checked_sub(Privilege::ALL.len()).map(|i| ALSO[i].2);
+        let rows = access_rows();
+        let (sel, all, row) = (p.sel, rows.len(), rows[p.sel]);
+        let list = if let AccessRow::List(i) = row { Some(ALSO[i].3) } else { None };
         let mut cfg = self.cfg.clone();
         if let (Some(ed), Some(list)) = (&mut p.edit, list) {
             match k.code {
@@ -2013,20 +2036,16 @@ impl App {
             KeyCode::Delete | KeyCode::Backspace => 0,
             _ => return,
         };
-        if access::limited().is_err() {
-            cfg.ask_commands = way == 0 || !cfg.ask_commands;
-            return self.commit(cfg);
-        }
-        if let Some(list) = list {
-            if way != 0 {
-                return p.edit = Some(Editor::new(&list(&mut cfg.shell_also).join(", ")));
+        match row {
+            AccessRow::Each => cfg.ask_commands = way == 0 || !cfg.ask_commands,
+            AccessRow::Level(p) if access::limited(p).is_err() => return,
+            AccessRow::Level(p) => {
+                let level = if way == 0 { Level::default() } else { step(&Level::ALL, &cfg.shell_access.get(p), way) };
+                cfg.shell_access.set(p, level);
+                cfg.shell_access.notes.clear();
             }
-            list(&mut cfg.shell_also).clear();
-        } else {
-            let p = Privilege::ALL[sel];
-            let level = if way == 0 { Level::default() } else { step(&Level::ALL, &cfg.shell_access.get(p), way) };
-            cfg.shell_access.set(p, level);
-            cfg.shell_access.notes.clear();
+            AccessRow::List(i) if way == 0 => ALSO[i].3(&mut cfg.shell_also).clear(),
+            AccessRow::List(i) => return p.edit = Some(Editor::new(&ALSO[i].3(&mut cfg.shell_also).join(", "))),
         }
         self.commit(cfg);
     }
@@ -3059,7 +3078,7 @@ impl App {
                     return;
                 }
                 let (sel, all, list) = match (&self.model_panel, self.tool_sel, &self.security) {
-                    _ if let Some(p) = &self.access => (p.sel, access_rows(), self.opt_list.get_mut()),
+                    _ if let Some(p) = &self.access => (p.sel, access_rows().len(), self.opt_list.get_mut()),
                     (Some(p), _, _) => (p.sel, Part::all().len(), self.opt_list.get_mut()),
                     (_, Some(t), _) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
                     (_, _, Some(p)) => (p.sel, BUILTIN.len() + self.cfg.security_rules.len() + 1, self.opt_list.get_mut()),
@@ -3332,9 +3351,10 @@ impl App {
                 _ => &[CHOOSE, CHANGE, RESET, BACK],
             },
             Screen::Settings { .. } if self.tool_sel.is_some() => &[CHOOSE, ("←→ Enter", "on/off", None), BACK],
-            Screen::Settings { .. } if let Some(p) = &self.access => match (&p.edit, p.sel < Privilege::ALL.len()) {
+            Screen::Settings { .. } if let Some(p) = &self.access => match (&p.edit, access_rows()[p.sel]) {
                 (Some(_), _) => &[SAVE, CANCEL],
-                (_, true) => &[CHOOSE, CHANGE, RESET, BACK],
+                (_, AccessRow::Level(p)) if access::limited(p).is_err() => &[CHOOSE, BACK],
+                (_, AccessRow::Each | AccessRow::Level(_)) => &[CHOOSE, CHANGE, RESET, BACK],
                 _ => &[CHOOSE, ("Enter", "edit", Some((KeyCode::Enter, NONE))), ("Del", "clear", Some((KeyCode::Delete, NONE))), BACK],
             },
             Screen::Settings { .. } if let Some(p) = &self.security => match &p.edit {
@@ -3784,7 +3804,7 @@ impl App {
             Some((self.tools_text(i, width), "Tools{}".into(), Hit::Tool))
         } else if let Some(p) = &self.access {
             let t = self.access_text(p, width);
-            about.show(&access_help(&self.cfg, p.sel));
+            about.show(&access_help(&self.cfg, access_rows()[p.sel]));
             Some((t, "Shell access{}".into(), Hit::Access))
         } else if let Some(p) = &self.security {
             Some((self.security_text(p, width, &mut about), "Security rules{}".into(), Hit::Rule))
@@ -4002,26 +4022,32 @@ impl App {
 
     /// What commands may do: a level for each privilege, then what is open besides.
     fn access_text(&self, p: &AccessPanel, width: usize) -> OptsText {
-        let limited = access::limited().is_ok();
-        let labels = Privilege::ALL.into_iter().map(|p| if limited { access::label(p) } else { "Run commands" }).chain(ALSO.map(|a| a.0)).take(access_rows());
-        let pad = labels.clone().map(str::len).max().unwrap_or(0) + 2;
+        let all = access_rows();
+        let label = |row: AccessRow| match row {
+            AccessRow::Each => "Run commands",
+            AccessRow::Level(p) => access::label(p),
+            AccessRow::List(i) => ALSO[i].1,
+        };
+        let pad = all.iter().map(|r| label(*r).len()).max().unwrap_or(0) + 2;
         let mut also = self.cfg.shell_also.clone();
+        let dim = Style::new().dark_gray();
         let mut rows = vec![];
-        for (i, label) in labels.enumerate() {
+        for (i, &row) in all.iter().enumerate() {
             let on = i == p.sel;
+            let label = label(row);
             let label = format!(" {} {label:<pad$}", if on { "▸" } else { " " });
             let room = width.saturating_sub(label.width());
-            let (value, style) = match Privilege::ALL.get(i) {
-                _ if !limited => (format!("‹ {} ›", each_command(&self.cfg).label()), Style::new().cyan()),
-                Some(privilege) => {
-                    let level = self.cfg.shell_access.get(*privilege).label();
-                    let undoes = self.cfg.shell_access.undoes(*privilege).is_some();
+            let (value, style) = match (row, level_of(&self.cfg, row)) {
+                (AccessRow::List(i), _) => {
+                    let list = ALSO[i].3(&mut also).join(", ");
+                    (if list.is_empty() { "None".into() } else { ellipsize(&list, room) }, Style::new().cyan())
+                }
+                (_, None) => (ellipsize(NOT_LIMITED, room), dim),
+                (_, Some(level)) => {
+                    let level = level.label();
+                    let undoes = matches!(row, AccessRow::Level(p) if self.cfg.shell_access.undoes(p).is_some());
                     let mark = if undoes { "  !" } else { "" };
                     (if on { format!("‹ {level} ›{mark}") } else { format!("{level}{mark}") }, if undoes { Style::new().yellow() } else { Style::new().cyan() })
-                }
-                None => {
-                    let list = ALSO[i - Privilege::ALL.len()].2(&mut also).join(", ");
-                    (if list.is_empty() { "None".into() } else { ellipsize(&list, room) }, Style::new().cyan())
                 }
             };
             let mut spans = vec![Span::raw(label)];
@@ -4031,12 +4057,11 @@ impl App {
             }
             rows.push((i, Line::from(spans)));
         }
-        let dim = Style::new().dark_gray();
-        let about: Vec<Row> = wrap_rows(&access_help(&self.cfg, p.sel), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
+        let about: Vec<Row> = wrap_rows(&access_help(&self.cfg, all[p.sel]), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
         // The longest there can be: a warning on top of the help.
         let mut open = self.cfg.clone();
         Privilege::ALL.into_iter().skip(1).for_each(|p| open.shell_access.set(p, Level::Allow));
-        let most = (0..access_rows()).map(|i| wrap(&access_help(&open, i), width).len()).max().unwrap_or(0) + 1;
+        let most = all.iter().map(|r| wrap(&access_help(&open, *r), width).len()).max().unwrap_or(0) + 1;
         OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
     }
 
@@ -6129,20 +6154,40 @@ mod tests {
         assert!(a.access.is_none() && render(&a).contains("▸ Shell access"));
     }
 
-    /// Where nothing limits commands, there is one choice: to ask or not.
+    /// What can't be limited says so and has no choice: whether each command
+    /// asks is one of its own.
     #[cfg(windows)]
     #[test]
-    fn shell_access_asks_or_not_without_limits() {
+    fn shell_access_says_what_is_not_limited() {
         let (mut a, rx) = app_with(settings(Field::Access));
-        assert!(render(&a).contains("Run commands · Ask"), "{}", render(&a));
+        assert!(render(&a).contains("All set to Ask"), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 60, 24);
-        assert!(open.contains("▸ Run commands") && open.contains("‹ Ask ›") && open.contains("asks before each one") && !open.contains("Writable paths"), "{open}");
-        press_keys(&mut a, [KeyCode::Down, KeyCode::Right]);
+        assert!(open.contains("▸ Run commands") && open.contains("‹ Ask ›") && open.contains("asks before each command"), "{open}");
+        assert!(open.matches("Not limited on Windows").count() == 2 && open.contains("Writable paths") && !open.contains("Allowed hosts"), "{open}");
+        press(&mut a, KeyCode::Right);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if !c.ask_commands));
         assert!(sized(&a, 60, 24).contains("without asking"));
         press(&mut a, KeyCode::Delete);
-        assert!(a.cfg.ask_commands);
+        assert!(a.cfg.ask_commands && rx.try_recv().is_ok());
+
+        let at = |row| access_rows().iter().position(|r| *r == row).unwrap();
+        a.access.as_mut().unwrap().sel = at(AccessRow::Level(Privilege::Network));
+        press_keys(&mut a, [KeyCode::Right, KeyCode::Enter, KeyCode::Delete]);
+        assert!(rx.try_recv().is_err() && sized(&a, 60, 24).contains("internet"), "there is nothing to choose");
+        a.access.as_mut().unwrap().sel = at(AccessRow::Level(Privilege::Read));
+        press(&mut a, KeyCode::Right);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.shell_access.get(Privilege::Read) == Level::Allow));
+        assert!(sized(&a, 60, 30).contains("delete any file"), "{}", sized(&a, 60, 30));
+        a.access.as_mut().unwrap().sel = at(AccessRow::List(0));
+        press(&mut a, KeyCode::Enter);
+        for c in "D:\\data, ~\\x".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.shell_also.write, ["D:\\data", "~\\x"]);
+        press(&mut a, KeyCode::Esc);
+        assert!(render(&a).contains("Allow 1 · ") || render(&a).contains("Ask 3 · Allow 1"), "{}", render(&a));
     }
 
     #[test]

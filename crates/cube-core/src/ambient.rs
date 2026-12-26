@@ -5247,7 +5247,8 @@ mod tests {
             link.agents.call("start_agent", &json!({"name": name, "task": format!("the task: {name}")}), None, None);
         }
         fake::until("each is where it should be", || {
-            marks.exists() && !link.agents.unread().is_empty() && matches!(doing(&h, "command"), subagent::Doing::Running(_)) && fake.asked().len() >= 3
+            // PowerShell makes the file before it writes to it.
+            std::fs::read(&marks).is_ok_and(|m| m.contains(&b'x')) && !link.agents.unread().is_empty() && matches!(doing(&h, "command"), subagent::Doing::Running(_)) && fake.asked().len() >= 3
         });
         let copy = crashed(&root, "agents-crashed");
         // The first Cube is gone, and with it its command.
@@ -5576,7 +5577,7 @@ mod tests {
         let mut cfg = e.cfg.clone();
         cfg.set_tool(crate::tools::NAME, true);
         cfg.api_keys.insert(cfg.endpoint(), "k".into());
-        e.apply(cfg);
+        e.apply(anywhere(cfg));
         e.publish_folder();
         assert_eq!(h.shared.lock().folder, Some(gone.clone()));
         let version = h.shared.version();

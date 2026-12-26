@@ -84,7 +84,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input hooks · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Run cube setup to check what Cube can reach. Apps running as administrator don't accept Cube's input unless Cube runs as administrator too.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Let Cube run PowerShell commands and open image files. Commands run with your permissions. Choose in Shell access whether Cube asks before each one.";
+    pub const CODE_HELP: &str = "Let Cube run PowerShell commands and open image files. By default, Cube asks before each command and limits which files it can read and change. Adjust permissions in Shell access.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";

@@ -16,11 +16,11 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::net::IpAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use platform::sandbox::{Net, Place, Plan, Point};
+use platform::sandbox::{Net, Place, Plan, Point, Rest, canonical, resolved};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -29,6 +29,10 @@ pub use platform::sandbox::Privilege;
 /// Where nothing can be put in another's place, a command finds a file at its
 /// own path or not at all (`Draft::without_mounts`, lab 81).
 const MAC: bool = cfg!(target_os = "macos");
+
+/// Where the permissions on the files decide, and the plan says which to add
+/// (`Access::draft_by_permissions`, lab 82).
+const WINDOWS: bool = cfg!(windows);
 
 /// The names in `config.json` and `cube agent --allow`.
 pub fn name(p: Privilege) -> &'static str {
@@ -56,10 +60,12 @@ pub fn label(p: Privilege) -> &'static str {
 pub fn help(p: Privilege) -> &'static str {
     match p {
         Privilege::Write => "create, edit or delete files outside the work folder. The work folder and the session’s temporary files are writable by default.",
+        Privilege::Read if WINDOWS => "read your files outside the work folder. Programs and files that every user of this computer may read are always available. That includes most files on other drives.",
         Privilege::Read => "read personal files outside the work folder, including files on other drives. System files and installed programs are available by default.",
         Privilege::Network => "connect to the internet, your local network or services on this computer.",
         Privilege::Desktop if MAC => "use your apps and services, including AppleScript, the clipboard, Keychain, Spotlight, the SSH agent and Docker.",
         Privilege::Desktop => "use your desktop and services, including the display, audio, D-Bus, SSH and GPG agents, Docker and systemd.",
+        Privilege::Env if WINDOWS => "get environment variables beyond basics like PATH and USERPROFILE. These can contain tokens. Commands can still look up the ones you saved in Windows. The sandbox hides Cube’s own model keys.",
         Privilege::Env => "read environment variables beyond basics like PATH and HOME. These can contain tokens. The sandbox hides Cube’s own model keys.",
     }
 }
@@ -112,23 +118,25 @@ impl Levels {
         self.by[p as usize] = level;
     }
 
+    /// Whether all that can be limited here are on `level`.
     pub fn all(&self, level: Level) -> bool {
-        self.by.iter().all(|l| *l == level)
+        limitable().all(|p| self.get(p) == level)
     }
 
     fn any(&self, level: Level) -> bool {
-        self.by.contains(&level)
+        limitable().any(|p| self.get(p) == level)
     }
 
     /// What this choice undoes of the others, whoever made them.
     pub fn undoes(&self, p: Privilege) -> Option<&'static str> {
-        if self.get(p) != Level::Allow || self.all(Level::Allow) {
+        if self.get(p) != Level::Allow || limited(p).is_err() || self.all(Level::Allow) {
             return None;
         }
         match p {
             Privilege::Desktop if MAC => Some("A command could use another app or Docker to run code outside the sandbox."),
             Privilege::Desktop => Some("A command could use systemd or Docker to run code outside the sandbox."),
             Privilege::Write => Some("A command could change your startup files to run code outside the sandbox when you log in or open a terminal."),
+            Privilege::Read if WINDOWS => Some("Commands could upload or delete any file of yours, and read Cube’s saved keys. Windows can’t open everything for reading and still prevent that."),
             Privilege::Read | Privilege::Network if self.get(Privilege::Read) == Level::Allow && self.get(Privilege::Network) == Level::Allow => {
                 Some("With both file reading and network access allowed, commands can upload your personal files.")
             }
@@ -234,24 +242,29 @@ pub struct Places {
 
 impl Places {
     fn here() -> Self {
-        // Windows would write them another way.
-        let real = |p: PathBuf| if cfg!(windows) { p } else { p.canonicalize().unwrap_or(p) };
+        let real = |p: PathBuf| canonical(&p).unwrap_or(p);
         let mut closed = vec![real(cube_dirs::config())];
-        closed.extend(cube_dirs::socket().parent().map(|d| real(d.into())).filter(|d| !closed[0].starts_with(d)));
+        // On Windows it is a pipe, which limited commands can't write to.
+        closed.extend(cube_dirs::socket().parent().map(|d| real(d.into())).filter(|d| !WINDOWS && !closed[0].starts_with(d)));
         // Tests keep out of the folder of a Cube that runs.
         let frames = closed.get(1).filter(|_| !cfg!(test)).map(|d| d.join("frames"));
         Self {
             frames,
             home: std::env::home_dir().map(real).filter(|h| h.parent().is_some()),
             closed,
-            cube: std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()),
+            cube: std::env::current_exe().ok().and_then(|p| canonical(&p).ok()),
             vars: std::env::vars_os().collect(),
         }
     }
 
     fn var(&self, name: &str) -> Option<&OsStr> {
-        self.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_os_str()).filter(|v| !v.is_empty())
+        self.vars.iter().find(|(k, _)| same_name(k, name)).map(|(_, v)| v.as_os_str()).filter(|v| !v.is_empty())
     }
+}
+
+/// Whether they name the same variable.
+fn same_name(a: &OsStr, b: &str) -> bool {
+    if WINDOWS { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
 /// The settings, where Cube works, and what you allowed.
@@ -259,7 +272,7 @@ impl Places {
 pub struct Access {
     pub levels: Levels,
     pub also: Also,
-    /// Ask before each command, whatever it needs: for where nothing limits them.
+    /// Ask before each command, whatever it needs: for where not all can be limited.
     pub asks_each: bool,
     /// Session-wide shell approval, shared by Cube and its agents.
     pub granted: Arc<AtomicBool>,
@@ -276,8 +289,11 @@ pub struct Access {
 
 impl Default for Access {
     fn default() -> Self {
+        // Where a plan adds to the permissions of your files, they would keep
+        // that: tests of other things have no plan there.
+        let levels = if cfg!(all(test, windows)) { Levels { by: [Level::Allow; 5], ..Levels::default() } } else { Levels::default() };
         Self {
-            levels: Levels::default(),
+            levels,
             also: Also::default(),
             asks_each: true,
             granted: Arc::default(),
@@ -299,7 +315,7 @@ fn settled(folder: &Path) -> Vec<PathBuf> {
     if let Some(found) = known.get(folder) {
         return found.clone();
     }
-    let Ok(real) = folder.canonicalize() else { return vec![] };
+    let Ok(real) = canonical(folder) else { return vec![] };
     let repository = real.ancestors().find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok()).map(Path::to_path_buf);
     let found: Vec<PathBuf> = repository.into_iter().chain([real]).collect();
     known.insert(folder.into(), found.clone());
@@ -308,13 +324,30 @@ fn settled(folder: &Path) -> Vec<PathBuf> {
 
 /// Whether `p` still leads to itself: no part of it was swapped for a link.
 fn stays(p: &Path) -> bool {
-    p.canonicalize().is_ok_and(|r| r == p)
+    canonical(p).is_ok_and(|r| r == p)
 }
 
-/// Whether commands are held to a plan here, or why not. All or nothing for
-/// now: each OS has every privilege or none.
-pub fn limited() -> Result<(), &'static str> {
-    platform::sandbox::limits().into_iter().find_map(|(_, limit)| limit.err()).map_or(Ok(()), Err)
+/// Whether commands can be held to `p` here, or why not.
+pub fn limited(p: Privilege) -> Result<(), &'static str> {
+    platform::sandbox::limits().into_iter().find(|l| l.0 == p).map_or(Ok(()), |l| l.1)
+}
+
+/// The privileges commands can be held to here.
+fn limitable() -> impl Iterator<Item = Privilege> {
+    platform::sandbox::limits().into_iter().filter(|l| l.1.is_ok()).map(|l| l.0)
+}
+
+/// Whether those are all. Where they aren't, each command asks (`ask_commands`).
+pub fn all_limited() -> bool {
+    limitable().count() == Privilege::ALL.len()
+}
+
+/// Where a path leads a command, and what is there.
+pub(crate) fn find(plan: &Plan, path: &Path) -> (PathBuf, Place) {
+    let (at, place) = plan.find(path, true);
+    #[cfg(windows)]
+    let place = platform::sandbox::settled(plan, &at, place);
+    (at, place)
 }
 
 /// System folders, which hold nothing of yours: open for reading.
@@ -341,7 +374,9 @@ const SYSTEM: [&str; 19] = [
 /// Not work folders: they are too much, or no command could change them.
 #[cfg(target_os = "macos")]
 const TOO_MUCH: [&str; 9] = ["/", "/Users", "/Volumes", "/opt", "/private", "/private/tmp", "/private/var", "/private/var/folders", "/private/var/tmp"];
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const TOO_MUCH: [&str; 0] = [];
+#[cfg(target_os = "linux")]
 const TOO_MUCH: [&str; 12] = ["/", "/home", "/media", "/mnt", "/srv", "/run", "/run/media", "/run/user", "/tmp", "/var", "/var/tmp", "/opt"];
 
 /// Where disks are put. What is in them by name can be listed.
@@ -397,6 +432,34 @@ const MAC_KITS: &[(&str, &[&str], &[&str])] = &[
     ("", &["Library/Python"], &["."]),
     ("", &["Applications"], &["."]),
 ];
+/// Where Windows has them. What isn't a folder of its own is found by PATH.
+const WINDOWS_KITS: &[(&str, &[&str], &[&str])] = &[
+    ("CARGO_HOME", &[".cargo"], &["bin", "config", "config.toml", "env", "registry", "git"]),
+    ("RUSTUP_HOME", &[".rustup"], &["."]),
+    ("NVM_HOME", &["AppData/Roaming/nvm", "AppData/Local/nvm"], &["."]),
+    ("FNM_DIR", &["AppData/Roaming/fnm", "AppData/Local/fnm"], &["aliases", "node-versions"]),
+    ("VOLTA_HOME", &["AppData/Local/Volta"], &["bin", "tools", "layout.v4"]),
+    ("PNPM_HOME", &["AppData/Local/pnpm"], &["."]),
+    ("BUN_INSTALL", &[".bun"], &["bin", "install/global"]),
+    ("PYENV", &[".pyenv/pyenv-win"], &["."]),
+    ("DOTNET_ROOT", &[".dotnet", "AppData/Local/Microsoft/dotnet"], &["dotnet.exe", "host", "packs", "sdk", "sdk-manifests", "shared", "templates", "tools"]),
+    ("JAVA_HOME", &[], &["bin", "conf", "include", "jmods", "jre", "lib", "release"]),
+    ("GOROOT", &[], &["."]),
+    ("VIRTUAL_ENV", &[], &["Include", "Lib", "Scripts", "pyvenv.cfg", "share"]),
+    ("ANDROID_HOME", &["AppData/Local/Android/Sdk"], ANDROID),
+    ("SCOOP", &["scoop"], &["apps", "shims"]),
+    ("", &["AppData/Local/Python", "AppData/Roaming/Python", "AppData/Local/ms-playwright", "AppData/Roaming/npm"], &["."]),
+    ("", &["AppData/Roaming/uv"], &["python", "tools"]),
+    ("", &["Documents/WindowsPowerShell/Modules"], &["."]),
+    ("", &[".gradle"], &["wrapper"]),
+    ("", &[".deno", "go"], &["bin"]),
+];
+/// Those that programs look for where `APPDATA` and `LOCALAPPDATA` say, which
+/// for a command is elsewhere: the variable that tells them.
+const WINDOWS_AT: [(&str, &str); 2] = [("PYTHONUSERBASE", "AppData/Roaming/Python"), ("PLAYWRIGHT_BROWSERS_PATH", "AppData/Local/ms-playwright")];
+/// Folders of yours that PATH may name, but not for their programs alone.
+const NOT_PROGRAMS: [&str; 8] = ["Desktop", "Documents", "Downloads", "Music", "OneDrive", "Pictures", "Videos", "AppData/Local/Programs"];
+
 const ENV_KIT: &[&str] = &["bin", "completions", "libexec", "plugins", "shims", "version", "versions"];
 const ANDROID: &[&str] = &["build-tools", "cmake", "cmdline-tools", "emulator", "licenses", "ndk", "ndk-bundle", "platform-tools", "platforms", "sources", "tools"];
 
@@ -411,7 +474,9 @@ const CACHES: [&str; 10] = [
 /// Where programs keep files of their own: private to the session.
 #[cfg(target_os = "macos")]
 const PRIVATE: [&str; 7] = [".cache", ".config", ".local", ".npm", "Library/Application Support", "Library/Caches", "Library/Preferences"];
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const PRIVATE: [&str; 3] = ["AppData", "AppData/Local", "AppData/Roaming"];
+#[cfg(target_os = "linux")]
 const PRIVATE: [&str; 4] = [".cache", ".config", ".local", ".npm"];
 
 /// Variables every command gets. Tokens have all kinds of names: hence a
@@ -423,6 +488,20 @@ const VARS: [&str; 34] = [
 ];
 /// The same on a Mac besides: where Apple's and Homebrew's tools are.
 const MAC_VARS: [&str; 6] = ["DEVELOPER_DIR", "SDKROOT", "HOMEBREW_PREFIX", "HOMEBREW_CELLAR", "HOMEBREW_REPOSITORY", "__CF_USER_TEXT_ENCODING"];
+/// The same on Windows besides, where most of them say where things are.
+const WINDOWS_VARS: [&str; 57] = [
+    "ALLUSERSPROFILE", "ChocolateyInstall", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "COMPUTERNAME", "ComSpec", "DriverData",
+    "FNM_MULTISHELL_PATH", "GIT_INSTALL_ROOT", "HOMEDRIVE", "HOMEPATH", "INCLUDE", "LIB", "LIBPATH", "MSYSTEM", "NUMBER_OF_PROCESSORS", "NVM_HOME", "NVM_SYMLINK", "OS",
+    "PATHEXT", "Platform", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ProgramData", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "PSModulePath", "PUBLIC", "PYENV", "SCOOP", "SystemDrive", "SystemRoot", "UCRTVersion", "UniversalCRTSdkDir", "USERDOMAIN",
+    "USERNAME", "USERPROFILE", "VCIDEInstallDir", "VCINSTALLDIR", "VCPKG_ROOT", "VCToolsInstallDir", "VCToolsVersion", "VisualStudioVersion", "VSCMD_ARG_HOST_ARCH",
+    "VSCMD_ARG_TGT_ARCH", "VSCMD_VER", "VSINSTALLDIR", "windir", "WindowsLibPath", "WindowsSdkBinPath", "WindowsSdkDir", "WindowsSDKLibVersion", "WindowsSDKVersion",
+];
+/// Which commands each PowerShell module has: a copy of your list, in the
+/// private folder. Without one, PowerShell looks through all modules before the
+/// first cmdlet that is in one, which takes 0.2 s, every time: it writes its
+/// own only after some seconds.
+const MODULES: &str = r"modules\ModuleAnalysisCache";
 /// How programs find the desktop.
 const DESKTOP_VARS: [&str; 17] = [
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "ICEAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_SESSION_ID",
@@ -445,6 +524,9 @@ impl Access {
     }
 
     fn level(&self, p: Privilege) -> Level {
+        if limited(p).is_err() {
+            return Level::Allow;
+        }
         match self.levels.get(p) {
             Level::Ask if self.is_granted() => Level::Allow,
             l => l,
@@ -461,7 +543,7 @@ impl Access {
 
     /// Whether commands run as you do, with nothing closed.
     pub fn unlimited(&self) -> bool {
-        limited().is_err() || Privilege::ALL.into_iter().all(|p| self.open(p))
+        Privilege::ALL.into_iter().all(|p| self.open(p))
     }
 
     /// Whether a command asks that needs nothing more.
@@ -477,6 +559,11 @@ impl Access {
 
     fn fits(&self, d: &Path) -> bool {
         let holds = |inner: &Path| inner.starts_with(d);
+        if WINDOWS {
+            let system = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter().filter_map(|v| self.places.var(v)).any(|s| d.starts_with(s));
+            let private = self.places.home.as_deref().is_some_and(|h| holds(h) || PRIVATE.iter().any(|p| d == h.join(p)));
+            return d.parent().is_some() && !elsewhere(d) && !system && !private && !self.places.closed.iter().any(|c| holds(c) || d.starts_with(c));
+        }
         let system = |s: &&str| !TOO_MUCH.contains(s) && d.starts_with(s) || d == Path::new(s);
         !self.places.home.as_deref().is_some_and(holds)
             && !temp().is_some_and(holds)
@@ -487,15 +574,16 @@ impl Access {
 
     /// Whether an agent can work in `folder` without your OK.
     pub fn has_folder(&self, folder: &Path) -> bool {
-        let Ok(folder) = folder.canonicalize() else { return false };
+        let Ok(folder) = canonical(folder) else { return false };
         self.unlimited() || self.open(Privilege::Write) && self.open(Privilege::Read) || self.work_folder().is_some_and(|w| folder.starts_with(w)) || self.session_folders().iter().any(|w| folder.starts_with(w))
     }
 
     /// The work dirs of Cube and its agents, as they are now.
     fn session_folders(&self) -> Vec<PathBuf> {
         let Some(session) = &self.session else { return vec![] };
+        let real = if WINDOWS { resolved(session) } else { session.clone() };
         let agents = std::fs::read_dir(session.join("agents")).into_iter().flatten().flatten().map(|a| a.path().join("work"));
-        std::iter::once(session.join("work")).chain(agents).filter_map(|d| d.canonicalize().ok()).filter(|d| d.is_dir() && d.starts_with(session)).collect()
+        std::iter::once(session.join("work")).chain(agents).filter_map(|d| canonical(&d).ok()).filter(|d| d.is_dir() && d.starts_with(&real)).collect()
     }
 
     // ---- what a command asks for ----------------------------------------------
@@ -534,11 +622,12 @@ impl Access {
         // Only the command has it: it made it itself, in `/tmp` say.
         if matches!(kind, "write" | "read") && !rest.is_empty() && !self.named(rest, folder).exists() {
             let path = self.path(rest, folder);
-            if matches!(now.find(&path, true).1, Place::Open { at, write } if at.exists() && (write || kind == "read")) {
+            if matches!(find(now, &path).1, Place::Open { at, write } if at.exists() && (write || kind == "read")) {
                 return Ok(vec![]);
             }
         }
         match kind {
+            "desktop" if limited(Privilege::Desktop).is_err() => Err("on Windows there is no `desktop`: what uses other apps, services or the clipboard needs `everything`".into()),
             "desktop" => alone(Need::Desktop),
             "everything" => alone(Need::Everything),
             "write" | "read" | "network" | "env" if rest.is_empty() => Err(format!("`{kind}` needs something after it, as in {}", FORMS.iter().find(|f| f.0 == kind).map_or("", |f| f.1))),
@@ -546,14 +635,18 @@ impl Access {
             "read" => Ok(vec![Need::Read(self.reading(rest, folder)?)]),
             "network" => rest.split([' ', ',']).filter(|h| !h.is_empty()).map(|h| Ok(Need::Network(host(h)?))).collect(),
             "env" => rest.split([' ', ',']).filter(|n| !n.is_empty()).map(|n| self.variable(n)).collect(),
-            _ => Err(format!("there is no need {text:?}. They are {}", FORMS.map(|f| f.1).join(", "))),
+            _ => {
+                let known: Vec<&str> = FORMS.iter().filter(|f| !WINDOWS || !["network", "desktop"].contains(&f.0)).map(|f| f.1).collect();
+                Err(format!("there is no need {text:?}. They are {}", known.join(", ")))
+            }
         }
     }
 
     /// The path as the shell would take it: from `folder`, `~` as home.
     pub(crate) fn path(&self, path: &str, folder: &Path) -> PathBuf {
         let path = Path::new(path);
-        match (path.strip_prefix("~").or(path.strip_prefix("$HOME")), &self.places.home) {
+        let home = ["$HOME", "$env:USERPROFILE", "%USERPROFILE%"].iter().take(if WINDOWS { 3 } else { 1 });
+        match (home.fold(path.strip_prefix("~"), |found, h| found.or(path.strip_prefix(h))), &self.places.home) {
             (Ok(rest), Some(home)) => home.join(rest),
             _ => folder.join(path),
         }
@@ -569,10 +662,22 @@ impl Access {
         if self.places.closed.iter().any(|c| path.starts_with(c)) {
             return Err(format!("{} is Cube's own and always closed", path.display()));
         }
+        // An entry there would be passed on to what is in it.
+        if WINDOWS && self.holds_own(&path) {
+            return Err(format!("{} has Cube's settings in it, which stay closed: name a folder inside it", path.display()));
+        }
+        if WINDOWS && elsewhere(&path) {
+            return Err(format!("{} is on another computer or a device, which takes `everything`", path.display()));
+        }
         if ["/proc", "/dev"].iter().any(|d| path.starts_with(d)) {
             return Err(format!("{} can't be opened by path; `desktop` or `everything` may be what it takes", path.display()));
         }
         Ok(path)
+    }
+
+    /// Whether something in `p` is never open.
+    fn holds_own(&self, p: &Path) -> bool {
+        self.places.closed.iter().any(|c| c.starts_with(p))
     }
 
     fn reading(&self, path: &str, folder: &Path) -> Result<PathBuf, String> {
@@ -585,18 +690,19 @@ impl Access {
         let home = self.places.home.as_deref();
         let private = |p: &Path| home.is_some_and(|h| PRIVATE.iter().any(|d| p == h.join(d)));
         // On a Mac, `/tmp` is the computer's: a folder in it can be opened.
-        let shared = |p: &Path| MAC && TOO_MUCH.iter().any(|t| t.ends_with("tmp") && p == Path::new(t));
+        // On Windows, a new folder on a disk can be, too.
+        let shared = |p: &Path| MAC && TOO_MUCH.iter().any(|t| t.ends_with("tmp") && p == Path::new(t)) || WINDOWS && p.parent().is_none();
         let too_much = |p: &Path| home.is_some_and(|h| h.starts_with(p)) || shared(p) || TOO_MUCH.iter().filter(|t| !t.ends_with("tmp")).any(|t| p == Path::new(t));
         if p.exists() {
             return if too_much(&p) { Err(format!("`write {}` is too much: name a folder inside it", p.display())) } else { Ok(Need::Write(p, false)) };
         }
         // Its folder, or the closest one there is.
-        let up = p.ancestors().skip(1).find(|d| d.is_dir()).unwrap_or(Path::new("/")).to_path_buf();
+        let Some(up) = p.ancestors().skip(1).find(|d| d.is_dir()).map(Path::to_path_buf) else { return Err(format!("there is no disk for {}", p.display())) };
         if !too_much(&up) && !private(&up) {
             return Ok(Need::Write(up, false));
         }
         let first = up.join(p.strip_prefix(&up).ok().and_then(|r| r.iter().next()).unwrap_or_default());
-        if (Some(&*up) == home || private(&up) || shared(&up)) && (first != p || path.ends_with('/')) {
+        if (Some(&*up) == home || private(&up) || shared(&up)) && (first != p || path.ends_with('/') || WINDOWS && path.ends_with('\\')) {
             return Ok(Need::Write(first, true));
         }
         Err(format!("{} would be directly in {}, which stays closed. Name a folder inside it; one that ends in / is made for you", p.display(), up.display()))
@@ -617,17 +723,17 @@ impl Access {
 
     /// Whether the variable holds one of Cube's model keys.
     fn secret(&self, name: &OsStr, value: &OsStr) -> bool {
-        name == "CUBE_API_KEY" || value.to_str().is_some_and(|v| self.keys.iter().any(|k| !k.is_empty() && (v == k || k.len() >= 12 && v.contains(k.as_str()))))
+        same_name(name, "CUBE_API_KEY") || value.to_str().is_some_and(|v| self.keys.iter().any(|k| !k.is_empty() && (v == k || k.len() >= 12 && v.contains(k.as_str()))))
     }
 
     /// `need`, unless it is open already. Err: it is closed to every command.
     fn left(&self, need: Need, now: &Plan) -> Result<Option<Need>, String> {
-        let place = |p: &Path| match now.find(p, true).1 {
+        let place = |p: &Path| match find(now, p).1 {
             // One of your own files behind a private folder's path isn't it.
             Place::Open { at, write } if at == p => Some(write),
             _ => None,
         };
-        let mut takes = self.takes(&need);
+        let mut takes = self.takes(&need, None);
         let open = match &need {
             // The session's own.
             Need::Write(p, _) | Need::Read(p) if ["/tmp", "/var/tmp"].iter().any(|t| p == Path::new(t)) => true,
@@ -640,7 +746,7 @@ impl Access {
             Need::Network(Some(h)) => self.open(Privilege::Network) || crate::proxy::listed(&self.also.hosts, h),
             Need::Network(None) => self.open(Privilege::Network),
             Need::Desktop => self.open(Privilege::Desktop),
-            Need::Env(n) => now.env.iter().any(|(k, _)| *k == **n),
+            Need::Env(n) => now.env.iter().any(|(k, _)| same_name(k, n)),
             Need::Everything => self.unlimited(),
         };
         if open {
@@ -652,9 +758,13 @@ impl Access {
         }
     }
 
-    /// The privileges a need is a matter of.
-    fn takes(&self, n: &Need) -> Vec<Privilege> {
+    /// The privileges a need is a matter of. `now`: what a command can do
+    /// without it.
+    fn takes(&self, n: &Need, now: Option<&Plan>) -> Vec<Privilege> {
         match n {
+            // On Windows it can read much that `Privilege::Write` doesn't reach
+            // by itself: that takes an entry in the permissions, so a name.
+            Need::Write(p, _) if WINDOWS && now.is_some_and(|now| matches!(find(now, p).1, Place::Open { .. })) => vec![Privilege::Write],
             Need::Write(..) => vec![Privilege::Read, Privilege::Write],
             Need::Read(_) => vec![Privilege::Read],
             Need::Network(_) => vec![Privilege::Network],
@@ -665,8 +775,9 @@ impl Access {
     }
 
     /// Which of `needs` (`Access::needs`) take your OK before the command runs.
-    pub fn to_ask(&self, mut needs: Vec<Need>) -> Vec<Need> {
-        needs.retain(|n| !self.unlimited() && self.takes(n).iter().any(|p| !self.open(*p)));
+    /// `now`: what it can do without them.
+    pub fn to_ask(&self, mut needs: Vec<Need>, now: Option<&Plan>) -> Vec<Need> {
+        needs.retain(|n| !self.unlimited() && self.takes(n, now).iter().any(|p| !self.open(*p)));
         needs
     }
 
@@ -675,7 +786,7 @@ impl Access {
         if let Some(p) = [Privilege::Read, Privilege::Write].into_iter().find(|p| self.level(*p) == Level::Block) {
             return Err(format!("The user set “{}” to Block. The folder {} is outside the work folder.", label(p), folder.display()));
         }
-        match self.to_ask(vec![Need::Write(folder.into(), false)]) {
+        match self.to_ask(vec![Need::Write(folder.into(), false)], None) {
             needs if needs.is_empty() => Err("it is open already".into()),
             needs => Ok(shown(&needs)),
         }
@@ -696,7 +807,7 @@ impl Access {
     fn here(&self, path: &Path, work: &Path) -> Option<Place> {
         // Where it can't be told, it is closed.
         let plan = self.draft(&[], work).unwrap_or_else(|_| Some(Plan::default()))?;
-        Some(plan.find(path, true).1)
+        Some(find(&plan, path).1)
     }
 
     // ---- the plan -------------------------------------------------------------
@@ -706,7 +817,22 @@ impl Access {
     pub fn plan(&self, needs: &[Need], work: &Path) -> Result<Option<Plan>, String> {
         let plan = self.draft(needs, work)?;
         if let Some(plan) = &plan {
-            make(plan, &private(&work.canonicalize().map_err(failed)?), needs).map_err(failed)?;
+            let private = private(&canonical(work).map_err(failed)?);
+            make(plan, &private, needs).map_err(failed)?;
+            #[cfg(windows)]
+            {
+                // Once, before a command can have put a link there.
+                if let Some(home) = &self.places.home
+                    && let Some(to) = private.join(MODULES).parent()
+                    && std::fs::create_dir(to).is_ok()
+                {
+                    let _ = std::fs::copy(home.join(r"AppData\Local\Microsoft\Windows\PowerShell\ModuleAnalysisCache"), private.join(MODULES));
+                }
+                if plan.rest == Rest::Public && let Some(own) = self.places.closed.iter().find(|c| matches!(find(plan, c).1, Place::Open { .. })) {
+                    return Err(format!("every user of this computer can read {}, where Cube's settings and keys are, and so could commands", own.display()));
+                }
+                self.remember(plan, &private).map_err(failed)?;
+            }
         }
         Ok(plan)
     }
@@ -716,6 +842,9 @@ impl Access {
         if self.unlimited() || needs.contains(&Need::Everything) {
             return Ok(None);
         }
+        if WINDOWS {
+            return self.draft_by_permissions(needs, work).map(Some);
+        }
         // What is mounted is named without links: that is how it is checked.
         let real_work = work.canonicalize().unwrap_or_else(|_| work.into());
         let private = private(&real_work);
@@ -723,31 +852,7 @@ impl Access {
         let write = self.open(Privilege::Write);
         let project = self.work_folder();
         let git_data = project.as_deref().and_then(git_data);
-        let mut opened: Vec<(PathBuf, bool)> = vec![];
-        for (list, write) in [(&self.also.read, false), (&self.also.write, true)] {
-            for p in list {
-                // One that isn't there now may be a disk that isn't in.
-                let named = self.path(p, Path::new("/"));
-                let p = self.named(p, Path::new("/"));
-                // A link in the work folder may be a command's.
-                let ours = project.as_ref().is_none_or(|w| !named.starts_with(w) || p.starts_with(w));
-                if ours && p.exists() && self.checked(p.clone()).is_ok() {
-                    opened.push((p, write));
-                }
-            }
-        }
-        for n in needs {
-            if let Need::Read(p) | Need::Write(p, false) = n
-                && !stays(p)
-            {
-                return Err(format!("{} changed after Cube requested access", p.display()));
-            }
-            match n {
-                Need::Read(p) => opened.push((p.clone(), write)),
-                Need::Write(p, _) => opened.push((p.clone(), true)),
-                _ => {}
-            }
-        }
+        let opened = self.opened(needs, project.as_deref())?;
         let desktop = self.open(Privilege::Desktop) || needs.contains(&Need::Desktop);
         let all = self.open(Privilege::Read) || opened.iter().any(|(p, _)| p == Path::new("/"));
 
@@ -853,17 +958,7 @@ impl Access {
             d.open(&at, real(&at, false));
         }
 
-        let asked = |p: &Path| needs.iter().any(|n| matches!(n, Need::Write(w, _) if w == p));
-        if !write && let Some(folder) = self.works_in.as_ref().and_then(|f| settled(f).pop()) {
-            for p in crate::project::files(&folder) {
-                if stays(&p) && write_reaches(&d.plan, &p) && !asked(&p) {
-                    d.put(p.clone(), real(&p, false));
-                }
-            }
-        }
-        if let Some(cube) = self.places.cube.as_ref().filter(|c| write_reaches(&d.plan, c) && stays(c)) {
-            d.put(cube.clone(), real(cube, false));
-        }
+        self.keep(&mut d, needs);
         for w in self.session_folders() {
             d.open(&w, real(&w, true));
         }
@@ -893,6 +988,134 @@ impl Access {
         Ok(Some(plan))
     }
 
+    /// What your settings and `needs` open, and whether to change it.
+    fn opened(&self, needs: &[Need], project: Option<&Path>) -> Result<Vec<(PathBuf, bool)>, String> {
+        let mut opened: Vec<(PathBuf, bool)> = vec![];
+        for (list, write) in [(&self.also.read, false), (&self.also.write, true)] {
+            for p in list {
+                // One that isn't there now may be a disk that isn't in.
+                let named = self.path(p, Path::new("/"));
+                let p = self.named(p, Path::new("/"));
+                // A link in the work folder may be a command's.
+                let ours = project.is_none_or(|w| !named.starts_with(w) || p.starts_with(w));
+                if ours && p.exists() && self.checked(p.clone()).is_ok() {
+                    opened.push((p, write));
+                }
+            }
+        }
+        for n in needs {
+            if let Need::Read(p) | Need::Write(p, false) = n
+                && !stays(p)
+            {
+                return Err(format!("{} changed after Cube requested access", p.display()));
+            }
+            match n {
+                Need::Read(p) => opened.push((p.clone(), self.open(Privilege::Write))),
+                Need::Write(p, _) => opened.push((p.clone(), true)),
+                _ => {}
+            }
+        }
+        Ok(opened)
+    }
+
+    /// What stays as it is in a folder that is open: the instructions Cube
+    /// follows, unless `needs` name them, and Cube itself.
+    fn keep(&self, d: &mut Draft, needs: &[Need]) {
+        let asked = |p: &Path| needs.iter().any(|n| matches!(n, Need::Write(w, _) if w == p));
+        if !self.open(Privilege::Write) && let Some(folder) = self.works_in.as_ref().and_then(|f| settled(f).pop()) {
+            for p in crate::project::files(&folder) {
+                if stays(&p) && write_reaches(&d.plan, &p) && !asked(&p) {
+                    d.put(p.clone(), real(&p, false));
+                }
+            }
+        }
+        if let Some(cube) = self.places.cube.as_ref().filter(|c| write_reaches(&d.plan, c) && stays(c)) {
+            d.put(cube.clone(), real(cube, false));
+        }
+    }
+
+    // ---- the plan on Windows --------------------------------------------------
+
+    /// The plan where nothing can be put in another's place, and each file's
+    /// permissions decide. Those that let every user of the computer in do so
+    /// for a command, too; your profile lets in only you. What is open there
+    /// is named here, and gets an entry for the command.
+    fn draft_by_permissions(&self, needs: &[Need], work: &Path) -> Result<Plan, String> {
+        let real_work = canonical(work).unwrap_or_else(|_| work.into());
+        let private = private(&real_work);
+        let write = self.open(Privilege::Write);
+        let rest = match (self.open(Privilege::Read), write) {
+            (true, true) => Rest::Write,
+            (true, false) => Rest::Read,
+            // Changing what it can't read isn't possible: it names what it wants to.
+            (false, _) => Rest::Public,
+        };
+        let mut d = Draft { home: self.places.home.as_deref(), plan: Plan { rest, net: Net::On, desktop: rest == Rest::Write, ..Plan::default() } };
+        if rest != Rest::Write {
+            let project = self.work_folder();
+            let git_data = project.as_deref().and_then(git_data);
+            let opened = self.opened(needs, project.as_deref())?;
+            if let Some(home) = d.home.filter(|_| rest == Rest::Public) {
+                let programs = home.join("AppData/Local/Programs");
+                // The whole program, wherever in it PATH leads.
+                let whole = |p: PathBuf| p.strip_prefix(&programs).ok().and_then(|r| r.iter().next()).map_or(p.clone(), |name| programs.join(name));
+                let found = self.path_in(home).into_iter().map(whole).filter(|p| !PRIVATE.iter().chain(&NOT_PROGRAMS).any(|n| *p == home.join(n)));
+                let shared = [".gitconfig", ".config/git"].iter().chain(&CACHES).map(|p| home.join(p));
+                let all: Vec<PathBuf> = self.kits(home).into_iter().chain(found).chain(shared).filter_map(|p| canonical(&p).ok()).collect();
+                for p in all.iter().filter(|p| self.shareable(p) && !all.iter().any(|o| o != *p && p.starts_with(o))) {
+                    d.open(p, real(p, write));
+                }
+            }
+            for (p, _) in opened.iter().filter(|(_, write)| !write) {
+                d.uncover(p, false);
+            }
+            for p in project.iter().chain(&git_data) {
+                d.uncover(p, true);
+            }
+            // One in the work folder was left out there, or it wouldn't be named.
+            for (p, _) in opened.iter().filter(|(_, write)| *write) {
+                d.uncover(p, true);
+            }
+            self.keep(&mut d, needs);
+            let own = self.session_folders().into_iter().chain([real_work, private.clone()]);
+            for p in own {
+                d.open(&p, real(&p, true));
+                d.plan.held.insert(p);
+            }
+            for s in self.places.closed.iter().filter(|_| rest == Rest::Read) {
+                // A command could read it, but Cube doesn't for the model.
+                d.put(s.clone(), Point::Shut { dir: true });
+            }
+            d.plan.held.extend(opened.into_iter().map(|o| o.0).chain(project).chain(git_data));
+        }
+        let mut plan = d.plan;
+        plan.env = self.environment(needs, &plan, (rest != Rest::Write).then_some(&private));
+        Ok(plan)
+    }
+
+    /// Note the files and folders of yours that `plan` adds entries to, so that
+    /// they can be taken off (`restore`): before it does.
+    #[cfg(windows)]
+    fn remember(&self, plan: &Plan, private: &Path) -> std::io::Result<()> {
+        let Some(own) = self.places.closed.first() else { return Ok(()) };
+        let known = opened(own);
+        let marked = platform::sandbox::marked(plan);
+        // Tests run commands, too, and the entries stay.
+        #[cfg(test)]
+        {
+            let yours = Some(own) == Places::here().closed.first() || marked.iter().any(|p| std::env::home_dir().is_some_and(|h| p.starts_with(h)));
+            assert!(marked.is_empty() || !yours, "a test would change the permissions of your own files: {marked:?}");
+        }
+        let marked = marked.into_iter().filter(|p| !p.starts_with(own) && !p.starts_with(private) && !known.iter().any(|k| k == p));
+        let new: String = marked.map(|p| format!("{}\n", p.display())).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        cube_dirs::make_private(own)?;
+        // At once: another Cube may be doing the same.
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(own.join(OPENED))?, new.as_bytes())
+    }
+
     fn net(&self, needs: &[Need]) -> Net {
         let hosts = needs.iter().any(|n| matches!(n, Need::Network(Some(_)))) || !self.also.hosts.is_empty();
         let asks = self.level(Privilege::Network) == Level::Ask && self.ask_host.is_some();
@@ -914,7 +1137,8 @@ impl Access {
     /// The parts of the kits inside home.
     fn kits(&self, home: &Path) -> Vec<PathBuf> {
         let mut all = vec![];
-        for (var, usual, parts) in KITS.iter().chain(if MAC { MAC_KITS } else { &[] }).copied() {
+        let kits = if WINDOWS { WINDOWS_KITS } else { &KITS };
+        for (var, usual, parts) in kits.iter().chain(if MAC { MAC_KITS } else { &[] }).copied() {
             // One that has other things in it, too, isn't only a kit.
             let only = |p: &PathBuf| p.is_absolute() && p.starts_with(home) && !PRIVATE.iter().any(|d| home.join(d).starts_with(p));
             let named = self.places.var(var).map(PathBuf::from).filter(only);
@@ -1007,12 +1231,14 @@ impl Access {
         Ok(())
     }
 
+    /// `cache`: where programs are told to keep theirs, if not in the usual
+    /// place. On Windows the folder with all that is private to the session.
     fn environment(&self, needs: &[Need], plan: &Plan, cache: Option<&PathBuf>) -> Vec<(OsString, OsString)> {
         let all = self.open(Privilege::Env);
-        let asked = |n: &OsStr| needs.iter().any(|need| matches!(need, Need::Env(e) if n == OsStr::new(e))) || self.also.env.iter().any(|e| n == OsStr::new(e));
+        let asked = |n: &OsStr| needs.iter().any(|need| matches!(need, Need::Env(e) if same_name(n, e))) || self.also.env.iter().any(|e| same_name(n, e));
         let mut env: BTreeMap<OsString, OsString> = self.places.vars.iter().filter(|(k, v)| {
-            let known = |list: &[&str]| k.to_str().is_some_and(|k| list.contains(&k));
-            let usual = known(&VARS) || MAC && known(&MAC_VARS) || k.to_str().is_some_and(|k| k.starts_with("LC_"));
+            let known = |list: &[&str]| list.iter().any(|n| same_name(k, n));
+            let usual = known(&VARS) || MAC && known(&MAC_VARS) || WINDOWS && (known(&WINDOWS_VARS) || cache.is_none() && known(&["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"])) || k.to_str().is_some_and(|k| k.starts_with("LC_"));
             let open = all || usual || asked(k) || plan.desktop && known(&DESKTOP_VARS) || plan.net == Net::On && known(&PROXY_VARS);
             // The shell's start-up files stay out.
             open && !self.secret(k, v) && !known(&["BASH_ENV", "ENV"])
@@ -1026,6 +1252,20 @@ impl Access {
                     *v = own.join(rest).into();
                 }
             }
+        }
+        if WINDOWS {
+            let there = |at: &str| self.places.home.as_ref().map(|h| h.join(at)).filter(|p| p.is_dir());
+            for (k, at) in WINDOWS_AT.into_iter().filter(|_| cache.is_some()).filter_map(|(k, at)| Some((k, there(at)?))) {
+                env.entry(k.into()).or_insert_with(|| at.into());
+            }
+            if let Some(private) = cache {
+                for (k, at) in [("TEMP", "tmp"), ("TMP", "tmp"), ("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")] {
+                    env.retain(|old, _| !same_name(old, k));
+                    env.insert(k.into(), private.join(at).into());
+                }
+                env.insert("PSModuleAnalysisCachePath".into(), private.join(MODULES).into());
+            }
+            return env.into_iter().collect();
         }
         let mut set = |k: &str, v: OsString| _ = env.insert(k.into(), v);
         if MAC {
@@ -1068,8 +1308,11 @@ impl Access {
     /// you allow at a prompt is told with that command's result.
     pub fn facts(&self, work: &Path) -> String {
         let allow = |p| self.levels.get(p) == Level::Allow;
-        if limited().is_err() || self.levels.all(Level::Allow) {
+        if self.levels.all(Level::Allow) {
             return "Can read and write user files anywhere and access the network.".into();
+        }
+        if WINDOWS {
+            return self.facts_on_windows(work);
         }
         let mut own: Vec<String> = self.work_folder().map(|p| p.display().to_string()).into_iter().collect();
         own.push(work.display().to_string());
@@ -1110,14 +1353,31 @@ impl Access {
         s
     }
 
+    fn facts_on_windows(&self, work: &Path) -> String {
+        let allow = |p| self.levels.get(p) == Level::Allow;
+        let few = if allow(Privilege::Env) { "" } else { " Few environment variables." };
+        if allow(Privilege::Read) && allow(Privilege::Write) {
+            return format!("Can read and write user files anywhere and access the network.{few}");
+        }
+        let own: Vec<String> = self.work_folder().map(|p| p.display().to_string()).into_iter().chain([work.display().to_string()]).chain(self.also.write.iter().cloned()).collect();
+        let mut s = format!("Can change files in {} and $env:TEMP ({})", own.join(", "), private(work).join("tmp").display());
+        if allow(Privilege::Write) {
+            s += ", and others that it names in `needs`";
+        }
+        s += if allow(Privilege::Read) { ". Can read files anywhere." } else { ". Can read those, installed programs and what every user of this computer may; the rest is closed: \"Access is denied\"." };
+        if !self.also.read.is_empty() && !allow(Privilege::Read) {
+            s += &format!(" Also open to read: {}.", self.also.read.join(", "));
+        }
+        s + " Has the network, but not Windows' own TLS: for https use git, node or python, as `curl.exe`, Invoke-WebRequest and cargo's downloads fail. No named pipes (Node's `exec`, Python's multiprocessing), clipboard, WMI, WSL, Docker or other apps." + few
+    }
+
     /// `needs` for the tool's schema: only what can be asked for now.
     pub fn needs_help(&self) -> Option<String> {
-        if limited().is_err() {
-            return None;
-        }
-        let ask = |p| self.levels.get(p) == Level::Ask;
+        let ask = |p| limited(p).is_ok() && self.levels.get(p) == Level::Ask;
+        // Where changing them is open, it still takes their names.
+        let names = WINDOWS && self.levels.get(Privilege::Write) == Level::Allow && self.levels.get(Privilege::Read) != Level::Allow;
         let offered = FORMS.iter().filter(|(kind, ..)| match *kind {
-            "write" => ask(Privilege::Write) && self.levels.get(Privilege::Read) != Level::Block,
+            "write" => (ask(Privilege::Write) || names) && self.levels.get(Privilege::Read) != Level::Block,
             "read" => ask(Privilege::Read),
             "network" => ask(Privilege::Network),
             "desktop" => ask(Privilege::Desktop),
@@ -1136,7 +1396,7 @@ const FORMS: [(&str, &str, &str); 6] = [
     ("network", "`network HOST`", "`network *` for programs that ignore proxy variables, such as ssh, and for this computer's own services"),
     ("desktop", "`desktop`", if MAC { "AppleScript, opening apps, clipboard, Keychain, Spotlight, SSH agent, Docker" } else { "D-Bus, display, audio, SSH and GPG agents, Docker" }),
     ("env", "`env NAME`", "a variable"),
-    ("everything", "`everything`", "run outside the sandbox if no narrower permission covers the task"),
+    ("everything", "`everything`", if WINDOWS { "run outside the sandbox, if the task takes what is closed in it, such as `curl.exe`, or no narrower permission covers it" } else { "run outside the sandbox if no narrower permission covers the task" }),
 ];
 
 /// A need as the model wrote it, more or less.
@@ -1207,6 +1467,46 @@ fn host(named: &str) -> Result<Option<String>, String> {
     Ok(Some(h))
 }
 
+/// Whether `p`, a Windows path without links, isn't on a disk of this computer.
+fn elsewhere(p: &Path) -> bool {
+    p.to_string_lossy().starts_with(r"\\")
+}
+
+/// The file in Cube's settings folder with what has entries of Cube's in its
+/// permissions: a path a line.
+#[cfg(windows)]
+const OPENED: &str = "opened-to-commands.txt";
+
+/// The files and folders with such entries, as Cube noted them in `own`, its
+/// settings folder.
+#[cfg(windows)]
+pub fn opened(own: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_to_string(own.join(OPENED)).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(Into::into).collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Take the entries off `paths`, and what has none any more out of the note in
+/// `own`. What each came to: false, if it isn't there any more. A command that
+/// opens one later adds them again.
+#[cfg(windows)]
+pub fn restore(own: &Path, paths: &[PathBuf], halt: &dyn Fn() -> bool) -> Vec<(PathBuf, Result<bool, String>)> {
+    let take_off = |p: &PathBuf| match p.symlink_metadata() {
+        Ok(_) => platform::sandbox::close(p, halt).map(|()| true),
+        Err(_) if p.ancestors().last().is_some_and(Path::exists) => Ok(false),
+        Err(_) => Err(format!("{}: its disk isn't connected", p.display())),
+    };
+    let done: Vec<_> = paths.iter().map(|p| (p.clone(), take_off(p))).collect();
+    let left: String = opened(own).into_iter().filter(|p| !done.iter().any(|(d, r)| d == p && r.is_ok())).map(|p| format!("{}\n", p.display())).collect();
+    let note = own.join(OPENED);
+    let kept = if left.is_empty() { std::fs::remove_file(&note).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) } else { std::fs::write(&note, left) };
+    if let Err(e) = kept {
+        eprintln!("Could not update {}: {e}", note.display());
+    }
+    done
+}
+
 /// The session that `work` is a work dir of, Cube's own or an agent's.
 pub fn session_of(work: &Path) -> Option<PathBuf> {
     let dir = work.parent().filter(|_| work.ends_with("work"))?;
@@ -1248,25 +1548,6 @@ fn usual(p: &Path) -> PathBuf {
     }
 }
 
-/// `path` without links or dots, as far as it exists: a link must not hide
-/// where it leads.
-fn resolved(path: &Path) -> PathBuf {
-    let mut there = path;
-    let mut rest = vec![];
-    loop {
-        if let Ok(real) = there.canonicalize() {
-            return rest.iter().rev().fold(real, |p, name| p.join(name));
-        }
-        match (there.parent(), there.components().next_back()) {
-            (Some(up), Some(Component::Normal(name))) => {
-                rest.push(name.to_os_string());
-                there = up;
-            }
-            _ => return path.into(),
-        }
-    }
-}
-
 fn real(at: &Path, write: bool) -> Point {
     Point::Real { at: at.into(), write }
 }
@@ -1297,7 +1578,8 @@ fn make(plan: &Plan, own: &Path, needs: &[Need]) -> std::io::Result<()> {
     if let Some(frames) = &plan.frames {
         cube_dirs::make_private(frames)?;
     }
-    for d in PRIVATE.iter().map(|p| own.join("home").join(p)).chain([own.join("tmp")]) {
+    let folders: Vec<PathBuf> = if WINDOWS { ["tmp", "Roaming", "Local"].map(|d| own.join(d)).into() } else { PRIVATE.iter().map(|p| own.join("home").join(p)).chain([own.join("tmp")]).collect() };
+    for d in folders {
         std::fs::create_dir_all(d)?;
     }
     for n in needs {
@@ -1428,7 +1710,7 @@ impl Draft<'_> {
         for d in path.ancestors() {
             match self.plan.points.get(d) {
                 Some(Point::Way | Point::Real { .. } | Point::Over { .. }) => return,
-                _ if matches!(self.plan.at(d), Place::Open { .. } | Place::Own) => return,
+                _ if matches!(self.plan.point(d), Some((_, Point::Real { .. }))) || self.plan.at(d) == Place::Own => return,
                 _ => {}
             }
             self.put(d.into(), Point::Way);
@@ -1442,6 +1724,10 @@ impl Draft<'_> {
     /// what programs keep in hidden folders. Those take "Permission denied" for
     /// a fault, and "No such file" for a start.
     fn lists(&self, d: &Path) -> bool {
+        // On Windows it is there anyway.
+        if WINDOWS {
+            return false;
+        }
         let yours = self.home.and_then(|h| d.strip_prefix(h).ok()).is_some_and(|rest| !rest.iter().any(hidden));
         yours || DISKS.iter().any(|t| d.starts_with(t))
     }
@@ -1547,29 +1833,29 @@ fn git_data(folder: &Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(&entry).ok()?.is_file() {
         return None;
     }
-    let dir = folder.join(line(&entry)?.strip_prefix("gitdir:")?.trim()).canonicalize().ok()?;
+    let dir = canonical(&folder.join(line(&entry)?.strip_prefix("gitdir:")?.trim())).ok()?;
     if !dir.join("HEAD").is_file() {
         return None;
     }
     if let Some(back) = line(&dir.join("gitdir")) {
-        if dir.join(back.trim()).canonicalize().ok()? != entry {
+        if canonical(&dir.join(back.trim())).ok()? != entry {
             return None;
         }
-        let common = dir.join(line(&dir.join("commondir"))?.trim()).canonicalize().ok()?;
+        let common = canonical(&dir.join(line(&dir.join("commondir"))?.trim())).ok()?;
         // Where Git puts a worktree's: .git/worktrees/NAME.
         let is = dir.parent()? == common.join("worktrees") && common.join("objects").is_dir() && common.join("HEAD").is_file();
         return is.then_some(common);
     }
     let config = line(&dir.join("config"))?;
     let tree = config.lines().find_map(|l| l.trim().strip_prefix("worktree")?.trim_start().strip_prefix('='))?;
-    (dir.join(tree.trim()).canonicalize().ok()? == folder).then_some(dir)
+    (canonical(&dir.join(tree.trim())).ok()? == folder).then_some(dir)
 }
 
 /// What the user knows a private file by: `/tmp/x` where commands have that of
 /// their own, and `~/x` for one in what is home to them.
 pub(crate) fn as_yours(p: &Path, private: &Path, home: &Path) -> Option<PathBuf> {
     if let Ok(rest) = p.strip_prefix(private.join("tmp")) {
-        return (!MAC).then(|| Path::new("/tmp").join(rest));
+        return (!MAC && !WINDOWS).then(|| Path::new("/tmp").join(rest));
     }
     p.strip_prefix(private.join("home")).ok().map(|rest| if rest.as_os_str().is_empty() { home.into() } else { home.join(rest) })
 }
@@ -1601,16 +1887,17 @@ pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
     regular(file)
 }
 
+/// The same on Windows.
+#[cfg(windows)]
+pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
+    regular(platform::sandbox::open_there(at)?)
+}
+
 /// The same: here the system refuses any link on the way.
 #[cfg(target_os = "macos")]
 pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     regular(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY).open(at)?)
-}
-
-#[cfg(windows)]
-pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
-    open_file(at)
 }
 
 #[cfg(test)]
@@ -1654,12 +1941,13 @@ mod tests {
         let mut l = Levels::default();
         assert!(Privilege::ALL.into_iter().all(|p| l.undoes(p).is_none()));
         l.set(Privilege::Read, Level::Allow);
-        assert!(l.undoes(Privilege::Read).is_none());
+        // On Windows it opens them to deleting, too, and the network is open.
+        assert_eq!(l.undoes(Privilege::Read).is_some(), WINDOWS);
         l.set(Privilege::Network, Level::Allow);
-        assert!(l.undoes(Privilege::Read).is_some() && l.undoes(Privilege::Network).is_some());
+        assert!(l.undoes(Privilege::Read).is_some() && l.undoes(Privilege::Network).is_some() != WINDOWS);
         for p in [Privilege::Write, Privilege::Desktop] {
             l.set(p, Level::Allow);
-            assert!(l.undoes(p).is_some());
+            assert_eq!(l.undoes(p).is_some(), limited(p).is_ok());
         }
     }
 }

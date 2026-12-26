@@ -9,15 +9,14 @@
 //! (lab 72). The work dir is the session's own, for temporary files.
 //! Nothing else carries over.
 //!
-//! What a command may do is up to `access` (SANDBOX.md, lab 80). On Linux it is
-//! held to that, by bwrap: it works in its folder without asking, and names
-//! what it needs beyond it (`needs`). Limits without a way to ask were there
-//! before and were taken out again (lab 56). One that can't be held to them
-//! doesn't run, and without bwrap none does. On macOS and Windows commands do
-//! whatever the user can, and each one asks. macOS: zsh under a `sandbox-exec`
-//! profile that denies nothing and only marks it as Cube's (`platform::left`).
-//! Linux: bash (or POSIX sh where there is no bash). Windows: Windows
-//! PowerShell as a plain process in a job (cube-windows `shell`).
+//! What a command may do is up to `access` (SANDBOX.md, labs 80 to 82): it
+//! works in its folder without asking, and names what it needs beyond it
+//! (`needs`). Limits without a way to ask were there before and were taken out
+//! again (lab 56). One that can't be held to them doesn't run. Linux: bash (or
+//! POSIX sh where there is no bash) in bwrap. macOS: zsh under `sandbox-exec`.
+//! Windows: Windows PowerShell with a restricted token, in a job (cube-windows
+//! `shell`). It limits files and variables there, but not the network, so
+//! each command asks as well, unless the user turns that off.
 //!
 //! The shell is Cube's choice, never the user's login shell: the model writes
 //! one syntax, and the user's startup files (~/.zshenv, $BASH_ENV) stay out,
@@ -190,7 +189,7 @@ pub fn launched() -> Option<PathBuf> {
 pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
     let scripting = if cfg!(target_os = "macos") {
         let desktop = access.levels.get(Privilege::Desktop);
-        if access::limited().is_err() || desktop == Level::Allow {
+        if desktop == Level::Allow {
             " `osascript` scripts apps directly (AppleScript or JXA)."
         } else if desktop == Level::Ask {
             " With `desktop` in `needs`, `osascript` scripts apps directly (AppleScript or JXA)."
@@ -270,8 +269,7 @@ fn read_args(args: &Value) -> Result<(&str, f64), String> {
 
 /// Arguments the tool doesn't have, which the model may be counting on.
 fn unknown_args(args: &Value) -> Option<String> {
-    let limited = access::limited().is_ok();
-    let known = |k: &str| ["command", "cmd", "timeout_s"].contains(&k) || limited && ["needs", "why"].contains(&k);
+    let known = |k: &str| ["command", "cmd", "timeout_s", "needs", "why"].contains(&k);
     let unknown: Vec<&str> = args.as_object()?.keys().map(String::as_str).filter(|k| !known(k)).collect();
     (!unknown.is_empty()).then(|| format!("Ignored, not arguments of `{NAME}`: {}.", unknown.join(", ")))
 }
@@ -324,10 +322,8 @@ impl Tools {
 
     fn make_workdir(&mut self) -> Result<(), String> {
         std::fs::create_dir_all(&self.workdir).map_err(|e| format!("Could not create the shell working directory {}: {e}", self.workdir.display()))?;
-        let made = self.workdir.canonicalize().map_err(|e| e.to_string())?;
-        // Without the `\\?\` that canonicalize adds: approvals show this path.
-        #[cfg(windows)]
-        let made = platform::shell::plain_path(&made);
+        // As approvals show it.
+        let made = platform::sandbox::canonical(&self.workdir).map_err(|e| e.to_string())?;
         if self.folder == self.workdir {
             self.folder.clone_from(&made);
         }
@@ -393,7 +389,7 @@ impl Tools {
             let limit = if timeout > TIMEOUT { format!("\nTime limit · {timeout:.0} s") } else { String::new() };
             format!("Working directory · {}{limit}\n\n{}", self.folder.display(), visible(cmd))
         };
-        let extra = self.access.to_ask(needs.clone());
+        let extra = self.access.to_ask(needs.clone(), base.as_ref());
         let question = if !extra.is_empty() {
             // What it needs comes first: that is the decision.
             Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{}\nModel’s reason · {}\n{about}", access::shown(&extra), why(args))))
@@ -426,7 +422,13 @@ impl Tools {
             self.own_tmp = base.is_some() && !self.access.is_granted();
             let was = access::private(&self.workdir).join("tmp");
             if std::fs::read_dir(&was).is_ok_and(|mut d| d.next().is_some()) {
-                let paths = if cfg!(target_os = "macos") { "$TMPDIR and `~` point to your usual folders" } else { "/tmp is the system temporary folder" };
+                let paths = if cfg!(target_os = "macos") {
+                    "$TMPDIR and `~` point to your usual folders"
+                } else if cfg!(windows) {
+                    "$env:TEMP is the user's own"
+                } else {
+                    "/tmp is the system temporary folder"
+                };
                 let moved = format!("Outside the sandbox, {paths}. Earlier temporary files are in {}.", was.display());
                 note = Some(note.map_or(String::new(), |n| n + "\n") + &moved);
             }
@@ -448,9 +450,9 @@ impl Tools {
         self.make_workdir().map_err(failed)?;
         let Some(plan) = self.access.plan(&[], &self.workdir).map_err(failed)? else { return self.view_any(&path, shown, ask) };
         // Where a command would find it: that may be a private folder.
-        let (at, open) = match plan.find(&path, true).1 {
+        let (at, open) = match access::find(&plan, &path).1 {
             Place::Open { at, .. } if at.is_file() => (at, true),
-            _ => (path.canonicalize().map_err(|_| failed(format!("there is no file {shown}")))?, false),
+            _ => (platform::sandbox::canonical(&path).map_err(|_| failed(format!("there is no file {shown}")))?, false),
         };
         if !open {
             let need = json!({ "needs": [format!("read {}", at.display())] });
@@ -458,7 +460,7 @@ impl Tools {
             if !at.is_file() {
                 return Err(failed(format!("there is no file {shown}")));
             }
-            let extra = self.access.to_ask(needs);
+            let extra = self.access.to_ask(needs, Some(&plan));
             if !extra.is_empty() {
                 let q = format!("Show this image to the model?\n{}\n\n{}", access::shown(&extra), visible(&at.to_string_lossy()));
                 match ask(ApprovalScope::Access, &q) {
@@ -500,7 +502,8 @@ impl Tools {
 
     /// A path as the shell would take it: from its folder, `~` as home.
     fn path_of(&self, named: &str) -> PathBuf {
-        if cfg!(target_os = "macos") && let Some(rest) = named.strip_prefix("$TMPDIR/") {
+        let temp: &[&str] = if cfg!(target_os = "macos") { &["$TMPDIR/"] } else if cfg!(windows) { &["$env:TEMP\\", "$env:TEMP/", "%TEMP%\\"] } else { &[] };
+        if !self.access.unlimited() && let Some(rest) = temp.iter().find_map(|t| named.strip_prefix(t)) {
             return access::private(&self.workdir).join("tmp").join(rest);
         }
         self.access.path(named, &self.folder)
@@ -571,7 +574,7 @@ fn why(args: &Value) -> String {
 
 /// Whether a command held to `plan` can start in `folder`, as it sees it.
 fn enter(plan: Option<&Plan>, folder: &Path) -> bool {
-    match plan.map(|p| p.find(folder, true).1) {
+    match plan.map(|p| access::find(p, folder).1) {
         None => can_enter(folder),
         Some(Place::Open { at, .. }) => can_enter(&at),
         // A folder on the way to an open one: home, mostly.
@@ -605,11 +608,12 @@ fn telling(cmd: &str, to: &Path) -> String {
 }
 
 /// As on Unix, but in PowerShell the last statement's success is the exit
-/// code, so it is kept; `exit` and an uncaught `throw` say nothing.
+/// code, so it is kept; `exit` and an uncaught `throw` say nothing. No cmdlet
+/// for the folder: the first one from a module takes 20 ms.
 #[cfg(windows)]
 fn telling(cmd: &str, to: &Path) -> String {
     let to = to.to_string_lossy().replace('\'', "''");
-    format!("{cmd}\n$CubeOk = $?\n[IO.File]::WriteAllText('{to}', (Get-Location -PSProvider FileSystem).ProviderPath)\nif (-not $CubeOk) {{ exit 1 }}")
+    format!("{cmd}\n$CubeOk = $?\n[IO.File]::WriteAllText('{to}', $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)\nif (-not $CubeOk) {{ exit 1 }}")
 }
 
 /// Read what `telling` wrote, once. The command could write anything there: it
@@ -751,9 +755,9 @@ impl Ready {
 
     #[cfg(windows)]
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
-        match platform::shell::run(&telling(cmd, &self.told), &self.folder, Duration::from_secs_f64(timeout), halt) {
+        match platform::shell::run(self.plan.as_deref(), &telling(cmd, &self.told), &self.folder, Duration::from_secs_f64(timeout), halt) {
             Ok(o) => self.ended(cmd, Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr)),
-            Err(e) => Ran::said(e),
+            Err(e) => Ran::said(format!("Not run: {e}")),
         }
     }
 

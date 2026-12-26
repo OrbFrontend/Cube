@@ -3,7 +3,9 @@
 //! the command sees it; what it doesn't name isn't there. The same plan
 //! answers for Cube's own reads (`Plan::find`), so that both follow one rule.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(not(windows))]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -15,7 +17,8 @@ pub enum Privilege {
     /// Reading the user's files outside the work folder.
     Read,
     Network,
-    /// D-Bus, the display, audio, agents, Docker, systemd.
+    /// D-Bus, the display, audio, agents, Docker, systemd; other programs'
+    /// windows and the clipboard.
     Desktop,
     /// Environment variables that aren't on the short list.
     Env,
@@ -40,7 +43,8 @@ pub enum Point {
     Real { at: PathBuf, write: bool },
     /// The same, but what the command changes goes to `changes`.
     Over { at: PathBuf, changes: PathBuf, scratch: PathBuf },
-    /// A folder on the way to another point. It holds nothing else.
+    /// A folder on the way to another point. It holds nothing else, but for
+    /// what `Plan::rest` says.
     Way,
     /// There by name: opening it fails with "Permission denied".
     Shut { dir: bool },
@@ -73,9 +77,25 @@ pub enum Net {
     On,
 }
 
+/// What is at a path that no point names. Only Windows has more than nothing
+/// there: a command sees the machine's own folders, and their permissions say
+/// what it can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rest {
+    #[default]
+    Nothing,
+    /// To be read, if every user of the machine may.
+    Public,
+    /// To be read, if the user may.
+    Read,
+    /// To be changed, if the user may.
+    Write,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     pub points: BTreeMap<PathBuf, Point>,
+    pub rest: Rest,
     /// Points in places that a command could change meanwhile, or that you
     /// agreed to: what is mounted there has to be what was looked at.
     pub held: BTreeSet<PathBuf>,
@@ -100,11 +120,12 @@ pub struct Plan {
 }
 
 /// Links followed for one path, as many as Linux does.
+#[cfg(not(windows))]
 const LINKS: usize = 40;
 
 impl Plan {
     /// The deepest point `path` is at or under.
-    fn point(&self, path: &Path) -> Option<(&Path, &Point)> {
+    pub fn point(&self, path: &Path) -> Option<(&Path, &Point)> {
         path.ancestors().find_map(|a| self.points.get_key_value(a)).map(|(p, point)| (p.as_path(), point))
     }
 
@@ -113,7 +134,8 @@ impl Plan {
         if ["/proc", "/dev"].iter().any(|d| path.starts_with(d)) {
             return Place::Own;
         }
-        let Some((top, point)) = self.point(path) else { return Place::Shut };
+        let rest = || if self.rest == Rest::Nothing { Place::Shut } else { Place::Open { at: path.into(), write: self.rest == Rest::Write } };
+        let Some((top, point)) = self.point(path) else { return rest() };
         match point {
             Point::Real { at, write } => {
                 let rest = path.strip_prefix(top).expect("it is under it");
@@ -122,14 +144,28 @@ impl Plan {
             }
             Point::Over { .. } => Place::Own,
             Point::Way if top == path => Place::Own,
-            Point::Way | Point::Shut { .. } | Point::Link(_) => Place::Shut,
+            Point::Way => rest(),
+            Point::Shut { .. } | Point::Link(_) => Place::Shut,
         }
+    }
+
+    /// The same on Windows, where a path is itself or nothing: the system says
+    /// where it leads.
+    #[cfg(windows)]
+    pub fn find(&self, path: &Path, follow: bool) -> (PathBuf, Place) {
+        let out = match (path.parent(), path.file_name()) {
+            (Some(up), Some(name)) if !follow => resolved(up).join(name),
+            _ => resolved(path),
+        };
+        let place = self.at(&out);
+        (out, place)
     }
 
     /// Where `path`, which is absolute, leads the command: the path without
     /// links and dots, and what is there. A link at its end is followed only
     /// if `follow`. A link leads where the command would get, not where it
     /// leads outside.
+    #[cfg(not(windows))]
     pub fn find(&self, path: &Path, follow: bool) -> (PathBuf, Place) {
         let mut out = PathBuf::from("/");
         let mut rest: VecDeque<OsString> = names(path).collect();
@@ -160,6 +196,7 @@ impl Plan {
     }
 
     /// Where the link at `path` leads, if there is one.
+    #[cfg(not(windows))]
     fn link(&self, path: &Path) -> Option<PathBuf> {
         match self.points.get(path) {
             Some(Point::Link(to)) => return Some(to.clone()),
@@ -173,7 +210,41 @@ impl Plan {
     }
 }
 
+/// `path` without links or dots, as paths in a plan are written.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(|p| plain(&p))
+}
+
+/// The same as far as `path` exists: a link must not hide where it leads.
+pub fn resolved(path: &Path) -> PathBuf {
+    let mut there = path;
+    let mut rest = vec![];
+    loop {
+        if let Ok(real) = canonical(there) {
+            return rest.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match (there.parent(), there.components().next_back()) {
+            (Some(up), Some(Component::Normal(name))) => {
+                rest.push(name.to_os_string());
+                there = up;
+            }
+            _ => return path.into(),
+        }
+    }
+}
+
+/// `C:\dir` for `\\?\C:\dir`, the verbatim form `canonicalize` gives on Windows,
+/// which not every program takes. Other paths stay.
+pub fn plain(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// The names in a path, `..` included.
+#[cfg(not(windows))]
 fn names(path: &Path) -> impl Iterator<Item = OsString> + '_ {
     path.components().filter_map(|c| match c {
         Component::Normal(n) => Some(n.to_os_string()),
@@ -209,6 +280,41 @@ mod tests {
         assert_eq!(find("/work/a/loop").1, Place::Shut);
         assert_eq!((find("/").1, find("/proc/self/fd").1, find("/etc/x").1), (Place::Own, Place::Own, Place::Shut));
         assert_eq!(plan.find(Path::new("/work/a/out"), false), open("a/out", true), "the link itself");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Links, letter case and dots don't get around a point.
+    #[test]
+    fn a_path_leads_where_windows_says() {
+        let dir = std::env::temp_dir().join(format!("cube-plan-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Work/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("Work/RULES.md"), "x").unwrap();
+        let dir = canonical(&dir).unwrap();
+        assert!(!dir.to_string_lossy().starts_with(r"\\"), "{dir:?}");
+        let link = dir.join("Work").join("out");
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(dir.join("other")).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let mut plan = Plan { rest: Rest::Read, ..Plan::default() };
+        plan.points.insert(dir.join("Work"), Point::Real { at: dir.join("Work"), write: true });
+        plan.points.insert(dir.join("Work/RULES.md"), Point::Real { at: dir.join("Work/RULES.md"), write: false });
+        let find = |p: &str| plan.find(&dir.join(p), true);
+        let open = |p: &str, write| (dir.join(p), Place::Open { at: dir.join(p), write });
+        assert_eq!(find("WORK/new/f"), open("Work/new/f", true));
+        assert_eq!(find("work/SUB/../rules.MD"), open("Work/RULES.md", false));
+        assert_eq!(find("Work/out/f"), open("other/f", false), "a link leads where it leads");
+        assert_eq!(plan.find(&link, false), open("Work/out", true), "the link itself");
+        assert_eq!(find("other"), open("other", false));
+        plan.points.insert(dir.clone(), Point::Way);
+        assert_eq!((plan.find(&dir.join("other"), true), plan.at(&dir)), (open("other", false), Place::Own), "a folder on the way closes nothing");
+        plan.rest = Rest::Nothing;
+        assert_eq!(plan.at(&dir.join("other")), Place::Shut);
+        let _ = std::fs::remove_dir(link);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -24,7 +24,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
-pub use cube_frame::sandbox::{Limits, Net, Place, Plan, Point, Privilege};
+pub use cube_frame::sandbox::{Limits, Net, Place, Plan, Point, Privilege, Rest, canonical, resolved};
 
 /// All of them, wherever bwrap works. Where it doesn't, nothing runs.
 pub fn limits() -> Limits {

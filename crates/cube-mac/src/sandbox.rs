@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-pub use cube_frame::sandbox::{Limits, Net, Place, Plan, Point, Privilege};
+pub use cube_frame::sandbox::{Limits, Net, Place, Plan, Point, Privilege, Rest, canonical, resolved};
 
 /// All of them: `sandbox-exec` comes with macOS.
 pub fn limits() -> Limits {

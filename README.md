@@ -45,17 +45,19 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 ## Shell access
 
-On macOS and Linux, Cube runs commands in a sandbox by default. Commands can edit files in the folder where you started Cube, or the entire repository if you started inside one, commits included. Starting in your home folder gives commands no automatic access to your personal files. Use `/cd` before your first message to choose a work folder.
+Cube runs commands in a sandbox by default. Commands can edit files in the folder where you started Cube, or the entire repository if you started inside one, commits included. Starting in your home folder gives commands no automatic access to your personal files. Use `/cd` before your first message to choose a work folder.
 
 In **Settings › Shell access**, choose **Block**, **Ask** or **Allow** for each permission. By default, Cube asks before a command reads or changes other personal files, connects to the network, uses apps and services or reads extra environment variables.
 
 - **Allow once** grants the access shown for this request.
 - **Allow all shell requests this session** grants every permission set to **Ask** for Cube and its background agents. If nothing is set to **Block**, subsequent commands run outside the sandbox.
 
+On Windows, the sandbox limits files and environment variables, but not the network or every app and service. Cube therefore also asks before each command, unless you set **Run commands** to **Allow**. To open a folder to commands, Cube adds entries to its permissions, which stay after Cube quits. `cube permissions` lists them and `cube permissions --remove` takes them off.
+
 See [Shell access details](SANDBOX.md) for exceptions and platform differences.
 
 ## Safety
-1. On Windows, shell commands run with your permissions. Cube asks before each one unless you allow the whole session, or set **Shell access** to Allow.
+1. On Windows, shell commands always have network access, and can read files that every user of the computer can read. That often includes other drives.
 2. Cube doesn't ask before it clicks or types, on any platform. That includes sending, paying and deleting, and anything it types into a terminal, which runs outside the sandbox. Turn off `computer` in **Settings › Tools** if you only want the shell.
 3. Don't leave it alone on a machine with data you can't afford to lose.
 4. If you can't be arsed to use a VM, run Cube under a different user account.

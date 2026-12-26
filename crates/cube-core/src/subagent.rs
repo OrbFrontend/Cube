@@ -2183,7 +2183,7 @@ pub(crate) fn folder_question(tool: &str, args: &Value, folder: &Path, access: &
     if tool != START || !folder.is_dir() || access.has_folder(folder) {
         return Ok(None);
     }
-    let folder = &folder.canonicalize().map_err(|e| e.to_string())?;
+    let folder = &platform::sandbox::canonical(folder).map_err(|e| e.to_string())?;
     let there = Access { works_in: Some(folder.into()), ..access.clone() };
     let Some(work) = there.work_folder() else { return Err(format!("{} can't be an agent's folder: name one inside it", folder.display())) };
     let what = access.lending(&work)?;

@@ -128,7 +128,12 @@ const START: &str = "  1. Run cube setup to check what Cube can reach.";
 const PLATFORM_USAGE: &str = r#"
 
 Windows setup
-  cube setup                 Check accessibility, capture, input, and the shell"#;
+  cube setup                 Check accessibility, capture, input, and the shell
+  cube permissions           List the files and folders whose permissions have entries
+                             of Cube's, which open them to its shell commands only
+  cube permissions --remove [PATH...]
+                             Take the entries off, off all of them or off PATH.
+                             Do this before you delete Cube."#;
 
 #[cfg(target_os = "macos")]
 const START: &str = "  1. Allow your terminal app in System Settings › Privacy & Security under\n     Accessibility, Screen Recording and Input Monitoring.";
@@ -301,6 +306,8 @@ fn run() -> Result<(), String> {
         }
         #[cfg(not(target_os = "macos"))]
         "setup" => a.done().and_then(|_| setup()),
+        #[cfg(windows)]
+        "permissions" => permissions(a),
         #[cfg(target_os = "linux")]
         "grant-capture" => a.done().and_then(|_| grant_capture()),
         #[cfg(target_os = "linux")]
@@ -705,6 +712,38 @@ fn ocr(a: Args) -> Result<(), String> {
     }
     eprintln!("{} marks in {} ms", marks.len(), t.elapsed().as_millis());
     Ok(())
+}
+
+/// What Cube added to the permissions of files and folders, listed or taken off.
+#[cfg(windows)]
+fn permissions(mut a: Args) -> Result<(), String> {
+    let remove = a.flag("--remove");
+    a.no_options()?;
+    let own = config::dir();
+    if !remove {
+        a.done()?;
+        let all = access::opened(&own);
+        all.iter().for_each(|p| println!("{}", p.display()));
+        if all.is_empty() {
+            println!("Cube has not changed the permissions of any files or folders.");
+        }
+        return Ok(());
+    }
+    let named = a.rest.iter().map(|p| platform::sandbox::canonical(p.as_ref()).or_else(|_| std::path::absolute(p)).map_err(|e| format!("{p}: {e}")));
+    let named = named.collect::<Result<Vec<_>, _>>()?;
+    let done = access::restore(&own, &if named.is_empty() { access::opened(&own) } else { named }, &|| false);
+    let mut failed = 0;
+    for (p, result) in &done {
+        match result {
+            Ok(true) => println!("{} {}", os::YES, p.display()),
+            Ok(false) => println!("- {} isn't there any more. If you moved it, name its new place after --remove", p.display()),
+            Err(e) => {
+                failed += 1;
+                println!("{} {e}", os::NO);
+            }
+        }
+    }
+    if failed > 0 { Err(format!("{failed} of {} could not be done", done.len())) } else { Ok(()) }
 }
 
 /// `cube setup`: switch on what Cube needs (KDE may show dialogs).

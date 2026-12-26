@@ -211,6 +211,10 @@ fn contract() {
     // be held to it as asked, so nothing runs. Without a plan: to nothing.
     let _: fn(Option<&crate::sandbox::Plan>, &[std::ffi::OsString], &std::path::Path) -> Result<crate::sandbox::Boxed, String> = crate::sandbox::command;
     let _: fn(crate::sandbox::Boxed) -> std::process::Command = |b| b.command;
+    // A path without links or dots, as plans have them, and the same as far as
+    // it exists.
+    let _: fn(&std::path::Path) -> std::io::Result<std::path::PathBuf> = crate::sandbox::canonical;
+    let _: fn(&std::path::Path) -> std::path::PathBuf = crate::sandbox::resolved;
 
     let _ = (wins, Duration::ZERO);
 
@@ -229,9 +233,20 @@ fn contract() {
     #[cfg(windows)]
     {
         use std::path::{Path, PathBuf};
+        use crate::sandbox::{Place, Plan};
         use crate::shell;
 
-        let _: fn(&str, &Path, Duration, &dyn Fn() -> bool) -> Result<shell::Output, String> = shell::run;
+        // A command in a folder, held to a plan; without one, to nothing.
+        let _: fn(Option<&Plan>, &str, &Path, Duration, &dyn Fn() -> bool) -> Result<shell::Output, String> = shell::run;
+        // What the plan says is at a path, as far as the file's permissions,
+        // which decide there, bear it out.
+        let _: fn(&Plan, &Path, Place) -> Place = crate::sandbox::settled;
+        // The files and folders whose permissions a plan adds entries to, and
+        // how to take them off.
+        let _: fn(&Plan) -> Vec<&Path> = crate::sandbox::marked;
+        let _: fn(&Path, &dyn Fn() -> bool) -> Result<(), String> = crate::sandbox::close;
+        // The file at a path without links, if that is the one that opens.
+        let _: fn(&Path) -> std::io::Result<std::fs::File> = crate::sandbox::open_there;
         let _: fn(&Path) -> PathBuf = shell::plain_path;
         let _: fn(&str) -> std::io::Result<String> = session::console_line;
         let _: fn() -> Option<String> = clipboard::text;

@@ -2,17 +2,17 @@
 
 ## Summary
 
-On Linux and macOS, Cube runs shell commands in a sandbox by default. You can choose **Block**, **Ask** or **Allow** for each permission in **Settings › Shell access**. Windows runs commands with your permissions. There, **Shell access** has one choice: ask before each command, or don't.
+Cube runs shell commands in a sandbox by default. You can choose **Block**, **Ask** or **Allow** for each permission in **Settings › Shell access**. On Windows, two of the five can't be limited without an administrator: **Network** and **Desktop and services** say **Not limited on Windows**. There, Cube also asks before each command, unless you set **Run commands** to **Allow**.
 
 - By default, commands can read and edit files in the work folder, run installed programs and save temporary files. Inside a Git repository, the work folder covers the whole repository. Starting Cube in your home folder gives commands no work folder.
 - **Allow once** grants the permissions shown in the prompt for that request. **Allow all shell requests this session** grants every permission set to Ask for Cube and its background agents until the session ends.
-- When all five permissions are allowed, commands run outside the sandbox with your permissions.
+- When every permission that your system can limit is allowed, commands run outside the sandbox with your permissions.
 
 **Desktop actions run outside the sandbox, and don't ask.** Cube can use the `computer` tool to open a terminal and type commands there. See [What this doesn't stop](#what-this-doesnt-stop).
 
 ## Before the sandbox
 
-The original Linux shell used `bwrap --bind / /`, which gave commands access to your files, network and sockets. The macOS profile tracked processes without restricting them. See [lab 80](lab/80-shell-access.md) and [lab 81](lab/81-shell-access-macos.md) for the December 2026 measurements and [What changed while building](#what-changed-while-building) for implementation details. The design also drew on [openai/codex](https://github.com/openai/codex) at `2c3aa99`.
+The original Linux shell used `bwrap --bind / /`, which gave commands access to your files, network and sockets. The macOS profile tracked processes without restricting them. See [lab 80](lab/80-shell-access.md), [lab 81](lab/81-shell-access-macos.md) and [lab 82](lab/82-shell-access-windows.md) for the December 2026 measurements and [What changed while building](#what-changed-while-building) for implementation details. The design also drew on [openai/codex](https://github.com/openai/codex) at `2c3aa99`.
 
 | From a command | Before | Prototype |
 |---|---|---|
@@ -38,9 +38,9 @@ Commands also inherited Cube's whole environment, including tokens and `SSH_AUTH
 | Setting | Available by default | What the setting controls |
 |---|---|---|
 | **Change files** | Work folder, session files and temporary files | Creating, editing and deleting files elsewhere |
-| **Read personal files** | Work folder, system folders and installed programs | Reading other personal files, including those on other drives |
-| **Network** | Private loopback within a command on Linux | Connections to the internet, your local network and services on this computer |
-| **Desktop and services** | No desktop access | Apps and services such as AppleScript and Keychain on macOS, D-Bus and systemd on Linux, and Docker on both |
+| **Read personal files** | Work folder, system folders and installed programs. On Windows, also whatever every user of the computer can read | Reading other personal files, including those on other drives |
+| **Network** | Private loopback within a command on Linux. Everything on Windows | Connections to the internet, your local network and services on this computer |
+| **Desktop and services** | No desktop access. On Windows, no clipboard and few services | Apps and services such as AppleScript and Keychain on macOS, D-Bus and systemd on Linux, and Docker on both |
 | **Environment variables** | Basic variables such as PATH and HOME | Additional variables that may contain passwords or tokens |
 
 **Block** denies extra access. **Ask** lets you decide when a command requests it. **Allow** grants that permission to every command.
@@ -152,7 +152,7 @@ A sandbox that makes Cube slower gets turned off. In order of what they cost:
 
 1. **Waiting for you.** Commands inside their limits never ask. One question covers all of a command's needs.
 2. **Extra model calls.** The tool description says what is open, so the first command can already name its needs. A blocked host is named in the result, so one more call is enough. Unnamed hosts are asked about while the connection waits.
-3. **Start-up.** The prototype adds about 15 ms to each command. Measure what each argument costs, and keep what commands have in common. Target: at most 10 ms over today, at the median. **Met** for commands that change nothing in the project: about 9 ms over the same code without a sandbox, of which 1 ms is the plan. **Not met** for those that do: 14 ms, as the git that Cube then asks what is ignored has a sandbox of its own. The plan is made for each command, since what is in your folders changes; what is kept is the empty folders and names that it mounts everything on. And Cube used to notice the end of a command up to 20 ms late: without that, a command in the sandbox now takes less time than one without did before.
+3. **Start-up.** The prototype adds about 15 ms to each command. Measure what each argument costs, and keep what commands have in common. Target: at most 10 ms over today, at the median. **Not met** on Windows: 45 ms, on top of the 0.2 s that PowerShell takes to start. On Linux, **met** for commands that change nothing in the project: about 9 ms over the same code without a sandbox, of which 1 ms is the plan. **Not met** for those that do: 14 ms, as the git that Cube then asks what is ignored has a sandbox of its own. The plan is made for each command, since what is in your folders changes; what is kept is the empty folders and names that it mounts everything on. And Cube used to notice the end of a command up to 20 ms late: without that, a command in the sandbox now takes less time than one without did before.
 
 ## Per OS
 
@@ -205,17 +205,23 @@ To handle (all done, but older `bwrap` versions weren't run):
 
 | Privilege | Without an administrator | With a one-time setup, as Codex does |
 |---|---|---|
-| Change files | Yes: write-restricted token and folder permissions | Yes |
+| Change files | Yes: restricted token and folder permissions | Yes |
 | Environment | Yes | Yes |
-| Read personal files | No | Yes: separate local users |
+| Read personal files | Yes, except what every user of the computer can read | Yes: separate local users |
 | Network | No: variables only, easily bypassed | Yes: firewall rules for those users |
-| Desktop and services | Partly: private desktop; clipboard and services remain | Partly |
+| Desktop and services | Partly: private desktop, no clipboard, few services | Partly |
 
-Start with the first column. It should avoid what broke the AppContainer (labs 22 and 56), since reads stay yours. That needs testing with PowerShell 5.1.
+The first column is built (`cube-windows/src/sandbox.rs`, `grants.rs`). Windows checks each file twice for a command: once for you, and once for the identifiers (SIDs) that Cube put in the command's token. Cube makes one up for each folder it opens and adds an entry with it to the folder's permissions.
 
-- A privilege that can't be enforced shows as **Not limited on Windows**, never as Block or Ask. Commands therefore keep asking one by one there, unless you turn that off.
-- The permissions stay on your folders after Cube quits, so Cube has to record them and be able to remove them.
-- Folders that anyone may write to stay writable.
+- **The plan was a write-restricted token, which leaves reading alone. It doesn't stop deleting**: Windows doesn't count that as writing, so a command could delete or move away anything of yours. The token is fully restricted instead, and so limits reading too. With **Read personal files** on Allow it can only be the write-restricted one. The setting warns you.
+- **A privilege that can't be enforced shows as Not limited on Windows**, never as Block or Ask. So commands still ask one by one, unless you turn that off.
+- **What every user may read or change stays open**: Windows, installed programs, and often whole folders on other drives, whose permissions are usually wide. Commands don't run at all if Cube's settings folder is among them. Disks without permissions (FAT, exFAT) are open too.
+- **The entries stay on your folders after Cube quits.** They give nothing to anyone but Cube's commands. Cube notes the paths in `opened-to-commands.txt` in its settings folder before it adds any. `cube permissions` lists them and `cube permissions --remove` takes them off.
+- **The first command in a folder waits for the entries**: 3 to 5 s for 50,000 files, then 0.2 s for each new run of Cube.
+- **A file moved into the work folder stays closed**, as it keeps its old permissions. The command has to ask for it.
+- **Some things fail in the sandbox**: programs that use Windows' own TLS (`curl.exe`, `Invoke-WebRequest`, cargo's downloads), named pipes (Node's `exec`, Python's `multiprocessing`), `Start-Job`, WMI, WSL, Docker and the clipboard. The tool description says so, and a command can ask for `everything`. Git, npm, Node, Python, Java and cargo builds work.
+- Network drives take `everything`.
+- Cube's sandbox can't run inside itself.
 
 Codex's setup for the second column is about 5,800 lines for users and setup alone. Decide on it after the first column is in use.
 
@@ -228,7 +234,7 @@ In **Settings › Shell access**, one row per privilege, each with its help and 
 "shell_also": { "write": [], "read": ["~/datasets"], "hosts": ["github.com"], "env": ["JAVA_HOME"] }
 ```
 
-On Windows neither has an effect yet, and there is one row, **Run commands**: Ask or Allow (`"ask_commands": false`).
+On Windows, `network`, `desktop` and `hosts` have no effect, and there is one more row, **Run commands**: Ask or Allow (`"ask_commands": false`).
 
 - A value Cube can't read counts as Block, with a line in the log.
 - Only the TUI and the file change these. The socket gets no message for it.
@@ -243,6 +249,7 @@ On Windows neither has an effect yet, and there is one row, **Run commands**: As
 | `cube-core/src/access.rs` (new) | Levels, needs, the work folder's bounds, path mapping, `may_read`, `may_write`. No OS code |
 | `cube-platform/src/contract.rs` | `sandbox::limits()`: for each privilege, enforced or why not. `sandbox::command(&Plan)` |
 | `cube-linux`, `cube-mac`, `cube-windows`: `sandbox.rs` (new) | Turn a `Plan` into a process. `sandbox_args` and `profile` move out of `tools.rs` |
+| `cube-windows/src/grants.rs` (new) | The entries in the permissions of folders: add, find and remove them |
 | `cube-core/src/tools.rs` | `needs`, `why`, the approval text, what a result says of the sandbox, `view_image` through `access` |
 | `cube-core/src/ambient.rs`, `examples/README.md` | An approval scope for access, with its choices. New choices for an existing field, so `PROTOCOL` stays |
 | `cube-core/src/subagent.rs` | Agents share the session's settings and its `s`; `folder` is checked |
@@ -266,7 +273,7 @@ The tool description states facts only ("Can change files in /path. No network."
 1. (Done) **Linux, files and services.** `access.rs`, the arguments above, environment, seccomp, `needs`, `view_image`. Network is all or nothing: `network *` or none. This closes every hole in the first table.
 2. (Done) **macOS**, the same.
 3. (Done) **Network by host**, on both.
-4. **Windows**, first column.
+4. (Done) **Windows**, first column.
 5. Decide on the Windows setup.
 
 Default to Ask on each OS as its step lands.
@@ -283,7 +290,7 @@ Each runs a real command and checks from outside:
 - A sandbox that can't start: the command doesn't run.
 - `view_image` on a hidden path, and on a link to one.
 
-They are in `cube-core/src/sandbox_tests.rs`, for both systems; what only a Mac has is in its module `mac`. CI now installs bubblewrap, and the tests fail there without it instead of returning early (lab 62).
+They are in `cube-core/src/sandbox_tests.rs`, for Linux and macOS; what only a Mac has is in its module `mac`. Those for Windows are in `sandbox_tests_windows.rs`, with a stand-in home: entries would stay on your own. CI now installs bubblewrap, and the tests fail there without it instead of returning early (lab 62).
 
 Then a day of ordinary work, counting prompts and blocked commands: in this repository, and from home with documents, pictures and downloads. If needs are asked for more than a few times an hour, the defaults are wrong.
 
@@ -293,6 +300,8 @@ Then a day of ordinary work, counting prompts and blocked commands: in this repo
 - **Code you run later.** A command can change a build script, a test, a `Makefile` or a Git hook in the project, and you run it outside. Review the diff, which doesn't show hooks.
 - **Sending data to an approved host.** `github.com` accepts uploads from anyone with an account.
 - **Your model provider.** It sees everything a command prints. Security rules redact known patterns only.
+- **The network on Windows.** A command can send whatever it can read. Reading is limited, the network isn't.
+- **Other programs on Windows.** Explorer, WMI, WSL and the task scheduler refused to start something for a command. Any program of yours that takes orders from others, through a local port for example, could still do it.
 - **Kernel bugs.** Commands share your kernel. On macOS, Apple calls `sandbox-exec` deprecated and doesn't document its rules: the tests are what tells if an update changes them.
 
 ## Decided

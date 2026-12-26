@@ -47,6 +47,10 @@ impl Fake {
     pub(crate) fn config(&self, model: &str) -> Config {
         let mut c = Config { settings_only: true, endpoint: self.url.clone(), notify: false, ..Config::default() };
         c.set_model(crate::config::Role::Cube, model);
+        if cfg!(windows) {
+            // Or its commands would add to the permissions of your own files.
+            crate::access::Privilege::ALL.into_iter().for_each(|p| c.shell_access.set(p, crate::access::Level::Allow));
+        }
         c
     }
 

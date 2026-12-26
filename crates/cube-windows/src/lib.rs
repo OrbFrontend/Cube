@@ -11,6 +11,7 @@
 pub mod ax;
 pub mod clipboard;
 mod dup;
+mod grants;
 pub mod input;
 pub mod ocr;
 pub use cube_frame::{files, output};

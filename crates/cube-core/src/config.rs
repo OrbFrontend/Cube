@@ -81,8 +81,8 @@ pub struct Config {
     /// Older configs: the shell tool's switch.
     #[serde(rename = "code_tools", skip_serializing)]
     pub legacy_shell: Option<bool>,
-    /// Ask before each shell command where nothing can limit them (Windows).
-    /// Elsewhere `shell_access` says what is asked about.
+    /// Ask before each shell command where not all they do can be limited
+    /// (Windows). Elsewhere `shell_access` alone says what is asked about.
     pub ask_commands: bool,
     /// What shell commands may do: a level for each privilege (`access`).
     pub shell_access: crate::access::Levels,
@@ -440,7 +440,7 @@ impl Config {
         crate::access::Access {
             levels: self.shell_access.clone(),
             also: self.shell_also.clone(),
-            asks_each: self.ask_commands && crate::access::limited().is_err(),
+            asks_each: self.ask_commands && !crate::access::all_limited(),
             granted,
             works_in: crate::tools::launched(),
             keys: self.api_keys.values().cloned().chain(in_use).chain([self.speech_key.clone()]).filter(|k| !k.trim().is_empty()).collect(),
@@ -831,13 +831,13 @@ mod tests {
         assert!(c.request_options.is_empty());
     }
 
-    /// Where nothing limits commands, Cube asks before each until you say otherwise.
+    /// Where not all is limited, Cube asks before each command until you say otherwise.
     #[test]
     fn commands_without_limits_ask_first() {
         let asks = |json: &[u8]| Config::parse(json).unwrap().access(Default::default()).asks_always();
-        let unlimited = crate::access::limited().is_err();
-        assert_eq!(asks(b"{}"), unlimited);
-        assert_eq!(asks(br#"{"ask_before": "never"}"#), unlimited, "an older Cube's setting, for more than commands");
+        let some = !crate::access::all_limited();
+        assert_eq!(asks(b"{}"), some);
+        assert_eq!(asks(br#"{"ask_before": "never"}"#), some, "an older Cube's setting, for more than commands");
         assert!(!asks(br#"{"ask_commands": false}"#));
     }
 

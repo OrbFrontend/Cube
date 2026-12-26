@@ -94,6 +94,10 @@ pub fn notify(title: &str, text: &str) {
     let title = title.to_string();
     let text: String = text.chars().take(200).collect();
     std::thread::spawn(move || {
+        // COM for as long as Cube runs. This thread would only share another's,
+        // and Cube crashed when that one ended while a notification was sent.
+        static COM: std::sync::Once = std::sync::Once::new();
+        COM.call_once(|| _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() });
         let _ = notify_rust::Notification::new().summary(&title).body(&text).appname("Cube").show();
     });
 }
@@ -160,13 +164,15 @@ pub fn setup() -> Vec<(bool, String, String)> {
     let cap = ds.first().is_some_and(|d| screen::capture_display(d, &[], 320).is_ok());
     let hooks = crate::watch::start();
     let ocr = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().is_ok();
-    let shell = crate::shell::check();
+    let shell = crate::shell::check(false);
+    let sandbox = crate::shell::check(true);
     let mut out = vec![
         check(ua, "UI Automation · read and operate app controls".into(), "UI Automation didn't start: COM is unavailable to this process."),
         check(cap, format!("Screen capture · {} display{}", ds.len(), if ds.len() == 1 { "" } else { "s" }), "Screen capture failed: is the session remote and minimized?"),
         check(hooks, "Input hooks · detect takeover, Esc and the pause gesture".into(), "Windows refused the low-level input hooks."),
         check(ocr, "Text recognition · Windows OCR".into(), "Add a language with OCR support in Settings › Time & language › Language & region."),
         (shell.is_ok(), "Shell commands · Windows PowerShell".into(), shell.err().unwrap_or_default()),
+        (sandbox.is_ok(), "Shell sandbox · limit which files commands change".into(), sandbox.err().unwrap_or_default()),
     ];
     if screen_unavailable().is_some() {
         out.push((false, "Desktop in front".into(), "Unlock the screen, then run cube setup again.".into()));
