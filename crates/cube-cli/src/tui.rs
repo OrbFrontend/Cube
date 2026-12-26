@@ -915,7 +915,7 @@ impl Pane {
 #[derive(Clone, Copy, Default)]
 struct LogView {
     /// Keep the first line of this entry on this row, which may be out of
-    /// view. None: the newest lines, or the open entry once they push it up.
+    /// view. None: at the end, so new entries move it along, an open one too.
     hold: Option<(u64, isize)>,
     /// An entry was just opened: scroll as little as shows it.
     reveal: bool,
@@ -2867,8 +2867,9 @@ impl App {
             Hit::Entry(id, row) => {
                 self.flash = None;
                 self.expanded = if self.expanded == Some(id) { None } else { Some(id) };
+                // At the end it stays there, if the opened entry fits.
                 let v = self.log_view.get_mut();
-                (v.hold, v.reveal) = (Some((id, row.max(0))), true);
+                (v.hold, v.reveal) = (v.hold.map(|_| (id, row.max(0))), true);
             }
             Hit::Told => {
                 self.flash = None;
@@ -3465,16 +3466,12 @@ impl App {
         let line = |i: usize| if open.is_some_and(|o| o < i) { i + tall - 1 } else { i };
         let max = line(n).saturating_sub(rows);
         let reveal = |top: usize| open.map_or(top, |o| top.max((line(o) + tall).saturating_sub(rows)).min(line(o)));
-        let newest = reveal(max);
         let mut v = self.log_view.get();
-        let top = match v.hold {
-            None => newest,
-            Some((id, row)) => {
-                let i = (id.saturating_sub(s.log_dropped()) as usize).min(n);
-                let top = (line(i) as isize - row).clamp(0, max as isize) as usize;
-                if v.reveal { reveal(top) } else { top }
-            }
-        };
+        let top = v.hold.map_or(max, |(id, row)| {
+            let i = (id.saturating_sub(s.log_dropped()) as usize).min(n);
+            (line(i) as isize - row).clamp(0, max as isize) as usize
+        });
+        let top = if v.reveal { reveal(top) } else { top };
         let end = top + rows;
         let (mut lines, mut hits) = (vec![], vec![]);
         for i in (0..n).filter(|&i| line(i + 1) > top && line(i) < end) {
@@ -3488,8 +3485,8 @@ impl App {
             lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
             hits.resize(lines.len(), hit);
         }
-        // Where it would be anyway isn't held: new entries move it along.
-        v.hold = (top != newest).then_some(v.first);
+        // The end isn't held: new entries move it along.
+        v.hold = (top != max).then_some(v.first);
         (v.reveal, v.rows, v.width) = (false, rows, width);
         self.log_view.set(v);
         let newer = (0..n).filter(|&i| line(i) >= end).count();
@@ -5961,6 +5958,49 @@ mod tests {
         // ↑ opens from what is on screen, not from the newest.
         press(&mut a, KeyCode::Up);
         assert_eq!(a.expanded, Some(8));
+    }
+
+    /// At its end, the log follows new entries even while one is open.
+    #[test]
+    fn the_log_follows_with_an_entry_open() {
+        let size = (110, 20);
+        let (w, h) = size;
+        let reply = |n: usize| (1..=n).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let add = |a: &App, kind, text: &str| a.shared.lock().push_log(ambient::Entry::new("14:30:00", kind, text));
+        let follows = |a: &App| {
+            for i in 0..30 {
+                add(a, Kind::Info, &format!("later {i}."));
+                let now = sized(a, w, h);
+                assert!(now.contains(&format!("later {i}.")), "{now}");
+            }
+            assert!(a.expanded.is_some(), "it stays open");
+        };
+        // Opened at the end, by key or by click.
+        for by_click in [false, true] {
+            let mut a = app(Screen::Home);
+            add(&a, Kind::Tell, &reply(30));
+            let before = sized(&a, w, h);
+            if by_click {
+                click(&mut a, (30, before.lines().position(|l| l.contains("word1 ")).unwrap() as u16));
+            } else {
+                press(&mut a, KeyCode::Up);
+            }
+            assert!(sized(&a, w, h).contains("word30"));
+            follows(&a);
+        }
+        // Too tall to fit, it stays at its start until you scroll to the end.
+        let mut a = app(Screen::Home);
+        add(&a, Kind::Tell, &reply(200));
+        sized(&a, w, h);
+        press(&mut a, KeyCode::Up);
+        sized(&a, w, h);
+        add(&a, Kind::Info, "while you read");
+        let start = sized(&a, w, h);
+        assert!(start.contains("word1 ") && !start.contains("while you read"), "{start}");
+        for _ in 0..20 {
+            wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollDown);
+        }
+        follows(&a);
     }
 
     /// A question longer than its box scrolls while you answer.
