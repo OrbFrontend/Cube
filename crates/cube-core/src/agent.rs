@@ -1929,6 +1929,16 @@ impl Ctx {
         Ok(())
     }
 
+    /// Before a real click at (gx, gy): bring the window there forward if it
+    /// would keep the click to itself (`ax::takes_click`). The view after
+    /// that, or None: nothing had to come forward.
+    fn come_forward(&mut self, pid: i32, (gx, gy): (f64, f64)) -> Result<Option<Frame>, String> {
+        // Another app's menu or panel over the window isn't in the list.
+        let Some(w) = screen::topmost_at(gx, gy).filter(|w| w.pid == pid && !ax::takes_click(w)) else { return Ok(None) };
+        bring_window(&w);
+        self.capture().map(Some)
+    }
+
     pub(crate) fn release_cursor(&mut self) {
         if let Some(lease) = self.lease.take()
             && lease.still_owned(platform::watch::user_input_since(lease.since), input::cursor_location()) {
@@ -2066,6 +2076,18 @@ impl Ctx {
             && let Err(why) = self.prepare_borrow(&[(gx, gy)]) {
                 return refused(before, why);
             }
+        let forward = if route == Route::Global && kind != "scroll" { self.come_forward(pid, (gx, gy))? } else { None };
+        if let Some(now) = &forward
+            && (self.switched || screen::diff_near(before, now, (x, y)) > 0.02) {
+                let why = "Nothing clicked: this window was in the background and had to come forward first, which changed what is at the point. Look again";
+                if pid != self.pid {
+                    self.adopt(pid);
+                    return refused(&self.capture()?, why);
+                }
+                return refused(now, why);
+            }
+        // From here on, its coming forward is no effect of the click.
+        let before = forward.as_ref().unwrap_or(before);
         // A click into a text field shows little more than a caret: keyboard
         // focus landing there is the effect to look for. If the hit test
         // above found nothing of the app (another window covered it, and

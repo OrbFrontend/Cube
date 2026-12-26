@@ -514,6 +514,24 @@ pub fn raise_window(win: &WindowInfo) -> Result<(), Error> {
     check(unsafe { w.perform_action(&cfstr("AXRaise")) }, "AXRaise")
 }
 
+/// Whether a click in `win` reaches the app. macOS keeps the first click in
+/// an ordinary window without the keyboard focus to itself: it only brings
+/// the window forward (opensky e3f2401). True when nothing says.
+pub fn takes_click(win: &WindowInfo) -> bool {
+    let app = app_element(win.pid);
+    let _limit = limit(&app, 0.5);
+    let Some(w) = children(&app).into_iter().find(|w| window_number(w) == Some(win.id)) else { return true };
+    // Palettes and other small helpers take the first click as it is.
+    if !matches!(attr_string(&w, "AXSubrole").as_deref(), Some("AXStandardWindow" | "AXDialog")) {
+        return true;
+    }
+    if frontmost_pid().is_ok_and(|p| p != win.pid) {
+        return false;
+    }
+    let focused = copy_attr(&app, "AXFocusedWindow").ok().and_then(|w| w.downcast::<AXUIElement>().ok());
+    focused.and_then(|f| window_number(&f)).is_none_or(|id| id == win.id)
+}
+
 /// Whether `raise_window` works on this desktop (not on every Linux one).
 pub fn raises_windows() -> bool {
     true

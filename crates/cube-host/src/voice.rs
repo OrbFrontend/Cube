@@ -3,6 +3,7 @@
 //! text, which reaches Cube as if typed: a reply when Cube asked a question,
 //! else a message. With Speak on, what Cube tells you and asks is said aloud.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -267,15 +268,18 @@ impl Voice {
             whisper::WEIGHTS.verify(dir).map_err(NotHeard::Damaged)?;
             whisper::Whisper::load(dir).map_err(NotHeard::Failed)
         };
-        let transcribe = |w: &mut whisper::Whisper, samples: &[f32], cancel: &Cancel| {
-            let samples = &samples[..samples.len().min(whisper::MAX_SECONDS * whisper::SAMPLE_RATE)];
-            w.transcribe(samples, Some(language.as_str()).filter(|l| !l.is_empty()), cancel)
+        let done = RefCell::new(whisper::Read::new());
+        let transcribe = move |w: &mut whisper::Whisper, samples: &[f32], cancel: &Cancel| {
+            let language = Some(language.as_str()).filter(|l| !l.is_empty());
+            whisper::in_parts(samples, language, &mut done.borrow_mut(), |part, language| w.transcribe(part, language, cancel))
         };
-        let max = Duration::from_secs(whisper::MAX_SECONDS as u64);
         self.hearing(Hearing::Listening);
         let recorder = |failed: &AtomicBool, on: &mut dyn FnMut(Moment)| {
-            let recorded = audio::record(&|| self.0.done.load(Ordering::SeqCst) || failed.load(Ordering::SeqCst), max, on);
+            let recorded = audio::record(&|| self.0.done.load(Ordering::SeqCst) || failed.load(Ordering::SeqCst), audio::LONGEST, on);
             self.hearing(Hearing::Transcribing);
+            if matches!(recorded, Ok((_, audio::Ended::TimeUp))) {
+                self.log(Kind::Info, format!("Voice: Cube listens for {} minutes at most, and sends what you said until now", audio::LONGEST.as_secs() / 60));
+            }
             recorded
         };
         listen(model, load, transcribe, recorder)
@@ -348,7 +352,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Ok(Transcript { text: samples.len().to_string(), complete: true })
+            Ok(Transcript { text: samples.len().to_string(), complete: true, language: None })
         };
         let heard = listen(model, load, transcribe, record).map(|t| t.map(|t| t.text));
         (heard, runs.into_inner().unwrap())

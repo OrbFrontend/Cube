@@ -127,6 +127,9 @@ pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
 /// pair (as opensky does), so long text types in a fraction of the time.
 const TYPE_CHUNK: usize = 12;
 
+/// The most UTF-16 units macOS takes in one event.
+const EVENT_UNITS: usize = 20;
+
 /// Up to this many characters, or any text without letters (numbers,
 /// formulas), go one character per event. Apps without a text view
 /// (Calculator) read only an event's first character, so "38*12-17" arrived
@@ -137,6 +140,8 @@ const ONE_EACH: usize = 60;
 /// The events for one line of `text`: whole characters (emoji, accents,
 /// joined letters), alone or grouped up to `TYPE_CHUNK` UTF-16 units. A
 /// character longer than that (a long emoji sequence) is cut at code points.
+/// A space stays with what is before it: macOS turns two quick ones into a
+/// full stop, and can take a single one for the second (opensky e2b1596).
 fn type_chunks(line: &str, alone: bool) -> Vec<Vec<u16>> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut out: Vec<Vec<u16>> = vec![];
@@ -159,7 +164,8 @@ fn type_chunks(line: &str, alone: bool) -> Vec<Vec<u16>> {
             out.push(part);
             continue;
         }
-        if !cur.is_empty() && (alone || cur.len() + units.len() > TYPE_CHUNK) {
+        let full = if g == " " { cur.len() == EVENT_UNITS } else { alone || cur.len() + units.len() > TYPE_CHUNK };
+        if !cur.is_empty() && full {
             out.push(std::mem::take(&mut cur));
         }
         cur.extend(units);
@@ -419,12 +425,27 @@ mod tests {
     }
 
     #[test]
+    fn a_space_never_arrives_on_its_own() {
+        let text = |c: Vec<Vec<u16>>| c.iter().map(|c| String::from_utf16(c).unwrap()).collect::<Vec<_>>();
+        for (line, alone) in [("Hello from Cube, a b c", true), ("a  b", true), ("twelve chars and then ", false), ("123456789012 ", false)] {
+            let chunks = text(type_chunks(line, alone));
+            assert_eq!(chunks.concat(), line);
+            assert!(chunks.iter().all(|c| !c.trim().is_empty()), "{chunks:?}");
+        }
+        // Calculator reads the first character, and doesn't need the spaces.
+        let first: String = text(type_chunks("12 + 3", true)).iter().map(|c| c.chars().next().unwrap()).collect();
+        assert_eq!(first, "12+3");
+        let gap = " ".repeat(50);
+        assert_eq!(text(type_chunks(&gap, true)).iter().map(String::len).collect::<Vec<_>>(), [20, 20, 10]);
+    }
+
+    #[test]
     fn chunks_keep_whole_characters() {
         let text = |c: &[Vec<u16>]| c.iter().map(|c| String::from_utf16(c).unwrap()).collect::<Vec<_>>();
         // Long prose goes in groups that never cut a character.
-        let long = format!("{} abcdefghijk😀xyz e\u{301}👍🏽", "word ".repeat(12));
+        let long = format!("{} abcdefghijkl😀xyz e\u{301}👍🏽", "word ".repeat(12));
         let c = type_chunks(&long, false);
-        assert!(c.iter().all(|c| c.len() <= TYPE_CHUNK) && c.len() < long.chars().count() / 4);
+        assert!(c.iter().all(|c| c.len() <= EVENT_UNITS) && c.len() < long.chars().count() / 4);
         assert_eq!(text(&c).concat(), long);
         assert!(text(&c).iter().any(|t| t.starts_with("😀")), "the emoji would straddle a group, so it starts the next");
         assert!(text(&c).iter().all(|t| !t.starts_with('\u{301}') && !t.starts_with('\u{1f3fd}')), "accents and skin tones stay with their letter");
@@ -432,7 +453,7 @@ mod tests {
         assert_eq!(text(&type_chunks("38*12-17", true)), ["3", "8", "*", "1", "2", "-", "1", "7"]);
         let digits = "1234567890".repeat(10);
         assert_eq!(type_chunks(&digits, true).len(), 100);
-        assert_eq!(text(&type_chunks("ok 👍🏽", true)), ["o", "k", " ", "👍🏽"]);
+        assert_eq!(text(&type_chunks("ok 👍🏽", true)), ["o", "k ", "👍🏽"]);
         // A family emoji longer than a group is cut at code points.
         let family = "👨‍👩‍👧‍👦👨‍👩‍👧‍👦";
         assert_eq!(text(&type_chunks(family, true)).concat(), family);

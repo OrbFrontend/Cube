@@ -426,7 +426,11 @@ impl Client {
         match r.protocol {
             Protocol::OpenAi => {
                 let foreign = messages.iter().any(|m| m.get(ANTHROPIC_THINKING).is_some());
-                let messages = &if markers && !foreign { Cow::Borrowed(messages) } else { Cow::Owned(for_chat(messages, markers)) };
+                let mut messages = if markers && !foreign { Cow::Borrowed(messages) } else { Cow::Owned(for_chat(messages, markers)) };
+                if dialect == Dialect::DeepSeek {
+                    say_reasoning(messages.to_mut());
+                }
+                let messages = &messages;
                 serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, stream: true, fields }).map_err(encode)
             }
             Protocol::Anthropic => {
@@ -819,6 +823,16 @@ fn for_chat(messages: &[Value], markers: bool) -> Vec<Value> {
             m
         })
         .collect()
+}
+
+/// An empty `reasoning_content` on every reply that comes without one: another
+/// model's, one without reasoning, or with Keep reasoning off (opensky c32dcb3).
+fn say_reasoning(messages: &mut [Value]) {
+    for m in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+        if let Some(o) = m.as_object_mut() {
+            o.entry("reasoning_content").or_insert_with(|| "".into());
+        }
+    }
 }
 
 fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
@@ -1274,6 +1288,28 @@ mod tests {
             {"type":"text","text":"Ready.\n\nWaiting."},
             {"type":"tool_use","id":"t","name":"idle","input":{}}
         ]}));
+    }
+
+    #[test]
+    fn deepseek_gets_reasoning_on_every_reply() {
+        let messages = [
+            json!({"role":"user","content":"look"}),
+            json!({"role":"assistant","content":"","tool_calls":[]}),
+            json!({"role":"tool","tool_call_id":"x","content":"ok"}),
+            json!({"role":"assistant","content":"","reasoning_content":"A dialog.","tool_calls":[]}),
+        ];
+        let sent = |endpoint: &str, markers| {
+            let c = Client::new(endpoint, "", "m");
+            let route = route::candidates(endpoint, None).remove(0);
+            let body = c.body(&route, &messages, &json!([]), markers, false, None).unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()["messages"].clone()
+        };
+        for markers in [false, true] {
+            let m = sent("https://api.deepseek.com", markers);
+            assert_eq!((&m[1]["reasoning_content"], &m[3]["reasoning_content"]), (&json!(""), &json!("A dialog.")));
+            assert!(m[0].get("reasoning_content").is_none() && m[2].get("reasoning_content").is_none());
+            assert_eq!(sent("http://localhost:1234/v1", markers), json!(messages), "other servers get the reply as it was");
+        }
     }
 
     /// The second look carries the first call back with its reasoning, under

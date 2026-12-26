@@ -8,6 +8,10 @@ use std::time::Duration;
 /// What `record` returns: Whisper's rate.
 pub const RECORD_RATE: u32 = 16_000;
 
+/// The longest to listen at once, for `record`: a room that never goes quiet
+/// can't record forever.
+pub const LONGEST: Duration = Duration::from_secs(120);
+
 /// How long `record` waits for speech to start before giving up.
 const WAIT_FOR_SPEECH: Duration = Duration::from_secs(8);
 /// How long a pause ends what you're saying.
@@ -71,6 +75,8 @@ struct Talk {
     frame: usize,
     /// The recording so far; `levels` has the loudness of each whole frame.
     samples: Vec<f32>,
+    /// Its beginning at `RECORD_RATE`, as far as later samples can't change it.
+    converted: Vec<f32>,
     levels: Vec<f32>,
     /// What the counts below were made with.
     threshold: f32,
@@ -86,7 +92,7 @@ struct Talk {
 impl Talk {
     fn new(rate: u32) -> Self {
         let frame = (rate as f64 * FRAME.as_secs_f64()) as usize;
-        Self { rate, frame: frame.max(1), samples: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, said: false, any_sound: false, paused_at: None }
+        Self { rate, frame: frame.max(1), samples: vec![], converted: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, said: false, any_sound: false, paused_at: None }
     }
 
     fn frames_in(&self, d: Duration) -> usize {
@@ -153,8 +159,19 @@ impl Talk {
         }
         if self.paused_at.is_none() && self.said && self.quiet_frames >= self.frames_in(PAUSE_MAY_END) {
             self.paused_at = Some(self.levels.len());
-            on(Moment::Pause(resample(&self.samples, self.rate, RECORD_RATE)));
+            on(Moment::Pause(self.recording()));
         }
+    }
+
+    /// The recording so far at `RECORD_RATE`. Only what is new is converted:
+    /// two minutes at once take 0.75 s.
+    fn recording(&mut self) -> Vec<f32> {
+        let new = resample_from(&self.samples, self.rate, RECORD_RATE, self.converted.len());
+        self.converted.extend(new);
+        let all = self.converted.clone();
+        let heard = self.samples.len().saturating_sub(TAPS as usize + 1);
+        self.converted.truncate((heard as f64 * RECORD_RATE as f64 / self.rate as f64) as usize);
+        all
     }
 }
 
@@ -179,15 +196,22 @@ pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), S
 /// Mono audio from `from` Hz to `to` Hz: windowed sinc, low-passed below the
 /// lower of the two Nyquist rates so nothing folds back.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    resample_from(input, from, to, 0)
+}
+
+/// How many samples on each side of a moment `resample` looks at.
+const TAPS: i64 = 16;
+
+/// `resample` without its first `skip` samples.
+fn resample_from(input: &[f32], from: u32, to: u32, skip: usize) -> Vec<f32> {
     if from == to || input.is_empty() {
-        return input.to_vec();
+        return input.get(skip..).unwrap_or_default().to_vec();
     }
-    const TAPS: i64 = 16;
     let ratio = to as f64 / from as f64;
     let cutoff = ratio.min(1.0) * 0.95;
     let out_len = (input.len() as f64 * ratio).round() as usize;
     let sinc = |x: f64| if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
-    (0..out_len)
+    (skip..out_len)
         .map(|i| {
             let t = i as f64 / ratio;
             let centre = t.floor() as i64;
@@ -246,7 +270,7 @@ mod imp {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{SampleFormat, Stream, StreamConfig};
 
-    use super::{Ended, Moment, RECORD_RATE, Talk, resample};
+    use super::{Ended, Moment, Talk, resample};
 
     fn err(e: impl std::fmt::Display) -> String {
         e.to_string()
@@ -303,7 +327,7 @@ mod imp {
             }
         };
         drop(stream);
-        Ok((resample(&talk.samples, rate, RECORD_RATE), ended))
+        Ok((talk.recording(), ended))
     }
 
     pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -536,6 +560,19 @@ mod tests {
         let (ended, at) = run(rate, &noise(rate, 10.0, 0.003)).unwrap().unwrap();
         assert_eq!(ended, Ended::NothingSaid);
         assert!((7.9..8.1).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn a_recording_is_converted_as_it_grows() {
+        for rate in [16_000, 44_100, 48_000] {
+            let audio = [tone(rate, 1.0, 0.2), noise(rate, 1.3, 0.1)].concat();
+            let mut talk = Talk::new(rate);
+            for part in audio.chunks(rate as usize / 3 + 7) {
+                talk.samples.extend_from_slice(part);
+                assert_eq!(talk.recording(), resample(&talk.samples, rate, RECORD_RATE), "{rate}");
+            }
+            assert!(talk.converted.len() > 36_000, "most of it is kept: {}", talk.converted.len());
+        }
     }
 
     /// Syllables: 120 ms of tone, 60 ms of room.

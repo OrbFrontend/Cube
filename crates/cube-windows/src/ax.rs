@@ -1113,6 +1113,12 @@ pub fn raise_window(w: &cube_frame::WindowInfo) -> Result<(), Error> {
     }
 }
 
+/// Whether a click in `win` reaches the app: here always, also in a window
+/// behind another app's (macOS keeps such a click to itself).
+pub fn takes_click(_win: &cube_frame::WindowInfo) -> bool {
+    true
+}
+
 /// Whether `raise_window` works on this desktop (not on every Linux one).
 pub fn raises_windows() -> bool {
     true

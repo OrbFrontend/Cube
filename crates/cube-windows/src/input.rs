@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 pub use cube_frame::input::{Button, Route, TAP};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::HiDpi::{
@@ -35,7 +35,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, ClipCursor, GetClipCursor, GetCursorPos, GetSystemMetrics,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, WM_LBUTTONDBLCLK,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
@@ -279,28 +279,50 @@ fn combo_inputs(mods: u8, key: Key) -> Vec<INPUT> {
     v
 }
 
-fn elevated(pid: i32) -> windows::core::Result<bool> {
+/// How much Windows lets a process do: its integrity level (0x2000 is normal,
+/// 0x3000 an administrator). None: Windows doesn't say, as for protected
+/// processes and anti-cheat games.
+fn rights(pid: i32) -> Option<u32> {
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32)?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
         let mut token = HANDLE::default();
         let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
         let _ = CloseHandle(process);
-        opened?;
-        let mut info = TOKEN_ELEVATION::default();
+        opened.ok()?;
+        // The label, then the SID it points to; aligned for both.
+        let mut info = [0u64; 12];
         let mut len = 0;
-        let result = GetTokenInformation(token, TokenElevation, Some((&raw mut info).cast()), size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        let result = GetTokenInformation(token, TokenIntegrityLevel, Some(info.as_mut_ptr().cast()), size_of_val(&info) as u32, &mut len);
         let _ = CloseHandle(token);
-        result?;
-        Ok(info.TokenIsElevated != 0)
+        result.ok()?;
+        let sid = (*info.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        // The level is the SID's last number.
+        let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, last.into()))
     }
+}
+
+/// Whether Windows drops Cube's input to a process: it reaches only those
+/// that may do no more than Cube (UIPI).
+fn out_of_reach(pid: i32) -> bool {
+    static OWN: OnceLock<Option<u32>> = OnceLock::new();
+    let own = *OWN.get_or_init(|| rights(std::process::id() as i32));
+    own.zip(rights(pid)).is_some_and(|(own, theirs)| theirs > own)
 }
 
 /// UIPI can drop input without setting a Windows error.
 fn check_target(pid: i32) -> Result<(), String> {
-    static CUBE_ELEVATED: OnceLock<Option<bool>> = OnceLock::new();
-    // Protected processes and anti-cheat games can deny token access without being elevated.
-    if *CUBE_ELEVATED.get_or_init(|| elevated(std::process::id() as i32).ok()) == Some(false) && matches!(elevated(pid), Ok(true)) {
-        return Err("input was blocked: the app runs as administrator so Cube's input cannot reach it".into());
+    if out_of_reach(pid) {
+        return Err("input was blocked: the app has more rights than Cube (it may run as administrator), so Cube's input cannot reach it".into());
+    }
+    Ok(())
+}
+
+/// While an app with more rights is in front, Windows drops real input for
+/// every other window too, and moves the pointer for nobody (opensky c046877).
+fn check_front() -> Result<(), String> {
+    if win::foreground().is_some_and(|h| out_of_reach(win::window_pid(h))) {
+        return Err("input was blocked: the app in front has more rights than Cube (it may run as administrator), and until another app is in front Windows drops Cube's input for every window".into());
     }
     Ok(())
 }
@@ -319,6 +341,7 @@ fn ensure_front(pid: i32) -> Result<(), String> {
     } else if activated {
         Err("Another window came to the front before Cube could type".into())
     } else {
+        check_front()?;
         Err("Windows didn't let Cube bring the app to the front".into())
     }
 }
@@ -447,7 +470,9 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
     }
 }
 
+/// Whether real mouse input at this point arrives.
 fn check_point(x: f64, y: f64) -> Result<(), String> {
+    check_front()?;
     if let Some(h) = win::root_at(x, y) {
         check_target(win::window_pid(h))?;
     }
@@ -478,14 +503,21 @@ fn move_to(x: f64, y: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// The event that arrives as `button`. With the mouse buttons swapped in
+/// Windows' settings, it swaps what a program sends too (opensky 0346302).
+/// Posted messages (`post_click`) name the button that arrives.
+fn button_event(button: Button, down: bool, swapped: bool) -> MOUSE_EVENT_FLAGS {
+    match ((button == Button::Left) != swapped, down) {
+        (true, true) => MOUSEEVENTF_LEFTDOWN,
+        (true, false) => MOUSEEVENTF_LEFTUP,
+        (false, true) => MOUSEEVENTF_RIGHTDOWN,
+        (false, false) => MOUSEEVENTF_RIGHTUP,
+    }
+}
+
 fn press(button: Button, down: bool) -> Result<(), String> {
-    let flags = match (button, down) {
-        (Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
-        (Button::Left, false) => MOUSEEVENTF_LEFTUP,
-        (Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-        (Button::Right, false) => MOUSEEVENTF_RIGHTUP,
-    };
-    let event = mouse_input(flags, 0, 0, 0);
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let event = mouse_input(button_event(button, down, swapped), 0, 0, 0);
     let result = send_mouse(event);
     if !down && result.is_err() {
         send(&[event]); // best effort: don't leave the button held
@@ -782,6 +814,32 @@ mod tests {
         let down = [VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RWIN];
         assert_eq!(held_modifiers(|vk| if down.contains(&vk) { i16::MIN } else { 0 }), ["Shift", "Ctrl", "Alt", "Win"]);
         assert!(held_modifiers(|vk| if matches!(vk.0, 0x15 | 0xb3) { i16::MIN } else { 1 }).is_empty());
+    }
+
+    #[test]
+    fn swapped_buttons_are_swapped_back() {
+        for (button, down, sent) in [
+            (Button::Left, true, MOUSEEVENTF_LEFTDOWN),
+            (Button::Left, false, MOUSEEVENTF_LEFTUP),
+            (Button::Right, true, MOUSEEVENTF_RIGHTDOWN),
+            (Button::Right, false, MOUSEEVENTF_RIGHTUP),
+        ] {
+            assert_eq!(button_event(button, down, false), sent);
+            let other = if button == Button::Left { Button::Right } else { Button::Left };
+            assert_eq!(button_event(other, down, true), sent);
+        }
+    }
+
+    #[test]
+    fn rights_are_read_and_equal_ones_are_in_reach() {
+        let me = std::process::id() as i32;
+        // Low (sandboxes), normal, administrator or the system.
+        let own = rights(me).expect("a process may read its own");
+        assert!((0x1000..=0x4000).contains(&own), "{own:#x}");
+        assert!(!out_of_reach(me) && check_target(me).is_ok());
+        // No such process (ids are multiples of four): used as before.
+        assert_eq!(rights(3), None);
+        assert!(!out_of_reach(3));
     }
 
     #[test]

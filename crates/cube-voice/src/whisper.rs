@@ -42,8 +42,8 @@ pub fn downloaded(dir: &Path) -> bool {
 }
 
 pub const SAMPLE_RATE: usize = 16_000;
-/// Longest clip one pass reads: Whisper's window.
-pub const MAX_SECONDS: usize = 30;
+/// Longest clip one pass reads: Whisper's window. `in_parts` reads longer ones.
+const MAX_SECONDS: usize = 30;
 
 const N_FFT: usize = 400;
 const HOP_LENGTH: usize = 160;
@@ -179,10 +179,73 @@ fn byte_decoder() -> HashMap<char, u8> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transcript {
     pub text: String,
     /// False when generation hit its budget instead of ending the transcript.
     pub complete: bool,
+    /// The language it was read as (a Whisper code), if anything was said.
+    pub language: Option<String>,
+}
+
+/// Where the parts of a recording end that Whisper can read, the last one at
+/// its end. Each cut is in the quietest moment of the 10 s before the limit,
+/// between two words if there is a gap. A recording that goes on keeps the
+/// cuts it had.
+fn cuts(audio: &[f32]) -> Vec<usize> {
+    /// The gap to look for, and how finely.
+    const GAP: usize = SAMPLE_RATE / 5;
+    const STEP: usize = SAMPLE_RATE / 50;
+    let mut out = vec![];
+    let mut start = 0;
+    while audio.len() - start > CHUNK_SAMPLES {
+        let last = &audio[start + CHUNK_SAMPLES * 2 / 3..start + CHUNK_SAMPLES];
+        let loudness = |at: usize| last[at..at + GAP].iter().map(|s| s * s).sum::<f32>();
+        let quietest = (0..=last.len() - GAP).step_by(STEP).min_by(|&a, &b| loudness(a).total_cmp(&loudness(b)));
+        start += CHUNK_SAMPLES * 2 / 3 + quietest.unwrap_or(0) + GAP / 2;
+        out.push(start);
+    }
+    out.push(audio.len());
+    out
+}
+
+/// Parts of a recording already read: where each is in it, and what it says.
+pub type Read = Vec<(std::ops::Range<usize>, Transcript)>;
+
+/// Read a recording of any length with `read` (`Whisper::transcribe`), in
+/// parts it can take. Without a `language`, the first part's counts for all:
+/// a few words at the end are easily taken for another one. `done` keeps the
+/// parts for when the same recording is read again after it went on.
+pub fn in_parts(
+    audio: &[f32],
+    language: Option<&str>,
+    done: &mut Read,
+    mut read: impl FnMut(&[f32], Option<&str>) -> Result<Transcript, String>,
+) -> Result<Transcript, String> {
+    let mut all = Transcript { text: String::new(), complete: true, language: language.map(Into::into) };
+    let mut start = 0;
+    for end in cuts(audio) {
+        let part = start..end;
+        let heard = match done.iter().find(|(p, _)| *p == part) {
+            Some((_, t)) => t.clone(),
+            None => {
+                let t = read(&audio[part.clone()], all.language.as_deref())?;
+                // The last part may still grow.
+                if end < audio.len() {
+                    done.push((part, t.clone()));
+                }
+                t
+            }
+        };
+        if !all.text.is_empty() && !heard.text.is_empty() {
+            all.text.push(' ');
+        }
+        all.text += &heard.text;
+        all.complete &= heard.complete;
+        all.language = all.language.or(heard.language);
+        start = end;
+    }
+    Ok(all)
 }
 
 /// Ends a `transcribe` on another thread, before or while it runs.
@@ -384,13 +447,13 @@ impl Whisper {
         let heard = self.decode(&hidden, &[self.start], &mut past, false, cancel)?;
         // The no-speech token immediately precedes no-timestamps.
         if f64::from(log_softmax(&heard, self.no_timestamps - 1).exp()) > 0.6 {
-            return Ok(Transcript { text: String::new(), complete: true });
+            return Ok(Transcript { text: String::new(), complete: true, language: None });
         }
         let own = own_languages(sys_locale::get_locales());
         let chosen = self.languages.iter().find(|(code, _)| Some(code.as_str()) == language);
         let score = |(code, id): &(String, usize)| heard[*id] + likelier(code, &own);
         let likeliest = || self.languages.iter().max_by(|a, b| score(a).total_cmp(&score(b))).expect("checked when loaded");
-        let language_id = chosen.unwrap_or_else(likeliest).1;
+        let (language, language_id) = chosen.unwrap_or_else(likeliest).clone();
         let prompt = [self.start, language_id, self.transcribe_id, self.no_timestamps];
         let budget = self.max_length.saturating_sub(prompt.len())
             .min(TOKENS_PER_SECOND * audio.len() / SAMPLE_RATE + TOKEN_SLACK);
@@ -423,7 +486,7 @@ impl Whisper {
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(Transcript { text, complete })
+        Ok(Transcript { text, complete, language: Some(language) })
     }
 }
 
@@ -451,6 +514,70 @@ mod tests {
         for own in [own(&["en-GB"]), own(&[])] {
             assert!(["en", "es", "pl"].iter().all(|c| likelier(c, &own) == 0.0));
         }
+    }
+
+    /// Speech at 0.2 with a gap of 0.3 s at each of `gaps`, in seconds.
+    fn talk(secs: f64, gaps: &[f64]) -> Vec<f32> {
+        let at = |s: f64| (s * SAMPLE_RATE as f64) as usize;
+        let mut audio = vec![0.2; at(secs)];
+        for &g in gaps {
+            audio[at(g)..at(g + 0.3)].fill(0.001);
+        }
+        audio
+    }
+
+    #[test]
+    fn long_recordings_are_cut_in_a_gap() {
+        assert_eq!(cuts(&[]), [0]);
+        assert_eq!(cuts(&talk(30.0, &[25.0])), [30 * SAMPLE_RATE], "one part is enough");
+        let long = talk(70.0, &[3.0, 24.0, 31.0, 50.0, 66.0]);
+        let ends = cuts(&long);
+        let secs: Vec<f64> = ends.iter().map(|&e| e as f64 / SAMPLE_RATE as f64).collect();
+        assert!(ends.len() == 3 && (24.0..24.3).contains(&secs[0]) && (50.0..50.3).contains(&secs[1]) && secs[2] == 70.0, "{secs:?}");
+        // Going on keeps the cuts.
+        assert_eq!(cuts(&long[..60 * SAMPLE_RATE])[..2], ends[..2]);
+        // No gap at all, and the longest recording.
+        let ends = cuts(&talk(120.0, &[]));
+        let mut start = 0;
+        for end in ends {
+            assert!(end > start && end - start <= CHUNK_SAMPLES);
+            start = end;
+        }
+        assert_eq!(start, 120 * SAMPLE_RATE);
+    }
+
+    #[test]
+    fn parts_are_read_once_and_in_one_language() {
+        let mut done = vec![];
+        let runs = std::cell::RefCell::new(vec![]);
+        let read = |a: &[f32], language: Option<&str>| {
+            let n = runs.borrow().len();
+            runs.borrow_mut().push((a.len() / SAMPLE_RATE, language.map(String::from)));
+            Ok(Transcript { text: format!("part{n}"), complete: true, language: Some(language.unwrap_or("vi").into()) })
+        };
+        let long = talk(70.0, &[24.0, 50.0]);
+        // A pause at 40 s, then going on to the end.
+        let early = in_parts(&long[..40 * SAMPLE_RATE], None, &mut done, read).unwrap();
+        assert_eq!((early.text.as_str(), early.language.as_deref()), ("part0 part1", Some("vi")));
+        let all = in_parts(&long, None, &mut done, read).unwrap();
+        assert_eq!(all.text, "part0 part2 part3", "the first part isn't read again, the one that grew is");
+        let vi = || Some("vi".to_string());
+        assert_eq!(*runs.borrow(), [(24, None), (15, vi()), (26, vi()), (19, vi())]);
+        // Silence is no part of the text, and one part cut off says so.
+        let quiet = |a: &[f32], _: Option<&str>| {
+            let said = a.len() < 20 * SAMPLE_RATE;
+            Ok(Transcript { text: if said { "end".into() } else { String::new() }, complete: said, language: None })
+        };
+        let t = in_parts(&long, Some("en"), &mut vec![], quiet).unwrap();
+        assert_eq!((t.text.as_str(), t.complete, t.language.as_deref()), ("end", false, Some("en")));
+        // Cancelled in a later part: the finished one is kept.
+        let mut done = vec![];
+        let mut left = 1;
+        let stopped = in_parts(&long, None, &mut done, |_, _| {
+            left -= 1;
+            if left < 0 { Err("cancelled".into()) } else { Ok(Transcript { text: "one".into(), complete: true, language: None }) }
+        });
+        assert!(stopped.is_err() && done.len() == 1);
     }
 
     #[test]

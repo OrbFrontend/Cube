@@ -1331,6 +1331,12 @@ pub fn raise_window(win: &cube_frame::WindowInfo) -> Result<(), Error> {
     if screen::key_of(win.id).is_some_and(|k| desk::activate(win.pid, Some(&k))) { Ok(()) } else { Err(Error::NoSuchPath("window that can be raised".into())) }
 }
 
+/// Whether a click in `win` reaches the app: here always, also in a window
+/// behind another app's (macOS keeps such a click to itself).
+pub fn takes_click(_win: &cube_frame::WindowInfo) -> bool {
+    true
+}
+
 /// Whether `raise_window` works on this desktop: not on GNOME, nor on other
 /// Wayland desktops that don't let a program choose the window in front.
 pub fn raises_windows() -> bool {

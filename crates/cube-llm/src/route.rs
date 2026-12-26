@@ -200,6 +200,9 @@ pub enum Dialect {
     /// Z.ai (and Zhipu's bigmodel.cn): keeps earlier reasoning only when
     /// told `thinking.clear_thinking: false`.
     ZAi,
+    /// DeepSeek's own API: with tools, HTTP 400 if an earlier reply comes
+    /// without `reasoning_content`, also one another model wrote.
+    DeepSeek,
 }
 
 impl Dialect {
@@ -217,6 +220,8 @@ impl Dialect {
                 Dialect::OpenAi
             } else if on("z.ai") || on("bigmodel.cn") {
                 Dialect::ZAi
+            } else if on("deepseek.com") {
+                Dialect::DeepSeek
             } else {
                 Dialect::Generic
             }
@@ -301,6 +306,7 @@ mod tests {
         assert_eq!(Dialect::of("https://api.z.ai/api/paas/v4"), Dialect::ZAi);
         assert_eq!(Dialect::of("https://open.bigmodel.cn/api/paas/v4"), Dialect::ZAi);
         assert_eq!(Dialect::of("http://notz.ai.example/v1"), Dialect::Generic);
+        assert_eq!(Dialect::of("https://api.deepseek.com/v1"), Dialect::DeepSeek);
         assert_eq!(Dialect::Google.normalize_model_id("models/gemini-3"), "gemini-3");
         assert!(Dialect::OpenAi.extra_headers("s").is_empty());
         assert_eq!(preset("https://api.anthropic.com/v1").map(|p| p.key_var), Some("ANTHROPIC_API_KEY"));
