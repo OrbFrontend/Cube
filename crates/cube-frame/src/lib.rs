@@ -246,6 +246,14 @@ impl Frame {
         Self { width, height, bounds, maybe_old: false, zoom: None, pixels: Arc::new(rgba) }
     }
 
+    /// The same for the very same picture, to tell that nothing at all changed.
+    pub fn digest(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (self.width, self.height, &self.pixels).hash(&mut h);
+        h.finish()
+    }
+
     /// An image that isn't from the screen (straight alpha), over white: JPEG
     /// has no transparency.
     pub fn picture(width: usize, height: usize, mut rgba: Vec<u8>) -> Self {

@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::ahead::{self, Ahead, Early};
 use crate::desk::{Acting, Who};
-use crate::repeats::{Did, Repeats};
+use crate::repeats::{Circles, Did, Repeats};
 use crate::triage::{self, Failure};
 
 /// Shared across task and always-on, including when only the shell can act.
@@ -2690,6 +2690,7 @@ impl Task<'_> {
             id: look_id(),
         };
         let messages = self.transcript.messages(&self.client, &self.system, &look);
+        self.repeats.look(started);
         let t0 = Instant::now();
         let (result, context) = self.client.call_for_look(&messages, &self.tools);
         drop(messages);
@@ -2705,7 +2706,7 @@ impl Task<'_> {
             Ok(c) => c,
             // A reply without a usable tool call (or a transient API error)
             // costs a turn, not the run. The look it answered isn't kept.
-            Err(e) if self.bad_replies < 2 => {
+            Err(e) if self.bad_replies < 2 && !self.client.went_in_circles() => {
                 self.bad_replies += 1;
                 self.images = look.images;
                 let short: String = e.chars().take(200).collect();
@@ -2791,11 +2792,14 @@ impl Task<'_> {
                     quiet.set(platform::watch::now());
                     choice
                 };
+                let mut took = Duration::ZERO;
                 let (summary, mut result) = match code.approve(&call.args, &ask) {
                     Ok(ready) => {
+                        let since = Instant::now();
                         // It can take minutes.
                         say!(console, "turn {turn}: running {:?}", ready.name());
                         let (summary, ran) = ready.run(&platform::watch::cancelled);
+                        took = since.elapsed();
                         (summary, Some(ran))
                     }
                     Err(not_run) => *not_run,
@@ -2806,10 +2810,14 @@ impl Task<'_> {
                 for files in audit_shell(entry, result.as_mut()).into_iter().flat_map(|f| [f.edits, f.rest]).flatten() {
                     say!(self.ctx.console, "turn {turn}: {} {}", crate::os::STEP, files.line);
                 }
+                let digest = result.as_ref().map(|r| r.digest());
                 note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                 self.frame = self.ctx.capture()?;
                 self.stalled = 0;
-                return Ok(true);
+                return match self.circles(&call.name, &call.args, digest, took) {
+                    Some(q) => self.ask(&q, true),
+                    None => Ok(true),
+                };
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
                 let console = self.ctx.console.clone();
@@ -2820,6 +2828,7 @@ impl Task<'_> {
                     choice
                 });
                 self.quiet_since = quiet.get();
+                let picture = viewed.as_ref().ok().map(|(_, jpeg)| jpeg.clone());
                 let viewed = viewed.map(|(path, jpeg)| {
                     self.viewed += 1;
                     self.images.push(cube_llm::transcript::Image { number: self.viewed, jpeg });
@@ -2830,7 +2839,10 @@ impl Task<'_> {
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
                 self.frame = self.ctx.capture()?;
                 self.stalled = 0;
-                return Ok(true);
+                return match self.circles(&call.name, &call.args, picture, Duration::ZERO) {
+                    Some(q) => self.ask(&q, true),
+                    None => Ok(true),
+                };
             }
             other => {
                 self.transcript.note(format!("unknown tool {other}"));
@@ -2838,6 +2850,21 @@ impl Task<'_> {
             }
         };
         self.ask(&question, false)
+    }
+
+    /// Keep track of a call and its result. The model hears when it goes in
+    /// circles; Some: what Cube asks the user when it goes on.
+    fn circles(&mut self, name: &str, args: &Value, result: impl std::hash::Hash, took: Duration) -> Option<String> {
+        match self.repeats.called(name, args, result, took)? {
+            Circles::Stop(n) => {
+                self.looping = true;
+                Some(format!("I made the same calls {n} times with the same results, the last one with {name}. What should I do?"))
+            }
+            c => {
+                self.transcript.note(in_circles(c, "wait longer in one call", ", or use ask if you need the user"));
+                None
+            }
+        }
     }
 
     /// Malformed calls and unsupported success claims share the same retry limit.
@@ -2925,6 +2952,7 @@ impl Task<'_> {
             }
         };
         let mut log = vec![];
+        let since = Instant::now();
         let seen = Seen { frame: self.frame.clone(), sample: self.look_sample.clone(), focus: self.look_focus.clone() };
         let end = run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut self.frame, &mut self.dead, &mut log, &mut self.quiet_since, OnInput::Ask, before_first);
         if !matches!(end, Ok(BatchEnd::Finished(_))) {
@@ -2954,6 +2982,12 @@ impl Task<'_> {
         }
         if waiting {
             return Ok(Flow::Next);
+        }
+        // Steps you approve yourself may repeat.
+        if plan.needs_ok {
+            self.repeats.fresh();
+        } else if let Some(q) = self.circles("computer", args, self.frame.digest(), since.elapsed()) {
+            return Ok(Flow::Ask(q));
         }
         self.stalled = if changed { 0 } else { self.stalled + 1 };
         if self.stalled == NUDGE_AFTER && !self.frame.maybe_old {
@@ -3240,6 +3274,16 @@ fn is_pointer(action: &str) -> bool {
 /// What the model hears when it does the same thing too often (`Repeats`).
 pub(crate) fn looped(n: usize) -> String {
     format!("Not done: these same steps already ran {n} times, and each time something changed. The task may be finished, or done too often: check what the screen shows. Go on with what is left, if anything.")
+}
+
+/// The same for calls that go in circles (`Circles`). `wait`: how to wait for
+/// something here. `stuck`: whom to turn to.
+pub(crate) fn in_circles(c: Circles, wait: &str, stuck: &str) -> String {
+    let (n, results) = match c {
+        Circles::Hear(n) | Circles::Stop(n) => (n, " with the same results"),
+        Circles::Maybe(n) => (n, ""),
+    };
+    format!("NOTE: you made the same calls{results} {n} times in a row. If you are waiting for something, {wait}. If each one gets you further, go on, in fewer calls if you can. If not, try something else{stuck}.")
 }
 
 /// Where a step points on the 0–1000 grid: the marks its ids name

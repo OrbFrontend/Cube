@@ -807,9 +807,11 @@ impl Ran {
     pub(crate) fn digest(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
-        self.status.hash(&mut h);
+        // Where it left the shell is a result too: `cd ..`.
+        (&self.status, &self.ended_in).hash(&mut h);
         if let Some((out, err)) = &self.output {
             [&out.head, &out.tail, &err.head, &err.tail].iter().for_each(|t| t.hash(&mut h));
+            (out.dropped, err.dropped).hash(&mut h);
         }
         h.finish()
     }

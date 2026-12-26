@@ -18,6 +18,7 @@
 //! Anthropic's lookback finds it as long as a turn adds fewer than 20 blocks.
 
 pub mod anthropic;
+mod circles;
 pub mod errors;
 pub mod options;
 pub mod route;
@@ -127,6 +128,9 @@ fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
 
+/// The same for a reply that went in circles (`circles`).
+const STRAIGHT_ON: &str = "Your last reply repeated the same passage over and over, so it was stopped and nothing of it was kept. Think briefly this time.";
+
 /// What `Client::prose` is asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Piece {
@@ -214,12 +218,14 @@ pub struct Client {
     /// Like `abort`, with its own answer: Cube paused, the task cancelled.
     halt: Option<(Halt, String)>,
     /// The HTTP status the last request ended on, if it failed on one, or
-    /// `NO_ANSWER` (else 0).
+    /// `NO_ANSWER` or `IN_CIRCLES` (else 0).
     failed_status: AtomicU16,
 }
 
 /// In place of a status: the provider couldn't be reached, or hung up.
 const NO_ANSWER: u16 = 1;
+/// And when the reply went in circles, asked again too.
+const IN_CIRCLES: u16 = 2;
 
 /// What a call answers when it was aborted.
 pub const ABORTED: &str = "Model request stopped: Cube is quitting";
@@ -716,14 +722,21 @@ impl Client {
         matches!(self.failed_status.load(Ordering::Relaxed), 400 | 422)
     }
 
+    /// Whether the last call failed because the model's reply went in circles,
+    /// twice: asked the same again, it most likely would once more.
+    pub fn went_in_circles(&self) -> bool {
+        self.failed_status.load(Ordering::Relaxed) == IN_CIRCLES
+    }
+
     /// One request; the model must answer with exactly one tool call. A model
-    /// that answers in prose is asked once more.
+    /// that answers in prose, or whose reply went in circles, is asked once more.
     pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
         let (v, protocol, mut sent_bytes) = self.request(messages, tools, false)?;
+        let circled = stream::went_in_circles(&v);
         let mut reply = parse(&v, protocol)?;
         if reply.call.is_none() {
             eprintln!("{} answered without a tool call; asking again.", self.model);
-            let nudge = nudge(&reply);
+            let nudge = if circled { format!("{STRAIGHT_ON} {NUDGE}") } else { nudge(&reply) };
             let mut again = messages.to_vec();
             // Reasoning without text (mostly a reply cut off in it) isn't
             // sent back. Messages accepts it before a user turn, but its docs
@@ -737,9 +750,16 @@ impl Client {
             again.push(json!({"role":"user","content":nudge}));
             let (v, protocol, sent) = self.request(&again, tools, false)?;
             sent_bytes += sent;
+            if stream::went_in_circles(&v) {
+                if circled {
+                    self.failed_status.store(IN_CIRCLES, Ordering::Relaxed);
+                }
+                return Err(format!("{} repeated the same passage over and over, so its reply was stopped", self.model));
+            }
             let mut second = parse(&v, protocol)?;
             second.prepend_prose(&reply.text);
-            let cost = reply.cost.zip(second.cost).map(|(a, b)| a + b);
+            // A reply that was stopped never got to say what it cost.
+            let cost = if circled { second.cost } else { reply.cost.zip(second.cost).map(|(a, b)| a + b) };
             reply = Reply { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
         }
         let Some((name, args)) = reply.call else {
@@ -769,13 +789,25 @@ impl Client {
             Some(_) => None,
         };
         let name = piece.name();
-        let (v, protocol, _) = self.request(messages, tools, true)?;
+        let circled = |v: &Value| stream::went_in_circles(v).then(|| format!("{} repeated the same passage over and over in the {name}, so it was stopped", self.model));
+        let (mut v, mut protocol, _) = self.request(messages, tools, true)?;
+        if circled(&v).is_some() {
+            let mut again = messages.to_vec();
+            again.push(json!({"role":"user","content":format!("{STRAIGHT_ON} Write the {name} now. {}", piece.how(must_call))}));
+            (v, protocol, _) = self.request(&again, tools, true)?;
+            if let Some(why) = circled(&v) {
+                return Err(why);
+            }
+        }
         let mut reply = parse(&v, protocol)?;
         if words(&reply).is_none() && !reply.cut_off {
             eprintln!("{} called a tool instead of writing the {name}; asking again.", self.model);
             let mut again = messages.to_vec();
             again.push(json!({"role":"user","content":piece.again(must_call)}));
             let (v, protocol, _) = self.request(&again, tools, true)?;
+            if let Some(why) = circled(&v) {
+                return Err(why);
+            }
             let second = parse(&v, protocol)?;
             reply = Reply { cost: reply.cost.zip(second.cost).map(|(a, b)| a + b), ..second };
         }
@@ -1446,6 +1478,55 @@ mod tests {
             let last = sent.last().unwrap();
             assert_eq!(last["role"], "user");
             assert_ne!(last["content"], NUDGE);
+        }
+    }
+
+    /// The connection is closed, so the server stops, and the model is asked
+    /// once more, on both protocols. Twice in a row is an error of its own.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_reply_that_goes_in_circles_is_stopped() {
+        use std::io::{BufReader, Write};
+        let chat = |t: &str| json!({"choices":[{"delta":{"reasoning_content":t}}]});
+        let messages = |t: &str| json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":t}});
+        for (path, event, again) in [("v1", &chat as &dyn Fn(&str) -> Value, false), ("v1/messages", &messages, true)] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut c = test_client(format!("http://{}/{path}", listener.local_addr().unwrap()));
+            // Set, so that Messages doesn't ask for the model list first.
+            c.options.max_tokens = Some(1024);
+            let line = format!("data: {}\n\n", event("Wait, let me check the button again. "));
+            let server = std::thread::spawn(move || {
+                let mut asked = vec![];
+                for endless in [true, again] {
+                    let mut reader = BufReader::new(listener.accept().unwrap().0);
+                    asked.push(read_request(&mut reader).2);
+                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                    if !endless {
+                        write!(reader.get_mut(), "{head}data: {}\n\n{}", json!({"choices":[],"usage":{"cost":0.5}}), streamed("idle")).unwrap();
+                        continue;
+                    }
+                    reader.get_mut().set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                    write!(reader.get_mut(), "{head}").unwrap();
+                    let end = loop {
+                        if let Err(e) = reader.get_mut().write_all(line.as_bytes()) {
+                            break e.kind();
+                        }
+                    };
+                    assert!(!matches!(end, std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "it was closed, not just left unread");
+                }
+                asked
+            });
+            let got = c.one_tool_call(&turn(), &json!([]));
+            assert_eq!(c.went_in_circles(), again);
+            assert!(!c.unserved() && !c.unaccepted(), "no reason to wait for the provider");
+            match got {
+                Ok(call) => assert_eq!((call.name.as_str(), again, call.cost), ("idle", false, Some(0.5)), "what is known of the cost"),
+                Err(e) => assert!(again && e.contains("over and over"), "{e}"),
+            }
+            let asked = server.join().unwrap();
+            let last = asked[1]["messages"].as_array().unwrap().last().unwrap().to_string();
+            assert!(last.contains(STRAIGHT_ON), "{last}");
+            assert!(!asked[1].to_string().contains("check the button"), "nothing of it is sent back");
         }
     }
 

@@ -43,7 +43,7 @@ use crate::clock;
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Desk, Turn, Who};
 use crate::holds::Holds;
-use crate::repeats::Repeats;
+use crate::repeats::{Circles, Repeats};
 use crate::sessions::{self, AgentMeta, AgentState, AgentStore, LoadedAgent, Message};
 use crate::tools::{self, Job, NotShown, Ran};
 
@@ -77,10 +77,6 @@ const REPLY_WITHIN: Duration = Duration::from_secs(600);
 const FAILURES: u32 = 3;
 /// The longest name, in characters.
 const NAME: usize = 24;
-/// The same command with the same result, this often in a row: it hears of
-/// it, and then its run ends. A build it waits for is no reason to stop early.
-const SAME: usize = 5;
-const SAME_MOST: usize = 12;
 /// How often something that waits looks again.
 const SLICE: Duration = Duration::from_millis(50);
 /// The same for what asks the system: whether you are at the keyboard, and
@@ -1094,8 +1090,6 @@ struct Worker {
     refused_done: usize,
     images: Vec<Image>,
     paused_at: Option<String>,
-    /// Its last command and result, and how often in a row.
-    same: (String, u64, usize),
     screen: Screen,
 }
 
@@ -1168,7 +1162,6 @@ impl Worker {
             refused_done: 0,
             images: vec![],
             paused_at: None,
-            same: Default::default(),
             screen: Screen::default(),
         }
     }
@@ -1601,6 +1594,9 @@ impl Worker {
             return Ok(());
         };
         self.left -= 1;
+        if !inbox.is_empty() {
+            self.screen.repeats.clear();
+        }
         self.transcript.push(&self.client, look, &call);
         {
             let mut b = self.agent.book();
@@ -1635,6 +1631,7 @@ impl Worker {
         self.doing(Doing::Thinking);
         let messages = self.transcript.messages(&self.client, &self.system, look);
         let t0 = Instant::now();
+        self.screen.repeats.look(t0);
         let (result, context) = self.client.call_for_look(&messages, &self.tools);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
@@ -1657,6 +1654,9 @@ impl Worker {
             Err(e) => {
                 self.failures += 1;
                 let short: String = e.chars().take(200).collect();
+                if self.client.went_in_circles() {
+                    return Err(End::Failed(format!("its model went in circles twice in a row ({short})")));
+                }
                 if self.failures >= FAILURES {
                     return Err(End::Failed(format!("its model calls failed {FAILURES} times in a row ({short})")));
                 }
@@ -1701,7 +1701,10 @@ impl Worker {
         }
         match name {
             DONE => return self.done(&call.args),
-            MESSAGE => return self.write(&call.args),
+            MESSAGE => {
+                self.write(&call.args)?;
+                return self.circles(name, &call.args, (), Duration::ZERO);
+            }
             COMPUTER | TAKE | GIVE if !self.may_act() => return self.refuse(format!("Not done. {NOT_ON_SCREEN}")),
             COMPUTER => match shot {
                 Some(s) => return self.act(number, &call.args, s),
@@ -1710,16 +1713,31 @@ impl Worker {
                     self.line_up("Not run: there was no screenshot.");
                 }
             },
-            TAKE => return self.take(&call.args),
+            TAKE => {
+                self.take(&call.args)?;
+                return self.circles(name, &call.args, (), Duration::ZERO);
+            }
             GIVE => {
                 self.give_back(false);
                 self.transcript.note("You gave the computer back.");
+                self.circles(name, &call.args, (), Duration::ZERO)?;
             }
             _ if name == tools::NAME => self.shell(number, &call.args)?,
-            _ if name == tools::VIEW => self.view(number, &call.args),
+            _ if name == tools::VIEW => self.view(number, &call.args)?,
             _ => return self.refuse(format!("unknown tool {name}")),
         }
         self.failures = 0;
+        Ok(())
+    }
+
+    /// Keep track of a call and its result: it hears when it goes in circles,
+    /// and then its run ends.
+    fn circles(&mut self, name: &str, args: &Value, result: impl std::hash::Hash, took: Duration) -> Result<(), End> {
+        match self.screen.repeats.called(name, args, result, took) {
+            Some(Circles::Stop(n)) => return Err(End::Failed(format!("it made the same calls {n} times in a row, with the same results, the last one with {name}"))),
+            Some(c) => self.transcript.note(agent::in_circles(c, "wait longer in one command", &format!(", or report with `{DONE}`"))),
+            None => {}
+        }
         Ok(())
     }
 
@@ -1831,6 +1849,7 @@ impl Worker {
         let mut frame = fresh.frame;
         let before = frame.clone();
         let mut log = vec![];
+        let since = Instant::now();
         let hub = self.hub.clone();
         let stopped = || me.stopping().then_some(Interruption::Stopped);
         let end = agent::run_batch(&mut self.ctx, number, &plan, &seen.marks, &seen_then, &mut frame, &mut self.screen.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &hub.pause.on, also: &stopped }, &mut || {});
@@ -1880,6 +1899,12 @@ impl Worker {
             return Ok(());
         }
         self.screen.waited = 0;
+        // Steps you approve yourself may repeat.
+        if plan.needs_ok {
+            self.screen.repeats.fresh();
+        } else {
+            self.circles(COMPUTER, args, frame.digest(), since.elapsed())?;
+        }
         self.screen.stalled = if changed { 0 } else { self.screen.stalled + 1 };
         if self.screen.stalled == agent::NUDGE_AFTER && !frame.maybe_old {
             self.transcript.note(format!("{}. If you are stuck, report with `{DONE}`.", agent::NOTHING_CHANGED));
@@ -2047,7 +2072,7 @@ impl Worker {
     fn shell(&mut self, number: usize, args: &Value) -> Result<(), End> {
         let unanswered = std::cell::Cell::new(false);
         let mut code = self.ctx.opts.code.take().expect("checked");
-        let mut had_computer = false;
+        let (mut had_computer, mut took) = (false, Duration::ZERO);
         let approved = code.approve(args, &self.approval(&unanswered));
         self.ctx.opts.code = Some(code);
         let (summary, mut result) = match approved {
@@ -2058,6 +2083,7 @@ impl Worker {
                 self.doing(Doing::Running(ready.shown()));
                 self.hub.shared.lock().commands += 1;
                 let (pause, abort, agent) = (self.hub.pause.clone(), self.hub.abort.clone(), self.agent.clone());
+                let since = Instant::now();
                 // On a thread of its own: on Linux a command ends with the thread that started it.
                 let job = Job::start(move |halt| ready.run(halt), move || pause.is_on() || abort.load(Ordering::SeqCst) || agent.stopping());
                 let (summary, ran) = loop {
@@ -2065,13 +2091,15 @@ impl Worker {
                         break ended;
                     }
                 };
+                took = since.elapsed();
                 (summary, Some(ran))
             }
             Err(not_run) => *not_run,
         };
         self.log_shell(json!({"tool": tools::NAME, "args": args}), &summary, result.as_mut());
-        let same = result.as_ref().map_or(0, |r| self.again(args, r.digest()));
-        if result.is_none() && unanswered.get() {
+        let digest = result.as_ref().map(|r| r.digest());
+        let skipped = result.is_none() && unanswered.get();
+        if skipped {
             self.transcript.note(summary);
             self.unapproved("the shell command");
         } else {
@@ -2080,23 +2108,7 @@ impl Worker {
         if had_computer {
             self.transcript.note(format!("You gave the computer back to run this. `{TAKE}` gets it again."));
         }
-        if same == SAME {
-            self.transcript.note(format!("The same command gave the same result {SAME} times in a row. If you wait for something, wait longer in one command. If you are stuck, report with `{DONE}`."));
-        }
-        if same >= SAME_MOST {
-            return Err(End::Failed(format!("it ran the same command {same} times in a row, with the same result")));
-        }
-        Ok(())
-    }
-
-    /// How often in a row this command had this result.
-    fn again(&mut self, args: &Value, result: u64) -> usize {
-        let command = args["command"].to_string();
-        if self.same.0 != command || self.same.1 != result {
-            self.same = (command, result, 0);
-        }
-        self.same.2 += 1;
-        self.same.2
+        if skipped { Ok(()) } else { self.circles(tools::NAME, args, digest, took) }
     }
 
     /// An approval that didn't come. Pausing and stopping close it too.
@@ -2108,7 +2120,7 @@ impl Worker {
         }
     }
 
-    fn view(&mut self, number: usize, args: &Value) {
+    fn view(&mut self, number: usize, args: &Value) -> Result<(), End> {
         let unanswered = std::cell::Cell::new(false);
         let mut code = self.ctx.opts.code.take().expect("checked");
         let viewed = code.view(args, &self.approval(&unanswered));
@@ -2119,8 +2131,10 @@ impl Worker {
         {
             let what = format!("showing you {path}");
             self.log_shell(json!({"tool": tools::VIEW, "args": args}), &format!("Image {path} → skipped"), None);
-            return self.unapproved(&what);
+            self.unapproved(&what);
+            return Ok(());
         }
+        let picture = viewed.as_ref().ok().map(|(_, jpeg)| jpeg.clone());
         let viewed = viewed.map(|(path, jpeg)| {
             let number = {
                 let mut b = self.agent.book();
@@ -2132,6 +2146,7 @@ impl Worker {
         });
         let summary = agent::note_view(&mut self.transcript, viewed);
         self.log_shell(json!({"tool": tools::VIEW, "args": args}), &summary, None);
+        self.circles(tools::VIEW, args, picture, Duration::ZERO)
     }
 
     /// As `Engine::log_shell`.
@@ -2614,9 +2629,9 @@ mod tests {
         let (dir, h, link) = cube("circles", &cfg(&fake));
         start(&link, "a");
         let r = result(&link, "a", Status::Failed);
-        assert!(r.contains("the same command 12 times in a row"), "{r}");
+        assert!(r.contains("the same calls 12 times in a row"), "{r}");
         let told = told(fake.asked().last().unwrap());
-        assert_eq!(told.matches("gave the same result 5 times").count(), 1, "{told}");
+        assert_eq!(told.matches("with the same results 5 times in a row").count(), 1, "{told}");
         over(dir, h, link);
     }
 }

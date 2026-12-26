@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result};
 
 use serde_json::{Value, json};
 
+use crate::circles::Circles;
 use crate::cut_off;
 use crate::route::Protocol;
 
@@ -20,9 +21,23 @@ pub(crate) fn read(body: impl Read, protocol: Protocol, begun: impl Fn()) -> Res
     }
 }
 
+/// Why a reply ended that went in circles (`Circles`): Cube stopped reading,
+/// which closes the connection, so a local server stops writing.
+const CIRCLES: &str = "cube_circles";
+
+/// Whether Cube ended this reply because it went in circles. Nothing of it is
+/// kept: sent back, it would lead the model there again.
+pub(crate) fn went_in_circles(v: &Value) -> bool {
+    v["stop_reason"] == CIRCLES
+}
+
 /// A reply in the making.
 trait Parts {
     fn add(&mut self, event: &Value);
+    /// What the model thinks or says in this event.
+    fn words<'a>(&self, event: &'a Value) -> Option<&'a str>;
+    /// What it adds to a call's arguments.
+    fn arguments<'a>(&self, event: &'a Value) -> Option<&'a str>;
     /// Whether the model said it is done. A server that closes early can
     /// look like a normal end.
     fn whole(&self) -> bool;
@@ -36,6 +51,7 @@ fn invalid(e: String) -> Error {
 fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn()) -> Result<String> {
     let mut body = BufReader::new(body);
     let (mut line, mut events, mut done) = (vec![], false, false);
+    let mut circles = Circles::default();
     loop {
         line.clear();
         match body.read_until(b'\n', &mut line) {
@@ -67,12 +83,18 @@ fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn()) -> Result<Stri
         }
         if event["type"] != "ping" {
             begun();
+            if parts.words(&event).is_some_and(|w| circles.add(w)) || parts.arguments(&event).is_some_and(|a| circles.add_arguments(a)) {
+                eprintln!("The model's reply went in circles: stopped reading it.");
+                // Empty, in the shape of both protocols.
+                return Ok(json!({"choices":[{"message":{"role":"assistant"}}],"content":[],"stop_reason":CIRCLES}).to_string());
+            }
             parts.add(&event);
         }
     }
     if !done && !parts.whole() {
         return Err(Error::new(ErrorKind::UnexpectedEof, "the reply ended before it was complete"));
     }
+    circles.ended();
     Ok(parts.finish()?.to_string())
 }
 
@@ -137,6 +159,14 @@ impl Parts for Messages {
             }
             _ => {}
         }
+    }
+
+    fn words<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        text(&e["delta"]["thinking"]).or_else(|| text(&e["delta"]["text"]))
+    }
+
+    fn arguments<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        text(&e["delta"]["partial_json"])
     }
 
     fn whole(&self) -> bool {
@@ -232,6 +262,16 @@ impl Parts for Chat {
                 _ => self.message[key] = piece.clone(),
             }
         }
+    }
+
+    /// Some servers send the reasoning under two names.
+    fn words<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        let delta = &e["choices"][0]["delta"];
+        ["reasoning_content", "reasoning", "content"].iter().find_map(|k| text(&delta[k]))
+    }
+
+    fn arguments<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        text(&e["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"])
     }
 
     fn whole(&self) -> bool {

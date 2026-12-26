@@ -103,7 +103,7 @@ use crate::config::{Config, Role};
 use crate::desk::{Acting, Who};
 use crate::holds::Holds;
 use crate::images::{self, Pasted};
-use crate::repeats::Repeats;
+use crate::repeats::{Circles, Repeats};
 use crate::subagent::{self, Hub};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -1660,6 +1660,10 @@ const MISSING_TEXT: &str = "missing text";
 const LOOPING: &str = "the same steps";
 /// And for a reply that ended at its length limit inside a call.
 const CUT_OFF: &str = "cut off";
+/// And, at once, for calls that go in circles (`Circles`), and for replies
+/// that do (`Client::went_in_circles`).
+const CIRCLING: &str = "the same calls";
+const RAMBLING: &str = "the same words";
 
 /// Count a call for a tool that's off: how many in a row for this tool.
 fn count_refusal(refused: &mut Option<(String, u32)>, name: &str) -> u32 {
@@ -2378,6 +2382,10 @@ impl Engine<'_> {
             // What was refused may not be now.
             self.link.holds.clear();
         }
+        // Nor may its replies end like those.
+        if cfg.line(Role::Cube) != self.cfg.line(Role::Cube) && self.refused.as_ref().is_some_and(|r| r.0 == CUT_OFF || r.0 == RAMBLING) {
+            self.refused = None;
+        }
         if !cfg.same_endpoint(&self.cfg) {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
@@ -2582,6 +2590,33 @@ impl Engine<'_> {
         self.transcript.note(why);
         self.follow_up = true;
         self.look_now(view);
+    }
+
+    /// Keep track of a call and its result: the model hears when it goes in
+    /// circles, and then Cube waits until you step in.
+    fn circles(&mut self, name: &str, args: &Value, result: impl std::hash::Hash, took: Duration) {
+        match self.repeats.called(name, args, result, took) {
+            Some(Circles::Stop(n)) => {
+                self.transcript.note(format!("You made the same calls with the same results {n} times in a row. Cube now waits for the user."));
+                self.wait_for_you(CIRCLING, "Cube made the same calls over and over and stopped. Write to go on.");
+            }
+            Some(c) => {
+                let on = self.tools_on();
+                let wait = if on.contains(&"idle") { "idle with a wake, or wait longer in one command" } else { "wait longer in one command" };
+                let stuck = if on.contains(&"ask") { ", or use ask if you need the user" } else { "" };
+                self.transcript.note(agent::in_circles(c, wait, stuck));
+            }
+            None => {}
+        }
+    }
+
+    /// Nothing more until you step in. You may be away and count on Cube.
+    fn wait_for_you(&mut self, what: &str, says: &str) {
+        self.refused = Some((what.into(), REFUSALS));
+        self.ctx.release_cursor();
+        if self.notify(Notice::Question) {
+            session::notify("Cube is waiting for you", says);
+        }
     }
 
     /// A planned batch doesn't run: say so, and tell the model why.
@@ -3334,6 +3369,11 @@ impl Engine<'_> {
                 MALFORMED => ("Waiting for your message.".into(), format!("The model's desktop actions were malformed {n} times in a row · write to go on")),
                 MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row · write to go on")),
                 LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished · check the screen, then write to go on".into()),
+                CIRCLING => ("Waiting for your message.".into(), "Cube made the same calls over and over, with the same results · write to go on".into()),
+                RAMBLING => (
+                    "Waiting for your message or another model in Settings › Model.".into(),
+                    "The model repeated the same passage over and over, twice in a row · write to go on, or pick another model in Settings › Model".into(),
+                ),
                 CUT_OFF => (
                     "Waiting for your message or a higher Max output tokens in Settings › Model.".into(),
                     format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Settings › Model or write to go on"),
@@ -3941,6 +3981,7 @@ impl Engine<'_> {
             return Ok(());
         };
         let messages = self.transcript.messages(&self.client, &system, &look);
+        self.repeats.look(started);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
         let (result, context) = self.client.call_for_look(&messages, &tools);
@@ -3990,6 +4031,9 @@ impl Engine<'_> {
                 return Ok(());
             }
             self.failed_looks += 1;
+            if self.client.went_in_circles() {
+                self.wait_for_you(RAMBLING, "The model kept repeating itself and was stopped. Write to go on, or pick another model.");
+            }
             if (!self.inbox.is_empty() || self.unread_result || self.woke.is_some()) && self.failed_looks <= FAILED_LOOK_RETRIES {
                 self.relook_view(view);
             }
@@ -4102,6 +4146,9 @@ impl Engine<'_> {
                 }
                 self.link.agents.main_done();
                 self.transcript.note("ok");
+                if call.args["wake"].is_object() {
+                    self.repeats.fresh();
+                }
             }
             "tell" => {
                 let msg = call.args["message"].as_str().unwrap_or("").to_string();
@@ -4112,6 +4159,7 @@ impl Engine<'_> {
                     session::notify("Cube", &msg);
                 }
                 self.transcript.note(if notify { "Shown to the user, and as a notification." } else { "Shown to the user." });
+                self.circles("tell", &call.args, (), Duration::ZERO);
             }
             // Its result would never be read.
             "end" if self.job.is_some() => self.transcript.note("Not ended: a shell command is still running. Cube goes on when it ends."),
@@ -4147,6 +4195,7 @@ impl Engine<'_> {
                         'n'
                     })
                 });
+                let since = Instant::now();
                 let (summary, mut result) = match approved {
                     Ok(ready) => match self.run_shell(ready) {
                         Some((summary, ran)) => (summary, Some(ran)),
@@ -4158,6 +4207,7 @@ impl Engine<'_> {
                     },
                     Err(not_run) => *not_run,
                 };
+                let took = since.elapsed();
                 self.log_shell(json!({"tool": name, "args": call.args}), &summary, result.as_mut());
                 if result.is_none() && self.sync_pause() {
                     // Pausing closed the approval: not a decline.
@@ -4168,11 +4218,12 @@ impl Engine<'_> {
                     self.transcript.note(summary);
                     self.not_approved(None, "the shell command");
                 } else {
-                    let ran = result.is_some();
+                    let digest = result.as_ref().map(|r| r.digest());
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
-                    if ran {
+                    if digest.is_some() {
                         self.read_result(shot, view);
                     }
+                    self.circles(name, &call.args, digest, took);
                 }
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(&call.args, shot, view),
@@ -4180,9 +4231,10 @@ impl Engine<'_> {
                 let folder = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
                 let said = self.link.agents.call(name, &call.args, folder.as_deref());
                 audit(json!({"tool": name, "args": call.args, "summary": said}));
-                self.transcript.note(said);
+                self.transcript.note(&*said);
                 // The screen doesn't show it: it goes on at once.
                 self.read_result(shot, view);
+                self.circles(name, &call.args, said, Duration::ZERO);
             }
             other => {
                 self.link.log(Kind::Error, format!("model called unknown tool {other}"));
@@ -4233,6 +4285,7 @@ impl Engine<'_> {
             return;
         }
         let declined = matches!(viewed, Err(crate::tools::NotShown::Declined(_)));
+        let picture = viewed.as_ref().ok().map(|(_, jpeg)| jpeg.clone());
         let viewed = viewed.map(|(path, jpeg)| {
             let number = self.link.store(|s| s.add_image(jpeg));
             self.answered.push(number);
@@ -4243,6 +4296,7 @@ impl Engine<'_> {
         if !declined {
             self.read_result(shot, view);
         }
+        self.circles(crate::tools::VIEW, args, picture, Duration::ZERO);
     }
 
     /// Run an approved command, the one from before stopped first. None: you
@@ -4325,6 +4379,7 @@ impl Engine<'_> {
         for text in news.iter().flat_map(|(_, texts)| texts) {
             self.transcript.note_next(text);
         }
+        self.repeats.fresh();
         self.unread_result = true;
         self.save();
         self.link.agents.read(news);
@@ -4625,6 +4680,7 @@ impl Engine<'_> {
             acted = true;
         };
         let mut quiet_since = watch::now();
+        let since = Instant::now();
         self.work_in((self.ctx.pid, self.ctx.win.id), quiet_since);
         let mut log = vec![];
         let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
@@ -4632,6 +4688,7 @@ impl Engine<'_> {
         let seen = agent::Seen { frame: planned.clone(), sample, focus: read.focus.clone() };
         let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.wrote().then_some(agent::Interruption::Message) }, &mut acting);
         link.agents.main_acted();
+        let (took, picture) = (since.elapsed(), frame.digest());
         // Named before you get your app back below: then it's another view.
         let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
         if !matches!(end, Ok(BatchEnd::Finished(_))) {
@@ -4680,6 +4737,12 @@ impl Engine<'_> {
             BatchEnd::Finished(changed) => {
                 if changed {
                     self.repeats.ran(window, did, Instant::now());
+                }
+                // Steps you approve yourself may repeat.
+                if plan.needs_ok {
+                    self.repeats.fresh();
+                } else if !plan.steps.iter().all(|st| st["action"] == "wait") {
+                    self.circles("computer", args, picture, took);
                 }
                 self.follow_up = changed;
                 self.after_batch = Some((changed, ended_on));
@@ -7076,6 +7139,54 @@ mod tests {
         e.hear("go on".into(), 1, vec![]);
         assert!(e.refused.is_none());
         assert_eq!(e.repeats.too_often(e.ctx.win.id, &did, Instant::now()), None);
+    }
+
+    /// The model hears once that it goes in circles; then Cube waits for you.
+    #[test]
+    fn the_same_calls_over_and_over_wait_for_you() {
+        let (_h, link) = started(&temp("circles"), Session::Last);
+        let mut e = engine(&link);
+        e.cfg.notify = false;
+        let args = json!({"command": "tail -1 log"});
+        let rounds = |e: &mut Engine, n| (0..n).for_each(|_| e.circles("shell", &args, Some(7), Duration::ZERO));
+        rounds(&mut e, 11);
+        assert!(e.refused.is_none());
+        rounds(&mut e, 1);
+        assert_eq!(e.refused, Some((CIRCLING.into(), REFUSALS)));
+        e.hear("go on".into(), 1, vec![]);
+        assert!(e.refused.is_none());
+        rounds(&mut e, 11);
+        assert!(e.refused.is_none(), "it starts over");
+        e.refused = Some((CIRCLING.into(), REFUSALS));
+        assert!(e.follow_front().is_err_and(|why| why.contains("write to go on")));
+    }
+
+    /// A model stuck in its reply isn't asked for the same again and again.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_model_that_rambles_waits_for_you() {
+        let fake = Fake::new(|_| Answer::Rambling);
+        let (dir, cfg) = (temp("rambles"), fake.config("m"));
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        link.open(&cfg, &Start { paused: false, session: Session::New, root: dir.clone() });
+        let mut e = Engine::new(cfg.clone(), &link, link.client(&cfg), None);
+        let parked = link.parked.lock().unwrap().take().unwrap();
+        e.install(parked);
+        e.hear("hello".into(), 1, vec![]);
+        assert!(e.chat(TERMINAL_IN_FRONT).is_err());
+        assert_eq!((fake.asked().len(), &e.refused), (2, &Some((RAMBLING.into(), REFUSALS))));
+        assert_eq!(e.inbox.len(), 1, "what you wrote is still to be read");
+        let mut other = cfg.clone();
+        other.set_model(Role::Cube, "another");
+        e.apply(other);
+        assert!(e.refused.is_none(), "another model may do better");
+        // A summary gets a second try too: without one, only a line per turn is left.
+        let fake = Fake::new(|r| if fake::told(r).contains("over and over") { Answer::Words("The user said hi.") } else { Answer::Rambling });
+        let client = link.client(&fake.config("m"));
+        let summary = client.prose(cube_llm::Piece::Summary, &[json!({"role": "user", "content": "Sum it up."})], &json!([]));
+        assert_eq!(summary.unwrap().text, "The user said hi.");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Only auto window has `window`, and a chat there can go to one (lab 65).
