@@ -34,7 +34,6 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 7. **Ghost cursor**: on macOS and Windows you see where Cube is pointing without losing your own cursor
 8. **Your own frontend**: a desktop pet, a voice assistant or a script can watch and steer Cube over a local socket ([example](examples/README.md)). [`examples/pet`](examples/pet/README.md) is a desktop pet your coding agent can restyle
 9. **Local OCR and speech recognition**: reading the screen and hearing you happen on your machine
-10. **Sessions**: `cube` starts in a new session, saved once you send a message. Quit Cube, or let it crash, and the conversation can go on later: Ctrl+S or `/resume` opens older sessions, paused (or `cube --resume`, `cube sessions`). Ctrl+L or `/clear` starts another new one. `/compact` summarizes a long conversation, with what to keep after it if you like: `/compact keep the file names`. `/rewind` goes back to before one of your messages, in a new session: only the conversation goes back, not what Cube did, and the old one stays under Ctrl+S. Several Cubes can run at once, say one here and one over SSH, each in its own session. Open a session that is in another Cube and it moves to this one, paused: the other stops what it was doing in it, saves it and goes on in a new session. They take turns with the mouse and keyboard. Over SSH, where Cube may have no desktop to work on, it still answers and runs shell commands. If the connection drops, what you were typing waits in its session
 
 ## Design Principles
 
