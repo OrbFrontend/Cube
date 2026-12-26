@@ -1412,6 +1412,8 @@ pub(crate) fn shot_caption(of: &str, frame: &Frame, acts: bool) -> String {
 
 const NO_VISIBLE_CHANGE: &str = "No visible change";
 const CARET_ONLY: &str = "No visible change beyond the caret, if it moved";
+const SMALL_CHANGE: &str = "a small change on screen, as a letter or two make";
+const KEEPS_CHANGING: &str = "Can't tell whether it worked: something small on screen keeps changing with no input";
 const CANT_TELL: &str = "Can't tell whether it worked: Cube gets no new picture of this full-screen app";
 const CURSOR_WAIT_EXPIRED: &str = "Timed out waiting for idle input to borrow the cursor";
 
@@ -1455,6 +1457,62 @@ fn judge(before_after: screen::Change, ambient: Option<f64>) -> (bool, String) {
         }
     } else {
         (false, NO_VISIBLE_CHANGE.into())
+    }
+}
+
+/// Whether two current pictures of one place differ in more than a text caret.
+fn more_than_a_caret(a: &Frame, b: &Frame) -> bool {
+    !a.maybe_old && !b.maybe_old && a.bounds == b.bounds && !screen::only_caret_differs(a, b)
+}
+
+/// How long a change too small for `judge` must hold still with no input to
+/// be a key's or typing's: a clock with seconds ticks within it.
+const TYPED_HOLD: Duration = Duration::from_millis(1050);
+/// Captures meanwhile start this far apart: often enough to see a block caret
+/// blink (every 530 ms), and the third is the one at `LATE_SAMPLE`.
+const TYPED_GAP: Duration = Duration::from_millis(235);
+
+/// See what typing or a key did to the view `before` shows. `clock` is the
+/// time since it was sent. A letter or two, typed or deleted, are too little
+/// of a window for `judge`: they count if more than a caret changed and then
+/// holds still, so a ticking clock doesn't pass for typing that went nowhere.
+/// One more change is fine (a slow app, a word count that follows).
+fn watch_typing(
+    before: &Frame,
+    mut capture: impl FnMut() -> Result<Frame, String>,
+    clock: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<Outcome, String> {
+    pause(observation_delay(false, clock()));
+    let mut last: Option<Frame> = None;
+    // Whether it shows, when more than a caret last changed, and how often it
+    // did after the first capture.
+    let (mut shows, mut since, mut again) = (false, Duration::ZERO, 0);
+    loop {
+        let started = clock();
+        let frame = capture()?;
+        let (ok, what) = judge(screen::diff(before, &frame, None), None);
+        if ok {
+            return Ok((frame, what, true));
+        }
+        if last.as_ref().is_none_or(|l| more_than_a_caret(l, &frame)) {
+            (shows, since) = (false, clock());
+            again += usize::from(last.is_some());
+        }
+        // A caret that blinks off meanwhile doesn't take it back (Tab).
+        shows = !frame.maybe_old && (shows || more_than_a_caret(before, &frame));
+        if !shows {
+            if started >= LATE_SAMPLE {
+                let what = if frame.maybe_old { CANT_TELL.into() } else { what };
+                return Ok((frame, what, false));
+            }
+        } else if again > 1 {
+            return Ok((frame, KEEPS_CHANGING.into(), false));
+        } else if started >= since + TYPED_HOLD {
+            return Ok((frame, SMALL_CHANGE.into(), true));
+        }
+        last = Some(frame);
+        pause((started + TYPED_GAP).saturating_sub(clock()));
     }
 }
 
@@ -1555,7 +1613,7 @@ impl Ctx {
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
             "type_text" => match type_text(self.pid, text, st["line_break"] == SOFT_BREAK) {
-                Ok(()) => self.observe(frame, None),
+                Ok(()) => self.observe_typing(frame),
                 Err(e) => refused(frame, format!("ERROR {e}")),
             },
             "open_app" => self.switch_app(frame, text),
@@ -1577,11 +1635,12 @@ impl Ctx {
                 match item {
                     Some(item) => self.press_menu(frame, &item, &format!(" (shortcut {text})")),
                     None => match input::key_combo(self.pid, text, hold) {
-                        Ok(()) => {
+                        // Goes on either way, so it needs no closer look.
+                        Ok(()) if moves_caret(text) => {
                             let (after, what, ok) = self.observe(frame, None)?;
-                            let caret = !ok && moves_caret(text);
-                            Ok((after, if caret { CARET_ONLY.into() } else { what }, ok || caret))
+                            Ok((after, if ok { what } else { CARET_ONLY.into() }, true))
                         }
+                        Ok(()) => self.observe_typing(frame),
                         Err(e) => refused(frame, format!("ERROR {e}")),
                     },
                 }
@@ -1885,6 +1944,12 @@ impl Ctx {
     /// further sample, so an animating scene doesn't pass for an effect.
     fn observe(&mut self, before: &Frame, at: Option<(f64, f64)>) -> Result<Outcome, String> {
         self.observe_since(before, at, Instant::now())
+    }
+
+    /// `observe` for text or a key just sent (`watch_typing`).
+    fn observe_typing(&mut self, before: &Frame) -> Result<Outcome, String> {
+        let sent = Instant::now();
+        watch_typing(before, || self.capture(), || sent.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))
     }
 
     fn observe_since(&mut self, before: &Frame, at: Option<(f64, f64)>, sent: Instant) -> Result<Outcome, String> {
@@ -3769,7 +3834,88 @@ pub(crate) mod tests {
         assert!(judge(change(0.02, None), Some(0.02)).0, "keys have no point, so motion can't be blamed");
         assert!(judge(change(0.001, None), None).0, "a few typed characters count");
         assert!(!judge(change(0.00002, None), None).0, "a blinking caret does not");
+        assert!(!judge(change(0.0001, None), None).0, "nor does a single letter: `watch_typing` looks closer");
         assert!(!judge(change(0.001, Some(0.0)), None).0, "for a click, the same small change elsewhere does not");
+    }
+
+    /// Type into a 1040x600 window that is dark in `draw(ms since then)`'s
+    /// boxes (x, y, w, h), with no new picture from `old` ms on: whether it
+    /// worked, what the model is told, and when.
+    fn typed(old: Option<u64>, draw: impl Fn(u64) -> Vec<[usize; 4]>) -> (bool, String, u64) {
+        let now = std::cell::Cell::new(0);
+        let shot = |ms| {
+            let mut pixels = vec![255; 1040 * 600 * 4];
+            for [x, y, w, h] in draw(ms) {
+                for row in y..y + h {
+                    pixels[(row * 1040 + x) * 4..][..w * 4].fill(0);
+                }
+            }
+            let frame = Frame::new(1040, 600, pixels, ax::Rect { x: 0., y: 0., w: 1040., h: 600. });
+            if old.is_some_and(|from| ms >= from) { frame.maybe_old() } else { frame }
+        };
+        let capture = || {
+            now.set(now.get() + 15);
+            Ok(shot(now.get()))
+        };
+        let clock = || Duration::from_millis(now.get());
+        let (_, what, ok) = watch_typing(&shot(0), capture, clock, |d| now.set(now.get() + d.as_millis() as u64)).unwrap();
+        (ok, what, now.get())
+    }
+
+    /// 60 px, 0.01 % of the window.
+    const LETTER: [usize; 4] = [20, 30, 6, 10];
+
+    #[test]
+    fn a_typed_letter_counts_and_a_ticking_clock_does_not() {
+        let when = |on: bool, what: [usize; 4]| if on { what } else { [0; 4] };
+        let caret = |ms: u64, x| when((ms / 530).is_multiple_of(2), [x, 26, 1, 16]);
+        // Another picture after each tick.
+        let digit = |ticks: u64| [980 + ticks as usize % 5, 580, 6, 10];
+
+        let (ok, what, at) = typed(None, |ms| if ms == 0 { vec![caret(0, 20)] } else { vec![LETTER, caret(ms, 27)] });
+        assert!(ok && what == SMALL_CHANGE && at < 1500, "a letter, the caret blinking behind it: {what} at {at}");
+        let (ok, what, _) = typed(None, |ms| vec![when(ms > 500, LETTER)]);
+        assert!(ok, "a letter the app draws late: {what}");
+        let (ok, what, _) = typed(None, |ms| vec![when(ms > 0, LETTER), digit(u64::from(ms > 900))]);
+        assert!(ok, "a letter, and a word count that follows it: {what}");
+
+        let (ok, what, _) = typed(None, |ms| if ms == 0 { vec![LETTER, caret(0, 27)] } else { vec![caret(ms, 20)] });
+        assert!(ok && what == SMALL_CHANGE, "a letter deleted with Backspace: {what}");
+        let (ok, what, _) = typed(None, |ms| vec![if ms == 0 { caret(0, 20) } else { caret(ms, 500) }]);
+        assert!(ok && what == SMALL_CHANGE, "Tab, to a field that shows only the caret: {what}");
+
+        let (ok, what, at) = typed(None, |ms| vec![caret(ms, 20)]);
+        assert!(!ok && what == NO_VISIBLE_CHANGE && at < 700, "a caret alone: {what} at {at}");
+        let (ok, what, _) = typed(None, |_| vec![]);
+        assert!(!ok && what == NO_VISIBLE_CHANGE, "nothing at all: {what}");
+
+        // Typed nowhere, while something small moves by itself.
+        for first in (50..1000).step_by(50) {
+            let (ok, what, at) = typed(None, |ms| vec![digit((ms + 1000 - first) / 1000)]);
+            assert!(!ok && at < 2500, "a clock that ticks {first} ms in: {what} at {at}");
+        }
+        for every in [40, 100, 250, 530, 600] {
+            let (ok, what, _) = typed(None, |ms| vec![digit(ms.div_ceil(every))]);
+            assert!(!ok, "a spinner that turns every {every} ms: {what}");
+        }
+        for into in (0..530).step_by(10) {
+            let (ok, what, _) = typed(None, |ms| vec![when(ms > 0 && ((ms + into) / 530).is_multiple_of(2), LETTER)]);
+            assert!(!ok, "a block caret, {into} ms into its blink: {what}");
+        }
+        // Typed, but the clock leaves it open.
+        assert_eq!(typed(None, |ms| vec![when(ms > 0, LETTER), digit((ms + 700) / 1000)]).1, KEEPS_CHANGING);
+    }
+
+    #[test]
+    fn an_old_picture_says_nothing_about_typing() {
+        for from in [0, 1, 300] {
+            let (ok, what, _) = typed(Some(from), |ms| if ms > 0 { vec![LETTER] } else { vec![] });
+            assert!(!ok && what == CANT_TELL, "old from {from} ms on: {what}");
+        }
+        let shot = |v: u8, x| Frame::new(8, 8, vec![v; 8 * 8 * 4], ax::Rect { x, y: 0., w: 8., h: 8. });
+        assert!(more_than_a_caret(&shot(0, 0.), &shot(9, 0.)) && !more_than_a_caret(&shot(0, 0.), &shot(0, 0.)));
+        assert!(!more_than_a_caret(&shot(0, 0.).maybe_old(), &shot(9, 0.)) && !more_than_a_caret(&shot(0, 0.), &shot(9, 0.).maybe_old()));
+        assert!(!more_than_a_caret(&shot(0, 0.), &shot(0, 5.)), "a window that was moved");
     }
 
     fn node(role: &str, state: Option<ax::ControlState>) -> ax::Node {
@@ -3833,7 +3979,7 @@ pub(crate) mod tests {
             assert!(moves_caret(k), "{k}");
         }
         // These do something else, or should show.
-        for k in ["ctrl+return", "cmd+enter", "alt+left", "tab", "escape", "a", "ctrl+s", "delete", ""] {
+        for k in ["ctrl+return", "cmd+enter", "alt+left", "tab", "escape", "a", "ctrl+s", "backspace", "delete", ""] {
             assert!(!moves_caret(k), "{k}");
         }
     }
