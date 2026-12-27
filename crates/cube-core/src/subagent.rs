@@ -242,7 +242,7 @@ pub(crate) struct Hub {
     /// As they are now: agents read them each turn, and before they act.
     cfg: Mutex<Arc<Config>>,
     roster: Mutex<Roster>,
-    /// "Don't ask again this session", for commands: Cube's and the agents'.
+    /// Session-wide shell approval, shared by Cube and its agents.
     granted: Mutex<Arc<AtomicBool>>,
     /// The last approval's id, the main agent's included.
     asked: AtomicU64,

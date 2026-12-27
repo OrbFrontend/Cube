@@ -631,7 +631,7 @@ mod tests {
         assert_eq!((v["state"].as_str(), v["protocol"].as_u64()), (Some("approval"), Some(PROTOCOL as u64)));
         assert_eq!(v["approval"]["id"], 9);
         assert_eq!(v["approval"]["scope"], "shell");
-        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Don’t ask again this session"}));
+        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow all shell requests this session"}));
     }
 
     /// Apps see the background agents, who has the computer, and which agent

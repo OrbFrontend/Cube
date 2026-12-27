@@ -457,7 +457,7 @@ const FIELDS: [(Field, &str, &str); 17] = [
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Approval, "Approval", ""),
-    (Field::Access, "Shell access", "Choose what shell commands can do beyond their work folder: files, Git, the network, your apps. They run once the shell tool is on."),
+    (Field::Access, "Shell access", "Choose when shell commands need permission to access files, Git, the network, apps and environment variables. Enable the shell in Tools."),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
@@ -571,29 +571,33 @@ fn access_line(c: &Config) -> String {
     let count = |l| (l, Privilege::ALL.iter().filter(|p| c.shell_access.get(**p) == l).count());
     let counts: Vec<_> = Level::ALL.map(count).into_iter().filter(|(_, n)| *n > 0).collect();
     match counts[..] {
-        [(l, _)] => format!("All {}", l.label()),
+        [(l, _)] => format!("All set to {}", l.label()),
         _ => counts.iter().map(|(l, n)| format!("{} {n}", l.label())).collect::<Vec<_>>().join(" · "),
     }
 }
 
 /// What a row of Shell access is about, and what its choice does.
 fn access_help(c: &Config, sel: usize) -> String {
-    let Some(&p) = Privilege::ALL.get(sel) else { return ALSO[sel - Privilege::ALL.len()].1.into() };
     if let Err(why) = access::limited() {
-        return format!("{} {why}: a command can do whatever you can, and each one asks first unless Approval is Off.", access::help(p));
+        return format!("{why}. Commands run with your permissions. Cube asks before each command unless you turn off Approval or approve the whole session.");
     }
-    let level = c.shell_access.get(p);
-    let does = match level {
-        Level::Block => "Block: refused, and Cube doesn’t offer it to the model.",
-        Level::Ask if c.approval_policy == ApprovalPolicy::Never => "Ask: refused, because Approval is Off.",
-        Level::Ask => "Ask: a command says what it needs and you decide.",
-        Level::Allow => "Allow: open to every command.",
+    let Some(&p) = Privilege::ALL.get(sel) else { return ALSO[sel - Privilege::ALL.len()].1.into() };
+    let lead = match c.shell_access.get(p) {
+        Level::Block => "Commands can’t",
+        Level::Ask if c.approval_policy == ApprovalPolicy::Never => "With Approval off, Cube denies requests to",
+        Level::Ask => "Cube asks before a command can",
+        Level::Allow => "Commands can",
     };
-    let mut all = c.shell_access.clone();
-    all.notes.clear();
-    let undoes = if all.all(Level::Allow) { Some("With everything on Allow, commands run without a sandbox, as you do.") } else { all.undoes(p) };
-    // First what you may not expect.
-    [undoes, Some(does), Some(access::help(p))].into_iter().flatten().collect::<Vec<_>>().join(" ")
+    let warning = if c.shell_access.all(Level::Allow) {
+        Some("All permissions are set to Allow. Commands run with your permissions outside the sandbox.")
+    } else {
+        c.shell_access.undoes(p)
+    };
+    let description = format!("{lead} {}", access::help(p));
+    match warning {
+        Some(warning) => format!("{warning} {description}"),
+        None => description,
+    }
 }
 
 type AlsoList = fn(&mut access::Also) -> &mut Vec<String>;
@@ -601,10 +605,10 @@ type AlsoList = fn(&mut access::Also) -> &mut Vec<String>;
 /// What is open to commands besides: each list of `shell_also`, after the
 /// privileges in the panel.
 const ALSO: [(&str, &str, AlsoList); 4] = [
-    ("Also change", "Files and folders commands can always change. Separate them with commas, for example ~/Reports, /data/out.", |a| &mut a.write),
-    ("Also read", "Files and folders commands can always read. Separate them with commas, for example ~/datasets.", |a| &mut a.read),
-    ("Also reach", "Hosts commands can always reach, on ports 80 and 443. Separate them with commas, for example github.com, *.crates.io.", |a| &mut a.hosts),
-    ("Also pass", "Variables commands always get. Separate them with commas, for example EDITOR.", |a| &mut a.env),
+    ("Writable paths", "Commands can read and edit these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~/Reports, /data/out.", |a| &mut a.write),
+    ("Readable paths", "Commands can read these files and folders even when other paths are blocked. Separate paths with commas, e.g. ~/Documents, ~/data.", |a| &mut a.read),
+    ("Allowed hosts", "Allow connections on ports 80 and 443 even if Network is set to Block. Separate hosts with commas, e.g. github.com, *.crates.io.", |a| &mut a.hosts),
+    ("Shared variables", "Share these variables with commands even when other variables are blocked. Separate names with commas, e.g. EDITOR, PAGER.", |a| &mut a.env),
 ];
 
 /// An endpoint by its provider's name, else by its URL.
@@ -2004,7 +2008,7 @@ impl App {
             _ => return,
         };
         if let Err(why) = access::limited() {
-            return self.flash = Some((format!("{why}: each command asks instead"), Color::Yellow));
+            return self.flash = Some((why.into(), Color::Yellow));
         }
         if let Some(list) = list {
             if way != 0 {
@@ -4010,7 +4014,7 @@ impl App {
                 }
                 None => {
                     let list = ALSO[i - Privilege::ALL.len()].2(&mut also).join(", ");
-                    (if list.is_empty() { "Nothing".into() } else { ellipsize(&list, room) }, Style::new().cyan())
+                    (if list.is_empty() { "None".into() } else { ellipsize(&list, room) }, Style::new().cyan())
                 }
             };
             let mut spans = vec![Span::raw(label)];
@@ -4965,7 +4969,7 @@ mod tests {
         press_keys(&mut a, [KeyCode::PageDown; 20]);
         let end = render(&a);
         let narrow = sized(&a, 60, 24);
-        assert!(narrow.contains("Don’t ask again this session") && narrow.contains("Decline"), "{narrow}");
+        assert!(narrow.contains("Allow all shell requests this session") && narrow.contains("Decline"), "{narrow}");
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
         settle(&a);
         a.key(KeyEvent::from(KeyCode::Char('s')));
@@ -5892,7 +5896,7 @@ mod tests {
         // An approval takes clicks only on its buttons, after a moment.
         a.shared.lock().pending =
             Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into(), agent: None });
-        let allow = spot(&a, " s  Don’t ask again");
+        let allow = spot(&a, " s  Allow all shell");
         tap(&mut a, "Model");
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
         click(&mut a, allow);
@@ -6115,18 +6119,22 @@ mod tests {
     }
 
     /// Its levels step, warn about what they undo, and only a real change is saved.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn shell_access_steps_levels_and_warns() {
         let (mut a, rx) = app_with(settings(Field::Access));
-        assert!(render(&a).contains("Shell access") && render(&a).contains("All Ask"));
+        assert!(render(&a).contains("Shell access") && render(&a).contains("All set to Ask"));
         a.key(KeyEvent::from(KeyCode::Enter));
         assert!(render(&a).contains("Desktop and services"), "{}", render(&a));
+        assert!(sized(&a, 60, 24).contains("Cube asks before a command can"));
+        a.cfg.approval_policy = ApprovalPolicy::Never;
+        assert!(sized(&a, 60, 24).contains("With Approval off, Cube denies requests"));
+        a.cfg.approval_policy = ApprovalPolicy::Effects;
         a.access.as_mut().unwrap().sel = Privilege::Desktop as usize;
         a.key(KeyEvent::from(KeyCode::Right));
         assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Allow);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.shell_access.get(Privilege::Desktop) == Level::Allow));
-        assert!(render(&a).contains("undoes every other setting"), "{}", render(&a));
+        assert!(render(&a).contains("outside the sandbox"), "{}", render(&a));
         a.key(KeyEvent::from(KeyCode::Delete));
         assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Ask);
         a.access.as_mut().unwrap().sel = Privilege::ALL.len() + 2;

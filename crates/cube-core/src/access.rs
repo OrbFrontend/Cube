@@ -56,18 +56,16 @@ pub fn label(p: Privilege) -> &'static str {
     }
 }
 
-/// What a setting is about, and what holds whatever it says.
+/// Completes “Commands can …” in Shell access.
 pub fn help(p: Privilege) -> &'static str {
     match p {
-        Privilege::Write if MAC => "Changing files outside the work folder. A command can always change the work folder and its session's own folders, one for temporary files among them.",
-        Privilege::Write => "Changing files outside the work folder. A command can always change the work folder, /tmp and its session's own folder.",
-        Privilege::Git => "Changing the work folder's Git data: commit, checkout, fetch. Status, log and diff always work.",
-        Privilege::Read => "Reading the rest of your home folder and other disks. A command can always read the work folder, system folders and installed programs.",
-        Privilege::Network if MAC => "Connections to other computers, and to services on this one.",
-        Privilege::Network => "Connections to other computers. A command always has its own loopback.",
-        Privilege::Desktop if MAC => "Your apps and what runs in the background: AppleScript, opening apps, the clipboard, Keychain, Spotlight, the SSH agent, Docker.",
-        Privilege::Desktop => "Your apps and what runs in the background: D-Bus, the display, audio, SSH and GPG agents, Docker, systemd.",
-        Privilege::Env => "Variables besides PATH, HOME, LANG and the like. Tokens are often kept in them. Those with Cube's own model keys stay closed.",
+        Privilege::Write => "create, edit or delete files outside the work folder. The work folder and the session’s temporary files are writable by default.",
+        Privilege::Git => "change Git data by committing, switching branches or fetching updates. Commands can already check status, history and diffs.",
+        Privilege::Read => "read personal files outside the work folder, including files on other drives. System files and installed programs are available by default.",
+        Privilege::Network => "connect to the internet, your local network or services on this computer.",
+        Privilege::Desktop if MAC => "use your apps and services, including AppleScript, the clipboard, Keychain, Spotlight, the SSH agent and Docker.",
+        Privilege::Desktop => "use your desktop and services, including the display, audio, D-Bus, SSH and GPG agents, Docker and systemd.",
+        Privilege::Env => "read environment variables beyond basics like PATH and HOME. These can contain tokens. The sandbox hides Cube’s own model keys.",
     }
 }
 
@@ -133,12 +131,12 @@ impl Levels {
             return None;
         }
         match p {
-            Privilege::Desktop if MAC => Some("Allow undoes every other setting here, at once: a command can have another app or Docker run anything."),
-            Privilege::Desktop => Some("Allow undoes every other setting here, at once: a command can have systemd or Docker run anything."),
-            Privilege::Write => Some("Allow undoes every other setting here, later: a command can change what runs when you log in or open a terminal."),
-            Privilege::Git => Some("Allow undoes every other setting here, the next time you use Git in this folder: a command can add a hook or a setting that runs a program."),
+            Privilege::Desktop if MAC => Some("A command could use another app or Docker to run code outside the sandbox."),
+            Privilege::Desktop => Some("A command could use systemd or Docker to run code outside the sandbox."),
+            Privilege::Write => Some("A command could change your startup files to run code outside the sandbox when you log in or open a terminal."),
+            Privilege::Git => Some("A command could add a Git hook that runs code outside the sandbox the next time you use Git in this repository."),
             Privilege::Read | Privilege::Network if self.get(Privilege::Read) == Level::Allow && self.get(Privilege::Network) == Level::Allow => {
-                Some("With Read personal files and Network both on Allow, whatever can be read can be sent.")
+                Some("With both file reading and network access allowed, commands can upload your personal files.")
             }
             _ => None,
         }
@@ -158,17 +156,17 @@ impl<'de> Deserialize<'de> for Levels {
         let mut l = Self::default();
         let Some(all) = v.as_object() else {
             l.by = [Level::Block; 6];
-            l.notes.push(format!("shell_access is {v}, not a list of levels: everything in it counts as Block"));
+            l.notes.push("Invalid shell_access settings. Cube set all shell permissions to Block.".into());
             return Ok(l);
         };
         for (key, v) in all {
             let Some(p) = Privilege::ALL.into_iter().find(|p| name(*p) == key) else {
-                l.notes.push(format!("shell_access has no {key:?}"));
+                l.notes.push(format!("Cube ignored the unknown shell_access setting {key:?}."));
                 continue;
             };
             let level = Level::ALL.into_iter().find(|l| v.as_str() == Some(l.name()));
             if level.is_none() {
-                l.notes.push(format!("shell_access.{key} is {v}, not block, ask or allow: it counts as Block"));
+                l.notes.push(format!("Cube set shell_access.{key} to block because the value was invalid. Choose block, ask or allow."));
             }
             l.set(p, level.unwrap_or(Level::Block));
         }
@@ -195,8 +193,8 @@ impl<'de> Deserialize<'de> for Also {
             match &v[key] {
                 Value::Null => vec![],
                 Value::Array(all) if all.iter().all(Value::is_string) => all.iter().filter_map(|s| Some(s.as_str()?.trim().to_string())).filter(|s| !s.is_empty()).collect(),
-                other => {
-                    a.notes.push(format!("shell_also.{key} is {other}, not a list of texts: it opens nothing"));
+                _ => {
+                    a.notes.push(format!("Cube ignored shell_also.{key}. It must be a list of strings."));
                     vec![]
                 }
             }
@@ -278,7 +276,7 @@ pub struct Access {
     pub levels: Levels,
     pub also: Also,
     pub policy: ApprovalPolicy,
-    /// "Don't ask again this session", for Cube and its agents.
+    /// Session-wide shell approval, shared by Cube and its agents.
     pub granted: Arc<AtomicBool>,
     /// Where Cube works, which decides the work folder. A command's `cd`
     /// doesn't change it.
@@ -695,7 +693,7 @@ impl Access {
             return Ok(None);
         }
         match takes.iter().find(|p| self.level(**p) == Level::Block) {
-            Some(p) => Err(format!("{} is off in the user's settings: {}", label(*p), said(&need))),
+            Some(p) => Err(format!("The user set “{}” to Block. Cube denied the request for {}.", label(*p), said(&need))),
             // On Allow, there is still a part of it that isn't open: git's own.
             None => Ok(Some(need)),
         }
@@ -727,7 +725,7 @@ impl Access {
         }
         if self.policy == ApprovalPolicy::Never {
             let what: Vec<String> = asks.iter().map(said).collect();
-            return Err(format!("the user turned approvals off, so nothing can be asked: {}. Only they can open it, in Settings › Shell access", what.join(", ")));
+            return Err(format!("Approval is off. This command needs permission for {}. The user can grant it in Settings › Shell access.", what.join(", ")));
         }
         Ok(Verdict::Ask(asks))
     }
@@ -735,7 +733,7 @@ impl Access {
     /// What to ask you before an agent works in `folder`. Err: it can't be asked.
     pub(crate) fn lending(&self, folder: &Path) -> Result<String, String> {
         if let Some(p) = [Privilege::Read, Privilege::Write].into_iter().find(|p| self.level(*p) == Level::Block) {
-            return Err(format!("{} is off in the user's settings, and {} is outside the work folder", label(p), folder.display()));
+            return Err(format!("The user set “{}” to Block. The folder {} is outside the work folder.", label(p), folder.display()));
         }
         match self.verdict(vec![Need::Write(folder.into(), false)])? {
             Verdict::Ask(needs) => Ok(shown(&needs)),
@@ -802,7 +800,7 @@ impl Access {
             if let Need::Read(p) | Need::Write(p, false) = n
                 && !stays(p)
             {
-                return Err(format!("{} isn't what it was when it was asked about", p.display()));
+                return Err(format!("{} changed after Cube requested access", p.display()));
             }
             match n {
                 Need::Read(p) => opened.push((p.clone(), write)),
@@ -1239,19 +1237,19 @@ impl Access {
             _ => !self.levels.any(Level::Block) && self.levels.any(Level::Ask),
         });
         let list: Vec<String> = offered.map(|(_, form, what)| format!("{form} ({what})")).collect();
-        (!list.is_empty()).then(|| format!("What this command needs beyond that. The user is asked once for all of it. Each is one of: {}.", list.join(", ")))
+        (!list.is_empty()).then(|| format!("List any extra permissions the command needs. Cube asks the user to approve them together. Use one string per permission, choosing from {}.", list.join(", ")))
     }
 }
 
 /// The needs: their first word, how they are written, and what for.
 const FORMS: [(&str, &str, &str); 7] = [
-    ("write", "`write PATH`", "a file to change, or a folder to make, rename or replace files in"),
+    ("write", "`write PATH`", "edit a file or create, rename or replace files in a folder"),
     ("read", "`read PATH`", "a file or folder"),
-    ("git", "`git`", "commit, checkout, fetch in the work folder; `git PATH` for another repository"),
+    ("git", "`git`", "commit, switch branches or fetch in the work folder. Use `git PATH` for another repository"),
     ("network", "`network HOST`", "`network *` for programs that ignore proxy variables, such as ssh, and for this computer's own services"),
     ("desktop", "`desktop`", if MAC { "AppleScript, opening apps, clipboard, Keychain, Spotlight, SSH agent, Docker" } else { "D-Bus, display, audio, SSH and GPG agents, Docker" }),
     ("env", "`env NAME`", "a variable"),
-    ("everything", "`everything`", "run without a sandbox, when the others don't cover it"),
+    ("everything", "`everything`", "run outside the sandbox if no narrower permission covers the task"),
 ];
 
 /// A need as the model wrote it, more or less.
@@ -1280,14 +1278,14 @@ pub fn shown(needs: &[Need]) -> String {
     let mut lines: Vec<(&str, Vec<String>)> = vec![];
     for n in needs {
         let (what, item) = match n {
-            Need::Write(p, new) => ("Change and read files", if *new { format!("{}, a new folder", path(p)) } else { path(p) }),
+            Need::Write(p, new) => ("Read and change files", if *new { format!("{} (new folder)", path(p)) } else { path(p) }),
             Need::Read(p) => ("Read", path(p)),
             Need::Git(p) => (label(Privilege::Git), path(p)),
-            Need::Network(None) => (label(Privilege::Network), "any address, this computer's own services and network included".into()),
+            Need::Network(None) => (label(Privilege::Network), "Any address, including your local network and services on this computer".into()),
             Need::Network(Some(h)) => (label(Privilege::Network), h.clone()),
-            Need::Desktop => (label(Privilege::Desktop), format!("your apps, {}, Docker. With these it can do anything you can", if MAC { "clipboard, Keychain, agents" } else { "D-Bus, display, audio, agents" })),
+            Need::Desktop => (label(Privilege::Desktop), if MAC { "Apps, clipboard, Keychain, SSH agent and Docker. Apps can run code outside the sandbox." } else { "Apps, D-Bus, display, audio, SSH and GPG agents, Docker and systemd. Services can run code outside the sandbox." }.into()),
             Need::Env(n) => (label(Privilege::Env), n.clone()),
-            Need::Everything => ("Everything", "no sandbox. It runs as you do: your files, network, apps and variables".into()),
+            Need::Everything => ("Full access", "Run outside the sandbox with your permissions, including access to your files, network, apps and environment variables.".into()),
         };
         match lines.iter_mut().find(|l| l.0 == what) {
             Some((_, items)) => items.push(item),

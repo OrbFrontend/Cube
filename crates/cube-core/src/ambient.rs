@@ -670,7 +670,7 @@ impl ApprovalScope {
     pub fn choices(self) -> &'static [(char, &'static str)] {
         match self {
             Self::ActionBatch => &[('y', "Allow once"), ('n', "Decline")],
-            Self::ShellCommand | Self::Access | Self::Network => &[('y', "Allow once"), ('s', "Don’t ask again this session"), ('n', "Decline")],
+            Self::ShellCommand | Self::Access | Self::Network => &[('y', "Allow once"), ('s', "Allow all shell requests this session"), ('n', "Decline")],
         }
     }
 
@@ -4604,8 +4604,12 @@ impl Engine<'_> {
         if !self.cfg.unlimited_before || !self.cfg.tool_on(crate::tools::NAME) || access::limited().is_err() {
             return;
         }
-        let more = if self.cfg.approval_policy == agent::ApprovalPolicy::Never { "is refused, as approval is off, until you set it to Allow" } else { "asks you" };
-        self.link.log_status(Kind::Info, format!("New: commands are limited. They change the work folder without asking, and anything more {more} · Settings › Shell access"));
+        let more = if self.cfg.approval_policy == agent::ApprovalPolicy::Never {
+            "Approval is off, so Cube denies requests for extra access."
+        } else {
+            "Cube asks before granting extra access, such as a network connection."
+        };
+        self.link.log_status(Kind::Info, format!("Shell commands now run in a sandbox by default. They can edit files in the work folder. {more} Review permissions in Settings › Shell access."));
         self.cfg.unlimited_before = false;
         if let Err(e) = self.cfg.save(&self.cfg) {
             self.link.log_status(Kind::Error, format!("Could not save the settings: {e}"));
@@ -5271,7 +5275,7 @@ mod tests {
         // Nobody waits for it any more.
         assert_eq!(ask("Network · b.org", &|| true), None);
         assert!(h.shared.lock().pending.is_none());
-        // "Don't ask again" is the session's.
+        // Shell approval lasts for one session.
         let before = hub.granted();
         before.store(true, Ordering::SeqCst);
         hub.ask_again();

@@ -216,7 +216,7 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
         let args = &mut tool["function"]["parameters"]["properties"];
         // Texts, not objects: optional keys inside those come out garbled (lab 50).
         args["needs"] = json!({"type":"array","items":{"type":"string"},"description":help});
-        args["why"] = json!({"type":"string","description":"With needs: what for, in a few words. The user reads it."});
+        args["why"] = json!({"type":"string","description":"Briefly explain to the user why the command needs these permissions."});
     }
     tool
 }
@@ -374,10 +374,10 @@ impl Tools {
         let (cmd, timeout) = read_args(args).map_err(|e| not_run("unusable arguments", e))?;
         // Also when only what goes next to it is gone.
         self.make_workdir().map_err(|e| not_run("no working directory", format!("Not run. {e}")))?;
-        let closed = |e: String| not_run("its sandbox could not be set up", format!("Not run: {e}"));
+        let closed = |e: String| not_run("Cube couldn’t start the sandbox", format!("Not run: {e}"));
         let base = self.access.plan(&[], &self.workdir).map_err(closed)?;
         let needs = match &base {
-            Some(now) => self.access.needs(args, &self.folder, now).map_err(|e| not_run("a need that can't be met", format!("Not run: {e}")))?,
+            Some(now) => self.access.needs(args, &self.folder, now).map_err(|e| not_run("requested access unavailable", format!("Not run: {e}")))?,
             None => vec![],
         };
         // Not run elsewhere instead: a relative path means another file there.
@@ -398,7 +398,7 @@ impl Tools {
             // What it needs comes first: that is the decision.
             Verdict::Ask(needs) => {
                 let what = access::shown(&needs);
-                Some((ApprovalScope::Access, format!("Allow this command more access?\n{what}\nWhy (from the model) · {}\n{about}", why(args))))
+                Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{what}\nModel’s reason · {}\n{about}", why(args))))
             }
             Verdict::Run if self.access.asks_always() => Some((ApprovalScope::ShellCommand, format!("Run this shell command?\n{about}"))),
             Verdict::Run => None,
@@ -427,8 +427,8 @@ impl Tools {
             self.own_tmp = base.is_some() && !self.access.is_granted();
             let was = access::private(&self.workdir).join("tmp");
             if std::fs::read_dir(&was).is_ok_and(|mut d| d.next().is_some()) {
-                let theirs = if cfg!(target_os = "macos") { "$TMPDIR and `~` were" } else { "/tmp was" };
-                let moved = format!("No sandbox: {theirs} the computer's own here. What earlier commands put in theirs is in {}.", was.display());
+                let paths = if cfg!(target_os = "macos") { "$TMPDIR and `~` point to your usual folders" } else { "/tmp is the system temporary folder" };
+                let moved = format!("Outside the sandbox, {paths}. Earlier temporary files are in {}.", was.display());
                 note = Some(note.map_or(String::new(), |n| n + "\n") + &moved);
             }
         }
@@ -560,13 +560,13 @@ pub struct Ready {
 /// How a call asks you: what about, the question, and one of the scope's keys.
 pub type Ask<'a> = dyn Fn(ApprovalScope, &str) -> char + 'a;
 
-/// What the model hears once you chose "Don't ask again this session".
-const GRANTED: &str = "The user allowed everything that takes asking, for the rest of the session: later commands need no `needs`.";
+/// What the model hears after session-wide shell approval.
+const GRANTED: &str = "The user granted all shell permissions set to Ask for this session. Blocked permissions stay blocked. Later commands need no `needs`.";
 
 /// The model's reason for its needs, on one line that can't pass for others.
 fn why(args: &Value) -> String {
     let said = visible(args["why"].as_str().unwrap_or("")).split_whitespace().collect::<Vec<_>>().join(" ");
-    if said.is_empty() { "not given".into() } else { said.chars().take(200).collect() }
+    if said.is_empty() { "No reason provided".into() } else { said.chars().take(200).collect() }
 }
 
 /// Whether a command held to `plan` can start in `folder`, as it sees it.
@@ -1277,7 +1277,7 @@ impl Ran {
     #[cfg(target_os = "linux")]
     fn or_no_sandbox(mut self) -> Self {
         if self.status.starts_with("exit 1") && self.output.as_ref().is_some_and(|(_, e)| e.head.starts_with("bwrap: ")) {
-            self.status = "Not run: its sandbox could not be set up".into();
+            self.status = "Not run: Cube couldn’t start the sandbox".into();
         }
         self
     }

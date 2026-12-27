@@ -51,10 +51,11 @@ Task options
   --screen                   Capture one full display at a time
   --allow-cursor             Let Cube borrow your pointer
   --model ID                 Set the model ID
-  --approve effects|all|none Approve flagged batches (default), every batch, or run automatically.
-                             With none, a command that needs what is on Ask is refused.
+  --approve effects|all|none Ask before changes (default), always ask, or skip prompts.
+                             With none, Cube denies shell permissions set to Ask.
   --code                     Enable shell commands
-  --allow LIST               Let them do more without asking: write, git, read, network, desktop, env.
+  --allow LIST               Grant shell permissions for this task, e.g. --allow git,network
+                             Choose from write, git, read, network, desktop and env.
   --workdir DIR              Start shell commands in DIR, not the current directory
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
@@ -508,7 +509,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     let mut levels = cfg.shell_access.clone();
     if let Some(list) = &allow {
         if !code_on {
-            return Err("--allow is for shell commands: it takes --code".into());
+            return Err("Use --code to enable shell commands before using --allow.".into());
         }
         for name in list.split(',').map(str::trim) {
             let Some(p) = Privilege::ALL.into_iter().find(|p| access::name(*p) == name) else {

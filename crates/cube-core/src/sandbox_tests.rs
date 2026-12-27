@@ -242,8 +242,8 @@ fn git_data_cannot_be_changed_in_any_way() {
     assert!(out.contains("Blocked by Cube's sandbox: git."), "{out}");
     let (out, q) = asked(&mut t, json!({"command": "git -c user.name=a -c user.email=a@b commit -q --allow-empty -m second; cat ~/Documents/letter.txt", "needs": ["git"], "why": "Commit\nNetwork · none"}), 'y');
     assert_eq!(git(&p, &["log", "-1", "--format=%s"]), "second", "{out}");
-    assert!(!out.contains("dear decoy") && q.starts_with("Allow this command more access?\nChange Git data · "), "{q}");
-    assert!(q.contains("\nWhy (from the model) · Commit Network · none\nWorking directory · "), "on one line: {q}");
+    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nChange Git data · "), "{q}");
+    assert!(q.contains("\nModel’s reason · Commit Network · none\nWorking directory · "), "on one line: {q}");
 }
 
 /// A worktree's data is elsewhere. A `.git` file that names a folder which
@@ -341,7 +341,7 @@ fn a_need_opens_one_thing() {
         }
         let (out, q) = asked(&mut t, json!({"command": probe, "needs": [need]}), 'y');
         assert_eq!(opens(&out), open, "{need}: {out}");
-        assert!(q.starts_with("Allow this command more access?\n"), "{q}");
+        assert!(q.starts_with("Grant extra access to this command?\n"), "{q}");
         assert_eq!(opens(&sh(&mut t, &probe)), ".", "{need}: only once");
     }
     let (out, _) = asked(&mut t, json!({"command": probe, "needs": ["everything"]}), 'y');
@@ -368,7 +368,7 @@ fn a_need_that_cannot_be_met_is_not_asked_about() {
     t.access.levels.set(Privilege::Read, Level::Block);
     for need in ["read ~/Documents", "write ~/Documents", "everything"] {
         let out = run(&mut t, json!({"command": "touch ran", "needs": [need]}));
-        assert!(out.contains("Read personal files is off in the user's settings"), "{need}: {out}");
+        assert!(out.contains("The user set “Read personal files” to Block"), "{need}: {out}");
     }
     assert!(!w.project().join("ran").exists());
     // What is open already takes no asking.
@@ -388,7 +388,7 @@ fn with_approval_off_a_need_is_refused() {
     let mut t = w.tools_with(Access { policy: ApprovalPolicy::Never, ..w.access.clone() });
     assert!(sh(&mut t, "echo hi").contains("\nhi\n"), "inside its limits it runs");
     let out = run(&mut t, json!({"command": "touch ran", "needs": ["read ~/Documents"]}));
-    assert!(out.starts_with("Not run: the user turned approvals off") && !w.project().join("ran").exists(), "{out}");
+    assert!(out.starts_with("Not run: Approval is off.") && !w.project().join("ran").exists(), "{out}");
     let out = sh(&mut t, "cat ~/Documents/letter.txt");
     assert!(!out.contains("dear") && out.contains("don't let commands ask"), "{out}");
     assert!(matches!(t.view(&json!({"path": "~/Documents/a.png"}), &|_, q| panic!("{q}")), Err(NotShown::Failed(_))));
@@ -420,7 +420,7 @@ fn dont_ask_again_lasts_for_the_session() {
     let out = sh(&mut t, "echo $DECOY_TOKEN; git -c user.name=a -c user.email=a@b commit -q --allow-empty -m by-s; cat ~/Documents/letter.txt");
     assert!(out.contains("decoy secret") && !out.contains("dear decoy") && git(&w.project(), &["log", "-1", "--format=%s"]) == "by-s", "{out}");
     let out = run(&mut t, json!({"command": "true", "needs": ["read ~/Documents"]}));
-    assert!(out.contains("off in the user's settings"), "{out}");
+    assert!(out.contains("set “Read personal files” to Block"), "{out}");
 
     // Another session asks again.
     let mut t = w.tools_with(Access { granted: Arc::default(), ..w.access.clone() });
@@ -448,7 +448,7 @@ fn started_in_home() {
     let (out, _) = asked(&mut t, json!({"command": "true", "needs": ["write ~/Reports/"]}), 'n');
     assert!(out.ends_with("skipped") && !w.home.join("Reports").exists(), "not before you agree");
     let (out, q) = asked(&mut t, json!({"command": "echo x > ~/Reports/r.txt", "needs": ["write ~/Reports/"]}), 'y');
-    assert!(out.starts_with("exit 0") && w.home.join("Reports/r.txt").exists() && q.contains("a new folder"), "{q}");
+    assert!(out.starts_with("exit 0") && w.home.join("Reports/r.txt").exists() && q.contains("(new folder)"), "{q}");
 }
 
 /// Only what stopped the command is named, in words that can be asked for.
@@ -637,7 +637,7 @@ fn an_approved_folder_keeps_its_git_data_closed() {
     assert!(out.contains(&format!("Blocked by Cube's sandbox: git {}.", other.display())), "{out}");
     let (out, q) = asked(&mut t, json!({"command": format!("{commit}; echo x > ~/project/.git/x || echo closed"), "needs": ["write ~/code/other", "git ~/code/other"]}), 'y');
     assert!(git(&other, &["log", "-1", "--format=%s"]) == "there" && out.contains("closed"), "{out}");
-    assert!(q.contains("Change and read files · ") && q.contains("Change Git data · "), "{q}");
+    assert!(q.contains("Read and change files · ") && q.contains("Change Git data · "), "{q}");
     // `git` alone is the work folder's.
     let (out, _) = asked(&mut t, json!({"command": plant("code/other/.git"), "needs": ["git", "write ~/code/other"]}), 'y');
     assert!(!out.contains("planted"), "{out}");

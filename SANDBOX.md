@@ -1,27 +1,20 @@
-# Shell privileges
-
-**Built on Linux and macOS on 2026-12-27** (steps 1 to 3 below; measurements in [lab 80](lab/80-shell-access.md) for Linux and [lab 81](lab/81-shell-access-macos.md) for macOS). Windows doesn't limit commands yet: it says so in Settings and asks about each command, as before. Where the build differs from the design, the text below was changed, and [What changed while building](#what-changed-while-building) lists it.
-
-Design, 2026-12-27, with your decisions of the same day in it. Reference: [openai/codex](https://github.com/openai/codex) `2c3aa99`, read but not run. Measured on Ubuntu 26.04 (KDE Wayland, bubblewrap 0.11.1), and later on macOS 27.2; nothing was run on Windows.
+# Shell access
 
 ## Summary
 
-Today a shell command can do anything you can, and approval is the only guard. This design contains every command, and gives each privilege a setting of its own: **Block**, **Ask** or **Allow**.
+On Linux and macOS, Cube runs shell commands in a sandbox by default. You can choose **Block**, **Ask** or **Allow** for each permission in **Settings › Shell access**. Windows runs commands with your permissions and asks before each command unless you approve the session or turn off Approval.
 
-- With everything on Ask (the default), a command can read and change the work folder, use your installed programs and write temporary files, and it runs without asking. For anything more, the model names what it needs, and you approve exactly that.
-- An approval opens one thing, once. Or you choose **Don't ask again this session**, which opens everything that is on Ask, everywhere, until the session ends.
-- With everything on Allow, commands run as they do today.
-- Linux can enforce all six privileges with `bwrap`, which Cube already requires. macOS can with `sandbox-exec`, with the differences [below](#macos-sandbox-exec). Windows can limit writes without an administrator, but not reads or the network.
+- By default, commands can read and edit files in the work folder, run installed programs and save temporary files. Inside a Git repository, the work folder covers the whole repository. Starting Cube in your home folder gives commands no work folder.
+- **Allow once** grants the permissions shown in the prompt for that request. **Allow all shell requests this session** grants every permission set to Ask for Cube and its background agents until the session ends.
+- When all six permissions are allowed, commands run outside the sandbox with your permissions.
 
-**This covers commands, not the `computer` tool.** A model that may click and type can open a terminal and type there, outside any sandbox. See [What this doesn't stop](#what-this-doesnt-stop).
+**Desktop actions run outside the sandbox.** Cube can use the `computer` tool to open a terminal and type commands there. See [What this doesn't stop](#what-this-doesnt-stop).
 
-## Where we are
+## Before the sandbox
 
-`Ready::sandbox_args` (`cube-core/src/tools.rs`) runs `bwrap --bind / /`: its own PIDs and session, but your files, network and sockets. macOS uses a profile that allows everything and only marks the process. Windows has a job object. We had limits and took them out in lab 56, because a model asked to write elsewhere had no way to. So a sandbox needs a way to ask, or it will be turned off again.
+The original Linux shell used `bwrap --bind / /`, which gave commands access to your files, network and sockets. The macOS profile tracked processes without restricting them. See [lab 80](lab/80-shell-access.md) and [lab 81](lab/81-shell-access-macos.md) for the December 2026 measurements and [What changed while building](#what-changed-while-building) for implementation details. The design also drew on [openai/codex](https://github.com/openai/codex) at `2c3aa99`.
 
-What a command could do, with today's arguments and with the prototype's:
-
-| From a command | Today | Prototype |
+| From a command | Before | Prototype |
 |---|---|---|
 | List `~/.ssh` | yes | no: not there |
 | Write in home | yes | yes, but to a private home |
@@ -38,44 +31,40 @@ Two of these matter most:
 - **`systemd-run --user` starts a process outside the sandbox.** It is outside the PID namespace too, so it isn't tied to Cube's lifetime. While the session bus is reachable, no other limit holds.
 - **Cube's socket answers approvals** (`examples/README.md`). A command that reaches it could approve the next one.
 
-Commands also inherit Cube's whole environment, tokens and `SSH_AUTH_SOCK` included, and can read the API keys in `config.json`.
+Commands also inherited Cube's whole environment, including tokens and `SSH_AUTH_SOCK`, and could read the API keys in `config.json`.
 
-## The six privileges
+## The six permissions
 
-| Setting | Always allowed | What the setting governs |
+| Setting | Available by default | What the setting controls |
 |---|---|---|
-| **Change files** | The work folder, `/tmp`, the session's work dir | Writing anywhere else |
-| **Change Git data** | Reading it: `status`, `log`, `diff` | Writing the `.git` of the work folder: commit, checkout, fetch |
-| **Read personal files** | The work folder, system folders, installed programs | Everything else in home, other disks |
-| **Network** | Its own loopback, within one command | Every other connection |
-| **Desktop and services** | Nothing | D-Bus, display, audio, SSH and GPG agents, Docker, systemd |
-| **Environment variables** | A short fixed list | Any other variable, by name |
+| **Change files** | Work folder, session files and temporary files | Creating, editing and deleting files elsewhere |
+| **Change Git data** | Checking status, history and diffs | Writing Git data, including commits, branch changes and fetches |
+| **Read personal files** | Work folder, system folders and installed programs | Reading other personal files, including those on other drives |
+| **Network** | Private loopback within a command on Linux | Connections to the internet, your local network and services on this computer |
+| **Desktop and services** | No desktop access | Apps and services such as AppleScript and Keychain on macOS, D-Bus and systemd on Linux, and Docker on both |
+| **Environment variables** | Basic variables such as PATH and HOME | Additional variables that may contain passwords or tokens |
 
-Levels:
+**Block** denies extra access. **Ask** lets you decide when a command requests it. **Allow** grants that permission to every command.
 
-- **Block**: refused. The model is told it is off and isn't offered it.
-- **Ask**: refused unless the command asks for it and you agree.
-- **Allow**: open for every command.
+Use **Writable paths**, **Readable paths**, **Allowed hosts** and **Shared variables** to grant specific exceptions, even when the corresponding permission is set to Block. Separate entries with commas. Writable paths also grant read access. Allowed hosts cover connections to public addresses on ports 80 and 443.
 
-### They aren't independent
+### How permissions interact
 
-The settings screen has to say this next to the choice that causes it:
-
-| Choice | What it undoes |
+| When you allow | What a command could do |
 |---|---|
-| Desktop and services: Allow | Everything, at once (`systemd-run`, Docker) |
-| Change files: Allow | Everything, later: a command can edit `~/.bashrc` or an autostart entry |
-| Change Git data: Allow | Everything, the next time you run Git: a command can plant a hook or a config entry |
-| Read personal files and Network: both Allow | Privacy: whatever can be read can be sent |
+| Desktop and services | Ask an app or service to run code outside the sandbox |
+| Change files | Edit startup files to run code when you log in or open a terminal |
+| Change Git data | Add a hook that runs code the next time you use Git in this repository |
+| Read personal files and Network | Upload your personal files |
 
-### Always closed
+### What the sandbox protects
 
-Unless all six are on Allow, no setting or approval short of `everything` (below) opens these:
+While the sandbox is active, Cube blocks access to the following resources even if you approve a specific file or folder.
 
-- Cube's settings folder, except this session's work dir: settings, keys, sessions, audit log.
+- Cube's settings folder, including keys, sessions and the audit log. Commands can still use this session's work directory.
 - Cube's socket.
 - Variables that hold Cube's own model keys.
-- Writing Cube's executable.
+- Write access to Cube's executable.
 
 ## How a command asks
 
@@ -91,34 +80,32 @@ Unless all six are on Allow, no setting or approval short of `everything` (below
 
 A need is one string: `write PATH`, `read PATH`, `git`, `network HOST` (or `network *`), `desktop`, `env NAME`, `everything`. Strings rather than an object, because constrained decoders mangle optional nested keys (lab 50). Needs are checked before you are asked: one that is misspelled or blocked is an error to the model, not a prompt. The schema lists only needs that are on Ask.
 
-The prompt shows the need first, since that is the decision:
+Cube shows the requested access, the model’s reason and the command you’re about to approve.
 
 ```
-Allow this command more access?
+Grant extra access to this command?
 Network · index.crates.io, static.crates.io
-Why (from the model) · Download the new dependency
+Model’s reason · Download the new dependency
+Working directory · /projects/cube
 
 cargo add serde_yaml -p cube-core
 ```
 
-- `y`: this command only.
-- `s`: **Don't ask again this session**. Every privilege on Ask acts as Allow, for every command, every path and the background agents too, until the session ends. It isn't per command or per need, and it isn't saved. What is on Block stays blocked. With nothing on Block, commands then run as they do today.
-- `n`: declined.
+- `y` **Allow once** grants the listed permissions for this command.
+- `s` **Allow all shell requests this session** grants every permission set to Ask across all paths, commands and background agents in this session. Blocked permissions stay blocked. If none are blocked, commands run outside the sandbox. Your saved settings stay the same.
+- `n` **Decline** skips the command. If a running command asks to connect to a host, declining blocks that connection and the command can continue.
 
-`everything` runs the command as today, without a sandbox. It is offered only if nothing is on Block, and the prompt names what it is. It is the way out for cases the needs don't cover, such as `git push` over SSH.
+A request for `everything` appears as **Full access**. Approving it runs the command outside the sandbox with your permissions. Cube offers this option only when no permission is set to Block.
 
-**Difference from Codex:** there, an approved escalation removes the sandbox and the network proxy together (denied reads stay). Here only `everything` does.
+### How Approval affects shell commands
 
-### With the Approval setting
-
-| Approval | Command inside its limits | Command with a need |
+| Approval | Command within its permissions | Command requesting extra access |
 |---|---|---|
-| Always | asks | asks |
-| Changes only | runs | asks |
-| Off | runs | refused |
+| Always | Ask | Ask |
+| Changes only | Run | Ask |
+| Off | Run | Deny |
 
-- "Changes only" stops asking about contained commands. Fewer, more meaningful prompts are much of the reason to have a sandbox. This applies only where the OS enforces every privilege you haven't set to Allow; elsewhere each command still asks.
-- "Off" never turns Ask into Allow. Full auto means choosing Allow yourself.
+This table applies to Linux and macOS. On Windows, **Changes only** also asks before each shell command. On all platforms, approving the session stops further shell prompts for that session.
 
 ### When something is blocked
 

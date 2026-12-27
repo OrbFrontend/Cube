@@ -37,7 +37,7 @@ pub(crate) struct Gate {
     hosts: Vec<String>,
     /// How to ask about another. None: those are refused.
     ask: Option<AskHost>,
-    /// Set by "Don't ask again this session".
+    /// Set by session-wide shell approval.
     open: Arc<AtomicBool>,
     decided: Mutex<BTreeMap<String, bool>>,
     /// One question at a time.
@@ -250,7 +250,7 @@ impl Gate {
 }
 
 fn question(host: &str) -> String {
-    format!("Allow this command more access?\nNetwork · {host}\nIt is waiting for this connection")
+    format!("Allow this command to connect?\nNetwork · {host}\nThe command is waiting for your approval.")
 }
 
 /// Whether `host` is one of `hosts`, or under a `*.` one.

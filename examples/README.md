@@ -90,7 +90,9 @@ Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` 
 
 `character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 
-`scope` is `actions`, `shell` (a command, or an image file to show the model), `access` (the same, when it needs more than commands may do; the question starts with what) or `network` (a running command waits to connect to a host). All but `actions` also offer `s`: don't ask again this session, which opens everything that commands would ask for. No answer in two minutes means no.
+The `scope` field identifies what needs approval. Use `actions` for a batch of desktop actions, `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, and `network` when a running command is waiting to connect to a host.
+
+Every scope except `actions` offers `s` (**Allow all shell requests this session**). This grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
 
 **`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
 
