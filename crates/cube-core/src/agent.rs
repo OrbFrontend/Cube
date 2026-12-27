@@ -2853,7 +2853,7 @@ impl Task<'_> {
     fn done(&mut self, turn: usize, args: &Value) -> bool {
         audit(json!({"ts": now_secs(), "turn": turn, "done": args}));
         let summary = args["summary"].as_str().unwrap_or("").trim();
-        match check_done(args, &self.shown, self.acted) {
+        match check_done(args, Some((&self.shown, self.acted))) {
             Ok(Completion::Failed) => {
                 say!(self.ctx.console, "Task ended · {summary}");
                 self.end = Some((triage::Outcome::Failed(None), summary.into()));
@@ -3019,12 +3019,18 @@ pub(crate) enum Completion {
     Finished(Vec<(usize, String)>),
 }
 
-pub(crate) fn check_done(args: &Value, shown: &[usize], acted: usize) -> Result<Completion, String> {
+/// `screen`: the looks that showed the screen, and the last turn that acted on
+/// it. None: nothing was done on screen, so success needs no evidence from it.
+pub(crate) fn check_done(args: &Value, screen: Option<(&[usize], usize)>) -> Result<Completion, String> {
     let success = args["success"].as_bool().ok_or("done needs a boolean success")?;
     if args["summary"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err("done needs a nonempty summary".into());
     }
-    if success { check_evidence(args, shown, acted).map(Completion::Finished) } else { Ok(Completion::Failed) }
+    match screen {
+        _ if !success => Ok(Completion::Failed),
+        Some((shown, acted)) => check_evidence(args, shown, acted).map(Completion::Finished),
+        None => Ok(Completion::Finished(vec![])),
+    }
 }
 
 /// A success claim's evidence: (look, what it shows) for looks the model
@@ -4163,7 +4169,7 @@ pub(crate) mod tests {
 
     #[test]
     fn malformed_done_is_neither_success_nor_failure() {
-        let check = |args| check_done(&args, &[1, 2], 1);
+        let check = |args| check_done(&args, Some((&[1, 2], 1)));
         for args in [
             json!({"summary":"Stopped"}), json!({"success":"false","summary":"Stopped"}),
             json!({"success":false}), json!({"success":false,"summary":"  "}),
@@ -4174,6 +4180,15 @@ pub(crate) mod tests {
         assert!(matches!(check(json!({"success":false,"summary":"Unavailable"})), Ok(Completion::Failed)));
         let ok = json!({"success":true,"summary":"Done","evidence":[{"look":"Look 2","shows":"after"}]});
         assert!(matches!(check(ok), Ok(Completion::Finished(_))));
+    }
+
+    #[test]
+    fn done_needs_no_evidence_if_nothing_was_done_on_screen() {
+        let check = |args| check_done(&args, None);
+        assert!(matches!(check(json!({"success":true,"summary":"Done"})), Ok(Completion::Finished(e)) if e.is_empty()));
+        assert!(matches!(check(json!({"success":false,"summary":"Unavailable"})), Ok(Completion::Failed)));
+        assert!(check(json!({"success":true,"summary":" "})).is_err());
+        assert!(check(json!({"summary":"Done"})).is_err());
     }
 
     #[test]

@@ -1140,8 +1140,7 @@ pub(crate) struct AgentState {
     pub turns: usize,
     /// The looks that showed it the screen.
     pub shown: Vec<usize>,
-    /// The turn it last acted in, and last on screen.
-    pub acted: usize,
+    /// The turn it last acted on screen in. 0: never.
     pub acted_on_screen: usize,
     /// Images it opened.
     pub images: u32,

@@ -1618,8 +1618,11 @@ fn make(plan: &Plan, own: &Path, needs: &[Need]) -> std::io::Result<()> {
 }
 
 /// Make `rest`, a folder or a file, in `top`, which commands can change: what
-/// isn't a folder on the way there goes.
+/// isn't a folder on the way there goes. One at a time: Cube and its agents
+/// share the private folder, and one would find made what it had just missed.
 fn place_for(top: &Path, rest: &Path, dir: bool) -> std::io::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut at = top.to_path_buf();
     let mut names = rest.iter().peekable();
     while let Some(name) = names.next() {
@@ -1922,6 +1925,30 @@ mod tests {
         let json = serde_json::to_value(&l).unwrap();
         assert_eq!(json, serde_json::json!({"write": "ask", "read": "ask", "network": "allow", "desktop": "ask", "env": "ask"}));
         assert_eq!(serde_json::from_value::<Levels>(json).unwrap(), l);
+    }
+
+    /// Agents of one session share a private folder, and start commands at once.
+    #[test]
+    fn places_can_be_made_by_several_at_once() {
+        let top = std::env::temp_dir().join(format!("cube-places-{}", std::process::id()));
+        // What is in the way at `a/b`, from a command: nothing, a file, a folder.
+        type InTheWay = fn(&Path);
+        let in_the_way: [InTheWay; 3] = [|_| {}, |a| std::fs::write(a.join("b"), "x").unwrap(), |a| std::fs::create_dir_all(a.join("b/c")).unwrap()];
+        for round in 0..300 {
+            let (dir, put) = (round % 2 == 0, in_the_way[round % 3]);
+            let _ = std::fs::remove_dir_all(&top);
+            std::fs::create_dir_all(top.join("a")).unwrap();
+            put(&top.join("a"));
+            let start = std::sync::Barrier::new(8);
+            let made: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8).map(|_| s.spawn(|| { start.wait(); place_for(&top, Path::new("a/b"), dir) })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(made.iter().all(|m| m.is_ok()), "round {round}: {made:?}");
+            let m = std::fs::symlink_metadata(top.join("a/b")).unwrap();
+            assert!(if dir { m.is_dir() } else { m.is_file() }, "round {round}");
+        }
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     #[test]
