@@ -50,7 +50,8 @@ fn load() -> Result<(Environment, String), String> {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn load() -> Result<(Environment, String), String> {
     let mut tried = vec![];
-    for path in runtime_candidates() {
+    let named = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty());
+    for path in named.map_or_else(runtime_candidates, |p| vec![p.into()]) {
         match ort::init_from(&path) {
             Ok(b) => return Ok((b.with_name("cube").build().map_err(err)?, path.display().to_string())),
             // A library that isn't there says nothing; one that is (too old, broken) says why.
@@ -74,9 +75,6 @@ const RUNTIME_HINT: &str = "put onnxruntime.dll (ONNX Runtime 1.17 or newer, fro
 /// (Debian ships only versioned names).
 #[cfg(target_os = "linux")]
 fn runtime_candidates() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
-        return vec![p.into()];
-    }
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("libonnxruntime.so.1")));
     let mut out: Vec<PathBuf> = beside.into_iter().collect();
     out.extend(["libonnxruntime.so".into(), "libonnxruntime.so.1".into()]);
@@ -107,9 +105,6 @@ fn runtime_candidates() -> Vec<PathBuf> {
 /// Intel Macs: the linker's `libonnxruntime.dylib`, then Homebrew's.
 #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
 fn runtime_candidates() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
-        return vec![p.into()];
-    }
     ["libonnxruntime.dylib", "/usr/local/lib/libonnxruntime.dylib", "/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib"].map(PathBuf::from).to_vec()
 }
 
@@ -117,9 +112,6 @@ fn runtime_candidates() -> Vec<PathBuf> {
 /// which may be too old: then it says so).
 #[cfg(windows)]
 fn runtime_candidates() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
-        return vec![p.into()];
-    }
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("onnxruntime.dll")));
     beside.into_iter().chain([PathBuf::from("onnxruntime.dll")]).collect()
 }
@@ -142,20 +134,12 @@ pub fn session_on(path: &Path, threads: usize) -> Result<Session, String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     // Some distro builds (Ubuntu's 1.23) print hundreds of "Schema error" lines while a session loads.
     quiet_stderr(|| {
-        Session::builder(env)
-            .map_err(err)?
-            .with_intra_threads(threads)
-            .map_err(err)?
-            .with_inter_threads(1)
-            .map_err(err)?
-            .with_intra_op_spinning(false)
-            .map_err(err)?
-            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
-            .map_err(err)?
-            .with_memory_pattern(false)
-            .map_err(err)?
-            .commit_from_file(path)
-            .map_err(|e| format!("{name}: {e}"))
+        let builder = || -> ort::Result<_> {
+            let cpu = ort::ep::CPU::default().with_arena_allocator(false).build();
+            let builder = Session::builder(env)?.with_intra_threads(threads)?.with_inter_threads(1)?;
+            Ok(builder.with_intra_op_spinning(false)?.with_execution_providers([cpu])?.with_memory_pattern(false)?)
+        };
+        builder().map_err(err)?.commit_from_file(path).map_err(|e| format!("{name}: {e}"))
     })
 }
 
@@ -474,14 +458,10 @@ mod tests {
     }
 
     #[test]
-    fn part_name_keeps_the_file_name_and_pid() {
-        let pid = std::process::id();
-        assert_eq!(part_path(Path::new("/m/det.onnx")), PathBuf::from(format!("/m/det.onnx.{pid}.part")));
-    }
-
-    #[test]
     fn files_are_kept_under_their_names() {
         assert_eq!(Pinned::path(Path::new("/m"), "onnx/encoder_model_int8.onnx"), Path::new("/m/encoder_model_int8.onnx"));
         assert_eq!(Pinned::path(Path::new("/m"), "det.onnx"), Path::new("/m/det.onnx"));
+        // The part too, with the process that writes it.
+        assert_eq!(part_path(Path::new("/m/det.onnx")), PathBuf::from(format!("/m/det.onnx.{}.part", std::process::id())));
     }
 }

@@ -16,7 +16,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 pub use cube_frame::input::{Button, Route, TAP};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel};
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -39,6 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
+use windows::core::Owned;
+
 use crate::win::{self, CUBE_MARK};
 
 /// wParam button state of mouse messages.
@@ -47,10 +49,7 @@ const MK_RBUTTON: usize = 0x2;
 
 // ---- keyboard -----------------------------------------------------------------
 
-const CTRL: u8 = 1;
-const SHIFT: u8 = 2;
-const ALT: u8 = 4;
-const WIN: u8 = 8;
+use cube_frame::input::{ALT, CTRL, SHIFT, SUPER as WIN, key_char};
 
 /// Only the modifiers: some IME and media keys can read as down forever.
 fn held_modifiers(state: impl Fn(VIRTUAL_KEY) -> i16) -> Vec<&'static str> {
@@ -110,16 +109,11 @@ fn named(name: &str) -> Option<Key> {
         "pageup" | "page_up" => k(VK_PRIOR, true),
         "pagedown" | "page_down" => k(VK_NEXT, true),
         "insert" => k(VK_INSERT, true),
-        "comma" => char_key(','),
-        "period" => char_key('.'),
-        "slash" => char_key('/'),
-        "minus" => char_key('-'),
-        "equal" | "plus" => char_key('='),
         f if f.len() >= 2 && f.starts_with('f') => {
             let n: u16 = f[1..].parse().ok().filter(|n| (1..=24).contains(n))?;
             Some(Key { vk: VK_F1.0 + n - 1, extended: false, implied: 0 })
         }
-        _ => None,
+        _ => key_char(name).and_then(char_key),
     }
 }
 
@@ -143,28 +137,8 @@ fn char_key(c: char) -> Option<Key> {
     Some(Key { vk, extended: false, implied })
 }
 
-/// Parse "ctrl+shift+n" into (modifiers, key). "cmd" means the primary
-/// modifier, which is Ctrl on Windows (the model may say either).
 fn parse_combo(combo: &str) -> Result<(u8, Key), String> {
-    let mut mods = 0;
-    let mut key = None;
-    for part in combo.to_lowercase().split('+').map(str::trim) {
-        match part {
-            "cmd" | "command" | "ctrl" | "control" => mods |= CTRL,
-            "shift" => mods |= SHIFT,
-            "opt" | "option" | "alt" => mods |= ALT,
-            "meta" | "super" | "win" | "windows" | "logo" => mods |= WIN,
-            k => {
-                let mut chars = k.chars();
-                let found = match (chars.next(), chars.next()) {
-                    (Some(c), None) => char_key(c),
-                    _ => named(k),
-                };
-                key = Some(found.ok_or_else(|| format!("unknown key {k:?}"))?);
-            }
-        }
-    }
-    let key = key.ok_or("combo has no key")?;
+    let (mods, key) = cube_frame::input::parse_combo(combo, named)?;
     Ok((mods | key.implied, key))
 }
 
@@ -214,10 +188,8 @@ fn send_keys(inputs: &[INPUT]) -> Result<(), String> {
 /// menu bar of the window that comes to the front, and the next letter typed
 /// there is lost (10 of 10 times in Notepad, lab note 79).
 pub(crate) fn alt_tap() -> Result<(), String> {
-    const NO_KEY: u16 = 0xE8; // unassigned
-    let up = KEYEVENTF_KEYUP;
-    let down = KEYBD_EVENT_FLAGS(0);
-    send_keys(&[kb(VK_MENU.0, 0, down), kb(NO_KEY, 0, down), kb(NO_KEY, 0, up), kb(VK_MENU.0, 0, up)])
+    let (down, up) = (KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP);
+    send_keys(&[kb(VK_MENU.0, 0, down), kb(MARKER, 0, down), kb(MARKER, 0, up), kb(VK_MENU.0, 0, up)])
 }
 
 const MODS: [(u8, VIRTUAL_KEY); 4] = [(CTRL, VK_CONTROL), (SHIFT, VK_SHIFT), (ALT, VK_MENU), (WIN, VK_LWIN)];
@@ -290,17 +262,13 @@ fn combo_inputs(mods: u8, key: Key) -> Vec<INPUT> {
 /// processes and anti-cheat games.
 fn rights(pid: i32) -> Option<u32> {
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
-        let mut token = HANDLE::default();
-        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-        let _ = CloseHandle(process);
-        opened.ok()?;
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?);
+        let mut token = Owned::new(HANDLE::default());
+        OpenProcessToken(*process, TOKEN_QUERY, &mut *token).ok()?;
         // The label, then the SID it points to; aligned for both.
         let mut info = [0u64; 12];
         let mut len = 0;
-        let result = GetTokenInformation(token, TokenIntegrityLevel, Some(info.as_mut_ptr().cast()), size_of_val(&info) as u32, &mut len);
-        let _ = CloseHandle(token);
-        result.ok()?;
+        GetTokenInformation(*token, TokenIntegrityLevel, Some(info.as_mut_ptr().cast()), size_of_val(&info) as u32, &mut len).ok()?;
         let sid = (*info.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
         // The level is the SID's last number.
         let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
@@ -690,18 +658,8 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
     pin.check().map_err(|e| format!("{e}; nothing was dragged"))?;
     press(Button::Left, true)?;
     drop(pin);
-    sleep(Duration::from_millis(80));
-    let steps = 16;
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        if let Err(e) = move_to(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t) {
-            let _ = press(Button::Left, false);
-            return Err(e);
-        }
-        sleep(Duration::from_millis(16));
-    }
-    sleep(Duration::from_millis(60));
-    press(Button::Left, false)
+    let dragged = cube_frame::input::drag_path((x1, y1), (x2, y2), |_, (x, y)| move_to(x, y));
+    dragged.and(press(Button::Left, false))
 }
 
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.

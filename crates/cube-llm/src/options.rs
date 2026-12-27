@@ -83,22 +83,17 @@ impl Options {
     pub fn fields(&self, protocol: Protocol, dialect: Dialect, has_tools: bool) -> Map<String, Value> {
         let mut f = Map::new();
         let anthropic = protocol == Protocol::Anthropic;
-        if anthropic {
-            f.insert("max_tokens".into(), self.max_tokens.unwrap_or(MAX_TOKENS).into());
-        } else if let Some(n) = self.max_tokens {
+        if let Some(n) = self.max_tokens.or(anthropic.then_some(MAX_TOKENS)) {
             f.insert("max_tokens".into(), n.into());
         }
-        match (anthropic, self.tool_choice) {
-            (_, ToolChoice::Off) => {}
-            // Messages takes a tool choice only alongside tools.
-            (true, choice) if has_tools => {
-                let kind = if choice == ToolChoice::Forced { "any" } else { "auto" };
-                f.insert("tool_choice".into(), json!({"type":kind}));
-            }
-            (true, _) => {}
-            (false, choice) => {
-                f.insert("tool_choice".into(), if choice == ToolChoice::Forced { "required" } else { "auto" }.into());
-            }
+        // Messages takes a tool choice only alongside tools.
+        if !self.tool_choice.is_off() && (has_tools || !anthropic) {
+            let kind = match (self.tool_choice, anthropic) {
+                (ToolChoice::Forced, true) => "any",
+                (ToolChoice::Forced, false) => "required",
+                _ => "auto",
+            };
+            f.insert("tool_choice".into(), if anthropic { json!({"type":kind}) } else { kind.into() });
         }
         // Without it a stream can leave out the token counts. These two always
         // send them.
@@ -153,33 +148,21 @@ impl Options {
 
     /// One line on what you set, for the settings row.
     pub fn summary(&self) -> String {
-        let mut parts = vec![];
-        if let Some(t) = self.temperature {
-            parts.push(format!("temperature {t}"));
-        }
-        if let Some(p) = self.top_p {
-            parts.push(format!("Top P {p}"));
-        }
-        if let Some(n) = self.max_tokens {
-            parts.push(format!("max tokens {}", token_count(n)));
-        }
-        if let Some(r) = &self.reasoning {
-            parts.push(format!("reasoning {r}"));
-        }
-        match self.tool_choice {
-            ToolChoice::Auto => parts.push("tool choice auto".into()),
-            ToolChoice::Forced => parts.push("tool choice required".into()),
-            ToolChoice::Off => {}
-        }
-        if self.drop_reasoning {
-            parts.push("keep reasoning off".into());
-        }
-        if let Some(n) = self.context.filter(|&n| n != crate::transcript::CONTEXT) {
-            parts.push(format!("soft context limit {} tokens", token_count(n)));
-        }
-        if !self.extra.is_empty() {
-            parts.push(format!("extra {}", self.extra.keys().cloned().collect::<Vec<_>>().join(", ")));
-        }
+        let parts = [
+            self.temperature.map(|t| format!("temperature {t}")),
+            self.top_p.map(|p| format!("Top P {p}")),
+            self.max_tokens.map(|n| format!("max tokens {}", token_count(n))),
+            self.reasoning.as_ref().map(|r| format!("reasoning {r}")),
+            match self.tool_choice {
+                ToolChoice::Auto => Some("tool choice auto".into()),
+                ToolChoice::Forced => Some("tool choice required".into()),
+                ToolChoice::Off => None,
+            },
+            self.drop_reasoning.then(|| "keep reasoning off".into()),
+            self.context.filter(|&n| n != crate::transcript::CONTEXT).map(|n| format!("soft context limit {} tokens", token_count(n))),
+            (!self.extra.is_empty()).then(|| format!("extra {}", self.extra.keys().cloned().collect::<Vec<_>>().join(", "))),
+        ];
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
         if parts.is_empty() { "Defaults".into() } else { parts.join(", ") }
     }
 }

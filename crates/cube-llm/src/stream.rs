@@ -34,12 +34,9 @@ pub(crate) fn went_in_circles(v: &Value) -> bool {
 /// A reply in the making.
 trait Parts {
     fn add(&mut self, event: &Value);
-    /// What the model thinks in this event.
-    fn thought<'a>(&self, event: &'a Value) -> Option<&'a str>;
-    /// What it says in it.
-    fn said<'a>(&self, event: &'a Value) -> Option<&'a str>;
-    /// What it adds to a call's arguments.
-    fn arguments<'a>(&self, event: &'a Value) -> Option<&'a str>;
+    /// What the model thinks in this event, what it says and what it adds to
+    /// a call's arguments.
+    fn words(event: &Value) -> [Option<&str>; 3];
     /// Whether the model said it is done. A server that closes early can
     /// look like a normal end.
     fn whole(&self) -> bool;
@@ -50,7 +47,7 @@ fn invalid(e: String) -> Error {
     Error::new(ErrorKind::InvalidData, e)
 }
 
-fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn(), thought: impl Fn(&str)) -> Result<String> {
+fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl Fn(&str)) -> Result<String> {
     let mut body = BufReader::new(body);
     let (mut line, mut events, mut done) = (vec![], false, false);
     let mut circles = Circles::default();
@@ -85,11 +82,11 @@ fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn(), thought: impl 
         }
         if event["type"] != "ping" {
             begun();
-            let thinks = parts.thought(&event);
+            let [thinks, says, arguments] = P::words(&event);
             if let Some(t) = thinks {
                 thought(t);
             }
-            if thinks.or_else(|| parts.said(&event)).is_some_and(|w| circles.add(w)) || parts.arguments(&event).is_some_and(|a| circles.add_arguments(a)) {
+            if thinks.or(says).is_some_and(|w| circles.add(w)) || arguments.is_some_and(|a| circles.add_arguments(a)) {
                 eprintln!("The model's reply went in circles: stopped reading it.");
                 // Empty, in the shape of both protocols.
                 return Ok(json!({"choices":[{"message":{"role":"assistant"}}],"content":[],"stop_reason":CIRCLES}).to_string());
@@ -167,16 +164,8 @@ impl Parts for Messages {
         }
     }
 
-    fn thought<'a>(&self, e: &'a Value) -> Option<&'a str> {
-        text(&e["delta"]["thinking"])
-    }
-
-    fn said<'a>(&self, e: &'a Value) -> Option<&'a str> {
-        text(&e["delta"]["text"])
-    }
-
-    fn arguments<'a>(&self, e: &'a Value) -> Option<&'a str> {
-        text(&e["delta"]["partial_json"])
+    fn words(e: &Value) -> [Option<&str>; 3] {
+        ["thinking", "text", "partial_json"].map(|k| text(&e["delta"][k]))
     }
 
     fn whole(&self) -> bool {
@@ -274,18 +263,11 @@ impl Parts for Chat {
         }
     }
 
-    /// Some servers send the reasoning under two names.
-    fn thought<'a>(&self, e: &'a Value) -> Option<&'a str> {
+    fn words(e: &Value) -> [Option<&str>; 3] {
         let delta = &e["choices"][0]["delta"];
-        ["reasoning_content", "reasoning"].iter().find_map(|k| text(&delta[k]))
-    }
-
-    fn said<'a>(&self, e: &'a Value) -> Option<&'a str> {
-        text(&e["choices"][0]["delta"]["content"])
-    }
-
-    fn arguments<'a>(&self, e: &'a Value) -> Option<&'a str> {
-        text(&e["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"])
+        // Some servers send the reasoning under two names.
+        let thinks = text(&delta["reasoning_content"]).or(text(&delta["reasoning"]));
+        [thinks, text(&delta["content"]), text(&delta["tool_calls"][0]["function"]["arguments"])]
     }
 
     fn whole(&self) -> bool {

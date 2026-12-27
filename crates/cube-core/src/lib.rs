@@ -30,5 +30,7 @@ mod sandbox_tests_windows;
 pub mod security;
 pub mod sessions;
 pub mod subagent;
+#[cfg(test)]
+mod testing;
 pub mod tools;
 pub mod triage;

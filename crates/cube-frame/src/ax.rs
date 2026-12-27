@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::Rect;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Node {
     pub path: String,
     pub role: String,
@@ -169,6 +169,16 @@ pub const PRESS_ROLES: [&str; 9] = [
     "AXMenuButton", "AXDisclosureTriangle",
 ];
 
+/// At most `max` characters of `s`, and "…" when there are more.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() > max { s.chars().take(max).collect::<String>() + "…" } else { s.to_string() }
+}
+
+/// A slider's value, without a needless ".0".
+pub fn number(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
 /// Whether the subtree under such a node is application *chrome* (tabs,
 /// toolbars, title bar), as opposed to the content the user is working with.
 pub fn is_chrome(role: &str, subrole: Option<&str>) -> bool {
@@ -288,20 +298,20 @@ impl Node {
         }
     }
     pub fn is_visible(&self) -> bool {
-        self.frame.map(|f| f.w >= 1.0 && f.h >= 1.0).unwrap_or(false)
+        self.frame.is_some_and(|f| f.w >= 1.0 && f.h >= 1.0)
     }
     pub fn label(&self) -> Option<&str> {
         self.title.as_deref().or(self.description.as_deref()).or(self.value.as_deref())
     }
     /// Depth-first list of visible, interactive nodes.
     pub fn interactive(&self) -> Vec<&Node> {
-        let mut out = vec![];
         fn go<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
             if n.is_interactive() && n.is_visible() {
                 out.push(n);
             }
             n.children.iter().for_each(|c| go(c, out));
         }
+        let mut out = vec![];
         go(self, &mut out);
         out
     }
@@ -390,10 +400,7 @@ mod tests {
     use super::*;
 
     fn n(role: &str, frame: Option<Rect>, children: Vec<Node>) -> Node {
-        Node {
-            role: role.into(), frame, children, path: String::new(), subrole: None, title: None, description: None,
-            value: None, identifier: None, enabled: None, state: None, actions: vec![],
-        }
+        Node { role: role.into(), frame, children, ..Node::default() }
     }
 
     fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -527,12 +534,8 @@ mod tests {
 
     #[test]
     fn nearest_container_within_six_levels() {
-        let bounds = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
-        let node = |role: &str, title: &str, children| Node {
-            role: role.into(), title: Some(title.into()), children, frame: Some(bounds),
-            path: String::new(), subrole: None, description: None, value: None,
-            identifier: None, enabled: None, state: None, actions: vec![],
-        };
+        let bounds = r(0.0, 0.0, 100.0, 100.0);
+        let node = |role: &str, title: &str, children| Node { title: Some(title.into()), ..n(role, Some(bounds), children) };
         let field = node("AXTextField", "", vec![]);
         let mut deep = field.clone();
         for _ in 0..6 {

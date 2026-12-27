@@ -85,14 +85,15 @@ pub const BUILTIN: [Builtin; 8] = [
 
 /// Why a pattern can't be used, if it can't.
 pub fn pattern_error(pattern: &str) -> Option<String> {
+    compile(pattern).err()
+}
+
+fn compile(pattern: &str) -> Result<Regex, String> {
     if pattern.trim().is_empty() {
-        return Some("the pattern is empty".into());
+        return Err("the pattern is empty".into());
     }
-    match Regex::new(pattern) {
-        Err(e) => Some(first_line(&e.to_string()).to_string()),
-        Ok(re) if re.is_match("") => Some(EMPTY_MATCH.into()),
-        Ok(_) => None,
-    }
+    let re = Regex::new(pattern).map_err(|e| first_line(&e.to_string()).to_string())?;
+    if re.is_match("") { Err(EMPTY_MATCH.into()) } else { Ok(re) }
 }
 
 const EMPTY_MATCH: &str = "it matches empty text, so it would match everything";
@@ -154,13 +155,11 @@ impl Guard {
     pub fn new(rules: &[Rule]) -> Self {
         let mut g = Guard::default();
         for r in rules.iter().filter(|r| r.action != Action::Off) {
-            let why = pattern_error(&r.pattern).or_else(|| pattern_error(&r.until).filter(|_| !r.until.trim().is_empty()));
-            if let Some(why) = why {
-                g.errors.push(format!("{}: {}", r.name, why));
-                continue;
+            let until = Some(&r.until).filter(|u| !u.trim().is_empty());
+            match compile(&r.pattern).and_then(|p| Ok((p, until.map(|u| compile(u)).transpose()?))) {
+                Ok((pattern, until)) => g.rules.push(Compiled { name: r.name.clone(), action: r.action, pattern, until }),
+                Err(why) => g.errors.push(format!("{}: {why}", r.name)),
             }
-            let until = (!r.until.trim().is_empty()).then(|| Regex::new(&r.until).expect("checked"));
-            g.rules.push(Compiled { name: r.name.clone(), action: r.action, pattern: Regex::new(&r.pattern).expect("checked"), until });
         }
         g
     }

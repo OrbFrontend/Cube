@@ -20,16 +20,16 @@ pub use cube_frame::ocr::TextMark;
 use read::Word;
 
 /// A grayscale page.
-pub(crate) struct Gray {
-    pub w: usize,
-    pub h: usize,
-    pub px: Vec<u8>,
+struct Gray {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
 }
 
 /// Recognize text in a JPEG.
 pub fn recognize(image: &[u8]) -> Result<Vec<TextMark>, String> {
     let gray = decode_gray(image)?;
-    let words = model::with(|m| read::page(m, &gray))?;
+    let words = model::with(false, |m| read::page(m, &gray))?;
     Ok(phrases(&words, gray.w as f64, gray.h as f64))
 }
 
@@ -38,10 +38,7 @@ pub fn recognize_at_scale(image: &[u8], _enlargement: f64) -> Result<Vec<TextMar
     recognize(image)
 }
 
-/// Load the runtime and the weights (fetching them if needed); says what was loaded.
-pub fn prepare() -> Result<String, String> {
-    model::prepare()
-}
+pub use model::prepare;
 
 fn decode_gray(image: &[u8]) -> Result<Gray, String> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
@@ -61,18 +58,12 @@ fn decode_gray(image: &[u8]) -> Result<Gray, String> {
 /// Join words of one line into phrases, splitting at wide gaps.
 fn phrases(words: &[Word], pw: f64, ph: f64) -> Vec<TextMark> {
     let mut out = vec![];
-    let mut i = 0;
-    while i < words.len() {
-        let mut j = i + 1;
-        while j < words.len() && words[j].line == words[i].line {
-            let (prev, cur) = (&words[j - 1], &words[j]);
-            let line_h = (prev.y1 - prev.y0).max(cur.y1 - cur.y0).max(8.0);
-            if cur.x0 - prev.x1 > line_h * 1.2 {
-                break;
-            }
-            j += 1;
-        }
-        let ws = &words[i..j];
+    let near = |prev: &Word, cur: &Word| {
+        let line_h = (prev.y1 - prev.y0).max(cur.y1 - cur.y0).max(8.0);
+        let split = cur.x0 - prev.x1 > line_h * 1.2;
+        prev.line == cur.line && !split
+    };
+    for ws in words.chunk_by(near) {
         let x0 = ws.iter().map(|w| w.x0).fold(f64::INFINITY, f64::min);
         let y0 = ws.iter().map(|w| w.y0).fold(f64::INFINITY, f64::min);
         let x1 = ws.iter().map(|w| w.x1).fold(f64::NEG_INFINITY, f64::max);
@@ -85,7 +76,6 @@ fn phrases(words: &[Word], pw: f64, ph: f64) -> Vec<TextMark> {
             h: (y1 - y0) / ph * 1000.0,
             confidence: ws.iter().map(|w| w.conf).sum::<f32>() / ws.len() as f32,
         });
-        i = j;
     }
     // Reading order: top to bottom, then left to right.
     out.sort_by_key(|a| ((a.y / 12.0) as i64, a.x as i64));
@@ -119,7 +109,7 @@ mod tests {
     #[test]
     fn grayscale_jpegs_and_color_ones_decode() {
         let mut out = vec![];
-        let rgba: Vec<u8> = (0..16 * 8).flat_map(|_| [200u8, 100, 50, 255]).collect();
+        let rgba = [200u8, 100, 50, 255].repeat(16 * 8);
         jpeg_encoder::Encoder::new(&mut out, 90).encode(&rgba, 16, 8, jpeg_encoder::ColorType::Rgba).unwrap();
         let g = decode_gray(&out).unwrap();
         assert_eq!((g.w, g.h, g.px.len()), (16, 8, 128));

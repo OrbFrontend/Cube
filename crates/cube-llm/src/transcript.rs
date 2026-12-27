@@ -203,6 +203,28 @@ fn one_line(text: &str, limit: usize) -> String {
     line
 }
 
+/// The model's call and what came of it. Saved as it is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Call {
+    /// The assistant message, with the id `result` answers.
+    reply: Value,
+    /// `reply`'s size as sent.
+    reply_chars: usize,
+    /// The endpoint and model that wrote `reply`: its reasoning is theirs.
+    by: (String, String),
+    #[serde(rename = "call_id")]
+    id: String,
+    /// Name and arguments for the summary, without the steps.
+    #[serde(rename = "call")]
+    line: String,
+    /// What came of the call, a line at a time, until the next look.
+    #[serde(default)]
+    result: Vec<Line>,
+    /// Nothing more comes of the call by itself (`finish`).
+    #[serde(default)]
+    done: bool,
+}
+
 #[derive(Debug)]
 struct Turn {
     look: Look,
@@ -210,19 +232,7 @@ struct Turn {
     shot: u64,
     /// The tokens of the look's pasted images.
     pasted: u64,
-    /// The assistant message, with the id `result` answers.
-    reply: Value,
-    /// `reply`'s size as sent.
-    reply_chars: usize,
-    /// The endpoint and model that wrote `reply`: its reasoning is theirs.
-    by: (String, String),
-    id: String,
-    /// Name and arguments for the summary, without the steps.
-    call: String,
-    /// What came of the call, a line at a time, until the next look.
-    result: Vec<Line>,
-    /// Nothing more comes of the call by itself (`finish`).
-    done: bool,
+    call: Call,
 }
 
 /// A turn as saved: without its screenshot and listing.
@@ -241,15 +251,8 @@ struct SavedTurn {
     /// The numbers of its pasted images. They are saved elsewhere.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     images: Vec<u32>,
-    reply: Value,
-    reply_chars: usize,
-    by: (String, String),
-    call_id: String,
-    call: String,
-    #[serde(default)]
-    result: Vec<Line>,
-    #[serde(default)]
-    done: bool,
+    #[serde(flatten)]
+    call: Call,
 }
 
 impl SavedTurn {
@@ -264,13 +267,7 @@ impl SavedTurn {
             number: l.number,
             gone: l.jpeg.is_some() || !l.detail.is_empty(),
             images: l.images.iter().map(|i| i.number).collect(),
-            reply: t.reply.clone(),
-            reply_chars: t.reply_chars,
-            by: t.by.clone(),
-            call_id: t.id.clone(),
             call: t.call.clone(),
-            result: t.result.clone(),
-            done: t.done,
         }
     }
 
@@ -279,7 +276,7 @@ impl SavedTurn {
         let images: Vec<_> = self.images.into_iter().map(|number| Image { number, jpeg: Arc::default() }).collect();
         let pasted = SHOT_TOKENS * images.len() as u64;
         let look = Look { preface: self.preface, text: self.text, zoomed: self.zoomed, number: self.number, detail, images, id: self.id.into(), ..Look::default() };
-        Turn { look, shot: 0, pasted, reply: self.reply, reply_chars: self.reply_chars, by: self.by, id: self.call_id, call: self.call, result: self.result, done: self.done }
+        Turn { look, shot: 0, pasted, call: self.call }
     }
 }
 
@@ -314,13 +311,14 @@ impl Turn {
     }
 
     fn tokens(&self) -> u64 {
-        self.look_tokens() + tokens(self.reply_chars + self.result.iter().map(|l| l.text.len()).sum::<usize>())
+        self.look_tokens() + tokens(self.call.reply_chars + self.call.result.iter().map(|l| l.text.len()).sum::<usize>())
     }
 
     /// The turn as one line: the summary when the model's can't be had.
     fn summary(&self) -> Line {
         let view = &self.look.text;
-        let call = if !view.is_empty() && view.chars().count() <= 100 { format!("{view}; {}", self.call) } else { self.call.clone() };
+        let Call { line, result, .. } = &self.call;
+        let call = if !view.is_empty() && view.chars().count() <= 100 { format!("{view}; {line}") } else { line.clone() };
         let tag = match (self.look.number, self.look.zoomed) {
             (Some(n), true) => format!("[look {n}, zoomed] "),
             (Some(n), false) => format!("[look {n}] "),
@@ -328,11 +326,11 @@ impl Turn {
             (None, false) => String::new(),
         };
         let call = format!("{tag}{call}");
-        let user = self.result.iter().any(|l| l.user);
-        let mut results: Vec<_> = self.result.iter().collect();
+        let user = result.iter().any(|l| l.user);
+        let mut results: Vec<_> = result.iter().collect();
         // Reserve up to half the line for results. If they won't fit, put
         // the user's answer before any long list of steps.
-        let room = self.result.iter().map(|l| l.text.chars().count() + 2).sum::<usize>();
+        let room = result.iter().map(|l| l.text.chars().count() + 2).sum::<usize>();
         let call = one_line(&call, LINE_CHARS - room.min(LINE_CHARS / 2));
         if user && call.chars().count() + room > LINE_CHARS {
             results.sort_by_key(|l| !l.user);
@@ -351,15 +349,12 @@ struct Earlier {
 }
 
 impl Earlier {
-    fn missing(&self) -> String {
-        if self.omitted == 0 { String::new() } else { format!("\n({} earlier turns not shown)", self.omitted) }
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.omitted == 0
     }
 
     fn size(&self) -> usize {
-        if self.lines.is_empty() && self.omitted == 0 {
-            return 0;
-        }
-        EARLIER.len() + self.missing().len() + self.lines.iter().map(|l| 1 + l.text.len()).sum::<usize>()
+        self.after("").len()
     }
 
     /// Past `limit` characters the oldest lines go, an answer from the user
@@ -375,16 +370,19 @@ impl Earlier {
 
     fn after(&self, head: &str) -> String {
         let mut text = head.to_string();
-        if !self.lines.is_empty() || self.omitted > 0 {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(EARLIER);
-            text.push_str(&self.missing());
-            for line in &self.lines {
-                text.push('\n');
-                text.push_str(&line.text);
-            }
+        if self.is_empty() {
+            return text;
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(EARLIER);
+        if self.omitted > 0 {
+            text.push_str(&format!("\n({} earlier turns not shown)", self.omitted));
+        }
+        for line in &self.lines {
+            text.push('\n');
+            text.push_str(&line.text);
         }
         text
     }
@@ -527,13 +525,14 @@ impl Transcript {
         let mut out = vec![system_message(system, self.ttl)];
         for t in &self.turns[..upto] {
             out.push(look_message(head.take(), &[], &t.look, None, image));
-            let mut reply = t.reply.clone();
-            if !keep || (t.by.0.as_str(), t.by.1.as_str()) != me {
+            let Call { reply, by, id, result, .. } = &t.call;
+            let mut reply = reply.clone();
+            if !keep || (by.0.as_str(), by.1.as_str()) != me {
                 strip_reasoning(&mut reply);
             }
             out.push(reply);
-            let result = if t.result.is_empty() { NO_RESULT.into() } else { t.result.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") };
-            out.push(json!({"role":"tool","tool_call_id":t.id,"content":result}));
+            let result = if result.is_empty() { NO_RESULT.into() } else { result.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") };
+            out.push(json!({"role":"tool","tool_call_id":id,"content":result}));
         }
         if let Some(look) = look {
             out.push(look_message(head, &self.next, look, Some(self.ttl), image));
@@ -554,7 +553,7 @@ impl Transcript {
         // the same (or not at all) gets ids of its own. Nine letters and
         // digits, which every provider takes.
         let id = match reply["tool_calls"][0]["id"].as_str() {
-            Some(id) if !id.is_empty() && !self.turns.iter().any(|t| t.id == id) => id.to_string(),
+            Some(id) if !id.is_empty() && !self.turns.iter().any(|t| t.call.id == id) => id.to_string(),
             _ => format!("call{:05}", self.calls % 100_000),
         };
         reply["tool_calls"][0]["id"] = id.clone().into();
@@ -564,26 +563,21 @@ impl Transcript {
             look.preface = if look.preface.is_empty() { next } else { format!("{next}\n\n{}", look.preface) };
         }
         // As sent: reasoning that won't go back isn't counted.
-        let reply_chars = if client.options.drop_reasoning {
-            let mut sent = reply.clone();
+        let mut sent = reply.clone();
+        if client.options.drop_reasoning {
             strip_reasoning(&mut sent);
-            sent.to_string().len()
-        } else {
-            reply.to_string().len()
-        };
-        let mut description = call.name.clone();
-        if let Some(args) = call.args.as_object() {
-            for (key, value) in args {
-                if key != "steps" {
-                    description.push_str(&format!(" {key}={value}"));
-                }
-            }
+        }
+        let reply_chars = sent.to_string().len();
+        let mut line = call.name.clone();
+        for (key, value) in call.args.as_object().into_iter().flatten().filter(|(key, _)| *key != "steps") {
+            line.push_str(&format!(" {key}={value}"));
         }
         let size = |j: &[u8]| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h));
         let shot = look.jpeg.as_deref().map_or(0, size);
         let pasted = look.images.iter().map(|i| size(&i.jpeg)).sum();
         let by = (client.endpoint.clone(), client.model.clone());
-        self.turns.push(Turn { look, shot, pasted, reply, reply_chars, by, id, call: one_line(&description, LINE_CHARS), result: vec![], done: false });
+        let made = Call { reply, reply_chars, by, id, line: one_line(&line, LINE_CHARS), result: vec![], done: false };
+        self.turns.push(Turn { look, shot, pasted, call: made });
         self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
             self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
@@ -605,8 +599,8 @@ impl Transcript {
     fn result(&mut self, text: String, user: bool) {
         match self.turns.last_mut() {
             Some(t) => {
-                t.result.push(Line { text, user, turns: 1 });
-                self.changed(|t| Change::Result(t.turns.last().and_then(|t| t.result.last()).expect("just added").clone()));
+                t.call.result.push(Line { text, user, turns: 1 });
+                self.changed(|t| Change::Result(t.turns.last().and_then(|t| t.call.result.last()).expect("just added").clone()));
             }
             None => self.note_next(text),
         }
@@ -620,21 +614,21 @@ impl Transcript {
 
     /// The last call is over: what it did is in its result.
     pub fn finish(&mut self) {
-        if let Some(t) = self.turns.last_mut().filter(|t| !t.done) {
-            t.done = true;
+        if let Some(t) = self.turns.last_mut().filter(|t| !t.call.done) {
+            t.call.done = true;
             self.changed(|_| Change::Done);
         }
     }
 
     /// The tool of the last call, if it never finished: Cube stopped during it.
     pub fn unfinished(&self) -> Option<&str> {
-        let t = self.turns.last().filter(|t| !t.done)?;
-        t.reply["tool_calls"][0]["function"]["name"].as_str()
+        let t = self.turns.last().filter(|t| !t.call.done)?;
+        t.call.reply["tool_calls"][0]["function"]["name"].as_str()
     }
 
     /// No turns, no summary: nothing the model did is in it.
     pub fn is_empty(&self) -> bool {
-        self.turns.is_empty() && self.earlier.lines.is_empty() && self.earlier.omitted == 0
+        self.turns.is_empty() && self.earlier.is_empty()
     }
 
     /// Queue what changes from now on for `take_changes`: every method that
@@ -696,9 +690,9 @@ impl Transcript {
                 self.next.clear();
                 self.turns.push(t.turn());
             }
-            Change::Result(line) => self.turns.last_mut().ok_or("a result without a call")?.result.push(line),
+            Change::Result(line) => self.turns.last_mut().ok_or("a result without a call")?.call.result.push(line),
             Change::Next { text } => self.next.push(text),
-            Change::Done => self.turns.last_mut().ok_or("an end without a call")?.done = true,
+            Change::Done => self.turns.last_mut().ok_or("an end without a call")?.call.done = true,
         }
         Ok(())
     }
@@ -864,11 +858,19 @@ mod tests {
     fn call(name: &str, id: &str, reasoning: &str) -> ToolCall {
         let message = json!({"role":"assistant","content":"","reasoning_content":reasoning,
             "tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}]});
-        ToolCall { name: name.into(), args: json!({}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0, message, reasoning: reasoning.into(), text: String::new(), dropped: 0, cut_off: false }
+        ToolCall { name: name.into(), args: json!({}), message, reasoning: reasoning.into(), ..Default::default() }
     }
 
     fn look(n: usize) -> Look {
         Look { text: format!("Now 12:00:0{n}."), detail: "t1 OK".into(), caption: format!("Above: screenshot {n}."), jpeg: Some(vec![255, 216]), ..Default::default() }
+    }
+
+    /// Turns with long results, one for each number.
+    fn fill(t: &mut Transcript, c: &Client, turns: std::ops::RangeInclusive<usize>) {
+        for n in turns {
+            t.push(c, look(n), &call("computer", &format!("c{n}"), ""));
+            t.note("x".repeat(3_000));
+        }
     }
 
     /// A summary that can't be had: each turn keeps a line.
@@ -1032,10 +1034,7 @@ mod tests {
         let c = client("m");
         let mut t = Transcript::new("Goal: g", Ttl::Short);
         t.fit(&client("m"), Some(4096));
-        for n in 1..=3 {
-            t.push(&c, look(n), &call("computer", &format!("c{n}"), ""));
-            t.note("x".repeat(3_000));
-        }
+        fill(&mut t, &c, 1..=3);
         let sent = t.messages(&c, "sys", &look(4));
         let mut asked = vec![];
         let done = t.compact(&c, "sys", &mut |m| {
@@ -1054,10 +1053,7 @@ mod tests {
         // Once the summary is a fifth of the limit, it is rewritten whole
         // with the next turns, and stands for all of them.
         t.earlier.lines[0].text = "y ".repeat(1_000);
-        for n in 4..=5 {
-            t.push(&c, look(n), &call("computer", &format!("c{n}"), ""));
-            t.note("x".repeat(3_000));
-        }
+        fill(&mut t, &c, 4..=5);
         let mut asks = 0;
         let done = t.compact(&c, "sys", &mut |_| {
             asks += 1;
@@ -1074,10 +1070,7 @@ mod tests {
         let mut t = Transcript::new("", Ttl::Short);
         t.fit(&client("m"), Some(4096));
         t.earlier.push(Line { text: "y ".repeat(1_000), user: false, turns: 3 }, usize::MAX);
-        for n in 1..=3 {
-            t.push(&c, look(n), &call("computer", "", ""));
-            t.note("x".repeat(3_000));
-        }
+        fill(&mut t, &c, 1..=3);
         let mut tries = 0;
         t.compact(&c, "", &mut |_| {
             tries += 1;
@@ -1085,10 +1078,7 @@ mod tests {
         });
         assert_eq!(tries, 2);
         assert_eq!(t.earlier.lines.iter().map(|l| l.turns).collect::<Vec<_>>(), [3, 2]);
-        for n in 4..=5 {
-            t.push(&c, look(n), &call("computer", "", ""));
-            t.note("x".repeat(3_000));
-        }
+        fill(&mut t, &c, 4..=5);
         let done = t.compact(&c, "", &mut |_| Ok("z ".repeat(20_000)));
         let note = done.note.unwrap();
         assert!(note.contains("The summary was too long."), "{note}");
@@ -1164,21 +1154,15 @@ mod tests {
     }
 
     #[test]
-    fn zoom_survives_a_long_view_and_a_dropped_caption() {
-        let mut t = Transcript::new("", Ttl::Short);
-        let view = Look { zoomed: true, text: "long window title ".repeat(20), ..Default::default() };
-        t.push(&client("m"), view, &call("computer", "", ""));
-        assert!(t.turns[0].summary().text.starts_with("[zoomed] computer"));
-    }
-
-    #[test]
-    fn a_numbered_look_says_its_number_and_keeps_it_in_the_summary() {
+    fn a_look_keeps_its_number_and_zoom_in_the_summary_of_a_long_view() {
         let look = Look { number: Some(7), zoomed: true, text: "In front: Notes".into(), ..Default::default() };
         let m = look_message(None, &[], &look, None, &|_, _, _| json!({}));
         assert_eq!(m["content"][0]["text"], "Look 7. In front: Notes");
-        let mut t = Transcript::new("", Ttl::Short);
-        t.push(&client("m"), Look { text: "long window title ".repeat(20), ..look }, &call("computer", "", ""));
-        assert!(t.turns[0].summary().text.starts_with("[look 7, zoomed] computer"));
+        for (number, tag) in [(Some(7), "[look 7, zoomed] computer"), (None, "[zoomed] computer")] {
+            let mut t = Transcript::new("", Ttl::Short);
+            t.push(&client("m"), Look { number, zoomed: true, text: "long window title ".repeat(20), ..Default::default() }, &call("computer", "", ""));
+            assert!(t.turns[0].summary().text.starts_with(tag));
+        }
     }
 
     #[test]
@@ -1217,11 +1201,11 @@ mod tests {
         let mut first = call("idle", "", "");
         first.prompt_tokens = 5_000;
         t.push(&c, Look { jpeg: Some(jpeg(1440, 777)), ..look(1) }, &first);
-        let reply = tokens(t.turns[0].reply_chars);
+        let reply = tokens(t.turns[0].call.reply_chars);
         assert_eq!(t.turns[0].shot, 1_492);
         assert_eq!(t.tokens(), 5_000 + reply);
         t.note("x".repeat(300));
-        assert_eq!(t.tokens(), 5_000 + tokens(t.turns[0].reply_chars + 300));
+        assert_eq!(t.tokens(), 5_000 + tokens(t.turns[0].call.reply_chars + 300));
         // A provider that doesn't count leaves the last count standing.
         t.push(&c, look(2), &call("idle", "", ""));
         let before = t.tokens();
@@ -1313,7 +1297,7 @@ mod tests {
         // The numbering of calls goes on too: a third repeat gets the same id in each.
         let next = |mut t: Transcript| {
             t.push(&c, look(3), &call("idle", "same", ""));
-            t.turns.last().unwrap().id.clone()
+            t.turns.last().unwrap().call.id.clone()
         };
         assert_eq!(next(from_changes), next(whole));
         // Another model gets none of the reasoning, as before.

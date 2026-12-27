@@ -227,16 +227,16 @@ impl Acting {
     /// Err if another has them all that time, or `go_on` ends the wait: who
     /// that is, for the model.
     pub(crate) fn take(who: &Who, why: &str, go_on: impl Fn() -> bool) -> Result<Self, String> {
-        let since = Instant::now();
+        let (since, dir) = (Instant::now(), crate::config::dir());
         loop {
-            if let Ok(lock) = crate::config::take_desk() {
+            if let Ok(lock) = crate::config::take_desk(&dir) {
                 if lock.is_some() {
-                    crate::config::note_acting(&match who { Who::Main => String::new(), Who::Agent(name) => name.clone() }, why);
+                    crate::config::note_acting(&dir, &match who { Who::Main => String::new(), Who::Agent(name) => name.clone() }, why);
                 }
                 return Ok(Self { lock });
             }
             if since.elapsed() >= Self::WITHIN || !go_on() {
-                return Err(crate::config::who_acts());
+                return Err(crate::config::who_acts(&dir));
             }
             platform::overlay::pump(0.1);
         }
@@ -247,7 +247,7 @@ impl Drop for Acting {
     fn drop(&mut self) {
         // While it is still locked: afterwards it could be another's.
         if self.lock.is_some() {
-            crate::config::forget_acting();
+            crate::config::forget_acting(&crate::config::dir());
         }
     }
 }
@@ -264,6 +264,13 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    fn waits(turn: Turn) -> String {
+        match turn {
+            Turn::Waits(says) => says,
+            Turn::Yours => panic!("it has the computer"),
+        }
+    }
+
     fn has(d: &Desk) -> Option<Who> {
         d.holder().map(|c| c.who.clone())
     }
@@ -276,9 +283,9 @@ mod tests {
         assert_eq!(d.ask(&a, "reading  the\nlist", t), Turn::Yours);
         assert_eq!(d.ask(&a, "again", t), Turn::Yours, "asking for what you have is no new turn");
         let turn = d.turn_of(&a).unwrap();
-        let Turn::Waits(says) = d.ask(&b, "prices", t + secs(1)) else { panic!() };
+        let says = waits(d.ask(&b, "prices", t + secs(1)));
         assert!(says.starts_with("The computer is in use by agent a (reading the list, since ") && says.ends_with(" You are first in line."), "{says}");
-        let Turn::Waits(says) = d.ask(&c, "", t + secs(2)) else { panic!() };
+        let says = waits(d.ask(&c, "", t + secs(2)));
         assert!(says.ends_with(" You are number 2 in line."), "{says}");
         assert_eq!(d.ask(&b, "", t + secs(3)), Turn::Waits(d.describe(&b)), "still first");
         assert!(d.waiting().unwrap().starts_with("agent b (prices, since "));
@@ -333,7 +340,7 @@ mod tests {
         let mut d = Desk::default();
         let t = Instant::now();
         d.deciding = true;
-        let Turn::Waits(says) = d.ask(&a, "", t) else { panic!() };
+        let says = waits(d.ask(&a, "", t));
         assert!(says.contains("deciding"), "{says}");
         d.unread = true;
         d.deciding = false;
@@ -354,7 +361,7 @@ mod tests {
         let (a, b) = (agent("a"), agent("b"));
         let mut d = Desk { busy: true, ..Desk::default() };
         let t = Instant::now();
-        let Turn::Waits(says) = d.ask(&a, "", t) else { panic!() };
+        let says = waits(d.ask(&a, "", t));
         assert!(says.starts_with("The user is at the computer") && says.ends_with("You are first in line."), "{says}");
         d.busy = false;
         d.pass_on(t);

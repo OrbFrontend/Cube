@@ -306,20 +306,21 @@ fn read(kept: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Temp;
 
-    struct Home(PathBuf);
+    /// The folder, and what removes it.
+    struct Home(PathBuf, #[allow(dead_code)] Temp);
 
     impl Home {
         fn new(test: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("find-{test}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = Temp::new(&format!("find-{test}"));
             // No word of these is in the path of a temporary folder: a Mac's are
             // in /var/folders, which has "old" in it.
             for d in ["work/Cube/.git", "work/Cube/crates", "work/notes", "past/cubes", ".hidden/cube", "node_modules/cube", "My Papers"] {
                 std::fs::create_dir_all(dir.join(d)).unwrap();
             }
             std::fs::write(dir.join("file"), "").unwrap();
-            Self(resolve(".", &dir).unwrap())
+            Self(resolve(".", &dir).unwrap(), dir)
         }
 
         /// After its scans, for a Cube that works in `base`.
@@ -338,12 +339,6 @@ mod tests {
             let base = if base.is_empty() { self.0.clone() } else { self.0.join(base) };
             let here = |f: Folder| f.path.strip_prefix(&self.0).map_or("outside".into(), |p| p.to_string_lossy().replace('\\', "/"));
             f.find(typed, &base).into_iter().map(here).collect()
-        }
-    }
-
-    impl Drop for Home {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

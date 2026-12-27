@@ -1500,6 +1500,16 @@ impl Link {
         answer
     }
 
+    /// `ask` for a call of the shell's: 'n' and `unanswered` when no answer came.
+    fn approval<'a>(&'a self, notify: bool, unanswered: &'a std::cell::Cell<bool>) -> impl Fn(ApprovalScope, &str) -> char + 'a {
+        move |scope, q: &str| {
+            self.ask(scope, q, notify).unwrap_or_else(|| {
+                unanswered.set(true);
+                'n'
+            })
+        }
+    }
+
     /// You wrote something the engine hasn't taken in, or asked for another
     /// session: what the model decided is from before it.
     fn wrote(&self) -> bool {
@@ -1597,8 +1607,6 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
             Scope::Auto => "Work in the front window. Use window to switch to a listed window, even in a chat without a screenshot. You'll see it on the next look.".into(),
             Scope::Window => "Stay in the front window. Never switch apps.".into(),
         });
-    }
-    if has("computer") {
         lines.push("You see the screen only from your call of computer until you use another tool. Take it only when the task needs it: the user's other work is private.".into());
     }
     lines.push("Read FROM THE USER first. Follow earlier requests until changed. Don't repeat replies or actions for the same event.".into());
@@ -2202,10 +2210,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     e.main_loop();
     link.shared.lock().folder = None;
     e.stop_agents(if e.stopped.is_some() { "Cube can't go on with the settings as they are" } else { "Cube quit" }, QUITTING);
-    if let Some((at, job)) = e.take_job() {
-        let ended = job.stop("Cube quit");
-        e.job_ended(&at, ended);
-    }
+    e.stop_job("Cube quit");
     e.ctx.release_cursor();
     if let Some(g) = e.ctx.ghost.as_mut() {
         g.hide();
@@ -2484,11 +2489,8 @@ impl Engine<'_> {
             self.settle_in();
             self.report_scope();
         }
-        if !cfg.tool_on(crate::tools::NAME)
-            && let Some((at, job)) = self.take_job()
-        {
-            let ended = job.stop("the user turned the shell off");
-            self.job_ended(&at, ended);
+        if !cfg.tool_on(crate::tools::NAME) {
+            self.stop_job("the user turned the shell off");
         }
         // The project's instructions come and go with the shell.
         if cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) {
@@ -2776,10 +2778,7 @@ impl Engine<'_> {
 
     /// End what goes on in this session, and save it: what `Store::close` takes.
     fn leave_as_is(&mut self) -> (Value, sessions::State) {
-        if let Some((at, job)) = self.take_job() {
-            let ended = job.stop("the user left this session");
-            self.job_ended(&at, ended);
-        }
+        self.stop_job("the user left this session");
         // What they say of it stays with them until this session is open again.
         self.stop_agents("the user left this session", LEAVING);
         self.link.agents.leave();
@@ -4277,15 +4276,9 @@ impl Engine<'_> {
                 self.act(turn, &call.args, &shot.seen, &shot.frame, shot.view, started)?;
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
-                let link = self.link;
-                let notify = self.notify(Notice::Approval);
                 let unanswered = std::cell::Cell::new(false);
-                let approved = self.ctx.prepare_shell().approve(&call.args, &|scope, q: &str| {
-                    link.ask(scope, q, notify).unwrap_or_else(|| {
-                        unanswered.set(true);
-                        'n'
-                    })
-                });
+                let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
+                let approved = self.ctx.prepare_shell().approve(&call.args, &ask);
                 let since = Instant::now();
                 let (summary, mut result) = match approved {
                     Ok(ready) => match self.run_shell(ready) {
@@ -4372,15 +4365,9 @@ impl Engine<'_> {
 
     /// Show the model an image file, in a turn that follows at once.
     fn view_image(&mut self, args: &Value, shot: Option<Shot>, view: u32) {
-        let link = self.link;
-        let notify = self.notify(Notice::Approval);
         let unanswered = std::cell::Cell::new(false);
-        let viewed = self.ctx.prepare_shell().view(args, &|scope, q: &str| {
-            link.ask(scope, q, notify).unwrap_or_else(|| {
-                unanswered.set(true);
-                'n'
-            })
-        });
+        let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
+        let viewed = self.ctx.prepare_shell().view(args, &ask);
         let entry = json!({"tool": crate::tools::VIEW, "args": args});
         if let Err(crate::tools::NotShown::Declined(path)) = &viewed
             && unanswered.get()
@@ -4396,13 +4383,11 @@ impl Engine<'_> {
             return;
         }
         let declined = matches!(viewed, Err(crate::tools::NotShown::Declined(_)));
-        let picture = viewed.as_ref().ok().map(|(_, jpeg)| jpeg.clone());
-        let viewed = viewed.map(|(path, jpeg)| {
+        let (summary, picture) = agent::note_view(&mut self.transcript, viewed, |jpeg| {
             let number = self.link.store(|s| s.add_image(jpeg));
             self.answered.push(number);
-            (path, number)
+            number
         });
-        let summary = agent::note_view(&mut self.transcript, viewed);
         self.log_shell(entry, &summary, None);
         if !declined {
             self.read_result(shot, view);
@@ -4416,10 +4401,7 @@ impl Engine<'_> {
         // It can take minutes: shown as work, not as a look.
         self.link.set_state(State::Running(ready.shown()));
         self.link.shared.lock().commands += 1;
-        if let Some((at, job)) = self.take_job() {
-            let ended = job.stop("another shell call replaced it");
-            self.job_ended(&at, ended);
-        }
+        self.stop_job("another shell call replaced it");
         let (at, name, whole, shown) = (clock(), ready.name(), ready.whole(), ready.shown());
         self.link.store(|s| s.running(Some(&shown)));
         // Pausing or quitting stops a command that is running.
@@ -4449,18 +4431,9 @@ impl Engine<'_> {
     /// A command's end in the audit log and the activity log, where it opens
     /// to the whole command, and under it the files it touched, where Cube
     /// can tell.
-    fn log_shell(&self, mut entry: Value, summary: &str, mut ran: Option<&mut crate::tools::Ran>) {
+    fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut crate::tools::Ran>) {
         entry["summary"] = summary.into();
-        let command = ran.as_mut().and_then(|r| r.command.take());
-        let files = agent::audit_shell(entry, ran);
-        // The tag says it was the shell.
-        let shown = summary.strip_prefix("Shell ").unwrap_or(summary);
-        self.link.shared.lock().push_log(Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) });
-        for (kind, shown) in files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]) {
-            if let Some(s) = shown {
-                self.link.shared.lock().push_log(Entry { more: s.list, ..Entry::new(clock(), kind, s.line) });
-            }
-        }
+        shell_log(entry, summary, ran).into_iter().for_each(|e| self.link.shared.lock().push_log(e));
     }
 
     /// The command that went on while you wrote, which is over or about to be.
@@ -4469,6 +4442,13 @@ impl Engine<'_> {
         self.link.shared.lock().background = None;
         self.link.store(|s| s.running(None));
         Some(job)
+    }
+
+    fn stop_job(&mut self, why: &str) {
+        if let Some((at, job)) = self.take_job() {
+            let ended = job.stop(why);
+            self.job_ended(&at, ended);
+        }
     }
 
     /// Take the result of a command that went on while you wrote, once it ends.
@@ -4887,6 +4867,18 @@ impl Engine<'_> {
     }
 }
 
+/// Audit a shell call, and what the activity log shows of it (`Engine::log_shell`).
+pub(crate) fn shell_log(entry: Value, summary: &str, mut ran: Option<&mut crate::tools::Ran>) -> Vec<Entry> {
+    let command = ran.as_mut().and_then(|r| r.command.take());
+    let files = agent::audit_shell(entry, ran);
+    // The tag says it was the shell.
+    let shown = summary.strip_prefix("Shell ").unwrap_or(summary);
+    let mut out = vec![Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) }];
+    let files = files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]);
+    out.extend(files.filter_map(|(kind, shown)| shown.map(|s| Entry { more: s.list, ..Entry::new(clock(), kind, s.line) })));
+    out
+}
+
 /// Add `entry` to the audit log, marked as always-on mode's.
 fn audit(entry: Value) {
     let mut line = json!({"ts": agent::now_secs(), "mode": "ambient"});
@@ -5055,20 +5047,23 @@ fn head(earlier: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{self, Answer, Fake};
+    use crate::agent::tests::{painted, plain};
+    use crate::fake::{self, Answer, Fake, Temp};
 
-    /// A folder of its own for a test's sessions.
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cube-ambient-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("sessions")
+    fn linked() -> (Handle, Link) {
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        (h, link)
     }
 
     /// A Cube on `root` as it starts, with an engine that makes no model calls.
     fn started(root: &std::path::Path, session: Session) -> (Handle, Link) {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
-        link.open(&no_model(), &Start { paused: true, session, root: root.into() });
+        started_with(&no_model(), root, session, true)
+    }
+
+    fn started_with(cfg: &Config, root: &std::path::Path, session: Session, paused: bool) -> (Handle, Link) {
+        let (h, link) = linked();
+        link.open(cfg, &Start { paused, session, root: root.into() });
         (h, link)
     }
 
@@ -5078,10 +5073,55 @@ mod tests {
     }
 
     fn engine(link: &Link) -> Engine<'_> {
-        let mut e = Engine::new(no_model(), link, link.client(&no_model()), None);
+        engine_with(no_model(), link)
+    }
+
+    fn engine_with(cfg: Config, link: &Link) -> Engine<'_> {
+        let client = link.client(&cfg);
+        let mut e = Engine::new(cfg, link, client, None);
         let parked = link.parked.lock().unwrap().take().unwrap();
         e.install(parked);
         e
+    }
+
+    /// A Cube on a folder of its own: the folder, its handle, link and engine.
+    macro_rules! cube {
+        ($root:ident, $h:ident, $link:ident, $e:ident, $name:literal, $session:ident) => {
+            let $root = Temp::new(concat!("ambient-", $name));
+            cube!($root, $h, $link, $e, $session);
+        };
+        ($root:ident, $h:ident, $link:ident, $e:ident, $session:ident) => {
+            #[allow(unused_variables)]
+            let ($h, $link) = started(&$root, Session::$session);
+            #[allow(unused_mut)]
+            let mut $e = engine(&$link);
+        };
+    }
+
+    /// That Cube is gone, and the next one goes on with its session.
+    macro_rules! reopen {
+        ($root:ident, $h:ident, $link:ident, $e:ident) => {
+            drop($e);
+            drop(($h, $link));
+            cube!($root, $h, $link, $e, Last);
+        };
+    }
+
+    /// A command that runs until it is stopped.
+    fn until_halted() -> (String, Job) {
+        let halted = |halt: &dyn Fn() -> bool| {
+            while !halt() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("expected in this test")
+        };
+        (clock(), Job::start(halted, || false))
+    }
+
+    /// The engine takes in what was just sent.
+    fn takes<T>(e: &mut Engine, sent: Result<T, String>) {
+        sent.unwrap();
+        e.handle_cmds();
     }
 
     /// The model reads what was said, and calls `name`; nothing runs yet.
@@ -5115,15 +5155,12 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_provider_that_refuses_puts_cube_on_hold() {
-        let root = temp("refused");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "refused", Last);
         let up = Arc::new(AtomicBool::new(false));
         let serves = up.clone();
         let fake = Fake::new(move |_| if serves.load(Ordering::SeqCst) { Answer::Call("tell", json!({"message": "Hi."})) } else { Answer::Refused(402) });
         e.apply(fake.config("m"));
-        h.say("hello").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("hello"));
         e.chat(TERMINAL_IN_FRONT).unwrap();
         assert_eq!((e.inbox.len(), e.failed_looks, e.transcript.is_empty()), (1, 0, true), "only the call without an answer is gone");
         let why = e.follow_front().unwrap_err();
@@ -5135,8 +5172,7 @@ mod tests {
         e.chat(TERMINAL_IN_FRONT).unwrap();
         assert_eq!(fake.asked().len(), calls, "nothing goes out before its time");
         // Writing tries at once. It still doesn't answer, then it does.
-        h.say("are you there?").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("are you there?"));
         assert!(link.holds.waits(&e.client, Instant::now()).is_none());
         e.chat(TERMINAL_IN_FRONT).unwrap();
         assert!(link.holds.waits(&e.client, Instant::now()).is_some() && e.inbox.len() == 2);
@@ -5150,25 +5186,11 @@ mod tests {
         assert_eq!(texts(&h).last().unwrap(), "Hi.");
         let asked = fake::told(fake.asked().last().unwrap());
         assert_eq!((asked.matches("hello").count(), asked.matches("are you there?").count()), (1, 1));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    /// Settings with a shell that asks nobody, and agents.
-    fn with_agents(fake: &Fake) -> Config {
-        let mut c = fake.config("m");
-        c.set_tool(crate::tools::NAME, true);
-        c.set_tool(subagent::TOOL, true);
-        c.ask_commands = false;
-        c.budget_per_hour = 0.0;
-        c
     }
 
     /// Whether a request is an agent's, and its or the main agent's turn, from 0.
     fn asker(request: &Value) -> (bool, usize) {
-        let turns = request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").count();
-        (fake::told(request).contains("a background agent of Cube"), turns)
+        (fake::told(request).contains("a background agent of Cube"), fake::turn(request))
     }
 
     fn done(look: usize) -> Answer {
@@ -5185,32 +5207,26 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_summary_sends_what_the_look_before_it_sent() {
-        let root = temp("same-request");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "same-request", Last);
         let fake = Fake::new(|r| if fake::told(r).contains("Cube is shortening this conversation") { Answer::Words("The user said hi.") } else { Answer::Call("tell", json!({"message": "Hi."})) });
         link.pause.set(false, "test");
-        let mut cfg = with_agents(&fake);
+        let mut cfg = fake.with_agents();
         e.apply(cfg.clone());
         for said in ["one", "two"] {
-            h.say(said).unwrap();
-            e.handle_cmds();
+            takes(&mut e, h.say(said));
             e.chat(TERMINAL_IN_FRONT).unwrap();
         }
         cfg.set_tool(crate::tools::NAME, false);
         e.apply(cfg.clone());
-        h.compact(None).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(None));
         assert_eq!(e.transcript.looks().count(), 1, "{:?}", texts(&h));
-        h.say("three").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("three"));
         e.chat(TERMINAL_IN_FRONT).unwrap();
         // A new model has read nothing yet: as the settings are.
         cfg.set_tool(crate::tools::NAME, true);
         cfg.set_model(Role::Cube, "n");
         e.apply(cfg);
-        h.compact(None).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(None));
         let mut asked = fake.asked();
         assert_eq!(asked.len(), 5);
         let messages: Vec<Value> = asked.iter_mut().map(|r| r["messages"].take()).collect();
@@ -5223,9 +5239,6 @@ mod tests {
         for (was, is) in look.iter().zip(&summary[..summary.len() - 1]) {
             assert_eq!(plain(is), plain(was));
         }
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The main agent hands off a task, goes on, and hears of the result by
@@ -5233,9 +5246,7 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn an_agents_result_wakes_cube() {
-        let root = temp("agents");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "agents", Last);
         let ready = Arc::new(AtomicBool::new(false));
         let answers = ready.clone();
         let fake = Fake::new(move |r| match asker(r) {
@@ -5250,9 +5261,8 @@ mod tests {
             _ => Answer::Call("tell", json!({"message": "It is 42."})),
         });
         link.pause.set(false, "test");
-        e.apply(with_agents(&fake));
-        h.say("which number is it?").unwrap();
-        e.handle_cmds();
+        e.apply(fake.with_agents());
+        takes(&mut e, h.say("which number is it?"));
         e.chat(TERMINAL_IN_FRONT).unwrap();
         assert!(e.unread_result, "it goes on at once");
         e.collect_agents();
@@ -5272,14 +5282,11 @@ mod tests {
         assert_eq!(texts(&h).last().unwrap(), "It is 42.");
         assert_eq!(told.matches("FROM THE USER (new):").count(), 1, "only what you wrote is yours");
         e.stop_agents("over", LEAVING);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The folder as a crash now would leave it, opened by the next Cube. The
     /// lock isn't in it: on Windows nobody else can read that one.
-    fn crashed(root: &std::path::Path, name: &str) -> PathBuf {
+    fn crashed(root: &std::path::Path, name: &str) -> Temp {
         fn copy(from: &std::path::Path, to: &std::path::Path) {
             std::fs::create_dir_all(to).unwrap();
             for f in std::fs::read_dir(from).unwrap().flatten() {
@@ -5291,7 +5298,7 @@ mod tests {
                 }
             }
         }
-        let to = temp(name);
+        let to = Temp::new(name);
         copy(root, &to);
         to
     }
@@ -5300,7 +5307,7 @@ mod tests {
     /// you, and the answer goes back while the engine is busy.
     #[test]
     fn a_host_is_asked_about_through_the_hub() {
-        let root = temp("asks-host");
+        let root = Temp::new("ambient-asks-host");
         let (h, link) = started(&root, Session::New);
         link.pause.set(false, "test");
         let ask = link.agents.asks_hosts(None);
@@ -5321,8 +5328,6 @@ mod tests {
         before.store(true, Ordering::SeqCst);
         hub.ask_again();
         assert!(!hub.granted().load(Ordering::SeqCst) && before.load(Ordering::SeqCst));
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// With commands that may write outside their folder.
@@ -5336,9 +5341,7 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_crash_leaves_agents_that_can_go_on() {
-        let root = temp("agents-crash");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "agents-crash", Last);
         let marks = root.parent().unwrap().join("marks");
         let slow = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
         let running = format!("echo x >> '{}'; {slow}", marks.display());
@@ -5352,9 +5355,8 @@ mod tests {
             _ => Answer::Call("idle", json!({})),
         });
         link.pause.set(false, "test");
-        e.apply(anywhere(with_agents(&fake)));
-        h.say("start them").unwrap();
-        e.handle_cmds();
+        e.apply(anywhere(fake.with_agents()));
+        takes(&mut e, h.say("start them"));
         reads(&mut e, "idle");
         e.transcript.finish();
         e.save();
@@ -5365,14 +5367,13 @@ mod tests {
             // PowerShell makes the file before it writes to it.
             std::fs::read(&marks).is_ok_and(|m| m.contains(&b'x')) && !link.agents.unread().is_empty() && matches!(doing(&h, "command"), subagent::Doing::Running(_)) && fake.asked().len() >= 3
         });
-        let copy = crashed(&root, "agents-crashed");
+        let copy = crashed(&root, "ambient-crashed");
         // The first Cube is gone, and with it its command.
         e.stop_agents("over", LEAVING);
         drop(e);
         drop((h, link));
 
-        let (h, link) = started(&copy, Session::Last);
-        let mut e = engine(&link);
+        cube!(copy, h, link, e, Last);
         let sent = fake.asked().len();
         e.collect_agents();
         let r = request(&e);
@@ -5382,29 +5383,21 @@ mod tests {
         assert_eq!(doing(&h, "command"), subagent::Doing::Ended(subagent::Status::Stopped));
         assert_eq!(fake.asked().len(), sent, "none goes on by itself");
         // The next crash says it no second time.
-        let again = crashed(&copy, "agents-crashed-again");
+        let again = crashed(&copy, "ambient-crashed-again");
         {
-            let (h, link) = started(&again, Session::Last);
-            let mut e = engine(&link);
+            cube!(again, _h, link, e, Last);
             e.collect_agents();
             assert_eq!(request(&e).matches("AGENT command was cut off").count(), 1);
-            drop(e);
-            drop((h, link));
         }
         // It goes on, knowing that its command may have run.
         link.pause.set(false, "test");
-        e.apply(anywhere(with_agents(&fake)));
+        e.apply(anywhere(fake.with_agents()));
         link.agents.call("message", &json!({"to": "command", "text": "go on now"}), None, None);
         fake::until("it ends", || doing(&h, "command") == subagent::Doing::Ended(subagent::Status::Finished));
         let told = fake::told(fake.asked().last().unwrap());
         assert!(told.contains(STOPPED_DURING) && told.contains("): go on now"), "{told}");
         let ran = std::fs::read(&marks).unwrap().iter().filter(|b| **b == b'x').count();
         assert_eq!(ran, 1, "the command didn't run twice");
-        drop(e);
-        drop((h, link));
-        for r in [root, copy, again] {
-            let _ = std::fs::remove_dir_all(r.parent().unwrap());
-        }
     }
 
     /// Going to another session, turning the tool off and quitting stop
@@ -5412,14 +5405,11 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn leaving_a_session_stops_its_agents() {
-        let root = temp("agents-leave");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "agents-leave", Last);
         let fake = Fake::new(|_| Answer::Silence);
         link.pause.set(false, "test");
-        e.apply(with_agents(&fake));
-        h.say("start one").unwrap();
-        e.handle_cmds();
+        e.apply(fake.with_agents());
+        takes(&mut e, h.say("start one"));
         reads(&mut e, "idle");
         e.transcript.finish();
         e.save();
@@ -5432,12 +5422,10 @@ mod tests {
         begin(&link, "a");
         let first = h.session().0;
         let t = Instant::now();
-        h.new_session().unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.new_session());
         assert!(t.elapsed() < Duration::from_secs(5) && h.session().0 != first);
         assert!(h.shared.lock().agents.is_empty() && link.agents.unread().is_empty(), "they are the other session's");
-        h.open_session(&first).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.open_session(&first));
         assert_eq!(doing(&h, "a"), subagent::Doing::Ended(subagent::Status::Stopped));
         e.collect_agents();
         assert!(request(&e).contains("AGENT a was stopped: the user left this session."), "{}", request(&e));
@@ -5445,23 +5433,21 @@ mod tests {
         link.pause.set(false, "test");
         begin(&link, "b");
         let look = h.shared.lock().rewind_points[0].look;
-        h.rewind(look).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.rewind(look));
         assert!(h.shared.lock().agents.is_empty() && h.session().0 != first);
-        h.open_session(&first).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.open_session(&first));
         assert_eq!(h.shared.lock().agents.len(), 2);
         // Off.
         link.pause.set(false, "test");
         begin(&link, "c");
-        let mut off = with_agents(&fake);
+        let mut off = fake.with_agents();
         off.set_tool(subagent::TOOL, false);
         e.apply(off);
         assert_eq!(doing(&h, "c"), subagent::Doing::Ended(subagent::Status::Stopped));
         e.collect_agents();
         assert!(request(&e).contains("AGENT c was stopped: the user turned agents off."));
         // Quitting: soon, and with everything on disk.
-        e.apply(with_agents(&fake));
+        e.apply(fake.with_agents());
         begin(&link, "d");
         let t = Instant::now();
         link.abort.store(true, Ordering::SeqCst);
@@ -5470,31 +5456,26 @@ mod tests {
         drop(e);
         link.close();
         drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, Last);
         e.collect_agents();
         assert!(request(&e).contains("AGENT d was stopped: Cube quit."), "{}", request(&e));
         assert_eq!(h.shared.lock().agents.len(), 4);
         // Another Cube deletes the session, agents and all.
         drop(e);
         drop((h, link));
-        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(&*root).unwrap();
     }
 
     /// A pasted image is there after a crash, is in the look that reads its
     /// message, and comes back with that look.
     #[test]
     fn a_pasted_image_goes_with_its_message() {
-        let root = temp("pasted");
+        let root = Temp::new("ambient-pasted");
         let jpeg: std::sync::Arc<[u8]> = std::sync::Arc::from([0xFF, 0xD8, 7]);
-        let (h, link) = started(&root, Session::Last);
-        let e = engine(&link);
+        cube!(root, h, link, e, Last);
         h.say_with("like [Image 1]", &[(1, jpeg.clone()), (2, jpeg.clone())]).unwrap();
         assert_eq!(h.next_image(), 2, "one the text doesn't mention stays out");
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert_eq!(h.next_image(), 2);
         let said = e.unread();
         let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
@@ -5504,15 +5485,11 @@ mod tests {
         assert!(e.pasted(&said).is_empty(), "the conversation still shows it");
         e.inbox.clear();
         e.save();
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert!(request(&e).contains("Image 1:"));
         // Sent on the way to a new session: it is that one's.
         h.new_session().unwrap();
-        h.say_with("and [Image 2]", &[(2, jpeg.clone())]).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say_with("and [Image 2]", &[(2, jpeg.clone())]));
         assert_eq!(e.pasted(&e.unread()).len(), 1);
         assert!(!request(&e).contains("Image 1:"));
     }
@@ -5521,19 +5498,17 @@ mod tests {
     /// after a summary, and come and go with the shell.
     #[test]
     fn a_projects_instructions_stay_at_the_head() {
-        let root = temp("project");
+        let root = Temp::new("ambient-project");
         let folder = root.parent().unwrap().join("repo");
         std::fs::create_dir_all(folder.join(".git")).unwrap();
         std::fs::write(folder.join("AGENTS.md"), "Run the tests with make check.").unwrap();
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, Last);
         let work = e.work.clone();
         let shell = move || Some(crate::tools::Tools::later(work.clone(), true));
         e.ctx.opts.code = shell();
         e.read_project(&folder);
         assert!(e.project.is_none(), "nothing written yet");
-        h.say("fix the bug").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("fix the bug"));
         e.ctx.opts.code = None;
         e.read_project(&folder);
         assert!(e.project.is_none(), "the shell is off");
@@ -5552,8 +5527,7 @@ mod tests {
         assert!(at(&e, "make check").unwrap() < at(&e, "Earlier, the user said:").unwrap(), "{}", e.transcript.head);
         // Another session reads them again.
         h.new_session().unwrap();
-        h.say("now the docs").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("now the docs"));
         e.ctx.opts.code = shell();
         assert!(e.project.is_none() && e.transcript.head.is_empty());
         std::fs::write(folder.join("AGENTS.md"), "Use tabs.").unwrap();
@@ -5571,23 +5545,18 @@ mod tests {
         e.apply(cfg);
         e.read_project(&folder);
         assert!(e.transcript.head.is_empty());
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// An image the model opened is in its next turn, also when Cube stops
     /// before that, and only there.
     #[test]
     fn an_opened_image_is_in_the_next_turn() {
-        let root = temp("opened");
+        let root = Temp::new("ambient-opened");
         let file = root.join("a.png");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&*root).unwrap();
         std::fs::write(&file, include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
-        h.say("what is in a.png?").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, Last);
+        takes(&mut e, h.say("what is in a.png?"));
         reads(&mut e, crate::tools::VIEW);
         e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
         e.view_image(&json!({"path": file}), None, 0);
@@ -5595,10 +5564,7 @@ mod tests {
         assert_eq!(h.next_image(), 2);
         e.transcript.finish();
         e.save();
-        drop(e);
-        drop((h, link));
-        let (_h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         let images = e.pasted(&[]);
         assert!(images.len() == 1 && images[0].number == 1 && images[0].jpeg.starts_with(&[0xFF, 0xD8]));
         e.transcript.push(&e.client, Look { images, ..Look::default() }, &said_call("idle"));
@@ -5608,33 +5574,22 @@ mod tests {
     /// Cube is killed at each point of a request, and started again.
     #[test]
     fn a_crash_loses_nothing_and_repeats_nothing() {
-        let root = temp("crash");
+        let root = Temp::new("ambient-crash");
         // Sent, while the engine was busy.
-        let (h, link) = started(&root, Session::Last);
-        let first = engine(&link);
+        cube!(root, h, link, e, Last);
         h.say("tidy my desktop").unwrap();
-        drop(first);
-        drop((h, link));
         // Taken in, but not read.
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert_eq!((e.inbox.len(), e.said().len(), h.shared.lock().unread), (1, 1, 1));
         assert_eq!(h.session().1, "tidy my desktop");
-        h.say("and hurry").unwrap();
-        e.handle_cmds();
-        drop(e);
-        drop((h, link));
+        takes(&mut e, h.say("and hurry"));
         // Read, and its command running.
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert_eq!(e.inbox.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["tidy my desktop", "and hurry"]);
         let closed = e.closed;
         assert!(closed.is_some());
         reads(&mut e, crate::tools::NAME);
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert!(e.inbox.is_empty() && e.said().len() == 2 && e.refit);
         assert_eq!(e.closed, closed, "the model hasn't heard yet of the first time");
         let r = request(&e);
@@ -5645,27 +5600,18 @@ mod tests {
         e.transcript.note("clicked");
         e.transcript.finish();
         e.save();
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let e = engine(&link);
+        reopen!(root, h, link, e);
         let r = request(&e);
         assert!(r.matches(STOPPED_DURING).count() == 1 && r.contains("clicked"), "{r}");
         assert!(h.shared.lock().log().iter().filter(|e| e.kind == Kind::User).all(|e| e.restored));
         // What each start says of itself doesn't pile up.
         assert_eq!(h.shared.lock().log().iter().filter(|e| e.kind == Kind::Info).map(|e| e.restored).collect::<Vec<_>>(), [false]);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn a_session_opens_with_what_it_left() {
-        let root = temp("left");
-        let (h, link) = started(&root, Session::New);
-        let mut e = engine(&link);
-        h.say("remind me").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, "left", New);
+        takes(&mut e, h.say("remind me"));
         reads(&mut e, "idle");
         e.set_wake(&json!({"minutes": 5, "check": "the call"}));
         e.wake.as_mut().unwrap().due = now_ms() - 60_000;
@@ -5674,15 +5620,14 @@ mod tests {
         e.ctx.opts.code.as_mut().unwrap().go_to(gone.clone());
         e.transcript.finish();
         e.save();
-        assert!(e.work.starts_with(&root) && !e.work.exists(), "made by the first command");
+        assert!(e.work.starts_with(&*root) && !e.work.exists(), "made by the first command");
         let state = e.state();
         *link.parked.lock().unwrap() = Some(Parked { transcript: std::mem::replace(&mut e.transcript, Transcript::new("", cube_llm::Ttl::Hour)), state });
         drop(e);
         link.close();
         assert_eq!(h.session().0, "", "let go");
         drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, Last);
         // The shell is off now: the folder waits for it.
         assert!(e.ctx.opts.code.is_none() && e.folder == Some(gone.clone()));
         e.publish_folder();
@@ -5703,9 +5648,6 @@ mod tests {
         let Err(why) = shell.approve(&json!({"command": "ls"}), &|_, _| 'y') else { panic!("the folder is gone") };
         assert!(why.0.contains("working directory is gone"), "{}", why.0);
         assert!(e.work.is_dir());
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The folder is the whole process's: this runs in one of its own.
@@ -5719,9 +5661,7 @@ mod tests {
             assert!(ran.status.success() && out.contains("1 passed"), "{out}");
             return;
         }
-        let root = temp("work-in");
-        let (h, link) = started(&root, Session::New);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "work-in", New);
         e.cfg.set_tool(crate::tools::NAME, true);
         e.ctx.opts = options(&e.cfg, &e.work, &e.link.agents, None);
         let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
@@ -5732,8 +5672,7 @@ mod tests {
             crate::folders::resolve(".", &dir).unwrap()
         };
         let (a, b) = (made("a"), made("b"));
-        h.work_in(&a).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.work_in(&a));
         assert_eq!((folder(&e), e.state().folder), (a.clone(), None), "as if started there");
         assert!(e.wording().1.to_string().contains(&json!(a).to_string().trim_matches('"').to_string()));
         // Once you write it stays, whoever asks.
@@ -5746,27 +5685,20 @@ mod tests {
         e.move_to(&b);
         assert_eq!(folder(&e), a);
         // The next session starts there too, and can move again.
-        h.new_session().unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.new_session());
         assert_eq!(folder(&e), a);
-        h.work_in(&b).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.work_in(&b));
         assert_eq!(folder(&e), b);
         // Gone by the time it is asked for: it stays.
         e.move_to(&root.with_file_name("gone"));
         assert_eq!(folder(&e), b);
         std::env::set_current_dir(std::env::temp_dir()).unwrap();
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// A new session's shell starts where Cube did, wherever the last one's was.
     #[test]
     fn a_new_session_starts_where_cube_did() {
-        let root = temp("launched");
-        let (h, link) = started(&root, Session::New);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "launched", New);
         e.cfg.set_tool(crate::tools::NAME, true);
         e.ctx.opts = options(&e.cfg, &e.work, &e.link.agents, None);
         let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
@@ -5774,43 +5706,33 @@ mod tests {
         assert_eq!((folder(&e), e.state().folder), (here.clone(), None), "nothing ran: reopened elsewhere, it starts there");
         e.ctx.opts.code.as_mut().unwrap().go_to(root.clone());
         assert_eq!(e.state().folder.as_deref(), root.to_str());
-        h.new_session().unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.new_session());
         assert_eq!((folder(&e), e.state().folder), (here, None));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn sessions_are_switched_without_mixing_them() {
-        let root = temp("switch");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
-        h.say("first").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, "switch", Last);
+        takes(&mut e, h.say("first"));
         let (a, route) = (h.session().0, e.client.session.clone());
         reads(&mut e, "tell");
         h.shared.lock().push_log(Entry::new(clock(), Kind::Tell, "done with first"));
         // A new one: what is sent after asking is for it, though the engine is busy.
         h.new_session().unwrap();
         assert!(link.wrote(), "holds back what the model decided");
-        h.say("second").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("second"));
         let b = h.session();
         assert!(b.0 != a && b.1 == "second" && e.client.session != route);
         assert_eq!((texts(&h), e.said().len(), request(&e).contains("first")), (vec!["second".to_string()], 1, false));
         assert!(!link.pause.is_on(), "nothing old to go on with");
         // One that isn't there: Cube stays.
         h.open_session("nope").unwrap();
-        h.say("still second").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("still second"));
         assert_eq!((h.session().0.as_str(), e.said().len()), (b.0.as_str(), 2));
         assert!(texts(&h).last().unwrap().contains("no session"));
         // Back to the first, which starts paused.
         let from = h.shared.lock().log_end();
-        h.open_session(&a).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.open_session(&a));
         assert!(link.pause.is_on() && e.client.session == route);
         assert_eq!(e.said().iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["first"]);
         assert!(!request(&e).contains(STOPPED_DURING), "telling does nothing that could be repeated");
@@ -5830,33 +5752,23 @@ mod tests {
         // Deleting the one open leaves a new one; the other goes at once.
         h.delete_session(&b.0, false).unwrap();
         assert_eq!(h.sessions().len(), 1);
-        h.delete_session(&a, true).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.delete_session(&a, true));
         assert!(h.sessions().is_empty() && e.said().is_empty() && h.session().0 != a);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The model in use now may hold less than the one before: the
     /// conversation is made to fit before the first request, not after.
     #[test]
     fn a_smaller_model_gets_a_shorter_conversation() {
-        let root = temp("smaller");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
-        h.say("watch the log").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, "smaller", Last);
+        takes(&mut e, h.say("watch the log"));
         for _ in 0..12 {
             reads(&mut e, "idle");
             e.transcript.note("x".repeat(3_000));
             e.transcript.finish();
         }
         e.save();
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         link.pause.set(false, "test");
         let small = || {
             let mut c = Client::new("http://127.0.0.1:9/v1", "", "small");
@@ -5878,22 +5790,15 @@ mod tests {
         assert!(r.contains("Earlier, the user said:") && r.contains("watch the log") && r.contains("Cube was closed on"));
         // The shorter one is what is saved.
         e.save();
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let e = engine(&link);
+        reopen!(root, h, link, e);
         assert!(e.transcript.tokens() < 8_000 && request(&e).contains("watch the log"));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// A conversation of a few turns: "watch the log" was read in the first,
     /// "and the mail" in the last.
     fn talked(h: &Handle, e: &mut Engine) {
         for text in ["watch the log", "how is it going?", "and the mail"] {
-            h.say(text).unwrap();
-            e.handle_cmds();
+            takes(e, h.say(text));
             // A look's id is its time in ms.
             std::thread::sleep(Duration::from_millis(2));
             reads(e, "tell");
@@ -5918,18 +5823,14 @@ mod tests {
 
     #[test]
     fn rewinding_goes_on_in_a_session_of_its_own() {
-        let root = temp("rewind");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "rewind", Last);
         let jpeg: Arc<[u8]> = Arc::from([0xFF, 0xD8, 7]);
-        h.say_with("like [Image 1]", &[(1, jpeg.clone())]).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say_with("like [Image 1]", &[(1, jpeg.clone())]));
         reads(&mut e, "tell");
         talked(&h, &mut e);
         h.shared.lock().push_log(Entry::new(clock(), Kind::Tell, "the mail is read"));
         e.set_wake(&json!({"minutes": 5, "check": "the mail"}));
-        h.say("not read yet").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("not read yet"));
         let (a, route) = (h.session().0, e.client.session.clone());
         let points = h.shared.lock().rewind_points.clone();
         assert_eq!(points.iter().map(|p| p.texts.join("")).collect::<Vec<_>>(), ["like [Image 1]", "watch the log", "how is it going?", "and the mail"]);
@@ -5937,8 +5838,7 @@ mod tests {
         // What is sent after asking is for the new one, though the engine is busy.
         h.rewind(look_of_text(&h, "how is it going?")).unwrap();
         assert!(link.wrote(), "holds back what the model decided");
-        h.say("how is it going now?").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("how is it going now?"));
         let (b, title) = h.session();
         assert!(b != a && e.client.session != route);
         assert_eq!(title, "like [Image 1] (rewound)");
@@ -5959,35 +5859,26 @@ mod tests {
         assert_eq!((h.next_image(), link.store(|s| s.image(1))), (2, Some(jpeg.clone())));
         assert!(r.contains("Image 1:"));
         reads(&mut e, "tell");
-        drop(e);
-        drop((h, link));
         // Opened again, it is the last one used, and as it was.
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert_eq!(h.session(), (b.clone(), title));
         assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "how is it going now?"]);
         assert!(request(&e).contains("Image 1:") && h.next_image() == 2);
         let log = texts(&h);
         assert!(log.iter().any(|t| t == "watch the log") && !log.iter().any(|t| t == "how is it going?"), "{log:?}");
         // The one it came from has all of it still.
-        h.open_session(&a).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.open_session(&a));
         assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "how is it going?", "and the mail", "not read yet"]);
         assert_eq!((e.transcript.looks().count(), e.unread().len(), e.client.session == route), (turns, 1, true));
         assert!(!request(&e).contains("rewound") && e.wake.is_some());
         assert!(texts(&h).iter().any(|t| t == "the mail is read"));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// A session from another day, opened again, with a command running: the
     /// point says the day, and the model that nothing is left to wait for.
     #[test]
     fn rewinding_an_older_session_stops_its_command() {
-        let root = temp("rewind-older");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "rewind-older", Last);
         talked(&h, &mut e);
         drop(e);
         drop((h, link));
@@ -6010,21 +5901,13 @@ mod tests {
             }
             std::fs::write(&path, out).unwrap();
         }
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, Last);
         let point = h.shared.lock().rewind_points[1].clone();
         let day = clock::date(point.look);
         assert!(day != clock::date(now_ms()) && point.clock.starts_with(&day), "{point:?}");
-        let halted = |halt: &dyn Fn() -> bool| {
-            while !halt() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("expected in this test")
-        };
-        e.job = Some((clock(), Job::start(halted, || false)));
+        e.job = Some(until_halted());
         e.folder = Some(root.join("sub"));
-        h.rewind(point.look).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.rewind(point.look));
         assert!(e.job.is_none() && h.shared.lock().background.is_none() && !e.unread_result);
         let r = request(&e);
         assert!(r.contains(&format!("their message of {day}")) && r.contains("was stopped. The next shell command starts in"), "{r}");
@@ -6032,47 +5915,31 @@ mod tests {
         let log = texts(&h);
         assert!(log.iter().any(|t| t == "watch the log") && !log.iter().any(|t| t == "how is it going?"), "{log:?}");
         // The one it came from has what became of the command.
-        h.open_session(&id).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.open_session(&id));
         assert!(request(&e).contains("has ended") && said_texts(&e).len() == 3);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// Nothing old goes on by itself: Cube waits for you to write.
     #[test]
     fn a_rewound_session_waits_for_you() {
-        let root = temp("rewind-waits");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "rewind-waits", Last);
         talked(&h, &mut e);
-        h.rewind(look_of_text(&h, "watch the log")).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.rewind(look_of_text(&h, "watch the log")));
         // To its start: the next message names it.
         assert_eq!((h.session().1.as_str(), e.transcript.is_empty(), h.shared.lock().rewind_points.len()), ("", true, 0));
         e.tick().unwrap();
         assert_eq!(h.shared.lock().state, State::Ended(REWOUND.into()));
         let b = h.session().0;
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        reopen!(root, h, link, e);
         assert_eq!((h.session().0, e.ended.as_deref()), (b, Some(REWOUND)), "also after a crash");
-        h.say("watch the news").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("watch the news"));
         assert!(e.ended.is_none() && request(&e).contains("The user rewound this conversation"));
         assert_eq!(h.sessions().into_iter().map(|s| s.title).collect::<Vec<_>>(), ["watch the news", "watch the log"]);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn a_rewind_that_cant_be_done_leaves_the_session() {
-        let root = temp("rewind-fails");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "rewind-fails", Last);
         talked(&h, &mut e);
         let (first, last) = (look_of_text(&h, "watch the log"), look_of_text(&h, "and the mail"));
         let id = h.session().0;
@@ -6081,8 +5948,7 @@ mod tests {
         e.retired(&done.looks);
         let before = whole(&mut e);
         h.rewind(first).unwrap();
-        h.say("still here").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("still here"));
         assert_eq!((h.session().0.as_str(), link.leaving()), (id.as_str(), false));
         assert!(texts(&h).iter().any(|t| t.contains("Couldn’t go back") && t.contains("summary")));
         assert_eq!(e.transcript.checkpoint(), before.0);
@@ -6093,59 +5959,43 @@ mod tests {
         std::fs::remove_file(&history).unwrap();
         std::fs::create_dir(&history).unwrap();
         let before = whole(&mut e);
-        h.rewind(last).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.rewind(last));
         assert_eq!((h.session().0, h.sessions().len()), (id, 1), "and nothing is left of the other");
         assert_eq!(whole(&mut e), before);
         // The summary stays, before and after.
         std::fs::remove_dir(&history).unwrap();
-        h.rewind(last).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.rewind(last));
         assert!(e.transcript.looks().count() == 0 && request(&e).contains("The log is quiet."));
         assert_eq!((said_texts(&e), h.session().1), (vec!["watch the log".to_string(), "how is it going?".into()], "watch the log (rewound)".into()));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn an_unsaved_session_rewinds_in_memory() {
-        let root = temp("rewind-off");
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let root = Temp::new("ambient-rewind-off");
         let off = Config { save_sessions: false, ..no_model() };
-        link.open(&off, &Start { paused: true, session: Session::Last, root: root.clone() });
-        let mut e = engine(&link);
-        e.cfg = off;
-        h.say_with("like [Image 1]", &[(1, Arc::from([0xFF, 0xD8, 7]))]).unwrap();
-        e.handle_cmds();
+        let (h, link) = started_with(&off, &root, Session::Last, true);
+        let mut e = engine_with(off, &link);
+        takes(&mut e, h.say_with("like [Image 1]", &[(1, Arc::from([0xFF, 0xD8, 7]))]));
         reads(&mut e, "tell");
         talked(&h, &mut e);
         let id = h.session().0;
         h.rewind(look_of_text(&h, "how is it going?")).unwrap();
-        h.say("and again [Image 1]").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("and again [Image 1]"));
         assert!(h.session().0 != id && !root.exists());
         assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "and again [Image 1]"]);
         assert!(!texts(&h).iter().any(|t| t == "how is it going?") && texts(&h).iter().any(|t| t == "watch the log"));
         assert!(link.store(|s| s.image(1)).is_some() && h.next_image() == 2);
         assert!(request(&e).contains("The user rewound this conversation"));
         // A look that isn't there.
-        h.rewind(7).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.rewind(7));
         assert!(texts(&h).last().unwrap().contains("Couldn’t go back") && said_texts(&e).len() == 3 && !link.leaving());
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// Without the screen, Cube's own window in front holds nothing back:
     /// it isn't shown or logged as a hold, also when `computer` is turned off there.
     #[test]
     fn cubes_own_window_is_no_hold_without_the_screen() {
-        let root = temp("ready");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "ready", Last);
         let holds = || h.shared.lock().log().iter().filter(|e| e.kind == Kind::Hold).map(|e| e.text.clone()).collect::<Vec<_>>();
         let state = || h.shared.lock().state.clone();
         let own = || Some(TERMINAL_IN_FRONT.to_string());
@@ -6171,121 +6021,74 @@ mod tests {
         e.hold(own());
         assert_eq!(state(), State::Ready(TERMINAL_IN_FRONT.into()));
         assert_eq!(holds(), [TERMINAL_IN_FRONT, "The screen is locked", "Hold cleared"]);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn compacting_is_refused_or_fails_without_changing_anything() {
-        let root = temp("compact-refused");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "compact-refused", Last);
         // It would say that it can't be reached, were it asked.
         e.client = Client::new("http://127.0.0.1:9/v1", "", "m");
-        h.compact(None).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(None));
         assert!(texts(&h).last().unwrap().contains("nothing to compact yet"));
         talked(&h, &mut e);
-        h.say("not read yet").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("not read yet"));
         let before = whole(&mut e);
         link.set_state(State::Held(TERMINAL_IN_FRONT.into()));
         link.pause.set(true, "test");
-        h.compact(Some("the names")).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(Some("the names")));
         assert_eq!(texts(&h).last().unwrap(), COMPACT_PAUSED);
         link.pause.set(false, "test");
         e.cfg.budget_per_hour = 0.5;
         e.link.agents.spent(Some(1.0));
-        h.compact(None).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(None));
         assert!(texts(&h).last().unwrap().contains("budget"));
         e.cfg.budget_per_hour = 0.0;
-        h.compact(None).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(None));
         assert!(texts(&h).last().unwrap().starts_with("Couldn’t compact the conversation: "));
         assert_eq!(whole(&mut e), before);
         assert_eq!(h.shared.lock().state, State::Held(TERMINAL_IN_FRONT.into()));
         assert_eq!(h.shared.lock().unread, 1);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// What you said in the turns that went is still there, and the shorter
     /// conversation is the one that opens again.
     #[test]
     fn a_compacted_conversation_keeps_what_you_said() {
-        let root = temp("compacted");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "compacted", Last);
         talked(&h, &mut e);
         let done = e.transcript.compact_now(&e.client, "sys", None, &mut |_| Ok("The log is quiet.".into())).unwrap();
         e.retired(&done.looks);
         assert_eq!((e.earlier.len(), e.heard.len(), h.shared.lock().said.len()), (2, 1, 3));
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let e = engine(&link);
+        reopen!(root, h, link, e);
         let r = request(&e);
         assert!(r.contains("The log is quiet.") && r.contains("Earlier, the user said:") && r.contains("watch the log") && r.contains("and the mail"), "{r}");
         assert_eq!((e.transcript.looks().count(), h.shared.lock().said.len()), (1, 3));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn compacting_asks_the_model_and_pausing_cancels_it() {
-        use std::io::{Read, Write};
-        let root = temp("compact-asks");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "compact-asks", Last);
         talked(&h, &mut e);
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let cfg = Config { endpoint: format!("http://{}/v1", server.local_addr().unwrap()), ..no_model() };
-        e.client = link.client(&cfg);
-        e.client.model = "m".into();
-        let (pause, asked) = (link.pause.clone(), Arc::new(Mutex::new(String::new())));
-        let heard = asked.clone();
-        std::thread::spawn(move || {
-            let mut kept = vec![];
-            let mut hangs = true;
-            for socket in server.incoming() {
-                let mut socket = socket.unwrap();
-                socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-                let (mut request, mut some) = (vec![], [0; 4096]);
-                while let Ok(n @ 1..) = socket.read(&mut some) {
-                    request.extend(&some[..n]);
-                }
-                let request = String::from_utf8_lossy(&request).into_owned();
-                if request.starts_with("POST") && std::mem::take(&mut hangs) {
-                    pause.set(true, "test");
-                    kept.push(socket);
-                    continue;
-                }
-                let body = json!({"choices":[{"message":{"role":"assistant","content":"The log is quiet."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"cost":0.25}}).to_string();
-                *heard.lock().unwrap() = request;
-                let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let (pause, hangs) = (link.pause.clone(), AtomicBool::new(true));
+        let fake = Fake::new(move |_| {
+            if hangs.swap(false, Ordering::SeqCst) {
+                pause.set(true, "test");
+                return Answer::Silence;
             }
+            Answer::Words("The log is quiet.")
         });
+        e.client = link.client(&fake.config("m"));
         let before = whole(&mut e);
-        h.compact(None).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(None));
         assert!(texts(&h).last().unwrap().contains("Cancelled compacting"), "{:?}", texts(&h));
         assert_eq!(whole(&mut e), before);
         link.pause.set(false, "test");
-        h.compact(Some("the file names")).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.compact(Some("the file names")));
         let log = texts(&h);
         assert!(log.last().unwrap().starts_with("Compacted the conversation from ") && log.last().unwrap().ends_with(" tokens"), "{log:?}");
-        assert!(asked.lock().unwrap().contains("the file names"));
-        assert_eq!((e.transcript.looks().count(), h.shared.lock().spent_hour), (1, 0.25));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        assert!(fake::told(fake.asked().last().unwrap()).contains("the file names"));
+        assert_eq!((e.transcript.looks().count(), h.shared.lock().spent_hour), (1, 0.01));
     }
 
     /// A reply that leaves only you to go on is followed by a message for you,
@@ -6293,43 +6096,19 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_reply_is_followed_by_a_suggested_message() {
-        use std::io::{Read, Write};
-        let root = temp("suggests");
-        let (h, link) = started(&root, Session::Last);
+        cube!(root, h, link, e, "suggests", Last);
         link.pause.set(false, "test");
-        let mut e = engine(&link);
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        e.cfg.endpoint = format!("http://{}/v1", server.local_addr().unwrap());
-        e.client = link.client(&e.cfg);
-        e.client.model = "m".into();
-        e.sent = Some(("sys".into(), json!([])));
-        let (asked, requests) = std::sync::mpsc::channel();
         let (go, answer) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            for socket in server.incoming() {
-                let mut socket = socket.unwrap();
-                socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-                let (mut request, mut some) = (vec![], [0; 4096]);
-                while let Ok(n @ 1..) = socket.read(&mut some) {
-                    request.extend(&some[..n]);
-                }
-                let _ = asked.send(String::from_utf8_lossy(&request).into_owned());
-                let _ = answer.recv();
-                let body = json!({"choices":[{"message":{"role":"assistant","content":"\"Any gaps left?\""},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"cost":0.25}}).to_string();
-                let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-            }
+        let answer = Mutex::new(answer);
+        let fake = Fake::new(move |_| {
+            let _ = answer.lock().unwrap().recv();
+            Answer::Words("\"Any gaps left?\"")
         });
+        e.cfg.endpoint = fake.url.clone();
+        e.client = link.client(&fake.config("m"));
+        e.sent = Some(("sys".into(), json!([])));
         let shown = || h.shared.lock().suggestion.clone();
-        let spent = |usd: f64| {
-            let t = Instant::now();
-            while h.shared.lock().spent_hour < usd {
-                assert!(t.elapsed() < Duration::from_secs(10), "no answer came");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        let wait = Duration::from_secs(5);
-        h.say("fix the build").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("fix the build"));
         reads(&mut e, "tell");
         (e.replied, e.follow_up) = (true, false);
         // Nobody would see it.
@@ -6344,10 +6123,11 @@ mod tests {
         e.wake = None;
         let before = request(&e);
         e.suggest();
-        let sent = requests.recv_timeout(wait).unwrap();
+        fake::until("it asks", || !fake.asked().is_empty());
+        let sent = fake::told(&fake.asked()[0]);
         assert!(sent.contains("fix the build") && sent.contains("Write their next message"), "{sent}");
         go.send(()).unwrap();
-        spent(0.25);
+        fake::until("the answer", || h.shared.lock().spent_hour > 0.0);
         assert_eq!(shown().as_deref(), Some("Any gaps left?"));
         assert_eq!(request(&e), before);
         // Ending right after that reply asks for no other.
@@ -6360,17 +6140,13 @@ mod tests {
         reads(&mut e, "tell");
         (e.replied, e.follow_up) = (true, false);
         e.suggest();
-        requests.recv_timeout(wait).unwrap();
+        fake::until("it asks again", || fake.asked().len() == 2);
         let stop = e.suggesting.clone().unwrap();
-        h.say("never mind").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("never mind"));
         assert!(stop.load(Ordering::SeqCst) && !e.replied);
         go.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(shown(), None);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
@@ -6384,20 +6160,13 @@ mod tests {
 
     #[test]
     fn a_second_cube_gets_a_session_of_its_own() {
-        let root = temp("two");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
-        h.say("mine").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, "two", Last);
+        takes(&mut e, h.say("mine"));
         let (h2, link2) = started(&root, Session::Last);
         assert_ne!(h.session().0, h2.session().0);
         assert!(texts(&h2).iter().any(|t| t.contains("another Cube has your last one open")));
         let e2 = engine(&link2);
         assert!(e2.said().is_empty());
-        drop(e2);
-        drop(e);
-        drop((h, link, h2, link2));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// Runs `engine`'s side as `main_loop` and `follow_takers` do, until its session moved.
@@ -6413,20 +6182,12 @@ mod tests {
 
     #[test]
     fn opening_a_session_another_cube_has_moves_it() {
-        let root = temp("moves");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
+        cube!(root, h, link, e, "moves", Last);
         talked(&h, &mut e);
         let a = h.session();
         let (said, turns, unread) = (said_texts(&e), e.transcript.looks().count(), e.unread().len());
         // A command still running stops, and the model hears of it there.
-        let halted = |halt: &dyn Fn() -> bool| {
-            while !halt() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("expected in this test")
-        };
-        e.job = Some((clock(), Job::start(halted, || false)));
+        e.job = Some(until_halted());
         let (go, at, id) = (std::sync::mpsc::channel(), root.clone(), a.0.clone());
         let other = std::thread::spawn(move || {
             let (h2, link2) = started(&at, Session::Last);
@@ -6448,16 +6209,11 @@ mod tests {
         // The one that had it goes on in a new session, and says why.
         assert!(e.said().is_empty() && !link.wanted() && !link.leaving() && !link.pause.is_on());
         assert!(texts(&h).last().unwrap().contains("was opened in another Cube"));
-        h.say("something else").unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.say("something else"));
         assert_eq!((h.session().1.as_str(), said_texts(&e)), ("something else", vec!["something else".to_string()]));
         // And can have it back.
-        h.open_session(&a.0).unwrap();
-        e.handle_cmds();
+        takes(&mut e, h.open_session(&a.0));
         assert_eq!((h.session().0, said_texts(&e)), (a.0, said2));
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The Cube that asks doesn't wait for the model, and what it was asked
@@ -6465,28 +6221,21 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_session_moves_during_a_model_call() {
-        let root = temp("moves-thinking");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
-        h.say("read my mail").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, "moves-thinking", Last);
+        takes(&mut e, h.say("read my mail"));
         let a = h.session();
         // It takes the request and never answers.
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut cfg = Config { endpoint: format!("http://{}/v1", server.local_addr().unwrap()), ..no_model() };
+        let (board, tx, wanted, ask) = (h.shared.clone(), h.tx.clone(), link.wanted.clone(), root.join(&a.0).join("take"));
+        let fake = Fake::new(move |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(&ask, "").unwrap();
+            notice_taker(&board, &tx, &wanted);
+            Answer::Silence
+        });
+        let mut cfg = fake.config("m");
         cfg.set_tool("computer", false);
         e.client = link.client(&cfg);
-        e.client.model = "m".into();
         e.cfg = cfg;
-        let (board, tx, wanted, ask) = (h.shared.clone(), h.tx.clone(), link.wanted.clone(), root.join(&a.0).join("take"));
-        let asks = std::thread::spawn(move || {
-            let call = server.accept().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            std::fs::write(ask, "").unwrap();
-            notice_taker(&board, &tx, &wanted);
-            std::thread::sleep(Duration::from_secs(3));
-            drop(call);
-        });
         let t = Instant::now();
         e.chat("test").unwrap();
         assert!(t.elapsed() < Duration::from_secs(2) && link.wanted() && e.unread().len() == 1);
@@ -6495,15 +6244,11 @@ mod tests {
         let (h2, link2) = started(&root, Session::Id(a.0.clone()));
         let e2 = engine(&link2);
         assert_eq!((h2.session(), e2.unread().len()), (a, 1));
-        asks.join().unwrap();
-        drop((e, e2));
-        drop((h, link, h2, link2));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn two_cubes_can_swap_sessions() {
-        let root = temp("swap");
+        let root = Temp::new("ambient-swap");
         let cubes = ["one", "two"].map(|name| {
             let (h, link) = started(&root, Session::New);
             h.say(name).unwrap();
@@ -6527,8 +6272,7 @@ mod tests {
                 let mut e = engine(&link);
                 both.wait();
                 h.open_session(&other).unwrap();
-                h.say("sent meanwhile").unwrap();
-                e.handle_cmds();
+                takes(&mut e, h.say("sent meanwhile"));
                 let got = (h.session().0 == other, said_texts(&e));
                 both.wait();
                 got
@@ -6537,17 +6281,13 @@ mod tests {
         let got: Vec<_> = swaps.into_iter().map(|s| s.join().unwrap()).collect();
         assert_eq!(got, [(true, vec!["two".to_string(), "sent meanwhile".into()]), (true, vec!["one".to_string(), "sent meanwhile".into()])]);
         assert!(t.elapsed() < Duration::from_secs(10) && sessions::list(&root).len() == 2);
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// What can't be saved, or is no longer asked for, stays where it is.
     #[test]
     fn a_session_stays_unless_it_can_move_whole() {
-        let root = temp("stays");
-        let (h, link) = started(&root, Session::Last);
-        let mut e = engine(&link);
-        h.say("one").unwrap();
-        e.handle_cmds();
+        cube!(root, h, link, e, "stays", Last);
+        takes(&mut e, h.say("one"));
         let a = h.session();
         let ask = root.join(&a.0).join("take");
         std::fs::write(&ask, "").unwrap();
@@ -6563,14 +6303,11 @@ mod tests {
         link.store(|s| s.set_on(false));
         e.handle_cmds();
         assert!(h.session() == a && !ask.exists() && !link.wanted() && !link.leaving());
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn a_draft_waits_in_its_session() {
-        let root = temp("draft");
+        let root = Temp::new("ambient-draft");
         let (h, link) = started(&root, Session::Last);
         h.keep_draft("half a thou", &[], false);
         assert!(!root.exists(), "quitting on purpose makes no session of it");
@@ -6582,15 +6319,13 @@ mod tests {
         let (h, link) = started(&root, Session::Last);
         assert_eq!((h.take_draft().as_deref(), h.take_draft()), (Some("look at [Image 1]"), None));
         assert!(link.store(|s| s.image(1)) == Some(jpeg) && h.shared.lock().said.is_empty());
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// Without a key no engine runs, but the session still moves, with what
     /// was sent and never taken in.
     #[test]
     fn a_session_moves_without_an_engine() {
-        let root = temp("moves-parked");
+        let root = Temp::new("ambient-moves-parked");
         let (h, link) = started(&root, Session::Last);
         h.say("read my mail").unwrap();
         let a = h.session();
@@ -6607,66 +6342,47 @@ mod tests {
         let (h2, link2) = started(&root, Session::Id(a.0.clone()));
         let e2 = engine(&link2);
         assert_eq!((h2.session(), said_texts(&e2)), (a, vec!["read my mail".to_string()]));
-        drop(e2);
-        drop((h, link, h2, link2));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
     fn an_older_cubes_files_go_once_they_are_a_session() {
-        let root = temp("older");
+        let root = Temp::new("ambient-older");
         let dir = root.parent().unwrap();
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("said.json"), r#"[["14:02:11","watch my mail"]]"#).unwrap();
         std::fs::write(dir.join("ended.json"), r#""all read""#).unwrap();
-        let (h, link) = started(&root, Session::Last);
-        let e = engine(&link);
+        cube!(root, h, link, e, Last);
         assert_eq!((e.ended.as_deref(), e.said().len(), e.transcript.head.as_str()), (Some("all read"), 1, "Earlier, the user said:\n[14:02:11] watch my mail"));
         assert!(!dir.join("said.json").exists() && !dir.join("ended.json").exists());
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn unsaved_sessions_leave_nothing_until_saving_is_on() {
-        let root = temp("off");
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let root = Temp::new("ambient-off");
         let off = Config { save_sessions: false, ..no_model() };
-        link.open(&off, &Start { paused: true, session: Session::Last, root: root.clone() });
-        let mut e = engine(&link);
-        e.cfg = off.clone();
-        h.say("private").unwrap();
-        e.handle_cmds();
+        let (h, link) = started_with(&off, &root, Session::Last, true);
+        let mut e = engine_with(off.clone(), &link);
+        takes(&mut e, h.say("private"));
         reads(&mut e, "tell");
         assert!(!root.exists());
         let mut on = Config { save_sessions: true, ..off };
         on.api_keys.insert(on.endpoint(), "k".into());
         e.apply(on);
-        drop(e);
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        let e = engine(&link);
+        reopen!(root, h, link, e);
         assert!(request(&e).contains("private") && e.said().len() == 1);
-        drop(e);
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// An answer names its approval: one for an approval that has closed
     /// (answered in another app, or timed out) never answers the next.
     #[test]
     fn a_stale_answer_is_dropped() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (h, _rx) = channel();
-        let link = Link::without_gesture(&h, rx);
-        tx.send(Cmd::Answer(1, 'y')).unwrap();
+        let (h, link) = linked();
+        h.tx.send(Cmd::Answer(1, 'y')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "first?", false), Some('y'));
         assert!(link.shared.lock().pending.is_none());
         // A second app's late answer to the first, then the answer to the second.
-        tx.send(Cmd::Answer(1, 'y')).unwrap();
-        tx.send(Cmd::Answer(2, 'n')).unwrap();
+        h.tx.send(Cmd::Answer(1, 'y')).unwrap();
+        h.tx.send(Cmd::Answer(2, 'n')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "second?", false), Some('n'));
         assert!(link.next_cmd().is_none(), "the stale answer isn't kept for later");
     }
@@ -6674,8 +6390,7 @@ mod tests {
     /// Pausing closes an approval with no answer, and that isn't a decline.
     #[test]
     fn no_answer_is_not_a_decline() {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let (_h, link) = linked();
         link.pause.set(true, "test");
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "click?", false), None);
         let c = Client::new("http://localhost:5000/v1", "", "m");
@@ -6690,8 +6405,7 @@ mod tests {
     /// stops a plan made before it.
     #[test]
     fn a_message_is_seen_while_the_engine_is_busy() {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let (h, link) = linked();
         assert!(!link.wrote());
         h.run("").unwrap();
         assert!(!link.wrote(), "a run says nothing new");
@@ -6721,14 +6435,12 @@ mod tests {
     /// Whoever sends it, an answer is one of the approval's keys or no.
     #[test]
     fn an_answer_it_does_not_offer_declines() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (h, _rx) = channel();
-        let link = Link::without_gesture(&h, rx);
-        tx.send(Cmd::Answer(1, 'x')).unwrap();
+        let (h, link) = linked();
+        h.tx.send(Cmd::Answer(1, 'x')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('n'));
-        tx.send(Cmd::Answer(2, 'S')).unwrap();
+        h.tx.send(Cmd::Answer(2, 'S')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('s'));
-        tx.send(Cmd::Answer(3, 'Y')).unwrap();
+        h.tx.send(Cmd::Answer(3, 'Y')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "batch?", false), Some('y'));
     }
 
@@ -6769,8 +6481,6 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, ..))));
     }
 
-    /// Without an engine (no API key), what you say waits for it: it was
-    /// shown as sent, so it must reach the engine once settings fix it.
     #[test]
     fn scaling_alone_is_no_change() {
         let bounds = ax::Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
@@ -6789,18 +6499,18 @@ mod tests {
         assert!(w.confirms(&page, CHANGED));
     }
 
+    /// Without an engine (no API key), what you say waits for it: it was
+    /// shown as sent, so it must reach the engine once settings fix it.
     #[test]
     fn what_you_say_waits_for_an_engine() {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let (h, link) = linked();
         h.say("open my mail").unwrap();
         h.run("now").unwrap();
         h.new_session().unwrap();
         h.quit();
         let cfg = Config { settings_only: true, ..Config::default() };
-        let root = temp("waits");
+        let root = Temp::new("ambient-waits");
         run_until_quit(cfg, &link, &Start { paused: true, session: Session::Last, root: root.clone() });
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
         assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
         assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, ..)) if t == "open my mail"));
         assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), ..)) if t == "now"));
@@ -6851,8 +6561,7 @@ mod tests {
     /// Once every `Handle` is gone, nothing can steer the engine: it quits.
     #[test]
     fn the_engine_quits_without_handles() {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let (h, link) = linked();
         assert!(link.next_cmd().is_none());
         drop(h);
         assert!(matches!(link.next_cmd(), Some(Cmd::Quit)));
@@ -6897,8 +6606,7 @@ mod tests {
     /// Notifications skip what a connected app shows; its pid is Cube's own.
     #[test]
     fn connected_apps() {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let (_h, link) = linked();
         assert!(!link.shown_by_app(Notice::Reply) && link.app_pids().is_empty());
         link.frontends.lock().unwrap().push(Frontend { id: 1, pid: Some(42), shows: vec![Notice::Reply], ..Default::default() });
         link.frontends.lock().unwrap().push(Frontend { id: 2, ..Default::default() });
@@ -6914,8 +6622,7 @@ mod tests {
     /// None of them makes the engine do anything.
     #[test]
     fn the_last_character_has_the_word() {
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
+        let (h, link) = linked();
         let name = || link.character().map(|c| c.name);
         assert_eq!(name(), None);
         let pet = |id, character| Frontend { id, character, ..Default::default() };
@@ -6948,7 +6655,7 @@ mod tests {
     #[test]
     fn expressions_come_from_the_pets_list() {
         let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        let plain = tools(&on, Scope::Window, None, "/scratch".as_ref(), &Access::default());
+        let plain = schemas(&on, Scope::Window);
         let rex = a_character("Rex", &["glad", "Sad"]);
         assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[])), "/scratch".as_ref(), &Access::default()), plain);
         for (with, without) in tools(&on, Scope::Window, Some(&rex), "/scratch".as_ref(), &Access::default()).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
@@ -6997,20 +6704,16 @@ mod tests {
 
     #[test]
     fn a_zoomed_plan_checks_both_the_target_and_the_whole_view() {
-        let whole = blank(100, 100);
+        let whole = plain(100, 100, 255);
         let zoom = screen::Zoom::from_whole(whole.bounds, agent::MAX_SIDE, [0., 0., 25., 25.]).unwrap();
         let crop = |f| zoom.crop(f, agent::MAX_SIDE).unwrap();
         let planned = crop(&whole);
         let change = |f| plan_change(&planned, &crop(f), Some((&whole, f)), [None, None]);
         assert_eq!(change(&whole), 0.0);
-        let mut pixels = whole.rgba().to_vec();
-        pixels[5000 * 4..].fill(0);
-        let outside = Frame::new(100, 100, pixels, whole.bounds);
+        let outside = painted(100, 100, [255, 0], &[[0, 50, 100, 50]]);
         assert_eq!(plan_change(&planned, &crop(&outside), None, [None, None]), 0.0);
         assert!(change(&outside) > STALE);
-        let mut pixels = whole.rgba().to_vec();
-        pixels[..1000 * 4].fill(0);
-        let inside = Frame::new(100, 100, pixels, whole.bounds);
+        let inside = painted(100, 100, [255, 0], &[[0, 0, 100, 10]]);
         assert!(plan_change(&whole, &inside, None, [None, None]) < STALE);
         assert!(change(&inside) > STALE);
     }
@@ -7042,11 +6745,7 @@ mod tests {
 
     #[test]
     fn watch_tracks_small_changes_and_resets() {
-        let sample = |count: usize| {
-            let mut px = vec![0; 1000 * 4];
-            px[..count * 4].fill(255);
-            Frame::new(50, 20, px, ax::Rect { x: 0.0, y: 0.0, w: 50.0, h: 20.0 })
-        };
+        let sample = |count: usize| painted(50, 20, [0, 255], &[[0, 0, count, 1]]);
         let (a, b, c) = (sample(0), sample(2), sample(3));
         assert_eq!(watch_change(None, None, &a, CHANGED), (true, true));
         assert_eq!(watch_change(Some(&a), Some(&a), &b, CHANGED), (false, false));
@@ -7076,8 +6775,8 @@ mod tests {
         assert_eq!(head(&[]), "");
     }
 
-    fn blank(w: usize, h: usize) -> Frame {
-        Frame::new(w, h, vec![255; w * h * 4], ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+    fn schemas(on: &[&str], scope: Scope) -> Value {
+        tools(on, scope, None, "/scratch".as_ref(), &Access::default())
     }
 
     #[test]
@@ -7086,13 +6785,10 @@ mod tests {
         let mut t = Transcript::new("", cube_llm::Ttl::Hour);
         t.fit(&c, Some(4096));
         let said = [("12:00:00".into(), "check the draft".into())];
-        let look = look_of(&said, None, "Notes", "", "the window", &blank(4, 4), vec![1]);
+        let look = look_of(&said, None, "Notes", "", "the window", &plain(4, 4, 255), vec![1]);
         let mut heard = vec![(look.id, said[0].0.clone(), said[0].1.clone())];
         let mut earlier = vec![];
-        let call = cube_llm::ToolCall {
-            name: "computer".into(), args: json!({"note":"save draft","steps":[]}), cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
-            message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(), dropped: 0, cut_off: false,
-        };
+        let call = super::tests::said("computer", json!({"note":"save draft","steps":[]}), "");
         t.push(&c, look, &call);
         t.note_user("The user answered: not yet");
         t.push(&c, Look { jpeg: Some(vec![2]), ..Default::default() }, &call);
@@ -7107,11 +6803,11 @@ mod tests {
 
     #[test]
     fn what_the_user_said_comes_first() {
-        let look = look_of(&[("12:00:00".into(), "what's in front?".into())], None, "Notes · window \"x\"", "t1 OK", "the window", &blank(4, 4), vec![1]);
+        let look = look_of(&[("12:00:00".into(), "what's in front?".into())], None, "Notes · window \"x\"", "t1 OK", "the window", &plain(4, 4, 255), vec![1]);
         assert!(look.preface.ends_with("[12:00:00] what's in front?"));
         assert!(look.text.ends_with("Notes · window \"x\""));
         assert_eq!(look.detail, "t1 OK");
-        let plain = look_of(&[], None, "Notes", "", "the window", &blank(4, 4), vec![1]);
+        let plain = look_of(&[], None, "Notes", "", "the window", &plain(4, 4, 255), vec![1]);
         assert!(plain.preface.is_empty() && plain.detail.is_empty() && plain.caption == look.caption);
     }
 
@@ -7137,7 +6833,7 @@ mod tests {
             assert!(text(NO_SCREEN, &["computer"], windows).contains("Only if the task needs the screen, call computer"));
         }
         assert!(!text(AWAY, &["computer"], None).contains("call computer"));
-        let idle = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref(), &Access::default()).to_string().contains("\"watch\"");
+        let idle = |on: &[&str]| schemas(on, Scope::Window).to_string().contains("\"watch\"");
         assert!(idle(&["computer", "idle"]) && !idle(&["idle", crate::tools::NAME]), "with computer off there is nothing to watch");
     }
 
@@ -7165,9 +6861,9 @@ mod tests {
 
     #[test]
     fn a_due_wake_is_in_the_look() {
-        let look = look_of(&[], Some("Your wake for 12:10:00 is due: check the video ended"), "Firefox", "", "the window", &blank(4, 4), vec![1]);
+        let look = look_of(&[], Some("Your wake for 12:10:00 is due: check the video ended"), "Firefox", "", "the window", &plain(4, 4, 255), vec![1]);
         assert!(look.text.ends_with(". Your wake for 12:10:00 is due: check the video ended. In front: Firefox"), "{}", look.text);
-        let plain = look_of(&[], None, "Firefox", "", "the window", &blank(4, 4), vec![1]);
+        let plain = look_of(&[], None, "Firefox", "", "the window", &plain(4, 4, 255), vec![1]);
         assert!(!plain.text.contains("wake"));
     }
 
@@ -7194,7 +6890,7 @@ mod tests {
             assert!(!desktop.contains(agent::ASK));
             assert_eq!(desktop.contains("Use window"), scope == Scope::Auto);
             assert!(desktop.contains("On computer,") && desktop.contains("replaces the previous"));
-            let schema = tools(&["computer"], scope, None, "/scratch".as_ref(), &Access::default()).to_string();
+            let schema = schemas(&["computer"], scope).to_string();
             assert_eq!(schema.contains("window ID"), scope == Scope::Auto);
             assert!(!schema.contains("app name") && !schema.contains("display number"));
         }
@@ -7207,7 +6903,7 @@ mod tests {
         let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(&["shell"]).text];
         for scope in Scope::ALL {
             sent.push(system_prompt(&on, scope, None));
-            sent.push(tools(&on, scope, None, "/scratch".as_ref(), &Access::default()).to_string());
+            sent.push(schemas(&on, scope).to_string());
         }
         for s in sent {
             for word in ["computer tool", "Use computer", "On computer", "esktop action", "click", "typing", "Pointer", "pixels", "zoom", " ids", "IDs", "switch"] {
@@ -7229,7 +6925,7 @@ mod tests {
 
     #[test]
     fn ambient_tools_have_no_open_app() {
-        let t = tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref(), &Access::default());
+        let t = schemas(&Config::default().tools_on(), Scope::Window);
         let s = t.to_string();
         assert!(!s.contains("open_app"));
         let actions = agent::tests::step_actions(&t);
@@ -7244,13 +6940,13 @@ mod tests {
         assert_eq!(t[4]["function"]["parameters"]["required"], json!(["reason"]), "ending always says why");
         assert!(!s.contains("\"done\"") && !s.contains("\"shell\"") && !s.contains(crate::tools::VIEW));
         assert_eq!(t[1], agent::ask_tool());
-        assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref(), &Access::default()).to_string());
+        assert_eq!(s, schemas(&Config::default().tools_on(), Scope::Window).to_string());
     }
 
     /// The schema has exactly the tools that are on, in `TOOLS` order.
     #[test]
     fn ambient_tools_are_those_turned_on() {
-        let names = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref(), &Access::default()).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |on: &[&str]| schemas(on, Scope::Window).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let mut all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
         let given = names(&all);
         assert_eq!(all.pop(), Some(subagent::TOOL), "it stands for three");
@@ -7275,9 +6971,8 @@ mod tests {
     /// Told twice that it repeats itself, then Cube waits until you write.
     #[test]
     fn the_same_steps_over_and_over_wait_for_you() {
-        let (_h, link) = started(&temp("repeats"), Session::Last);
-        let mut e = engine(&link);
-        let frame = Frame::new(100, 100, vec![0; 100 * 100 * 4], ax::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
+        cube!(root, _h, link, e, "repeats", Last);
+        let frame = plain(100, 100, 0);
         let args = json!({"note":"","steps":[{"action":"click","x":50,"y":50},{"action":"type_text","text":"milk"}]});
         let did = Plan::new(&args, &[], &e.ctx).did(&[], &frame);
         for _ in 0..5 {
@@ -7295,8 +6990,7 @@ mod tests {
     /// The model hears once that it goes in circles; then Cube waits for you.
     #[test]
     fn the_same_calls_over_and_over_wait_for_you() {
-        let (_h, link) = started(&temp("circles"), Session::Last);
-        let mut e = engine(&link);
+        cube!(root, _h, link, e, "circles", Last);
         e.cfg.notify = false;
         let args = json!({"command": "tail -1 log"});
         let rounds = |e: &mut Engine, n| (0..n).for_each(|_| e.circles("shell", &args, Some(7), Duration::ZERO));
@@ -7317,13 +7011,9 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_model_that_rambles_waits_for_you() {
         let fake = Fake::new(|_| Answer::Rambling);
-        let (dir, cfg) = (temp("rambles"), fake.config("m"));
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
-        link.open(&cfg, &Start { paused: false, session: Session::New, root: dir.clone() });
-        let mut e = Engine::new(cfg.clone(), &link, link.client(&cfg), None);
-        let parked = link.parked.lock().unwrap().take().unwrap();
-        e.install(parked);
+        let (root, cfg) = (Temp::new("ambient-rambles"), fake.config("m"));
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg.clone(), &link);
         e.hear("hello".into(), 1, vec![]);
         assert!(e.chat(TERMINAL_IN_FRONT).is_err());
         assert_eq!((fake.asked().len(), &e.refused), (2, &Some((RAMBLING.into(), REFUSALS))));
@@ -7343,7 +7033,6 @@ mod tests {
         let client = link.client(&fake.config("m"));
         let summary = client.prose(cube_llm::Piece::Summary, &[json!({"role": "user", "content": "Sum it up."})], &json!([]));
         assert_eq!(summary.unwrap().text, "The user said hi.");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The model has the screen while it acts or watches, and no longer (lab 83).
@@ -7355,13 +7044,9 @@ mod tests {
             t if t.contains("] wait") => Answer::Call("idle", json!({"note": "waiting", "watch": false})),
             _ => Answer::Call("tell", json!({"note": "", "message": "hi"})),
         });
-        let (dir, cfg) = (temp("sight"), fake.config("m"));
-        let (h, rx) = channel();
-        let link = Link::without_gesture(&h, rx);
-        link.open(&cfg, &Start { paused: false, session: Session::New, root: dir.clone() });
-        let mut e = Engine::new(cfg.clone(), &link, link.client(&cfg), None);
-        let parked = link.parked.lock().unwrap().take().unwrap();
-        e.install(parked);
+        let (root, cfg) = (Temp::new("ambient-sight"), fake.config("m"));
+        let (_h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg.clone(), &link);
         let mut after = |had, text: &str| {
             e.hear(text.into(), 1, vec![]);
             assert_eq!(e.sight, Sight::Off, "each message starts without it");
@@ -7382,15 +7067,13 @@ mod tests {
         e.apply(cfg);
         e.go(None, Instant::now(), vec![]);
         assert_eq!(e.sight, Sight::Working);
-        drop(e);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Only auto window has `window`, and a chat there can go to one (lab 65).
     #[test]
     fn auto_window_offers_other_windows() {
         let on = Config::default().tools_on();
-        let actions = |scope| agent::tests::step_actions(&tools(&on, scope, None, "/scratch".as_ref(), &Access::default()));
+        let actions = |scope| agent::tests::step_actions(&schemas(&on, scope));
         assert!(actions(Scope::Auto).iter().any(|a| a == "window"));
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
@@ -7419,10 +7102,7 @@ mod tests {
     }
 
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {
-        cube_llm::ToolCall {
-            name: name.into(), args, cost: None, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0, sent_bytes: 0,
-            message: json!({"role":"assistant"}), reasoning: String::new(), text: text.into(), dropped: 0, cut_off: false,
-        }
+        cube_llm::ToolCall { name: name.into(), args, message: json!({"role":"assistant"}), text: text.into(), ..Default::default() }
     }
 
     /// Text beside or before a call reaches the user; a `tell` isn't shown twice.
@@ -7465,7 +7145,7 @@ mod tests {
         let model = std::env::var("CUBE_MODEL").unwrap_or(saved["model"].as_str().unwrap().into());
         let client = Client::new(&endpoint, &std::env::var("CUBE_API_KEY").unwrap_or_default(), &model);
         for _ in 0..std::env::var("CUBE_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
-            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"], Scope::Displays, None, "/scratch".as_ref(), &Access::default())).unwrap();
+            let call = client.one_tool_call(&messages, &schemas(&["computer", "ask", "idle", "tell", "end"], Scope::Displays)).unwrap();
             println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
         }
     }

@@ -31,8 +31,7 @@ fn input_desktop() -> Option<String> {
         let mut needed = 0u32;
         let ok = GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(buf.as_mut_ptr() as *mut c_void), (buf.len() * 2) as u32, Some(&mut needed)).is_ok();
         let _ = CloseDesktop(d);
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        ok.then(|| String::from_utf16_lossy(&buf[..n]))
+        ok.then(|| win::text_in(&buf))
     }
 }
 

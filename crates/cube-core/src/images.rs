@@ -102,14 +102,10 @@ pub fn read(path: &Path) -> Result<Arc<[u8]>, String> {
     read_open(crate::access::open_file(path).map_err(|e| e.to_string())?)
 }
 
-/// The same, once it is open.
-pub fn read_open(file: std::fs::File) -> Result<Arc<[u8]>, String> {
-    let known = file.metadata().map_err(|e| e.to_string())?;
-    // Reading a pipe or a device may never end.
-    if !known.is_file() {
-        return Err("it isn't a file".into());
-    }
-    if known.len() > FILE {
+/// The same, once `access` has opened it: that takes only a real file, as
+/// reading a pipe or a device may never end.
+pub(crate) fn read_open(file: std::fs::File) -> Result<Arc<[u8]>, String> {
+    if file.metadata().map_err(|e| e.to_string())?.len() > FILE {
         return Err(format!("the file is over {} MB", FILE >> 20));
     }
     let mut bytes = vec![];
@@ -137,8 +133,7 @@ mod tests {
 
     #[test]
     fn a_paste_of_image_paths_alone_is_images() {
-        let dir = std::env::temp_dir().join(format!("cube images {}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::Temp::made("cube images");
         let (a, b) = (dir.join("it's a.PNG"), dir.join("b.png"));
         let pixel = include_bytes!("../../cube-frame/src/pixel.png");
         std::fs::write(&a, pixel).unwrap();
@@ -158,6 +153,5 @@ mod tests {
         assert!(read(&b).unwrap().starts_with(&[0xFF, 0xD8]));
         std::fs::write(&b, "not an image").unwrap();
         assert!(read(&b).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -50,8 +50,7 @@ pub fn displays() -> Vec<Display> {
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         if unsafe { GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
-            let n = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
-            let device = String::from_utf16_lossy(&mi.szDevice[..n]);
+            let device = win::text_in(&mi.szDevice);
             let id = device.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(out.len() as u32 + 1);
             let main = mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
             out.push(Display { id, bounds: win::rect(mi.monitorInfo.rcMonitor), main, label: "monitor".into() });
@@ -187,30 +186,12 @@ impl Canvas {
         }
     }
 
-    /// Top-down BGRA from the bitmap, as RGBA with opaque alpha.
     fn rgba(&self) -> Result<Vec<u8>, String> {
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.w,
-                biHeight: -self.h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut px = vec![0u8; self.w as usize * self.h as usize * 4];
         // The bitmap can't be selected into a DC while GetDIBits reads it.
         unsafe { SelectObject(self.mem, self.old) };
-        let rows = unsafe { GetDIBits(self.mem, self.bmp, 0, self.h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS) };
+        let px = unsafe { rgba_of(self.mem, self.bmp, self.w, self.h) };
         unsafe { SelectObject(self.mem, self.bmp.into()) };
-        if rows != self.h {
-            return Err("reading the bitmap failed".into());
-        }
-        bgra_to_rgba(&mut px);
-        Ok(px)
+        px.ok_or("reading the bitmap failed".into())
     }
 }
 
@@ -233,6 +214,17 @@ pub(crate) fn from_bitmap(bmp: HBITMAP) -> Result<Frame, String> {
         return Err("reading the image failed".into());
     }
     let (w, h) = (b.bmWidth, b.bmHeight);
+    let px = unsafe {
+        let screen = GetDC(None);
+        let px = rgba_of(screen, bmp, w, h);
+        ReleaseDC(None, screen);
+        px
+    };
+    Ok(Frame::picture(w as usize, h as usize, px.ok_or("reading the image failed")?))
+}
+
+/// The pixels of a `w` by `h` bitmap, top down, as RGBA with opaque alpha.
+unsafe fn rgba_of(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> Option<Vec<u8>> {
     let mut bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -246,17 +238,9 @@ pub(crate) fn from_bitmap(bmp: HBITMAP) -> Result<Frame, String> {
         ..Default::default()
     };
     let mut px = vec![0u8; w as usize * h as usize * 4];
-    let rows = unsafe {
-        let screen = GetDC(None);
-        let rows = GetDIBits(screen, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
-        ReleaseDC(None, screen);
-        rows
-    };
-    if rows != h {
-        return Err("reading the image failed".into());
-    }
+    let rows = unsafe { GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS) };
     bgra_to_rgba(&mut px);
-    Ok(Frame::picture(w as usize, h as usize, px))
+    (rows == h).then_some(px)
 }
 
 pub(crate) fn bgra_to_rgba(px: &mut [u8]) {

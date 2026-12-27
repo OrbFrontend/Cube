@@ -7,6 +7,7 @@
 use super::Gray;
 use super::crop::{self, Polarity, Strip};
 use super::detect::{self, Line};
+use super::model::Myna;
 
 const REFINE_ROWS: usize = 48;
 const REFINE_COLS: usize = 320;
@@ -34,18 +35,7 @@ pub(crate) struct Batch {
 /// A line's centre polyline and body height.
 type Geometry = (Vec<[f32; 2]>, f32);
 
-/// The nets a page goes through.
-pub(crate) trait Nets: detect::Net {
-    /// Refine net: B × 1 × 48 × W crops (widths) → (log height scale, centre shift) per line.
-    fn refine(&mut self, x: Vec<f32>, b: usize, w: usize, widths: Vec<i64>) -> Result<Vec<[f32; 2]>, String>;
-    /// Reader: for each batch, in order, the frames per line (class id, confidence) and the frame count T.
-    fn read(&mut self, batches: Vec<Batch>) -> Result<Vec<Frames>, String>;
-    /// The reader's characters: class k is chars[k − 1], 0 is blank.
-    fn chars(&self) -> &[char];
-}
-
 /// A recognized word, in page pixels.
-#[derive(Debug, Clone)]
 pub(crate) struct Word {
     pub line: usize,
     pub x0: f64,
@@ -74,7 +64,7 @@ struct Reading {
 }
 
 /// Every word on the page, line by line, left to right.
-pub(crate) fn page(m: &mut impl Nets, gray: &Gray) -> Result<Vec<Word>, String> {
+pub(crate) fn page(m: &mut Myna, gray: &Gray) -> Result<Vec<Word>, String> {
     let lines = detect::lines(m, gray)?;
     if lines.is_empty() {
         return Ok(vec![]);
@@ -103,7 +93,7 @@ pub(crate) fn page(m: &mut impl Nets, gray: &Gray) -> Result<Vec<Word>, String> 
 }
 
 /// Each line's (centre, height) at the font box the reader was trained on.
-fn refine(m: &mut impl Nets, gray: &Gray, lines: &[Line]) -> Result<Vec<Geometry>, String> {
+fn refine(m: &mut Myna, gray: &Gray, lines: &[Line]) -> Result<Vec<Geometry>, String> {
     let mut out = Vec::with_capacity(lines.len());
     for part in lines.chunks(REFINE_BATCH) {
         let xs: Vec<(Vec<u8>, usize)> = part.iter().map(|l| refine_crop(gray, &l.centre, l.h)).collect();
@@ -148,7 +138,7 @@ fn cut(gray: &Gray, centre: &[[f32; 2]], h: f32, pol: Polarity) -> Crop {
 }
 
 /// Read crops in batches of similar width; greedy CTC collapse.
-fn read(m: &mut impl Nets, crops: &[Crop]) -> Result<Vec<Reading>, String> {
+fn read(m: &mut Myna, crops: &[Crop]) -> Result<Vec<Reading>, String> {
     let mut order: Vec<usize> = (0..crops.len()).collect();
     order.sort_by_key(|k| crops[*k].w);
     let (mut batches, mut members) = (vec![], vec![]);
@@ -159,7 +149,7 @@ fn read(m: &mut impl Nets, crops: &[Crop]) -> Result<Vec<Reading>, String> {
             j += 1;
         }
         let batch = &order[i..j];
-        let w = batch.iter().map(|k| crops[*k].w).max().unwrap_or(1).div_ceil(WIDTH_MULTIPLE) * WIDTH_MULTIPLE;
+        let w = crops[order[j - 1]].w.div_ceil(WIDTH_MULTIPLE) * WIDTH_MULTIPLE;
         let mut x = vec![0f32; batch.len() * ROWS * w];
         for (b, k) in batch.iter().enumerate() {
             let c = &crops[*k];
@@ -175,7 +165,7 @@ fn read(m: &mut impl Nets, crops: &[Crop]) -> Result<Vec<Reading>, String> {
     for ((batch, w), (frames, t)) in members.into_iter().zip(m.read(batches)?) {
         let fw = w as f64 / t.max(1) as f64;
         for (k, fr) in batch.iter().zip(frames) {
-            out[*k] = collapse(&fr, fw, m.chars());
+            out[*k] = collapse(&fr, fw, &m.chars);
         }
     }
     Ok(out)
@@ -216,24 +206,13 @@ fn words(k: usize, ln: &Line, r: &Reading, c: &Crop) -> Vec<Word> {
         (bottom - top) * 0.5
     }
     .max(1.0);
+    let placed: Vec<_> = text.iter().copied().zip(px).collect();
     let mut out = vec![];
-    let mut cur: Vec<(char, f64)> = vec![];
-    let mut flush = |cur: &mut Vec<(char, f64)>| {
-        if !cur.is_empty() {
-            let lo = cur.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-            let hi = cur.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-            out.push(Word { line: k, x0: lo - pitch / 2.0, y0: top, x1: hi + pitch / 2.0, y1: bottom, conf: r.conf, text: cur.iter().map(|p| p.0).collect() });
-            cur.clear();
-        }
-    };
-    for (ch, x) in text.iter().zip(&px) {
-        if *ch == ' ' {
-            flush(&mut cur);
-        } else {
-            cur.push((*ch, *x));
-        }
+    for word in placed.split(|(ch, _)| *ch == ' ').filter(|w| !w.is_empty()) {
+        let lo = word.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let hi = word.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        out.push(Word { line: k, x0: lo - pitch / 2.0, y0: top, x1: hi + pitch / 2.0, y1: bottom, conf: r.conf, text: word.iter().map(|p| p.0).collect() });
     }
-    flush(&mut cur);
     out
 }
 
@@ -254,7 +233,7 @@ mod tests {
 
     #[test]
     fn words_get_boxes_from_character_positions() {
-        let ln = Line { centre: vec![[0.0, 20.0], [200.0, 20.0]], h: 10.0, score: 1.0, bx: [0.0, 15.0, 200.0, 25.0] };
+        let ln = Line { centre: vec![[0.0, 20.0], [200.0, 20.0]], h: 10.0, bx: [0.0, 15.0, 200.0, 25.0] };
         let r = Reading { text: " ab cd ".chars().collect(), xs: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], conf: 0.9 };
         let c = Crop { px: vec![], w: 0, x0: 100.0, sx: 0.5, flip_candidate: false };
         let ws = words(3, &ln, &r, &c);

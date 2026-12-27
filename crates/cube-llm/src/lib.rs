@@ -189,7 +189,7 @@ impl Piece {
 
 /// What the retry says to a reply without a call. One that reached its length
 /// limit hears so, or it would think as long again under the same limit.
-fn nudge(reply: &Reply) -> String {
+fn nudge(reply: &ToolCall) -> String {
     if !reply.cut_off {
         return NUDGE.into();
     }
@@ -255,7 +255,7 @@ pub fn new_session() -> String {
     format!("cube-{}-{t}", std::process::id())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ToolCall {
     pub name: String,
     pub args: Value,
@@ -291,6 +291,14 @@ impl ToolCall {
     pub fn usage_note(&self) -> String {
         format!("{}/{} tokens cached, {} out, {} KB sent", self.cached_tokens, self.prompt_tokens, self.output_tokens, self.sent_bytes.div_ceil(1024))
     }
+
+    /// Replay both answers as one turn. Only the second reply's reasoning
+    /// belongs to the tool call.
+    fn prepend_prose(&mut self, prose: &str) {
+        let parts = [prose, &self.text];
+        self.text = parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+        self.message["content"] = self.text.clone().into();
+    }
 }
 
 /// An answer in words (`Client::prose`).
@@ -302,35 +310,10 @@ pub struct Prose {
     pub cached_tokens: u64,
 }
 
-/// One parsed answer.
-struct Reply {
-    call: Option<(String, Value)>,
-    text: String,
-    cost: Option<f64>,
-    prompt_tokens: u64,
-    cached_tokens: u64,
-    output_tokens: u64,
-    message: Value,
-    reasoning: String,
-    /// Calls after the first.
-    dropped: usize,
-    cut_off: bool,
-}
-
 /// Whether the reply ended at a length limit, not where the model meant to.
 fn cut_off(v: &Value) -> bool {
     let stop = v["choices"][0]["finish_reason"].as_str().or(v["stop_reason"].as_str()).unwrap_or("");
     matches!(stop, "length" | "max_tokens" | "model_context_window_exceeded")
-}
-
-impl Reply {
-    /// Replay both answers as one turn. Only the second reply's reasoning
-    /// belongs to the tool call.
-    fn prepend_prose(&mut self, prose: &str) {
-        let parts = [prose, &self.text];
-        self.text = parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
-        self.message["content"] = self.text.clone().into();
-    }
 }
 
 /// A request in flight when the Mac sleeps can hang on a dead connection
@@ -472,12 +455,11 @@ impl Client {
     /// connecting ends at the connect timeout). Calls stopped together share
     /// the agent: it is replaced once.
     fn cut(&self, generation: u64, used: ureq::Agent) {
-        {
-            let mut http = self.http.lock().unwrap();
-            if http.0 == generation {
-                *http = (generation + 1, used.config().new_agent());
-            }
+        let mut http = self.http.lock().unwrap();
+        if http.0 == generation {
+            *http = (generation + 1, used.config().new_agent());
         }
+        drop(http);
         used.shutdown();
     }
 
@@ -502,14 +484,12 @@ impl Client {
     fn headers(&self, r: &Route, auth: Auth) -> Vec<(&'static str, String)> {
         let mut h = vec![];
         match auth {
-            Auth::Bearer if !self.api_key.is_empty() => h.push(("Authorization", format!("Bearer {}", self.api_key))),
-            Auth::Bearer => {}
-            Auth::XApiKey => {
-                if !self.api_key.is_empty() {
-                    h.push(("x-api-key", self.api_key.clone()));
-                }
-                h.push(("anthropic-version", "2023-06-01".into()));
-            }
+            _ if self.api_key.is_empty() => {}
+            Auth::Bearer => h.push(("Authorization", format!("Bearer {}", self.api_key))),
+            Auth::XApiKey => h.push(("x-api-key", self.api_key.clone())),
+        }
+        if auth == Auth::XApiKey {
+            h.push(("anthropic-version", "2023-06-01".into()));
         }
         h.extend(Dialect::of(&r.url).extra_headers(&self.session));
         h
@@ -611,9 +591,9 @@ impl Client {
             match res {
                 Ok(x) => {
                     if !prose && x.0 < 400 {
-                        self.update(&self.model, |f| {
-                            f.took.push(begun.get().copied().unwrap_or(start.elapsed()));
-                            f.took.drain(..f.took.len().saturating_sub(*PACE.end()));
+                        self.update(&self.model, |Facts { took, .. }| {
+                            took.push(begun.get().copied().unwrap_or(start.elapsed()));
+                            took.drain(..took.len().saturating_sub(*PACE.end()));
                         });
                     }
                     return Ok(x);
@@ -663,37 +643,31 @@ impl Client {
                 let max_tokens = self.max_tokens(r);
                 let fields = self.fields(r, tools, max_tokens, &refused);
                 let body = self.body(r, messages, tools, markers, fields.clone(), &refused)?;
-                let (status, text) = self.post(r, auth, body, &mut sent, prose)?;
-                let (status, text) = if status < 400 {
+                let (mut status, text) = self.post(r, auth, body, &mut sent, prose)?;
+                if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
                         return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
                     };
                     // OpenRouter can answer 200 with an error object, and any
                     // stream can end in one.
-                    match v.get("error").filter(|e| !e.is_null()) {
-                        Some(e) => (e["code"].as_u64().filter(|c| (400..600).contains(c)).unwrap_or(502) as u16, text),
-                        None => {
-                            self.update(&model, |f| {
-                                f.cache_markers_refused |= withdrawn;
-                                f.refused.add(refused);
-                                f.route = Some(r.clone());
-                            });
-                            return Ok((v, r.protocol, sent));
-                        }
-                    }
-                } else {
-                    (status, text)
-                };
+                    let Some(e) = v.get("error").filter(|e| !e.is_null()) else {
+                        self.update(&model, |f| {
+                            f.cache_markers_refused |= withdrawn;
+                            f.refused.add(refused);
+                            f.route = Some(r.clone());
+                        });
+                        return Ok((v, r.protocol, sent));
+                    };
+                    status = e["code"].as_u64().filter(|c| (400..600).contains(c)).unwrap_or(502) as u16;
+                }
                 if (status == 429 || status >= 500) && transient < 2 {
                     transient += 1;
                     eprintln!("Model provider answered HTTP {status}. Retrying model request.");
                     self.pause(Duration::from_millis(1500 * transient))?;
                     continue;
                 }
-                let auths = route::auth_families(r, status);
-                if !auth_retried && auths.len() > 1 {
-                    auth = auths[1];
-                    auth_retried = true;
+                if !auth_retried && let Some(other) = route::other_auth(r, status) {
+                    (auth, auth_retried) = (other, true);
                     continue;
                 }
                 if matches!(status, 404 | 405) && i + 1 < routes.len() {
@@ -789,10 +763,10 @@ impl Client {
     /// One request; the model must answer with exactly one tool call. A model
     /// that answers in prose, or whose reply went in circles, is asked once more.
     pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
-        let (v, protocol, mut sent_bytes) = self.request(messages, tools, false)?;
+        let (v, protocol, mut sent) = self.request(messages, tools, false)?;
         let circled = stream::went_in_circles(&v);
-        let mut reply = parse(&v, protocol)?;
-        if reply.call.is_none() {
+        let (mut called, mut reply) = parse(&v, protocol)?;
+        if !called {
             eprintln!("{} answered without a tool call; asking again.", self.model);
             let nudge = if circled { format!("{STRAIGHT_ON} {NUDGE}") } else { nudge(&reply) };
             let mut again = messages.to_vec();
@@ -806,31 +780,30 @@ impl Client {
                 again.push(reply.message);
             }
             again.push(json!({"role":"user","content":nudge}));
-            let (v, protocol, sent) = self.request(&again, tools, false)?;
-            sent_bytes += sent;
+            let (v, protocol, sent_again) = self.request(&again, tools, false)?;
             if stream::went_in_circles(&v) {
                 if circled {
                     self.failed_status.store(IN_CIRCLES, Ordering::Relaxed);
                 }
                 return Err(format!("{} repeated the same passage over and over, so its reply was stopped", self.model));
             }
-            let mut second = parse(&v, protocol)?;
-            second.prepend_prose(&reply.text);
+            let second;
+            (called, second) = parse(&v, protocol)?;
             // A reply that was stopped never got to say what it cost.
             let cost = if circled { second.cost } else { reply.cost.zip(second.cost).map(|(a, b)| a + b) };
-            reply = Reply { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
+            let prose = reply.text;
+            reply = ToolCall { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
+            reply.prepend_prose(&prose);
+            sent += sent_again;
         }
-        let Some((name, args)) = reply.call else {
-            if reply.cut_off {
-                return Err(format!("{} reached its output limit before it called a tool. Check its Max output tokens in Settings.", self.model));
-            }
+        if !called && reply.cut_off {
+            return Err(format!("{} reached its output limit before it called a tool. Check its Max output tokens in Settings.", self.model));
+        }
+        if !called {
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
-        };
-        Ok(ToolCall {
-            name, args, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens, output_tokens: reply.output_tokens,
-            sent_bytes, message: reply.message, reasoning: reply.reasoning, text: reply.text, dropped: reply.dropped, cut_off: reply.cut_off,
-        })
+        }
+        Ok(ToolCall { sent_bytes: sent, ..reply })
     }
 
     /// A summary, or another `piece`, answered in words. It is sent like any look, down to the
@@ -841,10 +814,10 @@ impl Client {
     /// refused: its end is missing.
     pub fn prose(&self, piece: Piece, messages: &[Value], tools: &Value) -> Result<Prose, String> {
         let must_call = self.options.must_call();
-        let words = |r: &Reply| match &r.call {
-            None => Some(r.text.clone()),
-            Some((_, args)) if must_call => piece.find(args).map(Into::into),
-            Some(_) => None,
+        let words = |(called, r): &(bool, ToolCall)| match called {
+            false => Some(r.text.clone()),
+            true if must_call => piece.find(&r.args).map(Into::into),
+            true => None,
         };
         let name = piece.name();
         let circled = |v: &Value| stream::went_in_circles(v).then(|| format!("{} repeated the same passage over and over in the {name}, so it was stopped", self.model));
@@ -858,7 +831,7 @@ impl Client {
             }
         }
         let mut reply = parse(&v, protocol)?;
-        if words(&reply).is_none() && !reply.cut_off {
+        if words(&reply).is_none() && !reply.1.cut_off {
             eprintln!("{} called a tool instead of writing the {name}; asking again.", self.model);
             let mut again = messages.to_vec();
             again.push(json!({"role":"user","content":piece.again(must_call)}));
@@ -866,14 +839,17 @@ impl Client {
             if let Some(why) = circled(&v) {
                 return Err(why);
             }
-            let second = parse(&v, protocol)?;
-            reply = Reply { cost: reply.cost.zip(second.cost).map(|(a, b)| a + b), ..second };
+            let first = reply.1.cost;
+            reply = parse(&v, protocol)?;
+            reply.1.cost = first.zip(reply.1.cost).map(|(a, b)| a + b);
         }
+        let text = words(&reply);
+        let (_, reply) = reply;
         if reply.cut_off {
             return Err(format!("The {name} reached the model’s output limit. Check its Max output tokens in Settings."));
         }
         eprintln!("Wrote a {name}: {}/{} tokens cached, {} out.", reply.cached_tokens, reply.prompt_tokens, reply.output_tokens);
-        let Some(text) = words(&reply) else { return Err(format!("{} called a tool instead of writing the {name}.", self.model)) };
+        let Some(text) = text else { return Err(format!("{} called a tool instead of writing the {name}.", self.model)) };
         let text = text.trim().to_string();
         if text.is_empty() {
             return Err(format!("{} returned an empty {name}.", self.model));
@@ -902,7 +878,7 @@ impl Client {
     /// Model ids the endpoint lists, sorted. Models an endpoint says can't
     /// take images (OpenRouter lists input modalities) are left out.
     pub fn list_models(&self) -> Result<Vec<String>, String> {
-        let (r, data) = self.model_entries().map_err(NoList::into_string)?;
+        let (r, data) = self.model_entries().map_err(|e| e.why)?;
         let dialect = Dialect::of(&r.url);
         let mut ids: Vec<String> = data
             .iter()
@@ -929,9 +905,9 @@ impl Client {
                 let entry = data.iter().find(|m| m["id"].as_str().is_some_and(|id| dialect.normalize_model_id(id.trim()) == self.model));
                 (entry.and_then(context_of), entry.and_then(output_of))
             }
-            Err(NoList::Refused(_)) => (None, None),
+            Err(e) if e.answered => (None, None),
             // Stopped, or the endpoint out of reach: asked again next time.
-            Err(NoList::Unanswered(_)) => return None,
+            Err(_) => return None,
         };
         self.update(&self.model, |f| (f.context, f.output) = (Some(context), output));
         context
@@ -964,8 +940,8 @@ impl Client {
                     let status = resp.status().as_u16();
                     resp.body_mut().with_config().limit(64 << 20).read_to_string().map(|t| (status, t))
                 })
-                .map_err(NoList::Unanswered)?
-                .map_err(|e| NoList::Unanswered(format!("Could not reach {url}: {e}")))?;
+                .and_then(|r| r.map_err(|e| format!("Could not reach {url}: {e}")))
+                .map_err(|why| NoList { why, answered: false })?;
             if status >= 400 {
                 last = Some(format!("{url} answered HTTP {status}: {}", errors::sentence(&errors::redact(&text, &self.api_key))));
                 continue;
@@ -977,24 +953,19 @@ impl Client {
             self.update("", |f| f.route = Some(r.clone()));
             return Ok((r, data));
         }
-        Err(NoList::Refused(last.unwrap_or_else(|| format!("{} didn't answer with a model list", self.endpoint))))
+        Err(NoList { why: last.unwrap_or_else(|| format!("{} didn't answer with a model list", self.endpoint)), answered: true })
     }
 }
 
-/// Why there is no model list, and whether to ask again.
-enum NoList {
-    /// The endpoint answered without one.
-    Refused(String),
-    /// No answer came: the call was stopped, or the endpoint is out of reach.
-    Unanswered(String),
+struct NoList {
+    why: String,
+    /// False: the call was stopped, or the endpoint is out of reach.
+    answered: bool,
 }
 
-impl NoList {
-    fn into_string(self) -> String {
-        match self {
-            Self::Refused(s) | Self::Unanswered(s) => s,
-        }
-    }
+/// The first of these that is a number above 0.
+fn first_count(entry: &Value, pointers: &[&str]) -> Option<u64> {
+    pointers.iter().find_map(|p| entry.pointer(p)?.as_u64().filter(|n| *n > 0))
 }
 
 /// A model's context in tokens from its model-list entry: what the server
@@ -1004,8 +975,7 @@ impl NoList {
 /// lists its training size as `context_length`; while a model is unloaded
 /// its router has no `meta`, but names the `--ctx-size` it will load with.
 fn context_of(entry: &Value) -> Option<u64> {
-    let n = |p: &str| entry.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0);
-    let running = n("/meta/n_ctx").or_else(|| n("/max_model_len")).or_else(|| n("/loaded_context_length"));
+    let running = first_count(entry, &["/meta/n_ctx", "/max_model_len", "/loaded_context_length"]);
     if running.is_some() {
         return running;
     }
@@ -1014,14 +984,13 @@ fn context_of(entry: &Value) -> Option<u64> {
         let size = args.windows(2).find(|w| w[0] == "--ctx-size" || w[0] == "-c")?;
         return size[1].as_str()?.parse().ok().filter(|n| *n > 0);
     }
-    n("/context_length").or_else(|| n("/context_window")).or_else(|| n("/max_input_tokens"))
+    first_count(entry, &["/context_length", "/context_window", "/max_input_tokens"])
 }
 
 /// The most a model writes in one reply, from its model-list entry: Anthropic
 /// lists `max_tokens`, OpenRouter `top_provider.max_completion_tokens`.
 fn output_of(entry: &Value) -> Option<u64> {
-    let n = |p: &str| entry.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0);
-    n("/max_tokens").or_else(|| n("/top_provider/max_completion_tokens"))
+    first_count(entry, &["/max_tokens", "/top_provider/max_completion_tokens"])
 }
 
 /// Messages for chat/completions without Cube's Anthropic field; without
@@ -1060,13 +1029,14 @@ fn for_chat(messages: &[Value], markers: bool) -> Vec<Value> {
 /// model's, one without reasoning, or with Keep reasoning off (opensky c32dcb3).
 fn say_reasoning(messages: &mut [Value]) {
     for m in messages.iter_mut().filter(|m| m["role"] == "assistant") {
-        if let Some(o) = m.as_object_mut() {
-            o.entry("reasoning_content").or_insert_with(|| "".into());
+        if m.get("reasoning_content").is_none() {
+            m["reasoning_content"] = "".into();
         }
     }
 }
 
-fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
+/// The answer, and whether it calls a tool: if not, `name` and `args` are empty.
+fn parse(v: &Value, protocol: Protocol) -> Result<(bool, ToolCall), String> {
     if protocol == Protocol::Anthropic {
         return Ok(anthropic::reply(v));
     }
@@ -1094,13 +1064,7 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
     // (Gemini signs a call inside it).
     let mut message = json!({"role":"assistant","content":text});
     for k in REASONING_FIELDS {
-        let present = match &msg[k] {
-            Value::String(s) => !s.is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            Value::Null => false,
-            _ => true,
-        };
-        if present {
+        if ![Value::Null, "".into(), json!([])].contains(&msg[k]) {
             message[k] = msg[k].clone();
         }
     }
@@ -1114,22 +1078,31 @@ fn parse(v: &Value, protocol: Protocol) -> Result<Reply, String> {
         message["tool_calls"] = json!([first]);
     }
     let reasoning = msg["reasoning_content"].as_str().or(msg["reasoning"].as_str()).unwrap_or("").to_string();
-    Ok(Reply {
-        call,
-        text,
+    let called = call.is_some();
+    let (name, args) = call.unwrap_or_default();
+    let answer = ToolCall {
+        name,
+        args,
         cost: usage["cost"].as_f64(),
         prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
         cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
         output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
+        sent_bytes: 0,
         message,
         reasoning,
-        cut_off,
+        text,
         dropped: msg["tool_calls"].as_array().map_or(0, |c| c.len().saturating_sub(1)),
-    })
+        cut_off,
+    };
+    Ok((called, answer))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+
     use super::*;
 
     #[test]
@@ -1146,28 +1119,25 @@ mod tests {
     #[test]
     fn context_from_the_model_list() {
         // llama.cpp: the server's context, not the training size.
-        let llama = json!({"id":"m","owned_by":"llamacpp","context_length":1048576,"meta":{"n_ctx":32768,"n_ctx_train":1048576}});
-        assert_eq!(context_of(&llama), Some(32768));
-        // Unloaded on llama.cpp's router: the size it will load with, else unknown.
-        let unloaded = json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"value":"unloaded","args":["--port","0","--ctx-size","26384"]}});
-        assert_eq!(context_of(&unloaded), Some(26384));
-        assert_eq!(context_of(&json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"args":[]}})), None);
-        assert_eq!(context_of(&json!({"id":"m","max_model_len":16384})), Some(16384));
-        assert_eq!(context_of(&json!({"id":"m","context_length":200000})), Some(200000));
-        assert_eq!(context_of(&json!({"id":"m","meta":{"n_ctx":0}})), None);
+        for (entry, context) in [
+            (json!({"id":"m","owned_by":"llamacpp","context_length":1048576,"meta":{"n_ctx":32768,"n_ctx_train":1048576}}), Some(32768)),
+            // Unloaded on llama.cpp's router: the size it will load with, else unknown.
+            (json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"value":"unloaded","args":["--port","0","--ctx-size","26384"]}}), Some(26384)),
+            (json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"args":[]}}), None),
+            (json!({"id":"m","max_model_len":16384}), Some(16384)),
+            (json!({"id":"m","context_length":200000}), Some(200000)),
+            (json!({"id":"m","meta":{"n_ctx":0}}), None),
+        ] {
+            assert_eq!(context_of(&entry), context, "{entry}");
+        }
     }
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn two_turns_share_one_connection() {
-        use std::io::{BufReader, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
-        let server = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
+        let (client, server) = stub("/v1", |listener| {
+            let mut reader = accept(&listener);
             drop(listener); // Any attempt to open a second connection will fail.
-            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let mut reader = BufReader::new(socket);
             for turn in 1..=2 {
                 let (_, headers, body) = read_request(&mut reader);
                 assert!(headers.starts_with("post /v1/chat/completions http/1.1"));
@@ -1186,9 +1156,10 @@ mod tests {
                 // Streamed or not, the connection is free again after it.
                 let head = "HTTP/1.1 200 OK\r\n";
                 match (turn, streamed("idle"), tool("idle")) {
-                    (1, body, _) => write!(reader.get_mut(), "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).unwrap(),
-                    (_, _, body) => write!(reader.get_mut(), "{head}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap(),
+                    (1, body, _) => write!(reader.get_mut(), "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()),
+                    (_, _, body) => write!(reader.get_mut(), "{head}Content-Length: {}\r\n\r\n{body}", body.len()),
                 }
+                .unwrap();
             }
         });
         for turn in 1..=2 {
@@ -1200,13 +1171,34 @@ mod tests {
 
     fn test_client(endpoint: String) -> Client {
         let mut c = Client::new(&endpoint, "local-test", "test");
-        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(None).timeout_per_read(Some(Duration::from_secs(3))).http_status_as_error(false).build().new_agent()));
+        connect(&mut c, None, Duration::from_secs(3));
         c.session = "s1".into();
         c
     }
 
-    /// Answers each request in turn, one connection each. Returns what was
-    /// asked: request line, lowercased headers, JSON body (Null if none).
+    /// Another agent: through `proxy`, and with this limit on one silence.
+    fn connect(c: &mut Client, proxy: Option<ureq::Proxy>, quiet: Duration) {
+        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(proxy).timeout_per_read(Some(quiet)).http_status_as_error(false).build().new_agent()));
+    }
+
+    /// A client of a server that does what `serve` says, on a thread of its own.
+    fn stub<T: Send + 'static>(path: &str, serve: impl FnOnce(TcpListener) -> T + Send + 'static) -> (Client, JoinHandle<T>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = test_client(format!("http://{}{path}", listener.local_addr().unwrap()));
+        (client, std::thread::spawn(move || serve(listener)))
+    }
+
+    fn accept(listener: &TcpListener) -> BufReader<TcpStream> {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        BufReader::new(socket)
+    }
+
+    fn answer(to: &mut BufReader<TcpStream>, status: u16, body: &str) {
+        write!(to.get_mut(), "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    /// What was asked: request line, lowercased headers, JSON body (Null if none).
     type Seen = Vec<(String, String, Value)>;
 
     fn read_request(reader: &mut impl std::io::BufRead) -> (String, String, Value) {
@@ -1222,22 +1214,17 @@ mod tests {
         (line, headers, if len == 0 { Value::Null } else { serde_json::from_slice(&body).unwrap() })
     }
 
-    fn serve(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Seen>) {
-        use std::io::{BufReader, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let mut seen = vec![];
-            for (status, body) in replies {
-                let (socket, _) = listener.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut reader = BufReader::new(socket);
-                seen.push(read_request(&mut reader));
-                write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            }
-            seen
-        });
-        (addr, server)
+    /// Answers each request in turn, one connection each.
+    fn serve(path: &str, replies: Vec<(u16, String)>) -> (Client, JoinHandle<Seen>) {
+        stub(path, |listener| {
+            let one = |(status, body): (u16, String)| {
+                let mut reader = accept(&listener);
+                let asked = read_request(&mut reader);
+                answer(&mut reader, status, &body);
+                asked
+            };
+            replies.into_iter().map(one).collect()
+        })
     }
 
     #[test]
@@ -1245,20 +1232,16 @@ mod tests {
     fn a_call_never_answered_is_sent_again() {
         // Silence, and a provider that hangs behind OpenRouter's comments.
         for first_says in ["", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n: OPENROUTER PROCESSING\n\n"] {
-            let quiet = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let c = test_client(format!("http://{}/v1", quiet.local_addr().unwrap()));
-            c.update("test", |f| f.took = vec![Duration::from_millis(10); 3]);
-            let server = std::thread::spawn(move || {
-                use std::io::{BufReader, Write};
-                let mut first = BufReader::new(quiet.accept().unwrap().0);
+            let (c, server) = stub("/v1", |quiet| {
+                let mut first = accept(&quiet);
                 read_request(&mut first);
                 first.get_mut().write_all(first_says.as_bytes()).unwrap();
-                let mut second = BufReader::new(quiet.accept().unwrap().0);
+                let mut second = accept(&quiet);
                 read_request(&mut second);
-                let body = tool("idle");
-                write!(second.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                answer(&mut second, 200, &tool("idle"));
                 drop(first);
             });
+            c.update("test", |f| f.took = vec![Duration::from_millis(10); 3]);
             let start = Instant::now();
             assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([])).unwrap().name, "idle");
             assert!(start.elapsed() < Duration::from_secs(3), "given up before the connection's own limit");
@@ -1274,10 +1257,10 @@ mod tests {
         let thinks = |t: &str| format!("data: {}\n\n", json!({"choices":[{"delta":{"reasoning_content":t}}]}));
         let words = json!({"choices":[{"message":{"content":"Done."}}]}).to_string();
         // The first one breaks off.
-        let (addr, server) = serve(vec![(200, thinks("Hm")), (200, thinks("A dia") + &thinks("log.") + &streamed("idle")), (200, thinks("Hm") + &streamed("idle")), (200, words)]);
+        let (c, server) = serve("/v1", vec![(200, thinks("Hm")), (200, thinks("A dia") + &thinks("log.") + &streamed("idle")), (200, thinks("Hm") + &streamed("idle")), (200, words)]);
         let heard = Arc::new(Mutex::new(vec![]));
         let to = heard.clone();
-        let c = test_client(format!("{addr}/v1")).with_thoughts(move |t| to.lock().unwrap().push(t.map(String::from)));
+        let c = c.with_thoughts(move |t| to.lock().unwrap().push(t.map(String::from)));
         assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().reasoning, "A dialog.");
         let got = std::mem::take(&mut *heard.lock().unwrap());
         assert_eq!(got.iter().map(Option::as_deref).collect::<Vec<_>>(), [None, Some("Hm"), None, Some("A dia"), Some("log.")]);
@@ -1291,18 +1274,13 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_retry_follows_the_proxy_setting() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let gone = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
-        let mut c = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
-        let proxy = ureq::Proxy::new(&format!("http://{gone}")).unwrap();
-        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(Some(proxy)).build().new_agent()));
-        let server = std::thread::spawn(move || {
-            use std::io::{BufReader, Write};
-            let mut only = BufReader::new(listener.accept().unwrap().0);
+        let gone = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let (mut c, server) = stub("/v1", |listener| {
+            let mut only = accept(&listener);
             read_request(&mut only);
-            let body = streamed("idle");
-            write!(only.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            answer(&mut only, 200, &streamed("idle"));
         });
+        connect(&mut c, Some(ureq::Proxy::new(&format!("http://{gone}")).unwrap()), Duration::from_secs(3));
         assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"hi"})], &json!([])).unwrap().name, "idle");
         server.join().unwrap();
     }
@@ -1312,14 +1290,9 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_reply_that_has_begun_may_take_its_time() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut c = test_client(format!("http://{}/v1", listener.local_addr().unwrap()));
         let silence = PATIENCE;
-        c.http = Mutex::new((0, ureq::Agent::config_builder().proxy(None).timeout_per_read(Some(silence)).build().new_agent()));
-        c.update("test", |f| f.took = vec![Duration::from_millis(1); 3]);
-        let server = std::thread::spawn(move || {
-            use std::io::{BufReader, Write};
-            let mut only = BufReader::new(listener.accept().unwrap().0);
+        let (mut c, server) = stub("/v1", move |listener| {
+            let mut only = accept(&listener);
             drop(listener); // Sent again, it would fail.
             read_request(&mut only);
             let (first, rest) = (json!({"choices":[{"delta":{"content":"So"}}]}), streamed("idle"));
@@ -1330,6 +1303,8 @@ mod tests {
             }
             only.get_mut().write_all(rest.as_bytes()).unwrap();
         });
+        connect(&mut c, None, silence);
+        c.update("test", |f| f.took = vec![Duration::from_millis(1); 3]);
         let call = c.one_tool_call(&turn(), &json!([])).unwrap();
         assert_eq!((call.name.as_str(), call.text.as_str()), ("idle", "So"));
         server.join().unwrap();
@@ -1342,8 +1317,7 @@ mod tests {
         let whole = streamed("idle");
         let half = whole.split_inclusive("\n\n").next().unwrap().to_string();
         let error = json!({"error":{"type":"overloaded_error","message":"Overloaded"}});
-        let (addr, server) = serve(vec![(200, half.clone()), (200, format!("{half}data: {error}\n\n")), (200, whole)]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(200, half.clone()), (200, format!("{half}data: {error}\n\n")), (200, whole)]);
         let call = c.one_tool_call(&turn(), &json!([])).unwrap();
         assert_eq!((call.name.as_str(), call.args), ("idle", json!({"note":"n"})));
         assert_eq!(server.join().unwrap().len(), 3);
@@ -1368,12 +1342,15 @@ mod tests {
     #[test]
     fn a_refusal_says_whether_waiting_helps() {
         let c = test_client("http://x".into());
-        for (status, unserved, unaccepted) in [
-            (0, false, false), (400, false, true), (401, true, false), (402, true, false), (403, true, false), (404, false, false),
-            (422, false, true), (429, true, false), (500, true, false), (503, true, false), (529, true, false), (NO_ANSWER, true, false),
+        for (statuses, unserved, unaccepted) in [
+            (&[0, 404][..], false, false),
+            (&[400, 422], false, true),
+            (&[401, 402, 403, 429, 500, 503, 529, NO_ANSWER], true, false),
         ] {
-            c.failed_status.store(status, Ordering::Relaxed);
-            assert_eq!((c.unserved(), c.unaccepted()), (unserved, unaccepted), "{status}");
+            for status in statuses {
+                c.fail_with(*status);
+                assert_eq!((c.unserved(), c.unaccepted()), (unserved, unaccepted), "{status}");
+            }
         }
         let r = route::candidates("http://x/v1", None).remove(0);
         assert!(c.describe(&r, 402, r#"{"error":{"message":"Insufficient credits"}}"#).contains("Insufficient credits. Your account there may be out of credits."));
@@ -1382,8 +1359,7 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_refused_request_and_a_server_that_is_gone_are_told_apart() {
-        let (addr, server) = serve(vec![(402, "no credits".into()), (400, "bad".into()), (400, "bad without cache markers".into()), (200, tool("idle"))]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(402, "no credits".into()), (400, "bad".into()), (400, "bad without cache markers".into()), (200, tool("idle"))]);
         let ask = || c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([]));
         assert!(ask().is_err() && c.unserved() && !c.unaccepted(), "out of credits");
         assert!(ask().is_err() && c.unaccepted() && !c.unserved(), "a bad request");
@@ -1395,13 +1371,12 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn probes_routes_then_remembers_the_one_that_answered() {
-        let (addr, server) = serve(vec![
+        let (c, server) = serve("/proxy", vec![
             (404, "Cannot POST /proxy/chat/completions".into()),
             (404, "Cannot POST /proxy/messages".into()),
             (200, tool("idle")),
             (200, tool("tell")),
         ]);
-        let c = test_client(format!("{addr}/proxy"));
         assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "idle");
         assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "tell");
         let seen = server.join().unwrap();
@@ -1414,8 +1389,7 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn sends_your_options_and_shows_a_refusal() {
         let refusal = json!({"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model.","param":"temperature"}});
-        let (addr, server) = serve(vec![(400, refusal.to_string()), (400, refusal.to_string()), (200, tool("idle"))]);
-        let mut c = test_client(format!("{addr}/v1/chat/completions"));
+        let (mut c, server) = serve("/v1/chat/completions", vec![(400, refusal.to_string()), (400, refusal.to_string()), (200, tool("idle"))]);
         c.options.temperature = Some(0.2);
         let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
         assert!(err.contains("HTTP 400") && err.contains("'temperature' is not supported") && err.contains("request options"), "{err}");
@@ -1436,8 +1410,7 @@ mod tests {
     fn leaves_out_its_own_fields_when_refused() {
         let refusal = |name: &str| (400, json!({"error":{"message":format!("property '{name}' is unsupported")}}).to_string());
         let replayed = (400, json!({"error":{"message":"'messages.1' : property 'reasoning' is unsupported"}}).to_string());
-        let (addr, server) = serve(vec![refusal("chat_template_kwargs"), refusal("stream_options"), replayed, (200, tool("idle")), (200, tool("idle"))]);
-        let mut c = test_client(format!("{addr}/v1/chat/completions"));
+        let (mut c, server) = serve("/v1/chat/completions", vec![refusal("chat_template_kwargs"), refusal("stream_options"), replayed, (200, tool("idle")), (200, tool("idle"))]);
         c.options.temperature = Some(0.2);
         let messages = [
             json!({"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}),
@@ -1460,14 +1433,13 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn the_configured_routes_error_when_none_answers() {
-        let (addr, server) = serve(vec![
+        let (c, server) = serve("/proxy", vec![
             (404, r#"{"error":{"message":"model 'nope' not found"}}"#.into()),
             (404, "Not Found".into()),
             (404, "Not Found".into()),
             (405, "Not Found".into()),
             (404, "Not Found".into()),
         ]);
-        let c = test_client(format!("{addr}/proxy"));
         let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
         assert!(err.contains("/proxy/chat/completions") && err.contains("model 'nope' not found") && err.contains("4 other routes"), "{err}");
         assert_eq!(server.join().unwrap().len(), 5);
@@ -1477,8 +1449,7 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn anthropic_route() {
         let reply = json!({"content":[{"type":"tool_use","id":"t","name":"tell","input":{"text":"hi"}}],"usage":{"input_tokens":5,"cache_read_input_tokens":100}});
-        let (addr, server) = serve(vec![(404, "{}".into()), (200, reply.to_string())]);
-        let mut c = test_client(format!("{addr}/v1/messages"));
+        let (mut c, server) = serve("/v1/messages", vec![(404, "{}".into()), (200, reply.to_string())]);
         c.options.tool_choice = options::ToolChoice::Auto;
         let call = c.one_tool_call(&turn(), &json!([{"type":"function","function":{"name":"tell","parameters":{"type":"object"}}}])).unwrap();
         assert_eq!((call.name.as_str(), call.args, call.cost, call.prompt_tokens, call.cached_tokens), ("tell", json!({"text":"hi"}), None, 105, 100));
@@ -1498,8 +1469,7 @@ mod tests {
         for (listed, sent) in [(700, 700), (300_000, 300_000), (400_000, options::MAX_TOKENS)] {
             let list = json!({"data":[{"id":"test","max_input_tokens":400_000,"max_tokens":listed}]}).to_string();
             let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
-            let (addr, server) = serve(vec![(200, list), (200, reply.clone()), (200, reply)]);
-            let mut c = test_client(format!("{addr}/v1/messages"));
+            let (mut c, server) = serve("/v1/messages", vec![(200, list), (200, reply.clone()), (200, reply)]);
             let (call, context) = c.call_for_look(&turn(), &json!([]));
             assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(400_000)));
             // Yours comes before it.
@@ -1519,8 +1489,7 @@ mod tests {
         let refusal = json!({"error":{"message":"max_tokens: too many"}}).to_string();
         let list = json!({"data":[{"id":"test","max_input_tokens":9000,"max_tokens":700}]}).to_string();
         let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
-        let (addr, server) = serve(vec![(404, "{}".into()), (400, refusal), (200, list), (200, reply.clone()), (200, reply)]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(404, "{}".into()), (400, refusal), (200, list), (200, reply.clone()), (200, reply)]);
         c.one_tool_call(&turn(), &json!([])).unwrap();
         c.one_tool_call(&turn(), &json!([])).unwrap();
         assert_eq!(c.context_tokens(), Some(9000));
@@ -1535,11 +1504,10 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn unmarked_retry_then_the_providers_words() {
-        let (addr, server) = serve(vec![
+        let (c, server) = serve("/v1/chat/completions", vec![
             (400, r#"{"error":{"message":"messages[0].content: invalid type"}}"#.into()),
             (400, r#"{"error":{"message":"context length exceeded"}}"#.into()),
         ]);
-        let c = test_client(format!("{addr}/v1/chat/completions"));
         let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
         assert!(err.contains("HTTP 400") && err.contains("context length exceeded"), "{err}");
         let seen = server.join().unwrap();
@@ -1553,8 +1521,7 @@ mod tests {
         let prose = json!({"choices":[{"message":{"content":"I'd idle.","reasoning_content":"Nothing changed."}}],"usage":{"cost":0.001,"completion_tokens":30}});
         let mut call = serde_json::from_str::<Value>(&tool("idle")).unwrap();
         call["usage"] = json!({"cost":0.002,"completion_tokens":12});
-        let (addr, server) = serve(vec![(200, prose.to_string()), (200, call.to_string())]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(200, prose.to_string()), (200, call.to_string())]);
         let got = c.one_tool_call(&turn(), &json!([])).unwrap();
         assert_eq!((got.name.as_str(), got.cost), ("idle", Some(0.003)));
         assert_eq!((got.message["content"].as_str(), got.text.as_str()), (Some("I'd idle."), "I'd idle."));
@@ -1573,8 +1540,7 @@ mod tests {
     fn a_reply_cut_off_before_its_call_hears_so() {
         let cut = |text: &str| json!({"choices":[{"message":{"content":text,"reasoning_content":"First, the"},"finish_reason":"length"}],"usage":{"completion_tokens":30}}).to_string();
         for (text, kept) in [("", false), ("I'll open", true)] {
-            let (addr, server) = serve(vec![(200, cut(text)), (200, tool("idle"))]);
-            let c = test_client(format!("{addr}/v1"));
+            let (c, server) = serve("/v1", vec![(200, cut(text)), (200, tool("idle"))]);
             let got = c.one_tool_call(&turn(), &json!([])).unwrap();
             assert_eq!((got.name.as_str(), got.cut_off), ("idle", false));
             let seen = server.join().unwrap();
@@ -1591,36 +1557,31 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_reply_that_goes_in_circles_is_stopped() {
-        use std::io::{BufReader, Write};
         let chat = |t: &str| json!({"choices":[{"delta":{"reasoning_content":t}}]});
         let messages = |t: &str| json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":t}});
-        for (path, event, again) in [("v1", &chat as &dyn Fn(&str) -> Value, false), ("v1/messages", &messages, true)] {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let mut c = test_client(format!("http://{}/{path}", listener.local_addr().unwrap()));
-            // Set, so that Messages doesn't ask for the model list first.
-            c.options.max_tokens = Some(1024);
+        for (path, event, again) in [("/v1", &chat as &dyn Fn(&str) -> Value, false), ("/v1/messages", &messages, true)] {
             let line = format!("data: {}\n\n", event("Wait, let me check the button again. "));
-            let server = std::thread::spawn(move || {
-                let mut asked = vec![];
-                for endless in [true, again] {
-                    let mut reader = BufReader::new(listener.accept().unwrap().0);
-                    asked.push(read_request(&mut reader).2);
-                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+            let (mut c, server) = stub(path, move |listener| {
+                [true, again].map(|endless| {
+                    let mut reader = accept(&listener);
+                    let asked = read_request(&mut reader).2;
                     if !endless {
-                        write!(reader.get_mut(), "{head}data: {}\n\n{}", json!({"choices":[],"usage":{"cost":0.5}}), streamed("idle")).unwrap();
-                        continue;
+                        answer(&mut reader, 200, &format!("data: {}\n\n{}", json!({"choices":[],"usage":{"cost":0.5}}), streamed("idle")));
+                        return asked;
                     }
                     reader.get_mut().set_write_timeout(Some(Duration::from_secs(3))).unwrap();
-                    write!(reader.get_mut(), "{head}").unwrap();
+                    write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
                     let end = loop {
                         if let Err(e) = reader.get_mut().write_all(line.as_bytes()) {
                             break e.kind();
                         }
                     };
                     assert!(!matches!(end, std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "it was closed, not just left unread");
-                }
-                asked
+                    asked
+                })
             });
+            // Set, so that Messages doesn't ask for the model list first.
+            c.options.max_tokens = Some(1024);
             let got = c.one_tool_call(&turn(), &json!([]));
             assert_eq!(c.went_in_circles(), again);
             assert!(!c.unserved() && !c.unaccepted(), "no reason to wait for the provider");
@@ -1637,7 +1598,7 @@ mod tests {
 
     #[test]
     fn prose_retry_and_replay_on_messages() {
-        let first = anthropic::reply(&json!({"content":[
+        let (_, first) = anthropic::reply(&json!({"content":[
             {"type":"thinking","thinking":"First","signature":"one"},
             {"type":"text","text":"Ready."}
         ]}));
@@ -1651,7 +1612,7 @@ mod tests {
         ]}));
         assert_eq!(b["messages"][2], json!({"role":"user","content":[{"type":"text","text":NUDGE}]}));
 
-        let mut second = anthropic::reply(&json!({"content":[
+        let (_, mut second) = anthropic::reply(&json!({"content":[
             {"type":"thinking","thinking":"Second","signature":"two"},
             {"type":"text","text":"Waiting."},
             {"type":"tool_use","id":"t","name":"idle","input":{}}
@@ -1697,8 +1658,7 @@ mod tests {
     fn reasoning_comes_back_on_the_next_request() {
         let first = json!({"choices":[{"message":{"content":null,"reasoning_content":"A dialog is open.",
             "tool_calls":[{"id":"abc","function":{"name":"idle","arguments":"{\"note\":\"n\"}"}}]}}]});
-        let (addr, server) = serve(vec![(200, first.to_string()), (200, tool("tell"))]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(200, first.to_string()), (200, tool("tell"))]);
         let mut t = transcript::Transcript::new("", Ttl::Short);
         let look = |n: &str| transcript::Look { text: n.into(), ..Default::default() };
         let call = c.one_tool_call(&t.messages(&c, "sys", &look("1")), &json!([])).unwrap();
@@ -1723,22 +1683,21 @@ mod tests {
     fn a_reply_cut_off_inside_its_call_is_marked() {
         let chat = |args: &str, finish: &str| json!({"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"shell","arguments":args}}]},"finish_reason":finish}]});
         let half = r#"{"command":"cat > notes.txt <<'E'\nfirst"#;
-        let r = parse(&chat(half, "length"), Protocol::OpenAi).unwrap();
-        assert!(r.cut_off);
-        assert_eq!((r.call, &r.message["tool_calls"][0]["function"]["arguments"]), (Some(("shell".into(), json!({}))), &json!("{}")));
+        let (called, r) = parse(&chat(half, "length"), Protocol::OpenAi).unwrap();
+        assert!(called && r.cut_off);
+        assert_eq!((r.name.as_str(), &r.args, &r.message["tool_calls"][0]["function"]["arguments"]), ("shell", &json!({}), &json!("{}")));
         assert!(parse(&chat(half, "tool_calls"), Protocol::OpenAi).is_err(), "bad arguments that weren't cut are an error");
-        assert!(!parse(&chat("{}", "tool_calls"), Protocol::OpenAi).unwrap().cut_off);
+        assert!(!parse(&chat("{}", "tool_calls"), Protocol::OpenAi).unwrap().1.cut_off);
         let messages = |stop: &str| json!({"content":[{"type":"tool_use","id":"t","name":"shell","input":{}}],"stop_reason":stop});
-        assert!(parse(&messages("max_tokens"), Protocol::Anthropic).unwrap().cut_off);
-        assert!(!parse(&messages("tool_use"), Protocol::Anthropic).unwrap().cut_off);
+        assert!(parse(&messages("max_tokens"), Protocol::Anthropic).unwrap().1.cut_off);
+        assert!(!parse(&messages("tool_use"), Protocol::Anthropic).unwrap().1.cut_off);
     }
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_summary_is_asked_in_words_and_a_cut_one_is_refused() {
         let words = |finish: &str| json!({"choices":[{"message":{"content":" Opened Notes. "},"finish_reason":finish}],"usage":{"prompt_tokens":900,"cost":0.001}}).to_string();
-        let (addr, server) = serve(vec![(200, words("stop")), (200, words("length")), (200, json!({"choices":[{"message":{"content":""}}]}).to_string())]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(200, words("stop")), (200, words("length")), (200, json!({"choices":[{"message":{"content":""}}]}).to_string())]);
         let tools = json!([{"type":"function","function":{"name":"idle","parameters":{"type":"object"}}}]);
         let p = c.prose(Piece::Summary, &turn(), &tools).unwrap();
         assert_eq!((p.text.as_str(), p.prompt_tokens, p.cost), ("Opened Notes.", 900, Some(0.001)));
@@ -1768,8 +1727,7 @@ mod tests {
             ] {
                 let must_call = options.must_call();
                 let summary = called(json!({"to":[{"message":"SUMMARY: Opened Notes."}]}));
-                let (addr, server) = serve(vec![(200, called(json!({}))), (200, called(json!({"message":"Next."}))), (200, if must_call { summary } else { said.clone() })]);
-                let mut c = test_client(format!("{addr}{path}"));
+                let (mut c, server) = serve(path, vec![(200, called(json!({}))), (200, called(json!({"message":"Next."}))), (200, if must_call { summary } else { said.clone() })]);
                 c.options = options;
                 c.update("test", |f| f.context = Some(None));
                 c.one_tool_call(&turn(), &tools).unwrap();
@@ -1790,16 +1748,15 @@ mod tests {
             }
         }
         // A message for the user is asked for the same way, by its own name.
-        let (addr, server) = serve(vec![(200, called(json!({"message":"MESSAGE: Any gaps left?"})))]);
-        let mut c = test_client(format!("{addr}/v1"));
+        let (mut c, server) = serve("/v1", vec![(200, called(json!({"message":"MESSAGE: Any gaps left?"})))]);
         c.options.tool_choice = options::ToolChoice::Forced;
         let beside = c.beside(|| false);
         assert_eq!(beside.prose(Piece::Message, &turn(), &tools).unwrap().text, "Any gaps left?");
         assert_eq!(server.join().unwrap()[0].2["tool_choice"], "required");
         assert!(c.beside(|| true).is_stopped() && !c.is_stopped());
         // It won't stop calling tools: no summary, rather than a wrong one.
-        let (addr, server) = serve(vec![(200, called(json!({}))), (200, called(json!({})))]);
-        let e = test_client(format!("{addr}/v1")).prose(Piece::Summary, &turn(), &tools).unwrap_err();
+        let (c, server) = serve("/v1", vec![(200, called(json!({}))), (200, called(json!({})))]);
+        let e = c.prose(Piece::Summary, &turn(), &tools).unwrap_err();
         assert!(e.contains("called a tool instead"), "{e}");
         server.join().unwrap();
     }
@@ -1810,8 +1767,7 @@ mod tests {
         // Either request can arrive first.
         let mut reply: Value = serde_json::from_str(&tool("idle")).unwrap();
         reply["data"] = json!([{"id":"test","context_length":32768}]);
-        let (addr, server) = serve(vec![(200, reply.to_string()); 2]);
-        let c = test_client(format!("{addr}/v1"));
+        let (c, server) = serve("/v1", vec![(200, reply.to_string()); 2]);
         let (call, context) = c.call_for_look(&turn(), &json!([]));
         assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(32768)));
         server.join().unwrap();
@@ -1827,8 +1783,7 @@ mod tests {
             {"id":"a/text-only","architecture":{"input_modalities":["text"]}},
             {"id":"A/plain"}
         ]});
-        let (addr, server) = serve(vec![(200, list.to_string()), (200, tool("idle")), (200, list.to_string())]);
-        let mut c = test_client(format!("{addr}/v1"));
+        let (mut c, server) = serve("/v1", vec![(200, list.to_string()), (200, tool("idle")), (200, list.to_string())]);
         assert_eq!(c.list_models().unwrap(), ["A/plain", "b/vision"]);
         c.one_tool_call(&turn(), &json!([])).unwrap();
         // The context is asked once per model, and the list may not say.
@@ -1841,16 +1796,13 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn abort_ends_a_call_the_provider_never_answers() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
         // Take the request, then say nothing.
-        std::thread::spawn(move || {
-            let held = listener.accept();
+        let (c, _) = stub("/v1", |listener| {
+            let _held = listener.accept();
             std::thread::sleep(Duration::from_secs(10));
-            drop(held);
         });
         let abort = Arc::new(AtomicBool::new(false));
-        let c = test_client(format!("http://{addr}/v1")).with_abort(abort.clone());
+        let c = c.with_abort(abort.clone());
         let flag = abort.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
@@ -1884,13 +1836,11 @@ mod tests {
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_stopped_call_closes_its_connection() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
+        use std::io::Read;
         let (hung_up, saw) = mpsc::channel();
         let halt = Arc::new(AtomicBool::new(false));
-        let pause = halt.clone();
-        let server = std::thread::spawn(move || {
+        let (pause, h) = (halt.clone(), halt.clone());
+        let (c, server) = stub("/v1", move |listener| {
             // Take the request, pause once it is in, say nothing, and note
             // when the client hangs up.
             let (mut socket, _) = listener.accept().unwrap();
@@ -1904,15 +1854,12 @@ mod tests {
                 }
             };
             hung_up.send(closed).unwrap();
-            // The next call: answered as soon as its request is in.
-            let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-            while socket.read(&mut buf).is_ok_and(|n| n > 0) {}
-            let body = tool("idle");
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            // The next call: answered once its request is in.
+            let mut next = accept(&listener);
+            read_request(&mut next);
+            answer(&mut next, 200, &tool("idle"));
         });
-        let h = halt.clone();
-        let c = test_client(format!("http://{addr}/v1")).with_halt(move || h.load(Ordering::SeqCst), "paused");
+        let c = c.with_halt(move || h.load(Ordering::SeqCst), "paused");
         assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap_err(), "paused");
         assert_eq!(saw.recv_timeout(Duration::from_secs(1)), Ok(true), "the provider saw the call go");
         halt.store(false, Ordering::SeqCst);

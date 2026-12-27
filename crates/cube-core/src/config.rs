@@ -688,32 +688,33 @@ fn carry(before: &Value, after: &Value, to: &mut Value) {
     }
 }
 
+/// Open files readable only by you.
+fn private() -> std::fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = std::fs::File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// Open a file to add to or to lock: Windows locks none that is open only for
+/// appending.
+pub(crate) fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    private().read(true).create(true).append(true).open(path)
+}
+
 /// Keep other Cubes from changing the files beside `path` until it is dropped.
 /// None on a disk without locks: better unguarded than not at all.
 fn alone(path: &std::path::Path) -> Option<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    // Windows locks no file that is open only for appending.
-    o.read(true).create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let f = o.open(path.with_file_name("lock")).ok()?;
+    let f = lock_file(&path.with_file_name("lock")).ok()?;
     f.lock().ok()?;
     Some(f)
 }
 
-/// Take the mouse and keyboard, which all Cubes share: Err while another has
-/// them, None on a disk without locks.
-pub(crate) fn take_desk() -> Result<Option<std::fs::File>, ()> {
-    take_desk_in(&dir())
-}
-
-fn take_desk_in(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
-    let mut o = std::fs::OpenOptions::new();
-    // Windows locks no file that is open only for appending.
-    o.read(true).create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let Ok(f) = o.open(dir.join("acting")) else { return Ok(None) };
+/// Take the mouse and keyboard, which all Cubes with this settings folder
+/// share: Err while another has them, None on a disk without locks.
+pub(crate) fn take_desk(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+    let Ok(f) = lock_file(&dir.join("acting")) else { return Ok(None) };
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => Err(()),
@@ -724,28 +725,20 @@ fn take_desk_in(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
 /// Say who has the mouse and keyboard now, and why, for a Cube that finds
 /// them taken: `agent` is a subagent's name, empty for the main one. In a file
 /// of its own, as Windows lets nobody read a locked one.
-pub(crate) fn note_acting(agent: &str, why: &str) {
-    note_acting_in(&dir(), agent, why);
-}
-
-fn note_acting_in(dir: &std::path::Path, agent: &str, why: &str) {
+pub(crate) fn note_acting(dir: &std::path::Path, agent: &str, why: &str) {
     let note = serde_json::json!({"who": agent, "why": why.trim(), "since": crate::clock::time(crate::clock::now_ms()), "pid": std::process::id()});
     // Others do without it if this fails.
     let _ = write(&dir.join("acting.json"), &note);
 }
 
 /// Before the lock goes.
-pub(crate) fn forget_acting() {
-    let _ = std::fs::remove_file(dir().join("acting.json"));
+pub(crate) fn forget_acting(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join("acting.json"));
 }
 
 /// Who has the mouse and keyboard, for the model. Read only while the lock is
 /// taken: a file a crash left behind says nothing.
-pub(crate) fn who_acts() -> String {
-    who_acts_in(&dir())
-}
-
-fn who_acts_in(dir: &std::path::Path) -> String {
+pub(crate) fn who_acts(dir: &std::path::Path) -> String {
     let note: Value = std::fs::read(dir.join("acting.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let text = |key: &str| note[key].as_str().unwrap_or("").to_string();
     let here = note["pid"].as_u64() == Some(std::process::id().into());
@@ -779,13 +772,7 @@ fn open_capped(path: &std::path::Path, cap: u64) -> Option<std::fs::File> {
         let ext = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
         let _ = std::fs::rename(path, path.with_extension(format!("1{ext}")));
     }
-    let open = || {
-        let mut o = std::fs::OpenOptions::new();
-        o.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        o.open(path)
-    };
+    let open = || private().create(true).append(true).open(path);
     open()
         .or_else(|_| {
             std::fs::create_dir_all(path.parent().unwrap_or(path))?;
@@ -797,11 +784,7 @@ fn open_capped(path: &std::path::Path, cap: u64) -> Option<std::fs::File> {
 /// Make a new file only you can read, never through a file or link that is
 /// already there.
 pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(path)
+    private().write(true).create_new(true).open(path)
 }
 
 /// Write JSON atomically, readable only by you: config.json can hold a key.
@@ -818,6 +801,7 @@ fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Temp;
 
     #[test]
     fn request_options_per_endpoint_and_model() {
@@ -1063,8 +1047,7 @@ mod tests {
 
     #[test]
     fn two_cubes_keep_each_others_settings() {
-        let dir = std::env::temp_dir().join(format!("cube-settings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Temp::new("cube-settings");
         let path = dir.join("config.json");
         let read = || Config::parse(&std::fs::read(&path).unwrap()).unwrap();
         let rule = |name: &str| crate::security::Rule { name: name.into(), pattern: name.into(), ..Default::default() };
@@ -1094,53 +1077,44 @@ mod tests {
         std::fs::write(&path, "{ \"api_keys\": oops").unwrap();
         less.save_to(&path, &less).unwrap();
         assert!(read() == less && std::fs::read_to_string(dir.join("config.damaged.json")).unwrap().contains("oops"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `alone` goes on without a lock where there are none, so only this
     /// shows that it takes one.
     #[test]
     fn one_cube_at_a_time_changes_the_files() {
-        let dir = std::env::temp_dir().join(format!("cube-alone-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Temp::made("cube-alone");
         let one = alone(&dir.join("config.json"));
         let other = std::fs::File::open(dir.join("lock")).unwrap();
         assert!(one.is_some() && matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(one);
         assert!(other.try_lock().is_ok());
         drop(other);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn one_cube_at_a_time_acts() {
-        let dir = std::env::temp_dir().join(format!("cube-desk-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let one = take_desk_in(&dir);
-        assert!(matches!(one, Ok(Some(_))) && take_desk_in(&dir).is_err());
-        assert_eq!(who_acts_in(&dir), "another Cube is using the mouse and keyboard", "one from before names nobody");
-        note_acting_in(&dir, "mail-search", " reading the invoice list ");
-        let says = who_acts_in(&dir);
+        let dir = Temp::made("cube-desk");
+        let one = take_desk(&dir);
+        assert!(matches!(one, Ok(Some(_))) && take_desk(&dir).is_err());
+        assert_eq!(who_acts(&dir), "another Cube is using the mouse and keyboard", "one from before names nobody");
+        note_acting(&dir, "mail-search", " reading the invoice list ");
+        let says = who_acts(&dir);
         assert!(says.starts_with("agent mail-search is using the mouse and keyboard (since ") && says.ends_with("): reading the invoice list"), "{says}");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join("acting.json")).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(crate::testing::mode(&dir.join("acting.json")), 0o600);
         std::fs::write(dir.join("acting.json"), r#"{"who":"mail-search","why":"","since":"","pid":0}"#).unwrap();
-        assert_eq!(who_acts_in(&dir), "agent mail-search of another Cube is using the mouse and keyboard");
-        note_acting_in(&dir, "", "opening the menu");
+        assert_eq!(who_acts(&dir), "agent mail-search of another Cube is using the mouse and keyboard");
+        note_acting(&dir, "", "opening the menu");
         drop(one);
         // A Cube that crashed leaves its note, but not the lock.
-        assert!(matches!(take_desk_in(&dir), Ok(Some(_))) && dir.join("acting.json").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(take_desk(&dir), Ok(Some(_))) && dir.join("acting.json").exists());
     }
 
     #[test]
     fn a_full_log_rolls_over_once() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("cube-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Temp::new("cube-log");
         let path = dir.join("audit.jsonl");
         let old = dir.join("audit.1.jsonl");
         // The folder is made on first use.
@@ -1153,10 +1127,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "first\nsecond\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(crate::testing::mode(&path), 0o600);
     }
 }

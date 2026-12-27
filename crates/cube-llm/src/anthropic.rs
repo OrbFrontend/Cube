@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{ANTHROPIC_THINKING, Reply, cut_off};
+use crate::{ANTHROPIC_THINKING, ToolCall, cut_off};
 
 /// `text` and `image_url` parts as Messages blocks. A data URL becomes a
 /// base64 image source; any other image URL becomes a URL source.
@@ -139,8 +139,8 @@ pub fn body(model: &str, msgs: &[Value], tool_defs: &Value, fields: Map<String, 
 
 /// The first tool call, the text, the thinking, and usage as all prompt
 /// tokens and those read from cache; the message to replay is OpenAI-shaped,
-/// with the thinking blocks under `ANTHROPIC_THINKING`.
-pub(crate) fn reply(v: &Value) -> Reply {
+/// with the thinking blocks under `ANTHROPIC_THINKING`. As `crate::parse`.
+pub(crate) fn reply(v: &Value) -> (bool, ToolCall) {
     let content = v["content"].as_array().map(Vec::as_slice).unwrap_or_default();
     let used = content.iter().find(|b| b["type"] == "tool_use");
     let call = used.and_then(|b| Some((b["name"].as_str()?.to_string(), b["input"].clone())));
@@ -158,18 +158,23 @@ pub(crate) fn reply(v: &Value) -> Reply {
     let u = &v["usage"];
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     let cached = n("cache_read_input_tokens");
-    Reply {
-        call,
-        text,
-        cost: None,
+    let called = call.is_some();
+    let (name, args) = call.unwrap_or_default();
+    let answer = ToolCall {
+        name,
+        args,
         prompt_tokens: n("input_tokens") + cached + n("cache_creation_input_tokens"),
         cached_tokens: cached,
         output_tokens: n("output_tokens"),
         message,
         reasoning: reasoning.join("\n\n"),
+        text,
         dropped: content.iter().filter(|b| b["type"] == "tool_use").count().saturating_sub(1),
         cut_off: cut_off(v),
-    }
+        // Neither a cost nor the bytes sent.
+        ..Default::default()
+    };
+    (called, answer)
 }
 
 #[cfg(test)]
@@ -217,8 +222,8 @@ mod tests {
     fn reads_the_reply() {
         let v = json!({"content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"t","name":"tell","input":{"text":"hi"}}],
             "usage":{"input_tokens":10,"cache_read_input_tokens":1500,"cache_creation_input_tokens":200,"output_tokens":30}});
-        let r = reply(&v);
-        assert_eq!((r.call, r.text.as_str(), r.prompt_tokens, r.cached_tokens), (Some(("tell".into(), json!({"text":"hi"}))), "Looking.", 1710, 1500));
+        let (called, r) = reply(&v);
+        assert_eq!((called, r.name.as_str(), r.args, r.text.as_str(), r.prompt_tokens, r.cached_tokens), (true, "tell", json!({"text":"hi"}), "Looking.", 1710, 1500));
         assert_eq!(r.message, json!({"role":"assistant","content":"Looking.","tool_calls":[{"id":"t","type":"function","function":{"name":"tell","arguments":"{\"text\":\"hi\"}"}}]}));
     }
 
@@ -231,7 +236,7 @@ mod tests {
             {"type":"redacted_thinking","data":"enc"},
             {"type":"tool_use","id":"toolu_1","name":"computer","input":{"note":"n"}}
         ],"usage":{}});
-        let r = reply(&v);
+        let (_, r) = reply(&v);
         assert_eq!(r.reasoning, "The dialog is open.");
         let msgs = [
             json!({"role":"user","content":"look 1"}),

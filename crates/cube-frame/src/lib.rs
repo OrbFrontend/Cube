@@ -74,6 +74,14 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// The box around all of `rects`.
+    pub fn around(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
+        rects.into_iter().reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        })
+    }
+
     /// Same position and size, each within `tol`.
     pub fn approx_eq(&self, o: &Rect, tol: f64) -> bool {
         (self.x - o.x).abs() < tol && (self.y - o.y).abs() < tol && (self.w - o.w).abs() < tol && (self.h - o.h).abs() < tol
@@ -352,19 +360,11 @@ fn changed(a: &[u8], b: &[u8]) -> usize {
     if a == b {
         return 0;
     }
-    a.as_chunks::<4>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<4>().0)
-        .map(|(p, q)| {
-            let distance = p[0].abs_diff(q[0]) as u16 + p[1].abs_diff(q[1]) as u16 + p[2].abs_diff(q[2]) as u16;
-            usize::from(distance > 48)
-        })
-        .sum()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(p, q)| distance(p, q) > 48).count()
 }
 
-fn changed_blocks<'a>(a: &'a Frame, b: &'a Frame) -> impl Iterator<Item = usize> + 'a {
-    a.rgba().chunks(4096).zip(b.rgba().chunks(4096)).map(|(p, q)| changed(p, q))
+fn distance(p: &[u8; 4], q: &[u8; 4]) -> u16 {
+    p[0].abs_diff(q[0]) as u16 + p[1].abs_diff(q[1]) as u16 + p[2].abs_diff(q[2]) as u16
 }
 
 /// Equivalent to `diff(a, b, None).global > threshold`, but stop as soon as
@@ -375,8 +375,8 @@ pub fn changed_more_than(a: &Frame, b: &Frame, threshold: f64) -> bool {
     }
     let total = (a.width * a.height) as f64;
     let mut count = 0;
-    for n in changed_blocks(a, b) {
-        count += n;
+    for (p, q) in a.rgba().chunks(4096).zip(b.rgba().chunks(4096)) {
+        count += changed(p, q);
         if count as f64 / total > threshold {
             return true;
         }
@@ -433,12 +433,9 @@ pub fn diff_near(a: &Frame, b: &Frame, at: (f64, f64)) -> f64 {
 }
 
 /// `diff_near`, with what moves by itself left out (counted as unchanged).
-pub fn diff_near_except(a: &Frame, b: &Frame, (nx, ny): (f64, f64), moving: Option<&Moving>) -> f64 {
-    if a.width != b.width || a.height != b.height {
-        return 1.0;
-    }
+pub fn diff_near_except(a: &Frame, b: &Frame, at: (f64, f64), moving: Option<&Moving>) -> f64 {
     let r = (a.width.max(a.height) as i64 / 12).max(24);
-    changed_around(a, b, (nx, ny), r, moving).0
+    changed_around(a, b, at, r, moving).0
 }
 
 /// How much of the square of half-side `r` pixels around grid point (nx, ny)
@@ -476,15 +473,10 @@ fn changed_in(a: &Frame, b: &Frame, (x0, x1): (usize, usize), (y0, y1): (usize, 
     let mut count = 0;
     for y in y0..y1 {
         let row = y * a.width;
-        let Some(m) = moving else {
-            let range = (row + x0) * 4..(row + x1) * 4;
-            count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
-            continue;
-        };
         let mut x = x0;
         while x < x1 {
-            let end = ((x / Moving::BLOCK + 1) * Moving::BLOCK).min(x1);
-            if !m.holds(x, y) {
+            let end = if moving.is_some() { ((x / Moving::BLOCK + 1) * Moving::BLOCK).min(x1) } else { x1 };
+            if !moving.is_some_and(|m| m.holds(x, y)) {
                 let range = (row + x) * 4..(row + end) * 4;
                 count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
             }
@@ -535,10 +527,7 @@ impl Moving {
                 }
                 let range = (row + bx * Self::BLOCK) * 4..(row + ((bx + 1) * Self::BLOCK).min(a.width)) * 4;
                 let (p, q) = (&a.rgba()[range.clone()], &b.rgba()[range]);
-                hit[i] = p != q
-                    && p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0).any(|(p, q)| {
-                        p[0].abs_diff(q[0]) as u16 + p[1].abs_diff(q[1]) as u16 + p[2].abs_diff(q[2]) as u16 > Self::DISTANCE
-                    });
+                hit[i] = p != q && p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0).any(|(p, q)| distance(p, q) > Self::DISTANCE);
             }
         }
         let mut blocks = vec![false; cols * rows];
@@ -668,26 +657,15 @@ pub fn diff_along(a: &Frame, b: &Frame, from: (f64, f64), to: (f64, f64)) -> f64
         let (cx, cy) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
         let xs = ((cx - half).max(0.0) as usize, ((cx + half) as usize).min(a.width));
         let ys = ((cy - half).max(0.0) as usize, ((cy + half) as usize).min(a.height));
-        for y in ys.0..ys.1.max(ys.0) {
-            if xs.1 <= xs.0 {
-                break;
-            }
-            let range = (y * a.width + xs.0) * 4..(y * a.width + xs.1) * 4;
-            count += changed(&a.rgba()[range.clone()], &b.rgba()[range]);
-            total += xs.1 - xs.0;
-        }
+        count += changed_in(a, b, xs, ys, None);
+        total += xs.1.saturating_sub(xs.0) * ys.1.saturating_sub(ys.0);
     }
     if total == 0 { 0.0 } else { count as f64 / total as f64 }
 }
 
 pub fn diff(a: &Frame, b: &Frame, at: Option<(f64, f64)>) -> Change {
-    if a.width != b.width || a.height != b.height {
-        return Change { global: 1.0, near: at.map(|_| 1.0) };
-    }
-    let count = changed_blocks(a, b).sum::<usize>();
-    let global = count as f64 / (a.width * a.height) as f64;
-    let near = at.map(|point| if count == 0 { 0.0 } else { diff_near(a, b, point) });
-    Change { global, near }
+    let global = changed_share(a, b, None);
+    Change { global, near: at.map(|point| if global == 0.0 { 0.0 } else { diff_near(a, b, point) }) }
 }
 
 #[cfg(test)]

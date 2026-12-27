@@ -2,26 +2,14 @@
 //! screen locked or asleep, secure input (a password field has the
 //! keyboard), and the permissions Cube needs.
 
-use std::ffi::c_void;
 use std::process::{Command, Stdio};
 
 use objc2_core_foundation::{CFBoolean, CFString, CFType};
-
-type Ref = *const c_void;
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFDictionaryGetValue(d: Ref, k: Ref) -> Ref;
-    fn CFRelease(cf: Ref);
-}
+use objc2_core_graphics::{CGMainDisplayID, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CGSessionCopyCurrentDictionary};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGSessionCopyCurrentDictionary() -> Ref;
-    fn CGMainDisplayID() -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
-    fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGPreflightListenEventAccess() -> bool;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -31,17 +19,10 @@ unsafe extern "C" {
 
 /// A boolean from the login session dictionary; None if the key is absent.
 fn session_flag(key: &str) -> Option<bool> {
-    unsafe {
-        let dict = CGSessionCopyCurrentDictionary();
-        if dict.is_null() {
-            return None;
-        }
-        let k = CFString::from_str(key);
-        let v = CFDictionaryGetValue(dict, (&*k as *const CFString).cast());
-        let out = v.cast::<CFType>().as_ref().and_then(|v| v.downcast_ref::<CFBoolean>()).map(|b| b.as_bool());
-        CFRelease(dict);
-        out
-    }
+    let dict = CGSessionCopyCurrentDictionary()?;
+    // SAFETY: its keys are text.
+    let dict = unsafe { dict.cast_unchecked::<CFString, CFType>() };
+    dict.get(&CFString::from_str(key))?.downcast_ref::<CFBoolean>().map(|b| b.as_bool())
 }
 
 /// The screen is locked, the display sleeps, or another user has the console.
@@ -66,12 +47,12 @@ pub fn secure_input() -> bool {
 
 /// Screen Recording granted to the responsible process (the terminal).
 pub fn can_record_screen() -> bool {
-    unsafe { CGPreflightScreenCaptureAccess() }
+    CGPreflightScreenCaptureAccess()
 }
 
 /// Input Monitoring granted (needed by the event tap).
 pub fn can_listen_to_input() -> bool {
-    unsafe { CGPreflightListenEventAccess() }
+    CGPreflightListenEventAccess()
 }
 
 /// None: macOS capture needs no extra grant beyond Screen Recording.

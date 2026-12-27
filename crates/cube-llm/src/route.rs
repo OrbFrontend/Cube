@@ -175,18 +175,14 @@ pub fn candidates(endpoint: &str, learned: Option<&Route>) -> Vec<Route> {
     out
 }
 
-/// The route's auth, and after a 401/403 a bounded alternative: an ambiguous
-/// route may need the other family before the server says the resource is
-/// wrong; an explicit OpenAI route keeps Bearer.
-pub fn auth_families(route: &Route, status: u16) -> Vec<Auth> {
-    let primary = route.auth;
-    if status != 401 && status != 403 {
-        return vec![primary];
+/// The other kind of auth to try after a 401/403: an ambiguous route may need
+/// it before the server says the resource is wrong; an explicit OpenAI route
+/// keeps Bearer.
+pub fn other_auth(route: &Route, status: u16) -> Option<Auth> {
+    if !matches!(status, 401 | 403) || route.protocol != Protocol::Anthropic && route.authoritative {
+        return None;
     }
-    if route.protocol != Protocol::Anthropic && route.authoritative {
-        return vec![primary];
-    }
-    vec![primary, if primary == Auth::Bearer { Auth::XApiKey } else { Auth::Bearer }]
+    Some(if route.auth == Auth::Bearer { Auth::XApiKey } else { Auth::Bearer })
 }
 
 /// What a provider speaking OpenAI's protocol does differently. Generic is
@@ -212,24 +208,22 @@ pub enum Dialect {
 
 impl Dialect {
     pub fn of(url: &str) -> Self {
-        let segs: Vec<String> = split(clean(url)).map_or("", |u| u.path).split('/').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+        let (host, path) = split(clean(url)).map_or(("", ""), |u| (u.host, u.path));
+        let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+        let host = host.rsplit_once(':').map_or(host, |(h, _)| h).to_ascii_lowercase();
+        let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
         if segs.windows(2).any(|w| (w[0] == "v1beta" || w[0] == "v1alpha") && w[1] == "openai") {
             Dialect::Google
         } else if url.to_lowercase().contains("openrouter.ai") {
             Dialect::OpenRouter
+        } else if host == "api.openai.com" || on("openai.azure.com") {
+            Dialect::OpenAi
+        } else if on("z.ai") || on("bigmodel.cn") {
+            Dialect::ZAi
+        } else if on("deepseek.com") {
+            Dialect::DeepSeek
         } else {
-            let host = split(clean(url)).map(|u| u.host.to_ascii_lowercase()).unwrap_or_default();
-            let host = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h);
-            let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-            if host == "api.openai.com" || on("openai.azure.com") {
-                Dialect::OpenAi
-            } else if on("z.ai") || on("bigmodel.cn") {
-                Dialect::ZAi
-            } else if on("deepseek.com") {
-                Dialect::DeepSeek
-            } else {
-                Dialect::Generic
-            }
+            Dialect::Generic
         }
     }
 
@@ -294,24 +288,28 @@ mod tests {
 
     #[test]
     fn auth_switches_only_on_evidence() {
-        let explicit = deterministic("https://x/v1/chat/completions");
-        assert_eq!(auth_families(&explicit, 401), [Auth::Bearer]);
-        assert_eq!(auth_families(&deterministic("https://x/v1/messages"), 401), [Auth::XApiKey, Auth::Bearer]);
-        assert_eq!(auth_families(&deterministic("https://x/v1"), 401), [Auth::Bearer, Auth::XApiKey]);
-        assert_eq!(auth_families(&deterministic("https://x/v1"), 400), [Auth::Bearer]);
+        let other = |url: &str, status| other_auth(&deterministic(url), status);
+        assert_eq!(other("https://x/v1/chat/completions", 401), None);
+        assert_eq!(other("https://x/v1/messages", 401), Some(Auth::Bearer));
+        assert_eq!(other("https://x/v1", 401), Some(Auth::XApiKey));
+        assert_eq!(other("https://x/v1", 400), None);
     }
 
     #[test]
     fn dialects_and_presets() {
-        assert_eq!(Dialect::of("https://openrouter.ai/api/v1"), Dialect::OpenRouter);
-        assert_eq!(Dialect::of("https://gw.example/v1beta/openai/chat/completions"), Dialect::Google);
-        assert_eq!(Dialect::of("http://localhost:1234/v1"), Dialect::Generic);
-        assert_eq!(Dialect::of("https://api.openai.com/v1"), Dialect::OpenAi);
-        assert_eq!(Dialect::of("https://x.openai.azure.com/openai/deployments/d/chat/completions"), Dialect::OpenAi);
-        assert_eq!(Dialect::of("https://api.z.ai/api/paas/v4"), Dialect::ZAi);
-        assert_eq!(Dialect::of("https://open.bigmodel.cn/api/paas/v4"), Dialect::ZAi);
-        assert_eq!(Dialect::of("http://notz.ai.example/v1"), Dialect::Generic);
-        assert_eq!(Dialect::of("https://api.deepseek.com/v1"), Dialect::DeepSeek);
+        for (url, dialect) in [
+            ("https://openrouter.ai/api/v1", Dialect::OpenRouter),
+            ("https://gw.example/v1beta/openai/chat/completions", Dialect::Google),
+            ("http://localhost:1234/v1", Dialect::Generic),
+            ("https://api.openai.com/v1", Dialect::OpenAi),
+            ("https://x.openai.azure.com/openai/deployments/d/chat/completions", Dialect::OpenAi),
+            ("https://api.z.ai/api/paas/v4", Dialect::ZAi),
+            ("https://open.bigmodel.cn/api/paas/v4", Dialect::ZAi),
+            ("http://notz.ai.example/v1", Dialect::Generic),
+            ("https://api.deepseek.com/v1", Dialect::DeepSeek),
+        ] {
+            assert_eq!(Dialect::of(url), dialect, "{url}");
+        }
         assert_eq!(Dialect::Google.normalize_model_id("models/gemini-3"), "gemini-3");
         assert!(Dialect::OpenAi.extra_headers("s").is_empty());
         assert_eq!(preset("https://api.anthropic.com/v1").map(|p| p.key_var), Some("ANTHROPIC_API_KEY"));

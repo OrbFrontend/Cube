@@ -183,17 +183,14 @@ mod tests {
         assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_some());
         let strict = Ahead { strict: true, ..made() };
         assert!(strict.finish(7, false, &near).1.walk.is_none(), "with rules, only the same picture");
-        // Moved, or another app by now: nothing holds.
+        // Moved, another app by now, or a pause in between: nothing holds.
         let mut moved = frame(2);
         moved.bounds.x = 5.0;
-        let (jpeg, early) = made().finish(7, false, &moved);
-        assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_none());
-        let (jpeg, early) = made().finish(8, false, &frame(2));
-        assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_none());
-        // A pause came in between.
         let old = Ahead { at: Instant::now().checked_sub(FRESH * 2).unwrap(), ..made() };
-        let (jpeg, early) = old.finish(7, false, &frame(2));
-        assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_none());
+        for (ahead, pid, frame) in [(made(), 7, &moved), (made(), 8, &frame(2)), (old, 7, &frame(2))] {
+            let (jpeg, early) = ahead.finish(pid, false, frame);
+            assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_none());
+        }
     }
 
     #[test]
@@ -212,8 +209,9 @@ mod tests {
     #[test]
     fn a_failed_or_panicked_read_is_read_again() {
         let failed = Job::start(&frame(1), |_| Err("no JPEG".to_string()));
-        assert!(ahead(vec![failed], frame(1)).finish(7, false, &frame(1)).1.text.is_none());
         let panicked = Job::start(&frame(1), |_| panic!("expected in this test"));
-        assert!(ahead(vec![panicked], frame(1)).finish(7, false, &frame(1)).1.text.is_none());
+        for read in [failed, panicked] {
+            assert!(ahead(vec![read], frame(1)).finish(7, false, &frame(1)).1.text.is_none());
+        }
     }
 }

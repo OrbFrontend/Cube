@@ -42,10 +42,8 @@ pub const COMMANDS: &[Entry] = &[
 impl Entry {
     /// The command and what may follow it, as the list and the help show it.
     pub fn usage(&self) -> String {
-        match self.takes {
-            Some(takes) => format!("/{} [{takes}]", self.name),
-            None => format!("/{}", self.name),
-        }
+        let takes = self.takes.map(|t| format!(" [{t}]")).unwrap_or_default();
+        format!("/{}{takes}", self.name)
     }
 
     /// What choosing it in the list puts in the message box: ready for its
@@ -99,10 +97,8 @@ pub fn folder(input: &str) -> Option<&str> {
 /// The commands `input` may be the start of, while it is only that: a slash
 /// and the start of a name.
 pub fn matching(input: &str) -> Vec<&'static Entry> {
-    match input.strip_prefix('/') {
-        Some(name) => COMMANDS.iter().filter(|c| c.name.starts_with(name)).collect(),
-        None => vec![],
-    }
+    let Some(name) = input.strip_prefix('/') else { return vec![] };
+    COMMANDS.iter().filter(|c| c.name.starts_with(name)).collect()
 }
 
 #[cfg(test)]

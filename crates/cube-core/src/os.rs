@@ -30,10 +30,6 @@ mod imp {
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. While it uses the screen, the titles of all open windows are sent to the model.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
-    /// Marks: done or fine, not so, and a step of a plan.
-    pub const YES: &str = "✓";
-    pub const NO: &str = "✗";
-    pub const STEP: &str = "↳";
 }
 
 #[cfg(target_os = "linux")]
@@ -60,10 +56,6 @@ mod imp {
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). While it uses the screen, the titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Shift while dragging.";
-    /// Marks: done or fine, not so, and a step of a plan.
-    pub const YES: &str = "✓";
-    pub const NO: &str = "✗";
-    pub const STEP: &str = "↳";
 }
 
 #[cfg(windows)]
@@ -91,12 +83,12 @@ mod imp {
     /// The TUI takes the mouse: how to select past the edges of a box. Shift works in
     /// Windows Terminal only.
     pub const SELECT_TEXT: &str = "Right-click pastes, like Ctrl+V. For the terminal’s own selection, hold Shift while dragging (Windows Terminal).";
-    /// Marks: done or fine, not so, and a step of a plan. The
-    /// console draws only what its own font has, and its default, Consolas,
-    /// has no ✓ ✗ ↳.
-    pub const YES: &str = "√";
-    pub const NO: &str = "×";
-    pub const STEP: &str = "└";
 }
 
 pub use imp::*;
+
+/// Marks: done or fine, not so, and a step of a plan. The Windows console
+/// draws only what its own font has, and its default, Consolas, has no ✓ ✗ ↳.
+pub const YES: &str = if cfg!(windows) { "√" } else { "✓" };
+pub const NO: &str = if cfg!(windows) { "×" } else { "✗" };
+pub const STEP: &str = if cfg!(windows) { "└" } else { "↳" };

@@ -391,21 +391,21 @@ pub(crate) fn note_shell(transcript: &mut Transcript, guard: &crate::security::G
 }
 
 /// Tell the model what came of `view_image`: the file's path and its number
-/// among the images. Returns the log summary.
-pub(crate) fn note_view(transcript: &mut Transcript, viewed: Result<(String, u32), crate::tools::NotShown>) -> String {
+/// among the images, which `keep` gives it. Returns the log summary and the image.
+pub(crate) fn note_view(transcript: &mut Transcript, viewed: Result<(String, Arc<[u8]>), crate::tools::NotShown>, keep: impl FnOnce(Arc<[u8]>) -> u32) -> (String, Option<Arc<[u8]>>) {
     use crate::tools::NotShown;
-    let summary = match viewed {
-        Ok((path, n)) => format!("{path} → Image {n}"),
-        Err(NotShown::Failed(why)) => why,
+    let (summary, picture) = match viewed {
+        Ok((path, jpeg)) => (format!("{path} → Image {}", keep(jpeg.clone())), Some(jpeg)),
+        Err(NotShown::Failed(why)) => (why, None),
         Err(NotShown::Declined(path)) => {
             let summary = format!("Image {path} → skipped");
             transcript.note(&*summary);
             transcript.note_user("Approval did not come through. Do not ask for this image again.");
-            return summary;
+            return (summary, None);
         }
     };
     transcript.note(&*summary);
-    summary
+    (summary, picture)
 }
 
 /// What the model reads of a command that ran.
@@ -1317,10 +1317,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
         controls += &format!("{} [{role}] {label:?}{state} ({px:.0},{py:.0}){}\n", mark.id, if chrome { " (app UI)" } else { "" });
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
-    if !lists {
-        return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, focus, verdict, ocr_error };
-    }
-    let mut listing = format!("OCR ({n_ocr}):\nCONTENT:\n{content}");
+    let mut listing = if lists { format!("OCR ({n_ocr}):\nCONTENT:\n{content}") } else { String::new() };
     if !chrome.is_empty() {
         listing += &format!("APP UI (tabs/toolbars):\n{chrome}");
     }
@@ -2545,6 +2542,16 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     result
 }
 
+/// How a task's shell call asks you. Answering is your own input, not a
+/// takeover (`quiet`); what you do once the command runs still is.
+fn approval<'a>(console: &'a dyn Console, quiet: &'a std::cell::Cell<u64>) -> impl Fn(crate::ambient::ApprovalScope, &str) -> char + 'a {
+    |_, q: &str| {
+        let choice = console.choose(q, &crate::ambient::CHOICES);
+        quiet.set(platform::watch::now());
+        choice
+    }
+}
+
 /// What the model hears once a security rule's hold is over.
 pub(crate) fn held_note(why: &str, since: Instant) -> String {
     let mins = since.elapsed().as_secs().div_ceil(60);
@@ -2552,6 +2559,10 @@ pub(crate) fn held_note(why: &str, since: Instant) -> String {
 }
 
 impl Task<'_> {
+    fn go_on(&mut self, turn: usize) -> bool {
+        takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn)
+    }
+
     /// Cube ends the run itself, for this reason.
     fn give_up(&mut self, why: String) {
         self.end = Some((triage::Outcome::Failed(Some(Failure::HarnessGaveUp)), why));
@@ -2589,13 +2600,13 @@ impl Task<'_> {
                     }
                     for _ in 0..HOLD_RECHECK_SECS {
                         if platform::watch::cancelled() {
-                            takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn);
+                            self.go_on(turn);
                             return Ok(None);
                         }
                         sleep(Duration::from_secs(1));
                     }
                     // You may have closed it, or moved on: look where you are.
-                    if !takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn) {
+                    if !self.go_on(turn) {
                         return Ok(None);
                     }
                     self.ctx.retarget()?;
@@ -2625,7 +2636,7 @@ impl Task<'_> {
     fn turn(&mut self, turn: usize) -> Result<bool, String> {
         self.compact();
         let started = Instant::now();
-        if !takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn) {
+        if !self.go_on(turn) {
             return Ok(false);
         }
         let locked = platform::session::screen_unavailable().is_some();
@@ -2680,7 +2691,7 @@ impl Task<'_> {
         // Cancelled while the model thought: the answer, if one came, isn't
         // acted on, and the run stops as it would at a turn's start.
         if platform::watch::cancelled() {
-            return Ok(takeover_ok(&*self.ctx.console, &mut self.quiet_since, turn));
+            return Ok(self.go_on(turn));
         }
         let Observation { marks, n_ocr, n_ax, ocr_ms, ax_ms, focus, .. } = seen;
         self.look_focus = focus;
@@ -2765,17 +2776,9 @@ impl Task<'_> {
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 self.acted = turn;
                 let console = self.ctx.console.clone();
-                let code = self.ctx.prepare_shell();
-                // Answering is your own input, not a takeover; what you do once
-                // the command runs still is.
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let ask = |_: crate::ambient::ApprovalScope, q: &str| {
-                    let choice = console.choose(q, &crate::ambient::CHOICES);
-                    quiet.set(platform::watch::now());
-                    choice
-                };
                 let mut took = Duration::ZERO;
-                let (summary, mut result) = match code.approve(&call.args, &ask) {
+                let (summary, mut result) = match self.ctx.prepare_shell().approve(&call.args, &approval(&*console, &quiet)) {
                     Ok(ready) => {
                         let since = Instant::now();
                         // It can take minutes.
@@ -2794,37 +2797,21 @@ impl Task<'_> {
                 }
                 let digest = result.as_ref().map(|r| r.digest());
                 note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
-                self.frame = self.ctx.capture()?;
-                self.stalled = 0;
-                return match self.circles(&call.name, &call.args, digest, took) {
-                    Some(q) => self.ask(&q, true),
-                    None => Ok(true),
-                };
+                return self.after_shell(&call, digest, took);
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let viewed = self.ctx.prepare_shell().view(&call.args, &|_: crate::ambient::ApprovalScope, q: &str| {
-                    let choice = console.choose(q, &crate::ambient::CHOICES);
-                    quiet.set(platform::watch::now());
-                    choice
-                });
+                let viewed = self.ctx.prepare_shell().view(&call.args, &approval(&*console, &quiet));
                 self.quiet_since = quiet.get();
-                let picture = viewed.as_ref().ok().map(|(_, jpeg)| jpeg.clone());
-                let viewed = viewed.map(|(path, jpeg)| {
+                let (summary, picture) = note_view(&mut self.transcript, viewed, |jpeg| {
                     self.viewed += 1;
                     self.images.push(cube_llm::transcript::Image { number: self.viewed, jpeg });
-                    (path, self.viewed)
+                    self.viewed
                 });
-                let summary = note_view(&mut self.transcript, viewed);
                 say!(self.ctx.console, "turn {turn}: {summary}");
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
-                self.frame = self.ctx.capture()?;
-                self.stalled = 0;
-                return match self.circles(&call.name, &call.args, picture, Duration::ZERO) {
-                    Some(q) => self.ask(&q, true),
-                    None => Ok(true),
-                };
+                return self.after_shell(&call, picture, Duration::ZERO);
             }
             other => {
                 self.transcript.note(format!("unknown tool {other}"));
@@ -2832,6 +2819,13 @@ impl Task<'_> {
             }
         };
         self.ask(&question, false)
+    }
+
+    /// A call that needed no look ran: the screen may be another now.
+    fn after_shell(&mut self, call: &cube_llm::ToolCall, result: impl std::hash::Hash, took: Duration) -> Result<bool, String> {
+        self.frame = self.ctx.capture()?;
+        self.stalled = 0;
+        self.circles(&call.name, &call.args, result, took).map_or(Ok(true), |q| self.ask(&q, true))
     }
 
     /// Keep track of a call and its result. The model hears when it goes in
@@ -3619,6 +3613,21 @@ pub(crate) fn run_batch(
 pub(crate) mod tests {
     use super::*;
 
+    /// A picture of `under`, with boxes (x, y, w, h) of `over` on it.
+    pub(crate) fn painted(w: usize, h: usize, [under, over]: [u8; 2], boxes: &[[usize; 4]]) -> Frame {
+        let mut px = vec![under; w * h * 4];
+        for &[x, y, bw, bh] in boxes {
+            for row in y..y + bh {
+                px[(row * w + x) * 4..][..bw * 4].fill(over);
+            }
+        }
+        Frame::new(w, h, px, ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+    }
+
+    pub(crate) fn plain(w: usize, h: usize, v: u8) -> Frame {
+        painted(w, h, [v; 2], &[])
+    }
+
     /// `settle` against a script: each capture shows the next value, 0–5
     /// (the last one repeats) and takes `cost` ms; returns the value it settled
     /// on, whether it settled, when, and how many captures it took.
@@ -3630,7 +3639,7 @@ pub(crate) mod tests {
     fn settle_until(floor: u64, changed: bool, cost: u64, shows: &[u8]) -> ((u8, bool, u64, usize), usize) {
         use std::cell::Cell;
         let held = Cell::new(0);
-        let shot = |v: u8| Frame::new(8, 8, vec![v * 50; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
+        let shot = |v: u8| plain(8, 8, v * 50);
         let now = Cell::new(Duration::ZERO);
         let taken = Cell::new(0);
         let capture = || {
@@ -3697,7 +3706,7 @@ pub(crate) mod tests {
     #[test]
     fn a_wait_is_not_answered_with_a_capture_begun_before_it_ended() {
         // The screen changes at 990 ms; the pass runs from 570 to a floor at 1000.
-        let shot = |v: u8| Frame::new(8, 8, vec![v; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
+        let shot = |v: u8| plain(8, 8, v);
         for cost in [7, 60, 130, 400] {
             let now = std::cell::Cell::new(Duration::from_millis(570));
             let capture = || {
@@ -3713,9 +3722,7 @@ pub(crate) mod tests {
 
     #[test]
     fn no_new_picture_means_nothing_to_wait_for() {
-        let mut old = Frame::new(8, 8, vec![9; 8 * 8 * 4], ax::Rect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 });
-        old.maybe_old = true;
-        let last = Frame::new(8, 8, vec![0; 8 * 8 * 4], old.bounds);
+        let (old, last) = (plain(8, 8, 9).maybe_old(), plain(8, 8, 0));
         let (frame, settled, before) = settle(&last, true, Duration::ZERO, || Ok(old.clone()), || Duration::ZERO, |_| {}, |_| {}).unwrap();
         assert!(settled && frame.maybe_old && before.shares_pixels(&last));
     }
@@ -3797,13 +3804,7 @@ pub(crate) mod tests {
     fn typed(old: Option<u64>, draw: impl Fn(u64) -> Vec<[usize; 4]>) -> (bool, String, u64) {
         let now = std::cell::Cell::new(0);
         let shot = |ms| {
-            let mut pixels = vec![255; 1040 * 600 * 4];
-            for [x, y, w, h] in draw(ms) {
-                for row in y..y + h {
-                    pixels[(row * 1040 + x) * 4..][..w * 4].fill(0);
-                }
-            }
-            let frame = Frame::new(1040, 600, pixels, ax::Rect { x: 0., y: 0., w: 1040., h: 600. });
+            let frame = painted(1040, 600, [255, 0], &draw(ms));
             if old.is_some_and(|from| ms >= from) { frame.maybe_old() } else { frame }
         };
         let capture = || {
@@ -3903,7 +3904,7 @@ pub(crate) mod tests {
             n.frame = Some(ax::Rect { x, y: 0.0, w: 50.0, h: 20.0 });
             ax::Focused::new(id, n)
         };
-        let frame = Frame::new(4, 4, vec![0; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
+        let frame = plain(4, 4, 0);
         let seen = |focus| Seen { frame: frame.clone(), sample: None, focus };
         let (here, there) = (seen(Some(field(1, 0.0))), || Some(field(2, 100.0)));
         let moved = |steps: Value| focus_moved(steps.as_array().unwrap(), steps.as_array().unwrap().len() - 1, &here, there).is_some();
@@ -4000,7 +4001,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_old_picture_says_so() {
-        let frame = Frame::new(64, 48, vec![255; 64 * 48 * 4], ax::Rect { x: 0.0, y: 0.0, w: 64.0, h: 48.0 });
+        let frame = plain(64, 48, 255);
         let plain = "Above: screenshot of the window, 64x48 px. x,y are pixels in it.";
         assert_eq!(shot_caption("the window", &frame), plain);
         assert!(shot_caption("the window", &frame.maybe_old()).starts_with(&format!("{plain} It may be out of date")));
@@ -4130,7 +4131,7 @@ pub(crate) mod tests {
     #[test]
     fn an_id_and_a_point_that_disagree() {
         // Lab 28: a16 was "New Tab" up in the tab strip; the point was the chat box.
-        let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], ax::Rect { x: 0.0, y: 0.0, w: 1440.0, h: 777.0 });
+        let frame = plain(1440, 777, 0);
         let (x, y) = (219.0 / 1440.0 * 1000.0, 15.0 / 777.0 * 1000.0);
         let marks = vec![Mark { id: "a16".into(), text: "New Tab".into(), x: x - 10.0, y: y - 15.0, w: 20.0, h: 30.0 }];
         let aim = |st: Value| Aim::new(&st, &marks, &frame);
@@ -4207,7 +4208,7 @@ pub(crate) mod tests {
     #[test]
     fn security_rules_decide_what_a_look_shows() {
         use crate::security::{Action, Guard, Rule, Verdict};
-        let frame = Frame::new(4, 4, vec![200; 64], ax::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 });
+        let frame = plain(4, 4, 200);
         let seen = |hits: Vec<(&str, Action)>, ocr_error: Option<&str>| Observation {
             marks: vec![], listing: String::new(), n_ocr: 0, n_ax: 0, ocr_ms: 0, ax_ms: 0, ahead: (false, false), miss: [None, None], focus: None,
             verdict: Verdict { boxes: vec![ax::Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }], hits: hits.into_iter().map(|(n, a)| (n.to_string(), a)).collect() },
@@ -4230,12 +4231,9 @@ pub(crate) mod tests {
     fn zoom_fixture() -> (Ctx, Frame) {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
-        let ctx = Ctx {
-            already_settled: None, sample: None, ahead: None, last_step: false, unswitched: false, wait_from: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
-            display: None, pinned: None, hidden: vec![], switched: false, brought: false, zoom: None, zoom_exit: None,
-            opts: Options { allow_cursor: false, code: None, scope: Scope::Window, guard: Default::default() },
-            tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
-        };
+        let opts = Options { allow_cursor: false, code: None, scope: Scope::Window, guard: Default::default() };
+        let mut ctx = Ctx::bare(None, opts, false, Arc::new(Terminal { home: None }));
+        (ctx.pid, ctx.win, ctx.hidden) = (1, WindowInfo { bounds, ..no_window(1) }, vec![]);
         (ctx, frame)
     }
 
@@ -4267,18 +4265,10 @@ pub(crate) mod tests {
     /// the screen (a menu opened), not where a little changed (a button tint).
     #[test]
     fn later_coordinates_on_a_redrawn_spot_are_guesses() {
-        let (w, h) = (1440, 900);
-        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
-        let planned = Frame::new(w, h, vec![0; w * h * 4], bounds);
-        let mut px = vec![0u8; w * h * 4];
-        let mut paint = |x0: usize, y0: usize, bw: usize, bh: usize| {
-            for y in y0..y0 + bh {
-                px[(y * w + x0) * 4..(y * w + x0 + bw) * 4].fill(255);
-            }
-        };
-        paint(100, 100, 300, 400); // a menu
-        paint(1000, 700, 60, 24); // a button turning enabled
-        let now = Frame::new(w, h, px, bounds);
+        let shot = |w: usize, h: usize, boxes: &[[usize; 4]]| painted(w, h, [0, 255], boxes);
+        let planned = shot(1440, 900, &[]);
+        // A menu, and a button turning enabled.
+        let now = shot(1440, 900, &[[100, 100, 300, 400], [1000, 700, 60, 24]]);
         let at = |x: f64, y: f64, action: &str| {
             let st = json!({"action": action, "x": x, "y": y, "x2": 1300, "y2": 100});
             Aim::new(&st, &[], &planned).guessed_redrawn(action, &planned, &now, None)
@@ -4291,19 +4281,10 @@ pub(crate) mod tests {
         let st = json!({"action": "click", "target": "t1"});
         assert!(!Aim::new(&st, &[menu], &planned).guessed_redrawn("click", &planned, &now, None), "an id is relocated instead");
         // A small window: Send turning enabled in the corner, a menu opening.
-        let (w, h) = (600, 400);
-        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
-        let planned = Frame::new(w, h, vec![0; w * h * 4], bounds);
-        let painted = |x0: usize, y0: usize, bw: usize, bh: usize| {
-            let mut px = vec![0u8; w * h * 4];
-            for y in y0..y0 + bh {
-                px[(y * w + x0) * 4..(y * w + x0 + bw) * 4].fill(255);
-            }
-            Frame::new(w, h, px, bounds)
-        };
-        let click = |x: f64, y: f64, now: &Frame| Aim::new(&json!({"action":"click","x":x,"y":y}), &[], &planned).guessed_redrawn("click", &planned, now, None);
-        assert!(!click(550.0, 376.0, &painted(510, 360, 80, 32)), "Send in the corner");
-        assert!(click(150.0, 150.0, &painted(50, 50, 200, 250)), "an item of a menu that just opened");
+        let planned = shot(600, 400, &[]);
+        let click = |x: f64, y: f64, box_: [usize; 4]| Aim::new(&json!({"action":"click","x":x,"y":y}), &[], &planned).guessed_redrawn("click", &planned, &shot(600, 400, &[box_]), None);
+        assert!(!click(550.0, 376.0, [510, 360, 80, 32]), "Send in the corner");
+        assert!(click(150.0, 150.0, [50, 50, 200, 250]), "an item of a menu that just opened");
     }
 
     /// Lab 55: what moves by itself around a later step's point (a video) is

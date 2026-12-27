@@ -1,151 +1,77 @@
 //! Window and display listing and capture with ScreenCaptureKit and a
 //! legacy fallback.
 
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
 use cube_frame::target_size;
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGImage;
-use std::ffi::{CStr, c_char, c_void};
+use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGDisplayMirrorsDisplay, CGError,
+    CGGetActiveDisplayList, CGImage, CGInterpolationQuality, CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowImageOption,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
+};
 
 use crate::ax::Rect;
 pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, Moving, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, scroll_shift, to_global, to_grid};
 
-type CFTypeRef = *const c_void;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CGRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-#[allow(clashing_extern_declarations)]
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFArrayGetCount(a: CFTypeRef) -> isize;
-    fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
-    fn CFDictionaryGetValue(d: CFTypeRef, k: CFTypeRef) -> CFTypeRef;
-    fn CFDictionaryCreate(
-        alloc: CFTypeRef,
-        keys: *const CFTypeRef,
-        values: *const CFTypeRef,
-        n: isize,
-        kcb: *const c_void,
-        vcb: *const c_void,
-    ) -> CFTypeRef;
-    fn CFNumberGetValue(n: CFTypeRef, ty: isize, out: *mut c_void) -> bool;
-    fn CFNumberCreate(alloc: CFTypeRef, ty: isize, v: *const c_void) -> CFTypeRef;
-    fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
-    fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
-    fn CFDataCreateMutable(alloc: CFTypeRef, cap: isize) -> CFTypeRef;
-    fn CFDataGetLength(d: CFTypeRef) -> isize;
-    fn CFDataGetBytePtr(d: CFTypeRef) -> *const u8;
-    fn CFRelease(cf: CFTypeRef);
-    static kCFTypeDictionaryKeyCallBacks: [usize; 6];
-    static kCFTypeDictionaryValueCallBacks: [usize; 5];
-}
-
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGWindowListCopyWindowInfo(option: u32, rel: u32) -> CFTypeRef;
-    fn CGRectMakeWithDictionaryRepresentation(d: CFTypeRef, r: *mut CGRect) -> bool;
-    fn CGImageGetWidth(i: CFTypeRef) -> usize;
-    fn CGImageGetHeight(i: CFTypeRef) -> usize;
-    fn CGImageRelease(i: CFTypeRef);
-    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
-    fn CGDisplayBounds(display: u32) -> CGRect;
-    fn CGMainDisplayID() -> u32;
     fn CGDisplayIsBuiltin(display: u32) -> u32;
-    fn CGDisplayMirrorsDisplay(display: u32) -> u32;
-    fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
-    fn CGColorSpaceRelease(c: CFTypeRef);
-    fn CGBitmapContextCreate(
-        data: *mut c_void,
-        w: usize,
-        h: usize,
-        bpc: usize,
-        bpr: usize,
-        cs: CFTypeRef,
-        info: u32,
-    ) -> CFTypeRef;
-    fn CGContextSetInterpolationQuality(c: CFTypeRef, q: i32);
-    fn CGContextDrawImage(c: CFTypeRef, r: CGRect, img: CFTypeRef);
-    fn CGContextRelease(c: CFTypeRef);
-    static kCGWindowNumber: CFTypeRef;
-    static kCGWindowOwnerPID: CFTypeRef;
-    static kCGWindowLayer: CFTypeRef;
-    static kCGWindowBounds: CFTypeRef;
-    static kCGWindowName: CFTypeRef;
-    static kCGWindowAlpha: CFTypeRef;
 }
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
-    fn CGImageDestinationCreateWithData(d: CFTypeRef, ty: CFTypeRef, n: usize, opts: CFTypeRef) -> CFTypeRef;
-    fn CGImageDestinationAddImage(dest: CFTypeRef, img: CFTypeRef, props: CFTypeRef);
-    fn CGImageSourceCreateWithData(data: CFTypeRef, options: CFTypeRef) -> CFTypeRef;
-    fn CGImageSourceCreateImageAtIndex(source: CFTypeRef, index: usize, options: CFTypeRef) -> CFTypeRef;
-    fn CGImageDestinationFinalize(dest: CFTypeRef) -> bool;
-    static kCGImageDestinationLossyCompressionQuality: CFTypeRef;
+    fn CGImageDestinationCreateWithData(d: &CFMutableData, ty: &CFString, n: usize, opts: *const c_void) -> Option<NonNull<CFType>>;
+    fn CGImageDestinationAddImage(dest: &CFType, img: &CGImage, props: &CFDictionary);
+    fn CGImageSourceCreateWithData(data: &CFData, options: *const c_void) -> Option<NonNull<CFType>>;
+    fn CGImageSourceCreateImageAtIndex(source: &CFType, index: usize, options: *const c_void) -> Option<NonNull<CGImage>>;
+    fn CGImageDestinationFinalize(dest: &CFType) -> bool;
+    static kCGImageDestinationLossyCompressionQuality: &'static CFString;
 }
 
-unsafe extern "C" {
-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+/// RGBA, premultiplied last, 32-bit big endian.
+const RGBA: u32 = 1 | (4 << 12);
+
+/// What macOS tells of a window.
+type About = CFDictionary<CFString, CFType>;
+
+fn num(d: &About, key: &CFString) -> Option<f64> {
+    d.get(key)?.downcast_ref::<CFNumber>()?.as_f64()
 }
 
-const UTF8: u32 = 0x0800_0100;
-const ON_SCREEN_ONLY: u32 = 1 << 0;
-const INCLUDING_WINDOW: u32 = 1 << 3;
-const EXCLUDE_DESKTOP: u32 = 1 << 4;
-const IMAGE_IGNORE_FRAMING: u32 = 1 << 0;
-const IMAGE_NOMINAL_RESOLUTION: u32 = 1 << 4;
-
-fn num(d: CFTypeRef, key: CFTypeRef) -> Option<f64> {
-    let v = unsafe { CFDictionaryGetValue(d, key) };
-    if v.is_null() {
-        return None;
-    }
-    let mut out = 0f64;
-    unsafe { CFNumberGetValue(v, 13 /* kCFNumberDoubleType */, &mut out as *mut f64 as *mut c_void) }.then_some(out)
+fn rect(r: CGRect) -> Rect {
+    Rect { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height }
 }
 
-fn string(v: CFTypeRef) -> Option<String> {
-    if v.is_null() {
-        return None;
-    }
-    let mut buf = vec![0 as c_char; 1024];
-    unsafe { CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, UTF8) }
-        .then(|| unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+fn cg_rect(r: Rect) -> CGRect {
+    CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.w, r.h))
 }
 
 /// `pick` applied to each window description of CGWindowListCopyWindowInfo(`option`), front to back.
-fn window_list<T>(option: u32, mut pick: impl FnMut(CFTypeRef) -> Option<T>) -> Vec<T> {
-    let list = unsafe { CGWindowListCopyWindowInfo(option, 0) };
-    if list.is_null() {
-        return vec![];
-    }
-    let out = (0..unsafe { CFArrayGetCount(list) }).filter_map(|i| pick(unsafe { CFArrayGetValueAtIndex(list, i) })).collect();
-    unsafe { CFRelease(list) };
-    out
+fn window_list<T>(option: CGWindowListOption, pick: impl FnMut(CFRetained<About>) -> Option<T>) -> Vec<T> {
+    let Some(list) = CGWindowListCopyWindowInfo(option, 0) else { return vec![] };
+    // SAFETY: that is what the list is documented to have.
+    unsafe { list.cast_unchecked::<About>() }.iter().filter_map(pick).collect()
 }
 
 /// On-screen, normal-layer windows, front to back.
 pub fn windows() -> Vec<WindowInfo> {
-    window_list(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, |d| unsafe {
-        if num(d, kCGWindowLayer) != Some(0.0) || num(d, kCGWindowAlpha) == Some(0.0) {
+    window_list(CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements, |d| unsafe {
+        if num(&d, kCGWindowLayer) != Some(0.0) || num(&d, kCGWindowAlpha) == Some(0.0) {
             return None;
         }
-        let mut r = CGRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
-        let b = CFDictionaryGetValue(d, kCGWindowBounds);
-        if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut r) || r.w < 40.0 || r.h < 40.0 {
+        let mut r = CGRect::ZERO;
+        let b = d.get(kCGWindowBounds)?;
+        if !CGRectMakeWithDictionaryRepresentation(b.downcast_ref(), &mut r) || r.size.width < 40.0 || r.size.height < 40.0 {
             return None;
         }
         Some(WindowInfo {
-            id: num(d, kCGWindowNumber).unwrap_or(0.0) as u32,
-            pid: num(d, kCGWindowOwnerPID).unwrap_or(0.0) as i32,
-            bounds: Rect { x: r.x, y: r.y, w: r.w, h: r.h },
-            title: string(CFDictionaryGetValue(d, kCGWindowName)),
+            id: num(&d, kCGWindowNumber).unwrap_or(0.0) as u32,
+            pid: num(&d, kCGWindowOwnerPID).unwrap_or(0.0) as i32,
+            bounds: rect(r),
+            // Not one of a kilobyte or more.
+            title: d.get(kCGWindowName).and_then(|t| t.downcast_ref::<CFString>().map(|t| t.to_string())).filter(|t| t.len() < 1024),
         })
     })
 }
@@ -155,9 +81,9 @@ fn window_ids_of(pids: &[i32]) -> Vec<u32> {
     if pids.is_empty() {
         return vec![];
     }
-    window_list(ON_SCREEN_ONLY, |d| unsafe {
-        let pid = num(d, kCGWindowOwnerPID)?;
-        pids.contains(&(pid as i32)).then(|| num(d, kCGWindowNumber).unwrap_or(0.0) as u32)
+    window_list(CGWindowListOption::OptionOnScreenOnly, |d| unsafe {
+        let pid = num(&d, kCGWindowOwnerPID)?;
+        pids.contains(&(pid as i32)).then(|| num(&d, kCGWindowNumber).unwrap_or(0.0) as u32)
     })
 }
 
@@ -173,17 +99,16 @@ pub fn windows_show_display() -> bool {
 pub fn displays() -> Vec<Display> {
     let mut ids = [0u32; 32];
     let mut n = 0u32;
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != CGError::Success {
         return vec![];
     }
-    let main = unsafe { CGMainDisplayID() };
+    let main = CGMainDisplayID();
     let mut out: Vec<Display> = ids[..(n as usize).min(ids.len())]
         .iter()
-        .filter(|&&id| unsafe { CGDisplayMirrorsDisplay(id) } == 0)
+        .filter(|&&id| CGDisplayMirrorsDisplay(id) == 0)
         .map(|&id| {
-            let r = unsafe { CGDisplayBounds(id) };
             let label = if unsafe { CGDisplayIsBuiltin(id) } != 0 { "built-in" } else { "external" };
-            Display { id, bounds: Rect { x: r.x, y: r.y, w: r.w, h: r.h }, main: id == main, label: label.into() }
+            Display { id, bounds: rect(CGDisplayBounds(id)), main: id == main, label: label.into() }
         })
         .collect();
     cube_frame::order_displays(&mut out);
@@ -205,10 +130,10 @@ pub fn window(id: u32) -> Option<WindowInfo> {
     windows().into_iter().find(|w| w.id == id)
 }
 
-type CreateImage = unsafe extern "C" fn(CGRect, u32, u32, u32) -> CFTypeRef;
+type CreateImage = unsafe extern "C" fn(CGRect, CGWindowListOption, u32, CGWindowImageOption) -> Option<NonNull<CGImage>>;
 
 fn create_image_fn() -> Option<CreateImage> {
-    let p = unsafe { dlsym(-2isize as *mut c_void /* RTLD_DEFAULT */, c"CGWindowListCreateImage".as_ptr()) };
+    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage".as_ptr()) };
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, CreateImage>(p) })
 }
 
@@ -315,14 +240,10 @@ fn capture_sck(shot: Shot, bounds: Rect, max_side: Option<usize>) -> Result<Fram
             config.setShowsCursor(false);
         }
         let img_handler = RcBlock::new(move |img: *mut CGImage, _e: *mut NSError| {
-            if img.is_null() {
-                let _ = tx.send(Err("ScreenCaptureKit returned no image".into()));
-            } else {
-                // Convert while the callback owns the image. A late reply
-                // after a timeout now drops its pixels with the channel.
-                let frame = unsafe { from_cgimage(img as CFTypeRef, bounds, w, h) };
-                let _ = tx.send(frame);
-            }
+            // Convert while the callback owns the image. A late reply
+            // after a timeout now drops its pixels with the channel.
+            let img = unsafe { img.as_ref() }.ok_or("ScreenCaptureKit returned no image".into());
+            let _ = tx.send(img.and_then(|img| from_cgimage(img, bounds, w, h)));
         });
         unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&img_handler)) };
     });
@@ -340,69 +261,48 @@ fn capture_sck(shot: Shot, bounds: Rect, max_side: Option<usize>) -> Result<Fram
 
 fn capture_legacy(shot: &Shot, bounds: Rect, max_side: Option<usize>) -> Result<Frame, String> {
     let f = create_image_fn().ok_or("CGWindowListCreateImage is gone and ScreenCaptureKit failed")?;
-    let resolution = if max_side.is_some() { IMAGE_NOMINAL_RESOLUTION } else { 0 };
+    let resolution = if max_side.is_some() { CGWindowImageOption::NominalResolution } else { CGWindowImageOption::empty() };
     let img = match shot {
         Shot::Window(id) => {
-            let null_rect = CGRect { x: f64::INFINITY, y: f64::INFINITY, w: 0.0, h: 0.0 };
-            unsafe { f(null_rect, INCLUDING_WINDOW, *id, IMAGE_IGNORE_FRAMING | resolution) }
+            let null_rect = CGRect::new(CGPoint::new(f64::INFINITY, f64::INFINITY), CGSize::ZERO);
+            unsafe { f(null_rect, CGWindowListOption::OptionIncludingWindow, *id, CGWindowImageOption::BoundsIgnoreFraming | resolution) }
         }
         // Everything on screen in the display's bounds: hidden windows included.
-        Shot::Display(..) => {
-            let r = CGRect { x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h };
-            unsafe { f(r, ON_SCREEN_ONLY, 0, resolution) }
-        }
+        Shot::Display(..) => unsafe { f(cg_rect(bounds), CGWindowListOption::OptionOnScreenOnly, 0, resolution) },
     };
-    if img.is_null() {
-        return Err("capture returned nothing (window gone or no Screen Recording permission?)".into());
-    }
+    let img = img.ok_or("capture returned nothing (window gone or no Screen Recording permission?)")?;
+    // SAFETY: a Create function's result is ours to release.
+    let img = unsafe { CFRetained::from_raw(img) };
     let (w, h) = match max_side {
         Some(side) => target_size(bounds, side),
-        None => unsafe { (CGImageGetWidth(img), CGImageGetHeight(img)) },
+        None => (CGImage::width(Some(&img)), CGImage::height(Some(&img))),
     };
-    let frame = unsafe { from_cgimage(img, bounds, w, h) };
-    unsafe { CGImageRelease(img) };
-    frame
+    from_cgimage(&img, bounds, w, h)
 }
 
-/// Draw a borrowed CGImage into a tightly packed frame of w×h.
-unsafe fn from_cgimage(img: CFTypeRef, bounds: Rect, w: usize, h: usize) -> Result<Frame, String> {
-    unsafe {
-        let cs = CGColorSpaceCreateDeviceRGB();
-        // RGBA, premultiplied last, 32-bit big endian.
-        // Draw directly into the final buffer. The context is released before
-        // the Vec is moved and never owns its storage.
-        let mut rgba = vec![0u8; w * h * 4];
-        let ctx = CGBitmapContextCreate(rgba.as_mut_ptr().cast(), w, h, 8, w * 4, cs, 1 | (4 << 12));
-        CGColorSpaceRelease(cs);
-        if ctx.is_null() {
-            return Err("bitmap context failed".into());
-        }
-        CGContextSetInterpolationQuality(ctx, 3);
-        CGContextDrawImage(ctx, CGRect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, img);
-        CGContextRelease(ctx);
-        Ok(Frame::new(w, h, rgba, bounds))
-    }
+/// Draw an image into a tightly packed frame of w×h.
+fn from_cgimage(img: &CGImage, bounds: Rect, w: usize, h: usize) -> Result<Frame, String> {
+    // Draw directly into the final buffer. The context is released before
+    // the Vec is moved and never owns its storage.
+    let mut rgba = vec![0u8; w * h * 4];
+    let rgb = CGColorSpace::new_device_rgb();
+    let ctx = unsafe { CGBitmapContextCreate(rgba.as_mut_ptr().cast(), w, h, 8, w * 4, rgb.as_deref(), RGBA) }.ok_or("bitmap context failed")?;
+    CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
+    CGContext::draw_image(Some(&ctx), cg_rect(Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }), Some(img));
+    drop(ctx);
+    Ok(Frame::new(w, h, rgba, bounds))
 }
 
 /// An image file's bytes, in any format ImageIO reads.
 pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
-    let data = objc2_core_foundation::CFData::from_bytes(bytes);
-    let unreadable = || "the image can't be read".to_string();
-    let frame = unsafe {
-        let source = CGImageSourceCreateWithData((&*data as *const objc2_core_foundation::CFData).cast(), std::ptr::null());
-        if source.is_null() {
-            return Err(unreadable());
-        }
-        let img = CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null());
-        CFRelease(source);
-        if img.is_null() {
-            return Err(unreadable());
-        }
-        let (w, h) = (CGImageGetWidth(img), CGImageGetHeight(img));
-        let frame = from_cgimage(img, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, w, h);
-        CGImageRelease(img);
-        frame?
+    const UNREADABLE: &str = "the image can't be read";
+    // SAFETY: what a Create function returns is ours to release.
+    let img = unsafe {
+        let source = CFRetained::from_raw(CGImageSourceCreateWithData(&CFData::from_bytes(bytes), std::ptr::null()).ok_or(UNREADABLE)?);
+        CFRetained::from_raw(CGImageSourceCreateImageAtIndex(&source, 0, std::ptr::null()).ok_or(UNREADABLE)?)
     };
+    let (w, h) = (CGImage::width(Some(&img)), CGImage::height(Some(&img)));
+    let frame = from_cgimage(&img, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, w, h)?;
     // Premultiplied: what is transparent lets white through.
     let mut px = frame.rgba().to_vec();
     for p in px.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] < 255) {
@@ -411,64 +311,36 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
             *c = c.saturating_add(white);
         }
     }
-    Ok(Frame::picture(frame.width, frame.height, px))
+    Ok(Frame::picture(w, h, px))
 }
 
 /// Only model observations and explicit shots need ImageIO. Keep the same
 /// device RGB, premultiplied-last layout and quality as the bitmap context.
 pub fn jpeg(frame: &Frame) -> Result<Vec<u8>, String> {
     let img = image_from_frame(frame)?;
-    unsafe { encode_jpeg(&*img as *const CGImage as CFTypeRef, 0.8) }
+    const UNAVAILABLE: &str = "jpeg encoder unavailable";
+    let data = CFMutableData::new(None, 0).ok_or(UNAVAILABLE)?;
+    // SAFETY: a Create function's result is ours to release, and the options
+    // are what ImageIO documents for this key.
+    let finished = unsafe {
+        let dest = CGImageDestinationCreateWithData(&data, &CFString::from_str("public.jpeg"), 1, std::ptr::null()).ok_or(UNAVAILABLE)?;
+        let dest = CFRetained::from_raw(dest);
+        let quality = CFDictionary::from_slices(&[kCGImageDestinationLossyCompressionQuality], &[&*CFNumber::new_f64(0.8)]);
+        CGImageDestinationAddImage(&dest, &img, quality.as_opaque());
+        CGImageDestinationFinalize(&dest)
+    };
+    if !finished || data.is_empty() { Err("jpeg encode failed".into()) } else { Ok(data.to_vec()) }
 }
 
 fn image_from_frame(frame: &Frame) -> Result<CFRetained<CGImage>, String> {
-    use objc2_core_foundation::CFData;
-    use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider};
-
     let data = CFData::from_bytes(frame.rgba());
     let provider = CGDataProvider::with_cf_data(Some(&data)).ok_or("image provider failed")?;
     let rgb = CGColorSpace::new_device_rgb().ok_or("RGB color space unavailable")?;
     unsafe {
         CGImage::new(frame.width, frame.height, 8, 32, frame.width * 4, Some(&rgb),
-            CGBitmapInfo(1 | (4 << 12)), Some(&provider), std::ptr::null(), false,
+            CGBitmapInfo(RGBA), Some(&provider), std::ptr::null(), false,
             CGColorRenderingIntent::RenderingIntentDefault)
     }.ok_or_else(|| "creating image for JPEG failed".into())
-}
-
-unsafe fn encode_jpeg(img: CFTypeRef, quality: f64) -> Result<Vec<u8>, String> {
-    unsafe {
-        let data = CFDataCreateMutable(std::ptr::null(), 0);
-        let ty = CFStringCreateWithCString(std::ptr::null(), c"public.jpeg".as_ptr(), UTF8);
-        let dest = CGImageDestinationCreateWithData(data, ty, 1, std::ptr::null());
-        CFRelease(ty);
-        if dest.is_null() {
-            CFRelease(data);
-            return Err("jpeg encoder unavailable".into());
-        }
-        let q = CFNumberCreate(std::ptr::null(), 13, &quality as *const f64 as *const c_void);
-        let keys = [kCGImageDestinationLossyCompressionQuality];
-        let vals = [q];
-        let props = CFDictionaryCreate(
-            std::ptr::null(),
-            keys.as_ptr(),
-            vals.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks as *const _ as *const c_void,
-            &kCFTypeDictionaryValueCallBacks as *const _ as *const c_void,
-        );
-        CGImageDestinationAddImage(dest, img, props);
-        let ok = CGImageDestinationFinalize(dest);
-        CFRelease(props);
-        CFRelease(q);
-        CFRelease(dest);
-        if !ok || CFDataGetLength(data) == 0 {
-            CFRelease(data);
-            return Err("jpeg encode failed".into());
-        }
-        let out = std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize).to_vec();
-        CFRelease(data);
-        Ok(out)
-    }
 }
 
 /// The front-most normal window containing global point (x, y).
@@ -496,7 +368,7 @@ mod tests {
         ];
         let original = Frame::new(3, 2, pixels, bounds);
         let img = image_from_frame(&original).unwrap();
-        let result = unsafe { from_cgimage(&*img as *const CGImage as CFTypeRef, bounds, 3, 2) }.unwrap();
+        let result = from_cgimage(&img, bounds, 3, 2).unwrap();
         assert_eq!(result.rgba(), original.rgba());
     }
 

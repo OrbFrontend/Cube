@@ -3,7 +3,7 @@
 //! pacat, which PipeWire serves too, else ALSA's arecord and aplay), so
 //! building needs no system libraries.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What `record` returns: Whisper's rate.
 pub const RECORD_RATE: u32 = 16_000;
@@ -183,14 +183,31 @@ const NO_SOUND: &str = "No sound from the microphone: check that one is connecte
 /// Record from the default microphone until you stop talking, `stop` says so,
 /// or `max` passes: 16 kHz mono samples in [-1, 1], and why it ended.
 /// `on` hears of pauses meanwhile; it must not take long.
-pub fn record(stop: &dyn Fn() -> bool, max: Duration, on: &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String> {
-    imp::record(stop, max, on)
-}
+pub use imp::record;
 
 /// Play 16-bit mono `samples` at `rate` on the default output, until they end
 /// or `stop` says so.
-pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
-    imp::play(samples, rate, stop)
+pub use imp::play;
+
+/// What `record` does with a microphone: `more` waits a little and gives what
+/// it heard meanwhile, at `rate`.
+fn listen(rate: u32, stop: &dyn Fn() -> bool, max: Duration, on: &mut dyn FnMut(Moment), mut more: impl FnMut() -> Result<Vec<f32>, String>) -> Result<(Vec<f32>, Ended), String> {
+    let mut talk = Talk::new(rate);
+    let start = Instant::now();
+    let ended = loop {
+        let ended = talk.feed(&more()?)?;
+        talk.tell(on);
+        if let Some(e) = ended {
+            break e;
+        }
+        if stop() {
+            break Ended::Stopped;
+        }
+        if start.elapsed() >= max {
+            break Ended::TimeUp;
+        }
+    };
+    Ok((talk.recording(), ended))
 }
 
 /// Mono audio from `from` Hz to `to` Hz: windowed sinc, low-passed below the
@@ -270,11 +287,8 @@ mod imp {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{SampleFormat, Stream, StreamConfig};
 
-    use super::{Ended, Moment, Talk, resample};
-
-    fn err(e: impl std::fmt::Display) -> String {
-        e.to_string()
-    }
+    use super::{Ended, Moment, listen, resample};
+    use crate::whisper::err;
 
     /// An input stream that mixes to mono into `into`.
     fn input(device: &cpal::Device, config: StreamConfig, format: SampleFormat, into: Arc<Mutex<Vec<f32>>>) -> Result<Stream, String> {
@@ -309,25 +323,10 @@ mod imp {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let stream = input(&device, supported.config(), supported.sample_format(), buf.clone())?;
         stream.play().map_err(err)?;
-        let mut talk = Talk::new(rate);
-        let start = Instant::now();
-        let ended = loop {
+        listen(rate, stop, max, on, || {
             std::thread::sleep(Duration::from_millis(30));
-            let new = std::mem::take(&mut *buf.lock().unwrap());
-            let ended = talk.feed(&new)?;
-            talk.tell(on);
-            if let Some(e) = ended {
-                break e;
-            }
-            if stop() {
-                break Ended::Stopped;
-            }
-            if start.elapsed() >= max {
-                break Ended::TimeUp;
-            }
-        };
-        drop(stream);
-        Ok((talk.recording(), ended))
+            Ok(std::mem::take(&mut *buf.lock().unwrap()))
+        })
     }
 
     pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
@@ -387,14 +386,14 @@ mod imp {
     use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use super::{Ended, Moment, RECORD_RATE, Talk};
+    use super::{Ended, Moment, RECORD_RATE, listen};
 
     /// The first of these commands that runs.
-    fn spawn(tries: &[Vec<String>], stdin: bool) -> Result<Child, String> {
+    fn spawn(tries: &[&[&str]], stdin: bool) -> Result<Child, String> {
         for args in tries {
-            let mut cmd = Command::new(&args[0]);
+            let mut cmd = Command::new(args[0]);
             cmd.args(&args[1..]).stderr(Stdio::null());
             if stdin {
                 cmd.stdin(Stdio::piped()).stdout(Stdio::null());
@@ -407,20 +406,16 @@ mod imp {
                 Err(e) => return Err(format!("{}: {e}", args[0])),
             }
         }
-        let names: Vec<&str> = tries.iter().map(|a| a[0].as_str()).collect();
+        let names: Vec<&str> = tries.iter().map(|a| a[0]).collect();
         Err(format!("No audio tool found: install {} (PulseAudio or PipeWire's pulseaudio-utils, or ALSA's alsa-utils)", names.join(" or ")))
-    }
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
     }
 
     pub fn record(stop: &dyn Fn() -> bool, max: Duration, on: &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String> {
         let rate = RECORD_RATE.to_string();
         let mut child = spawn(
             &[
-                args(&["parec", "--format=s16le", &format!("--rate={rate}"), "--channels=1", "--latency-msec=30"]),
-                args(&["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", "1"]),
+                &["parec", "--format=s16le", &format!("--rate={rate}"), "--channels=1", "--latency-msec=30"],
+                &["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", "1"],
             ],
             false,
         )?;
@@ -434,56 +429,29 @@ mod imp {
                 }
             }
         });
-        let mut talk = Talk::new(RECORD_RATE);
-        let mut odd: Option<u8> = None;
-        let start = Instant::now();
-        let ended = loop {
-            let bytes = match rx.recv_timeout(Duration::from_millis(30)) {
-                Ok(b) => b,
-                Err(mpsc::RecvTimeoutError::Timeout) => vec![],
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("The recording tool stopped: check the microphone".into());
-                }
-            };
-            let mut bytes = bytes;
-            if let Some(b) = odd.take() {
-                bytes.insert(0, b);
+        // Half a sample can come at the end of a piece.
+        let mut bytes = vec![];
+        let heard = listen(RECORD_RATE, stop, max, on, || {
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(b) => bytes.extend(b),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("The recording tool stopped: check the microphone".into()),
             }
-            if bytes.len() % 2 == 1 {
-                odd = bytes.pop();
-            }
-            let new: Vec<f32> = bytes.chunks(2).map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0).collect();
-            let ended = talk.feed(&new);
-            talk.tell(on);
-            match ended {
-                Ok(Some(e)) => break e,
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(e);
-                }
-            }
-            if stop() {
-                break Ended::Stopped;
-            }
-            if start.elapsed() >= max {
-                break Ended::TimeUp;
-            }
-        };
+            let new = bytes.as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s) as f32 / 32768.0).collect();
+            bytes.drain(..bytes.len() / 2 * 2);
+            Ok(new)
+        });
         let _ = child.kill();
         let _ = child.wait();
-        Ok((talk.samples, ended))
+        heard
     }
 
     pub fn play(samples: &[i16], rate: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
         let r = rate.to_string();
         let mut child = spawn(
             &[
-                args(&["pacat", "--format=s16le", &format!("--rate={r}"), "--channels=1"]),
-                args(&["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", &r, "-c", "1"]),
+                &["pacat", "--format=s16le", &format!("--rate={r}"), "--channels=1"],
+                &["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", &r, "-c", "1"],
             ],
             true,
         )?;
@@ -546,12 +514,13 @@ mod tests {
     #[test]
     fn a_pause_after_speech_ends_it() {
         let rate = 48_000;
-        let mut audio = noise(rate, 0.5, 0.002);
-        audio.extend(tone(rate, 1.0, 0.3));
-        audio.extend(noise(rate, 3.0, 0.002));
-        let (ended, at) = run(rate, &audio).unwrap().unwrap();
-        assert_eq!(ended, Ended::Paused);
-        assert!((2.6..2.9).contains(&at), "1.2 s after the speech ended at 1.5 s: {at}");
+        let audio = [noise(rate, 0.5, 0.002), tone(rate, 1.0, 0.3), noise(rate, 3.0, 0.002)].concat();
+        // Typing after it doesn't keep it open.
+        for audio in [typing_over(rate, audio.clone(), 1.6), audio] {
+            let (ended, at) = run(rate, &audio).unwrap().unwrap();
+            assert_eq!(ended, Ended::Paused);
+            assert!((2.6..2.9).contains(&at), "1.2 s after the speech ended at 1.5 s: {at}");
+        }
     }
 
     #[test]
@@ -646,15 +615,6 @@ mod tests {
         assert_eq!(run(rate, &noise(rate, 10.0, 0.15)).unwrap().unwrap().0, Ended::NothingSaid);
     }
 
-    #[test]
-    fn a_click_isnt_speech() {
-        let rate = 16_000;
-        let mut audio = noise(rate, 0.5, 0.002);
-        audio.extend(tone(rate, 0.04, 0.5));
-        audio.extend(noise(rate, 9.0, 0.002));
-        assert_eq!(run(rate, &audio).unwrap().unwrap().0, Ended::NothingSaid);
-    }
-
     /// `audio` with a loud 1 ms key tap every 150 ms from `from` seconds on.
     fn typing_over(rate: u32, mut audio: Vec<f32>, from: f64) -> Vec<f32> {
         let (start, every, tap) = ((rate as f64 * from) as usize, rate as usize * 150 / 1000, rate as usize / 1000);
@@ -667,22 +627,12 @@ mod tests {
     }
 
     #[test]
-    fn typing_isnt_speech() {
-        for rate in [16_000, 48_000] {
-            let audio = typing_over(rate, noise(rate, 10.0, 0.002), 0.5);
+    fn a_click_or_typing_isnt_speech() {
+        let click = [noise(16_000, 0.5, 0.002), tone(16_000, 0.04, 0.5), noise(16_000, 9.0, 0.002)].concat();
+        let typing = |rate| (rate, typing_over(rate, noise(rate, 10.0, 0.002), 0.5));
+        for (rate, audio) in [(16_000, click), typing(16_000), typing(48_000)] {
             assert_eq!(run(rate, &audio).unwrap().unwrap().0, Ended::NothingSaid);
         }
-    }
-
-    #[test]
-    fn typing_after_speech_doesnt_keep_it_open() {
-        let rate = 48_000;
-        let mut audio = noise(rate, 0.5, 0.002);
-        audio.extend(tone(rate, 1.0, 0.3));
-        audio.extend(noise(rate, 3.0, 0.002));
-        let (ended, at) = run(rate, &typing_over(rate, audio, 1.6)).unwrap().unwrap();
-        assert_eq!(ended, Ended::Paused);
-        assert!((2.6..2.9).contains(&at), "{at}");
     }
 
     #[test]
@@ -722,7 +672,7 @@ mod tests {
     fn resampling_keeps_a_tone_and_drops_what_cant_fit() {
         let low = resample(&tone(48_000, 1.0, 0.5), 48_000, 16_000);
         assert_eq!(low.len(), 16_000);
-        let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt();
+        let rms = |s: &[f32]| rms(s, f32::INFINITY);
         // 440 Hz keeps its level (0.5 / √2), away from the edges.
         assert!((rms(&low[1000..15000]) - 0.3536).abs() < 0.01, "{}", rms(&low[1000..15000]));
         // 12 kHz is above 16 kHz's Nyquist: gone, not folded down to 4 kHz.

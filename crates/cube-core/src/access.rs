@@ -85,19 +85,11 @@ impl Level {
     pub const ALL: [Self; 3] = [Self::Block, Self::Ask, Self::Allow];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Block => "Block",
-            Self::Ask => "Ask",
-            Self::Allow => "Allow",
-        }
+        ["Block", "Ask", "Allow"][self as usize]
     }
 
     fn name(self) -> &'static str {
-        match self {
-            Self::Block => "block",
-            Self::Ask => "ask",
-            Self::Allow => "allow",
-        }
+        ["block", "ask", "allow"][self as usize]
     }
 }
 
@@ -872,7 +864,7 @@ impl Access {
                 match std::fs::symlink_metadata(s) {
                     // At the top, a link is there by name already.
                     Ok(m) if m.is_symlink() && s.parent() != Some(Path::new("/")) => d.open(s, Point::Link(std::fs::read_link(s).map_err(failed)?)),
-                    Ok(m) if m.is_dir() => d.open(s, real_at(s.canonicalize().map_err(failed)?, false)),
+                    Ok(m) if m.is_dir() => d.open(s, real(s.canonicalize().map_err(failed)?, false)),
                     _ => {}
                 }
             }
@@ -889,7 +881,7 @@ impl Access {
             if let Some(home) = home {
                 d.way(home);
                 for p in PRIVATE {
-                    d.open(&home.join(p), real_at(private.join("home").join(p), true));
+                    d.open(&home.join(p), real(private.join("home").join(p), true));
                 }
                 // Where it leads, too: dotfiles are often links.
                 let mut program = |p: &Path, files_only: bool| {
@@ -900,7 +892,7 @@ impl Access {
                     }
                     let folder = at.is_dir();
                     for p in [Some(p), Some(&*at).filter(|at| *at != p && folder)].into_iter().flatten() {
-                        d.open(p, real_at(at.clone(), write));
+                        d.open(p, real(at.clone(), write));
                         if files_only {
                             d.shut_folders(p, &at);
                         }
@@ -917,14 +909,14 @@ impl Access {
                 // No commit has an author without these.
                 for p in [".gitconfig", ".config/git"].map(|p| home.join(p)) {
                     if let Ok(at) = p.canonicalize() {
-                        d.open(&p, real_at(at, write));
+                        d.open(&p, real(at, write));
                     }
                 }
             }
         }
         if !MAC {
-            d.open(Path::new("/tmp"), real_at(private.join("tmp"), true));
-            d.open(Path::new("/var/tmp"), if all { real_at(private.join("tmp"), true) } else { Point::Link("/tmp".into()) });
+            d.open(Path::new("/tmp"), real(private.join("tmp"), true));
+            d.open(Path::new("/var/tmp"), if all { real(private.join("tmp"), true) } else { Point::Link("/tmp".into()) });
         }
         for (p, write) in &opened {
             if p != Path::new("/") {
@@ -962,7 +954,7 @@ impl Access {
         for w in self.session_folders() {
             d.open(&w, real(&w, true));
         }
-        d.open(work, real_at(real_work, true));
+        d.open(work, real(real_work, true));
         if !all && !MAC && let Some(home) = home {
             self.caches(&mut d, home, &private, needs);
         }
@@ -1181,9 +1173,9 @@ impl Access {
             }
             let point = match (d.plan.points.get(&path), layers()) {
                 (Some(Point::Real { at, write: false }), true) => Point::Over { at: at.clone(), changes: own.join("changes"), scratch: own.join("scratch") },
-                (Some(Point::Real { write: false, .. }), false) => real_at(own.join("changes"), true),
+                (Some(Point::Real { write: false, .. }), false) => real(own.join("changes"), true),
                 // None yet: the first one is this session's.
-                (None, _) if closed => real_at(own.join("changes"), true),
+                (None, _) if closed => real(own.join("changes"), true),
                 _ => continue,
             };
             d.open(&path, point);
@@ -1378,11 +1370,8 @@ impl Access {
         let names = WINDOWS && self.levels.get(Privilege::Write) == Level::Allow && self.levels.get(Privilege::Read) != Level::Allow;
         let offered = FORMS.iter().filter(|(kind, ..)| match *kind {
             "write" => (ask(Privilege::Write) || names) && self.levels.get(Privilege::Read) != Level::Block,
-            "read" => ask(Privilege::Read),
-            "network" => ask(Privilege::Network),
-            "desktop" => ask(Privilege::Desktop),
-            "env" => ask(Privilege::Env),
-            _ => !self.levels.any(Level::Block) && self.levels.any(Level::Ask),
+            "everything" => !self.levels.any(Level::Block) && self.levels.any(Level::Ask),
+            one => Privilege::ALL.into_iter().any(|p| name(p) == one && ask(p)),
         });
         let list: Vec<String> = offered.map(|(_, form, what)| format!("{form} ({what})")).collect();
         (!list.is_empty()).then(|| format!("List any extra permissions the command needs. Cube asks the user to approve them together. Use one string per permission, choosing from {}.", list.join(", ")))
@@ -1548,12 +1537,8 @@ fn usual(p: &Path) -> PathBuf {
     }
 }
 
-fn real(at: &Path, write: bool) -> Point {
+fn real(at: impl Into<PathBuf>, write: bool) -> Point {
     Point::Real { at: at.into(), write }
-}
-
-fn real_at(at: PathBuf, write: bool) -> Point {
-    Point::Real { at, write }
 }
 
 fn write_reaches(plan: &Plan, p: &Path) -> bool {
@@ -1799,7 +1784,7 @@ impl Draft<'_> {
                 self.put(link.to_path_buf(), Point::Link(to));
             }
         }
-        self.open(&private.join("tmp"), real(&private.join("tmp"), true));
+        self.open(&private.join("tmp"), real(private.join("tmp"), true));
         if home.is_some() {
             self.open(&own, real(&own, false));
             self.plan.points.append(&mut stands);
@@ -1930,13 +1915,13 @@ mod tests {
     /// Agents of one session share a private folder, and start commands at once.
     #[test]
     fn places_can_be_made_by_several_at_once() {
-        let top = std::env::temp_dir().join(format!("cube-places-{}", std::process::id()));
+        let top = crate::testing::Temp::new("cube-places");
         // What is in the way at `a/b`, from a command: nothing, a file, a folder.
         type InTheWay = fn(&Path);
         let in_the_way: [InTheWay; 3] = [|_| {}, |a| std::fs::write(a.join("b"), "x").unwrap(), |a| std::fs::create_dir_all(a.join("b/c")).unwrap()];
         for round in 0..300 {
             let (dir, put) = (round % 2 == 0, in_the_way[round % 3]);
-            let _ = std::fs::remove_dir_all(&top);
+            let _ = std::fs::remove_dir_all(&*top);
             std::fs::create_dir_all(top.join("a")).unwrap();
             put(&top.join("a"));
             let start = std::sync::Barrier::new(8);
@@ -1948,7 +1933,6 @@ mod tests {
             let m = std::fs::symlink_metadata(top.join("a/b")).unwrap();
             assert!(if dir { m.is_dir() } else { m.is_file() }, "round {round}");
         }
-        let _ = std::fs::remove_dir_all(&top);
     }
 
     #[test]

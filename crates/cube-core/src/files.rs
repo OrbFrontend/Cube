@@ -382,7 +382,7 @@ mod tests {
     /// files bring, wherever in the repository the command worked.
     #[test]
     fn edits_in_the_repository_stand_apart() {
-        let repo = std::env::temp_dir().join(format!("cube-edits-{}", std::process::id()));
+        let repo = crate::testing::Temp::new("cube-edits");
         for d in [".git/refs", ".git/objects", "src", "target/x"] {
             std::fs::create_dir_all(repo.join(d)).unwrap();
         }
@@ -396,6 +396,5 @@ mod tests {
         assert_eq!(f.log["created"][0], json!(repo.join("src/new.rs")), "kept in the audit log");
         assert_eq!(line(&seen("src").edits), format!("changed {} +3 -1 · created new.rs", repo.join("zoo.md").display()));
         assert_eq!(line(&seen("target/x").edits), "created 60 in ./", "it worked there");
-        std::fs::remove_dir_all(repo).unwrap();
     }
 }

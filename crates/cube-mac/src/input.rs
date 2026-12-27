@@ -2,90 +2,51 @@
 //! `CGEventPostToPid`. The user's focus and cursor are untouched; some apps
 //! ignore events while they are not frontmost (to be mapped in M2).
 
-use std::ffi::c_void;
 pub use cube_frame::input::{Button, Route, TAP};
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit, CGWarpMouseCursorPosition,
+};
 use std::thread::sleep;
 use std::time::Duration;
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventSourceCreate(state: i32) -> *mut c_void;
-    fn CGEventCreateKeyboardEvent(src: *mut c_void, key: u16, down: bool) -> *mut c_void;
-    fn CGEventKeyboardSetUnicodeString(ev: *mut c_void, len: usize, s: *const u16);
-    fn CGEventSetFlags(ev: *mut c_void, flags: u64);
-    fn CGEventPostToPid(pid: i32, ev: *mut c_void);
-}
-unsafe extern "C" {
-    fn CFRelease(cf: *const c_void);
-}
+type Event = CFRetained<CGEvent>;
 
-/// An event source with private state (kCGEventSourceStatePrivate): no
-/// modifier state shared with the user.
-struct Source(*mut c_void);
-
-impl Source {
-    fn new() -> Result<Self, String> {
-        let src = unsafe { CGEventSourceCreate(-1) };
-        if src.is_null() {
-            return Err("macOS couldn't create an input event source".into());
-        }
-        Ok(Self(src))
-    }
+/// An event source with private state: no modifier state shared with the user.
+fn source() -> Result<CFRetained<CGEventSource>, String> {
+    CGEventSource::new(CGEventSourceStateID::Private).ok_or("macOS couldn't create an input event source".into())
 }
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0) };
-    }
-}
-
-const CMD: u64 = 0x0010_0000;
-const SHIFT: u64 = 0x0002_0000;
-const OPT: u64 = 0x0008_0000;
-const CTRL: u64 = 0x0004_0000;
 
 /// ANSI keycodes for a US layout.
 fn keycode(name: &str) -> Option<u16> {
+    // Contiguous runs in ANSI keycode order. Code 10 is the ISO section key.
+    if let [ch] = name.as_bytes() {
+        let runs = [(0, "asdfhgzxcv"), (11, "bqweryt123465=97-80]ou[ip"), (37, "lj'k;\\,/nm."), (50, "`")];
+        return runs.iter().find_map(|(first, keys)| keys.bytes().position(|c| c == *ch).map(|i| first + i as u16));
+    }
     Some(match name {
-        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9,
-        "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15, "y" => 16, "t" => 17, "1" => 18, "2" => 19,
-        "3" => 20, "4" => 21, "6" => 22, "5" => 23, "=" => 24, "9" => 25, "7" => 26, "-" => 27, "8" => 28,
-        "0" => 29, "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35, "return" | "enter" => 36,
-        "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42, "," => 43, "/" => 44, "n" => 45,
-        "m" => 46, "." => 47, "tab" => 48, "space" => 49, "`" => 50, "delete" | "backspace" => 51,
+        "return" | "enter" => 36, "tab" => 48, "space" => 49, "delete" | "backspace" => 51,
         "escape" | "esc" => 53, "left" => 123, "right" => 124, "down" => 125, "up" => 126,
         "home" => 115, "end" => 119, "pageup" | "page_up" => 116, "pagedown" | "page_down" => 121,
         "forwarddelete" | "fwddelete" | "del" => 117,
-        "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97, "f7" => 98, "f8" => 100,
-        "f9" => 101, "f10" => 109, "f11" => 103, "f12" => 111,
-        _ => return None,
+        _ => return cube_frame::input::function_key(name, [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]),
     })
 }
 
 /// Parse "cmd+shift+n" into (flags, keycode).
-fn parse_combo(combo: &str) -> Result<(u64, u16), String> {
-    let mut flags = 0;
+fn parse_combo(combo: &str) -> Result<(CGEventFlags, u16), String> {
+    let mut flags = CGEventFlags::empty();
     let mut key = None;
     for part in combo.to_lowercase().split('+').map(str::trim) {
         match part {
-            "cmd" | "command" | "meta" => flags |= CMD,
-            "shift" => flags |= SHIFT,
-            "opt" | "option" | "alt" => flags |= OPT,
-            "ctrl" | "control" => flags |= CTRL,
+            "cmd" | "command" | "meta" => flags |= CGEventFlags::MaskCommand,
+            "shift" => flags |= CGEventFlags::MaskShift,
+            "opt" | "option" | "alt" => flags |= CGEventFlags::MaskAlternate,
+            "ctrl" | "control" => flags |= CGEventFlags::MaskControl,
             k => key = Some(keycode(k).ok_or_else(|| format!("unknown key {k:?}"))?),
         }
     }
     Ok((flags, key.ok_or("combo has no key")?))
-}
-
-// Own both events before posting a press, so a failed allocation can't leave it held.
-struct Event(*mut c_void);
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0) };
-    }
 }
 
 /// How long a typed key stays down.
@@ -93,20 +54,16 @@ const TYPE_DOWN: Duration = Duration::from_millis(8);
 
 /// A key down, `down` later its release. The release goes even when the
 /// wait ends early: you pressed a key, or cancelled Cube.
-fn post_key(pid: i32, src: &Source, code: u16, flags: u64, text: Option<&[u16]>, down: Duration) -> Result<(), String> {
+fn post_key(pid: i32, src: &CGEventSource, code: u16, flags: CGEventFlags, text: Option<&[u16]>, down: Duration) -> Result<(), String> {
     let make = |down| -> Result<Event, String> {
-        unsafe {
-            let ev = CGEventCreateKeyboardEvent(src.0, code, down);
-            if ev.is_null() {
-                return Err("macOS couldn't create a keyboard event".into());
-            }
-            CGEventSetFlags(ev, flags);
-            if let Some(t) = text {
-                CGEventKeyboardSetUnicodeString(ev, t.len(), t.as_ptr());
-            }
-            Ok(Event(ev))
+        let ev = CGEvent::new_keyboard_event(Some(src), code, down).ok_or("macOS couldn't create a keyboard event")?;
+        CGEvent::set_flags(Some(&ev), flags);
+        if let Some(t) = text {
+            unsafe { CGEvent::keyboard_set_unicode_string(Some(&ev), t.len() as _, t.as_ptr()) };
         }
+        Ok(ev)
     };
+    // Own both events before posting a press, so a failed allocation can't leave it held.
     let (press, release) = (make(true)?, make(false)?);
     post(Route::Pid(pid), press);
     let since = crate::watch::now();
@@ -120,7 +77,7 @@ fn post_key(pid: i32, src: &Source, code: u16, flags: u64, text: Option<&[u16]>,
 /// checks keys once a frame sees it), then let go.
 pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
     let (flags, code) = parse_combo(combo)?;
-    post_key(pid, &Source::new()?, code, flags, None, hold.max(TAP))
+    post_key(pid, &*source()?, code, flags, None, hold.max(TAP))
 }
 
 /// UTF-16 units per keyboard event: several characters ride on one event
@@ -179,14 +136,14 @@ fn type_chunks(line: &str, alone: bool) -> Vec<Vec<u16>> {
 /// Type text as Unicode keyboard events (layout independent). Newlines become Return.
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     use unicode_segmentation::UnicodeSegmentation;
-    let src = Source::new()?;
+    let src = source()?;
     let alone = !text.chars().any(char::is_alphabetic) || text.graphemes(true).filter(|g| !matches!(*g, "\n" | "\r\n")).nth(ONE_EACH).is_none();
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
-            post_key(pid, &src, 36, 0, None, TYPE_DOWN)?;
+            post_key(pid, &src, 36, CGEventFlags::empty(), None, TYPE_DOWN)?;
         }
         for chunk in type_chunks(line.strip_suffix('\r').unwrap_or(line), alone) {
-            post_key(pid, &src, 0, 0, Some(&chunk), TYPE_DOWN)?;
+            post_key(pid, &src, 0, CGEventFlags::empty(), Some(&chunk), TYPE_DOWN)?;
         }
     }
     Ok(())
@@ -194,27 +151,17 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
 
 // ---- mouse ------------------------------------------------------------------
 
+// Not in objc2-core-graphics without a feature that Cargo.lock doesn't have.
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGEventCreateMouseEvent(src: *mut c_void, ty: u32, at: CGPoint, button: u32) -> *mut c_void;
-    fn CGEventCreateScrollWheelEvent2(src: *mut c_void, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> *mut c_void;
-    fn CGEventSetLocation(ev: *mut c_void, at: CGPoint);
-    fn CGEventSetIntegerValueField(ev: *mut c_void, field: u32, v: i64);
-    fn CGEventPost(tap: u32, ev: *mut c_void);
-    fn CGEventCreate(src: *mut c_void) -> *mut c_void;
-    fn CGEventGetLocation(ev: *mut c_void) -> CGPoint;
-    fn CGWarpMouseCursorPosition(at: CGPoint) -> i32;
-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+    fn CGEventPostToPid(pid: i32, ev: &CGEvent);
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
 }
 
-const MOUSE_EVENT_CLICK_STATE: u32 = 1;
-
 fn post(route: Route, ev: Event) {
-    unsafe {
-        match route {
-            Route::Pid(pid) => CGEventPostToPid(pid, ev.0),
-            Route::Global => CGEventPost(0 /* kCGHIDEventTap */, ev.0),
-        }
+    match route {
+        Route::Pid(pid) => unsafe { CGEventPostToPid(pid, &ev) },
+        Route::Global => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev)),
     }
 }
 
@@ -227,44 +174,32 @@ pub fn set_target_window(id: u32) {
     TARGET_WINDOW.store(id, std::sync::atomic::Ordering::Relaxed);
 }
 
-const WINDOW_UNDER_POINTER: u32 = 91;
-const WINDOW_UNDER_POINTER_THAT_CAN_HANDLE: u32 = 92;
-
-fn mouse(route: Route, src: &Source, ty: u32, x: f64, y: f64, button: Button, clicks: i64) -> Result<Event, String> {
-    let ev = unsafe { CGEventCreateMouseEvent(src.0, ty, CGPoint { x, y }, if button == Button::Left { 0 } else { 1 }) };
-    if ev.is_null() {
-        return Err("macOS couldn't create a mouse event".into());
-    }
+fn mouse(route: Route, src: &CGEventSource, ty: CGEventType, x: f64, y: f64, button: Button, clicks: i64) -> Result<Event, String> {
+    let button = if button == Button::Left { CGMouseButton::Left } else { CGMouseButton::Right };
+    let ev = CGEvent::new_mouse_event(Some(src), ty, CGPoint { x, y }, button).ok_or("macOS couldn't create a mouse event")?;
+    let set = |field, v| CGEvent::set_integer_value_field(Some(&ev), field, v);
     if clicks > 0 {
-        unsafe { CGEventSetIntegerValueField(ev, MOUSE_EVENT_CLICK_STATE, clicks) };
+        set(CGEventField::MouseEventClickState, clicks);
     }
     let win = TARGET_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
     if win != 0 && matches!(route, Route::Pid(_)) {
-        unsafe {
-            CGEventSetIntegerValueField(ev, WINDOW_UNDER_POINTER, win as i64);
-            CGEventSetIntegerValueField(ev, WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, win as i64);
-        }
+        set(CGEventField::MouseEventWindowUnderMousePointer, win as i64);
+        set(CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent, win as i64);
     }
-    Ok(Event(ev))
+    Ok(ev)
 }
 
 pub fn cursor_location() -> (f64, f64) {
-    unsafe {
-        let ev = CGEventCreate(std::ptr::null_mut());
-        if ev.is_null() {
-            return (f64::NAN, f64::NAN);
-        }
-        let p = CGEventGetLocation(ev);
-        CFRelease(ev);
-        (p.x, p.y)
-    }
+    let Some(ev) = CGEvent::new(None) else { return (f64::NAN, f64::NAN) };
+    let p = CGEvent::location(Some(&ev));
+    (p.x, p.y)
 }
 
 /// Click once or twice. `Route::Global` leaves the cursor at the point.
 pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) -> Result<(), String> {
-    let src = &Source::new()?;
-    let (down, up) = if button == Button::Left { (1, 2) } else { (3, 4) };
-    post(route, mouse(route, src, 5 /* moved */, x, y, button, 0)?);
+    let src = &source()?;
+    let (down, up) = if button == Button::Left { (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp) } else { (CGEventType::RightMouseDown, CGEventType::RightMouseUp) };
+    post(route, mouse(route, src, CGEventType::MouseMoved, x, y, button, 0)?);
     sleep(Duration::from_millis(30));
     for n in 1..=count {
         let press = mouse(route, src, down, x, y, button, n)?;
@@ -285,30 +220,21 @@ pub fn click(route: Route, x: f64, y: f64, button: Button, count: i64) -> Result
 /// Drag in small steps, leaving the cursor at (x2, y2).
 /// Global only: pid-posted mouse events are ignored on macOS 27.
 pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
-    let src = &Source::new()?;
+    let src = &source()?;
     let r = Route::Global;
-    post(r, mouse(r, src, 5, x1, y1, Button::Left, 0)?);
+    post(r, mouse(r, src, CGEventType::MouseMoved, x1, y1, Button::Left, 0)?);
     sleep(Duration::from_millis(40));
-    let press = mouse(r, src, 1, x1, y1, Button::Left, 1)?;
-    let release = mouse(r, src, 2, x2, y2, Button::Left, 1)?;
+    let press = mouse(r, src, CGEventType::LeftMouseDown, x1, y1, Button::Left, 1)?;
+    let release = mouse(r, src, CGEventType::LeftMouseUp, x2, y2, Button::Left, 1)?;
     post(r, press);
-    sleep(Duration::from_millis(80));
-    let steps = 16;
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        let (x, y) = (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
-        match mouse(r, src, 6 /* left dragged */, x, y, Button::Left, 0) {
-            Ok(ev) => post(r, ev),
-            Err(e) => {
-                unsafe { CGEventSetLocation(release.0, CGPoint { x, y }) };
-                post(r, release);
-                return Err(e);
-            }
-        }
-        sleep(Duration::from_millis(16));
-    }
-    sleep(Duration::from_millis(60));
+    let dragged = cube_frame::input::drag_path((x1, y1), (x2, y2), |_, (x, y)| {
+        let ev = mouse(r, src, CGEventType::LeftMouseDragged, x, y, Button::Left, 0)
+            .inspect_err(|_| CGEvent::set_location(Some(&release), CGPoint { x, y }))?;
+        post(r, ev);
+        Ok(())
+    });
     post(r, release);
+    dragged?;
     mark_our_input();
     Ok(())
 }
@@ -319,7 +245,7 @@ pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     if was.0.is_nan() {
         return Err("macOS couldn't read the pointer position".into());
     }
-    post(Route::Global, mouse(Route::Global, &Source::new()?, 5, x, y, Button::Left, 0)?);
+    post(Route::Global, mouse(Route::Global, &*source()?, CGEventType::MouseMoved, x, y, Button::Left, 0)?);
     mark_our_input();
     Ok(was)
 }
@@ -329,10 +255,8 @@ pub fn warp(x: f64, y: f64) {
     if x.is_nan() || y.is_nan() {
         return;
     }
-    unsafe {
-        CGWarpMouseCursorPosition(CGPoint { x, y });
-        CGAssociateMouseAndMouseCursorPosition(true);
-    }
+    CGWarpMouseCursorPosition(CGPoint { x, y });
+    unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
     mark_our_input();
 }
 
@@ -342,15 +266,12 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
     if dy == 0 {
         return Ok(());
     }
-    let src = &Source::new()?;
-    post(route, mouse(route, src, 5, x, y, Button::Left, 0)?);
+    let src = &source()?;
+    post(route, mouse(route, src, CGEventType::MouseMoved, x, y, Button::Left, 0)?);
     for step in cube_frame::input::scroll_steps(-i64::from(dy), 1) {
-        let ev = unsafe { CGEventCreateScrollWheelEvent2(src.0, 0 /* pixel */, 1, step, 0, 0) };
-        if ev.is_null() {
-            return Err("macOS couldn't create a scroll event".into());
-        }
-        unsafe { CGEventSetLocation(ev, CGPoint { x, y }) };
-        post(route, Event(ev));
+        let ev = CGEvent::new_scroll_wheel_event2(Some(src), CGScrollEventUnit::Pixel, 1, step, 0, 0).ok_or("macOS couldn't create a scroll event")?;
+        CGEvent::set_location(Some(&ev), CGPoint { x, y });
+        post(route, ev);
         sleep(Duration::from_millis(16));
     }
     if route == Route::Global {
@@ -360,12 +281,6 @@ pub fn scroll(route: Route, x: f64, y: f64, dy: i32) -> Result<(), String> {
 }
 
 // ---- user activity ----------------------------------------------------------
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
-    fn CGEventSourceSecondsSinceLastEventType(state: i32, ty: u32) -> f64;
-}
 
 static LAST_POST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
@@ -382,7 +297,7 @@ fn tap_idle_secs(now: u64, start: u64, last: u64, hid: impl FnOnce() -> f64) -> 
 
 /// Seconds since the *user* last touched the mouse or keyboard.
 pub fn user_idle_secs() -> f64 {
-    let hid = || unsafe { CGEventSourceSecondsSinceLastEventType(1 /* HIDSystemState */, u32::MAX /* any input */) };
+    let hid = || CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, CGEventType(u32::MAX) /* any input */);
     if let Some((start, last)) = crate::watch::tap_times() {
         return tap_idle_secs(crate::watch::now(), start, last, hid);
     }
@@ -398,7 +313,7 @@ pub fn user_idle_secs() -> f64 {
 /// Wait until the user has been idle for `quiet` seconds, at most `max` seconds.
 pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
     cube_frame::wait_until(Duration::from_secs_f64(max), Duration::from_millis(100), || {
-        user_idle_secs() >= quiet && !(0..=2).any(|b| unsafe { CGEventSourceButtonState(0 /* combined session */, b) })
+        user_idle_secs() >= quiet && !(0..=2).any(|b| CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, CGMouseButton(b)))
     })
 }
 
@@ -416,10 +331,10 @@ mod tests {
 
     #[test]
     fn combos() {
-        assert_eq!(parse_combo("cmd+shift+n").unwrap(), (CMD | SHIFT, 45));
-        assert_eq!(parse_combo("Return").unwrap(), (0, 36));
-        assert_eq!(parse_combo("pagedown").unwrap(), (0, 121));
-        assert_eq!(parse_combo("ctrl+f5").unwrap(), (CTRL, 96));
+        assert_eq!(parse_combo("cmd+shift+n").unwrap(), (CGEventFlags::MaskCommand | CGEventFlags::MaskShift, 45));
+        assert_eq!(parse_combo("Return").unwrap(), (CGEventFlags::empty(), 36));
+        assert_eq!(parse_combo("pagedown").unwrap(), (CGEventFlags::empty(), 121));
+        assert_eq!(parse_combo("ctrl+f5").unwrap(), (CGEventFlags::MaskControl, 96));
         assert!(parse_combo("cmd").is_err());
         assert!(parse_combo("cmd+nope").is_err());
     }

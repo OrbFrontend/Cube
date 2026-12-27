@@ -128,9 +128,6 @@ impl Win {
     pub fn rect(&self) -> Rect {
         Rect { x: self.x, y: self.y, w: self.w, h: self.h }
     }
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        self.rect().contains(x, y)
-    }
 }
 
 #[derive(Deserialize, Debug, Clone)]

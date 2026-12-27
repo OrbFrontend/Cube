@@ -88,30 +88,25 @@ fn contents(file: &Path, left: &mut usize) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Temp;
 
     /// A folder with a repository in it, and a folder in that.
     struct Place {
         dir: PathBuf,
         repo: PathBuf,
         sub: PathBuf,
+        _temp: Temp,
     }
 
     impl Place {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("cube-project-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
-            std::fs::create_dir_all(dir.join("repo/a/b")).unwrap();
-            let dir = dir.canonicalize().unwrap();
+            let temp = Temp::new(&format!("cube-project-{name}"));
+            std::fs::create_dir_all(temp.join("repo/.git")).unwrap();
+            std::fs::create_dir_all(temp.join("repo/a/b")).unwrap();
+            let dir = temp.canonicalize().unwrap();
             #[cfg(windows)]
             let dir = platform::shell::plain_path(&dir);
-            Self { repo: dir.join("repo"), sub: dir.join("repo").join("a").join("b"), dir }
-        }
-    }
-
-    impl Drop for Place {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            Self { repo: dir.join("repo"), sub: dir.join("repo").join("a").join("b"), dir, _temp: temp }
         }
     }
 

@@ -32,6 +32,7 @@ const HOSTS: usize = 1000;
 const ASKED: usize = 20;
 
 /// Who a command may reach, and what came of asking.
+#[derive(Default)]
 pub(crate) struct Gate {
     /// The hosts that are open to it.
     hosts: Vec<String>,
@@ -79,7 +80,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Gate {
     pub(crate) fn new(hosts: Vec<String>, ask: Option<AskHost>, open: Arc<AtomicBool>) -> Arc<Self> {
-        Arc::new(Self { hosts, ask, open, decided: Mutex::default(), asking: Mutex::default(), waited: Mutex::default(), over: AtomicBool::new(false), servers: Mutex::default(), clients: Mutex::default(), left: Condvar::new(), trouble: Mutex::default() })
+        Arc::new(Self { hosts, ask, open, ..Self::default() })
     }
 
     /// Answer on `listener` until `end`.

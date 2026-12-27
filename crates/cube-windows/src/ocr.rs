@@ -7,6 +7,7 @@
 //! Frames are read enlarged (`UPSCALE`): the engine misses and misreads
 //! small UI text in Cube's downscaled JPEG frames. Lab note 22.
 
+use cube_frame::Rect;
 pub use cube_frame::ocr::TextMark;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode};
 use windows::Media::Ocr::OcrEngine;
@@ -17,10 +18,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 #[derive(Debug, Clone)]
 struct Word {
     text: String,
-    left: f64,
-    top: f64,
-    width: f64,
-    height: f64,
+    at: Rect,
 }
 
 fn err(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -77,7 +75,7 @@ pub fn recognize_at_scale(image: &[u8], enlargement: f64) -> Result<Vec<TextMark
         let mut ws = vec![];
         for w in line.Words().map_err(err("words"))? {
             let (Ok(r), Ok(t)) = (w.BoundingRect(), w.Text()) else { continue };
-            ws.push(Word { text: t.to_string_lossy(), left: r.X as f64, top: r.Y as f64, width: r.Width as f64, height: r.Height as f64 });
+            ws.push(Word { text: t.to_string_lossy(), at: Rect { x: r.X as f64, y: r.Y as f64, w: r.Width as f64, h: r.Height as f64 } });
         }
         lines.push(ws);
     }
@@ -86,25 +84,22 @@ pub fn recognize_at_scale(image: &[u8], enlargement: f64) -> Result<Vec<TextMark
 
 /// Join the words of each line into phrases, splitting at wide gaps.
 fn phrases(lines: &[Vec<Word>], pw: f64, ph: f64) -> Vec<TextMark> {
-    let near = |a: &Word, b: &Word| b.left - (a.left + a.width) <= a.height.max(b.height).max(8.0) * 1.2;
+    let near = |a: &Word, b: &Word| b.at.x - (a.at.x + a.at.w) <= a.at.h.max(b.at.h).max(8.0) * 1.2;
     let mut out: Vec<TextMark> = lines
         .iter()
         .flat_map(|words| words.chunk_by(near))
-        .map(|ws| {
-            let x0 = ws.iter().map(|w| w.left).fold(f64::INFINITY, f64::min);
-            let y0 = ws.iter().map(|w| w.top).fold(f64::INFINITY, f64::min);
-            let x1 = ws.iter().map(|w| w.left + w.width).fold(0.0, f64::max);
-            let y1 = ws.iter().map(|w| w.top + w.height).fold(0.0, f64::max);
+        .filter_map(|ws| {
+            let r = Rect::around(ws.iter().map(|w| w.at))?;
             // Languages without spaces (Chinese, Japanese) come back one character per word.
             let cjk = ws.iter().all(|w| w.text.chars().all(|c| c as u32 >= 0x2E80));
-            TextMark {
+            Some(TextMark {
                 text: ws.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(if cjk { "" } else { " " }),
-                x: x0 / pw * 1000.0,
-                y: y0 / ph * 1000.0,
-                w: (x1 - x0) / pw * 1000.0,
-                h: (y1 - y0) / ph * 1000.0,
+                x: r.x / pw * 1000.0,
+                y: r.y / ph * 1000.0,
+                w: r.w / pw * 1000.0,
+                h: r.h / ph * 1000.0,
                 confidence: 1.0,
-            }
+            })
         })
         .collect();
     // Reading order: top to bottom, then left to right.
@@ -118,7 +113,7 @@ mod tests {
 
     #[test]
     fn wide_gaps_split_a_line() {
-        let w = |t: &str, left: f64| Word { text: t.into(), left, top: 10.0, width: 30.0, height: 12.0 };
+        let w = |t: &str, left: f64| Word { text: t.into(), at: Rect { x: left, y: 10.0, w: 30.0, h: 12.0 } };
         let lines = vec![vec![w("Save", 0.0), w("As", 34.0), w("Cancel", 200.0)], vec![w("日", 0.0), w("本", 31.0)]];
         let marks = phrases(&lines, 1000.0, 1000.0);
         let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();

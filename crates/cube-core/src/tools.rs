@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Instant;
 use std::time::Duration;
@@ -135,48 +135,19 @@ const TIMEOUT_MAX: f64 = 600.0;
 /// Bytes of output the model is shown: about 10k tokens.
 const SHOWN: usize = 30_000;
 
-/// The shell commands run in, and how to start it without startup files.
-pub struct Shell {
-    #[cfg_attr(windows, allow(dead_code))]
-    pub path: PathBuf,
-    /// As the model is told: "zsh", "bash", "sh" or "Windows PowerShell".
-    pub name: &'static str,
-    /// Arguments before the command string.
-    #[cfg_attr(windows, allow(dead_code))]
-    args: &'static [&'static str],
-}
-
-/// macOS: /bin/zsh, which every macOS since 10.15 ships, `-f` so no rc file
-/// runs (/etc/zshenv still does; it can't be skipped and is absent by
-/// default).
-#[cfg(target_os = "macos")]
-pub fn shell() -> &'static Shell {
-    static SHELL: OnceLock<Shell> = OnceLock::new();
-    SHELL.get_or_init(|| Shell { path: "/bin/zsh".into(), name: "zsh", args: &["-f", "-c"] })
-}
-
 /// Linux: bash wherever it is (NixOS has no /bin/bash), else POSIX sh
 /// (Alpine and other minimal systems). Non-interactive bash reads only
 /// $BASH_ENV and sh only $ENV; the command is started without both.
 #[cfg(target_os = "linux")]
-pub fn shell() -> &'static Shell {
-    static SHELL: OnceLock<Shell> = OnceLock::new();
+fn shell() -> (&'static str, &'static Path) {
     use platform::sandbox::program as find;
-    SHELL.get_or_init(|| match find("bash") {
-        Some(path) => Shell { path, name: "bash", args: &["-c"] },
-        None => Shell { path: find("sh").unwrap_or_else(|| "/bin/sh".into()), name: "sh", args: &["-c"] },
-    })
-}
-
-/// Windows: Windows PowerShell 5.1, which every Windows 10 and 11 ships,
-/// without profile scripts; started by cube-windows `shell` (`-EncodedCommand`).
-#[cfg(windows)]
-pub fn shell() -> &'static Shell {
-    static SHELL: OnceLock<Shell> = OnceLock::new();
-    SHELL.get_or_init(|| {
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        Shell { path: root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"), name: "Windows PowerShell", args: &[] }
-    })
+    use std::sync::OnceLock;
+    static SHELL: OnceLock<(&str, PathBuf)> = OnceLock::new();
+    let (name, path) = SHELL.get_or_init(|| match find("bash") {
+        Some(path) => ("bash", path),
+        None => ("sh", find("sh").unwrap_or_else(|| "/bin/sh".into())),
+    });
+    (name, path)
 }
 
 /// Where the user started Cube, or moved it to since (`Handle::work_in`): often
@@ -187,14 +158,19 @@ pub fn launched() -> Option<PathBuf> {
 
 /// `start`: where the first command starts; `scratch`: the work dir.
 pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
+    #[cfg(target_os = "linux")]
+    let (shell, _) = shell();
+    #[cfg(target_os = "macos")]
+    let shell = "zsh";
+    // Windows PowerShell 5.1 ships with Windows 10 and 11. cube-windows
+    // starts it without profile scripts (-EncodedCommand).
+    #[cfg(windows)]
+    let shell = "Windows PowerShell";
     let scripting = if cfg!(target_os = "macos") {
-        let desktop = access.levels.get(Privilege::Desktop);
-        if desktop == Level::Allow {
-            " `osascript` scripts apps directly (AppleScript or JXA)."
-        } else if desktop == Level::Ask {
-            " With `desktop` in `needs`, `osascript` scripts apps directly (AppleScript or JXA)."
-        } else {
-            ""
+        match access.levels.get(Privilege::Desktop) {
+            Level::Allow => " `osascript` scripts apps directly (AppleScript or JXA).",
+            Level::Ask => " With `desktop` in `needs`, `osascript` scripts apps directly (AppleScript or JXA).",
+            Level::Block => "",
         }
     } else if cfg!(windows) {
         " Text files are read as UTF-8. Write them with [IO.File]::WriteAllText and a full path: Set-Content, Out-File and > add a BOM."
@@ -208,7 +184,7 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
         format!("The first starts in {}, {why}. Put temporary files in {} instead.", start.display(), scratch.display())
     };
     let mut tool = json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a command in a fresh {} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. {folders} {}{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", shell().name, access.facts(scratch)),
+        "description":format!("Run a command in a fresh {shell} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. {folders} {}{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", access.facts(scratch)),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}});
     if let Some(help) = access.needs_help() {
@@ -239,17 +215,6 @@ pub enum NotShown {
 
 /// Bytes of a command in a log line.
 const NAMED: usize = 80;
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut cut = max;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}… [{} more bytes]", &s[..cut], s.len() - cut)
-}
 
 /// A call's command and timeout, or why it can't run. Read before you are
 /// asked: a call without a command used to ask you to approve nothing, then
@@ -454,56 +419,46 @@ impl Tools {
         let path = self.path_of(named);
         let shown = visible(&path.to_string_lossy());
         self.make_workdir().map_err(failed)?;
-        let Some(plan) = self.access.plan(&[], &self.workdir).map_err(failed)? else { return self.view_any(&path, shown, ask) };
+        let plan = self.access.plan(&[], &self.workdir).map_err(failed)?;
+        let missing = || failed(format!("there is no file {shown}"));
         // Where a command would find it: that may be a private folder.
-        let (at, open) = match access::find(&plan, &path).1 {
-            Place::Open { at, .. } if at.is_file() => (at, true),
-            _ => (platform::sandbox::canonical(&path).map_err(|_| failed(format!("there is no file {shown}")))?, false),
-        };
-        if !open {
-            let need = json!({ "needs": [format!("read {}", at.display())] });
-            let needs = self.access.needs(&need, &self.folder, &plan).map_err(failed)?;
-            if !at.is_file() {
-                return Err(failed(format!("there is no file {shown}")));
-            }
-            let extra = self.access.to_ask(needs, Some(&plan));
-            if !extra.is_empty() {
-                let q = format!("Show this image to the model?\n{}\n\n{}", access::shown(&extra), visible_path(&at));
-                match ask(ApprovalScope::Access, &q) {
-                    'y' => {}
-                    's' => self.access.grant(),
-                    _ => return Err(NotShown::Declined(shown)),
+        let (at, question) = match &plan {
+            None if !path.is_file() => return Err(missing()),
+            None => (path, self.image_question(&shown)),
+            Some(plan) => match access::find(plan, &path).1 {
+                Place::Open { at, .. } if at.is_file() => (at, self.image_question(&shown)),
+                _ => {
+                    let at = platform::sandbox::canonical(&path).map_err(|_| missing())?;
+                    let need = json!({ "needs": [format!("read {}", at.display())] });
+                    let needs = self.access.needs(&need, &self.folder, plan).map_err(failed)?;
+                    if !at.is_file() {
+                        return Err(missing());
+                    }
+                    let extra = self.access.to_ask(needs, Some(plan));
+                    let question = (!extra.is_empty()).then(|| (ApprovalScope::Access, format!("{}\n\n{}", access::shown(&extra), visible_path(&at))));
+                    (at, question)
                 }
-            }
-        } else if self.access.asks_always() {
-            match ask(ApprovalScope::ShellCommand, &format!("Show this image to the model?\n\n{}", shown.replace('\n', "\\n"))) {
+            },
+        };
+        if let Some((scope, detail)) = question {
+            match ask(scope, &format!("Show this image to the model?\n{detail}")) {
                 'y' => {}
                 's' => self.access.grant(),
                 _ => return Err(NotShown::Declined(shown)),
             }
         }
-        // The one that was looked at, whatever its folders lead to by now.
-        let image = access::open_there(&at).map_err(|e| e.to_string()).and_then(crate::images::read_open);
-        image.map(|jpeg| (shown.clone(), jpeg)).map_err(|e| failed(format!("{shown}: {e}")))
+        let image = if plan.is_some() {
+            // The one that was looked at, whatever its folders lead to by now.
+            access::open_there(&at).map_err(|e| e.to_string()).and_then(crate::images::read_open)
+        } else {
+            crate::images::read(&at)
+        };
+        let jpeg = image.map_err(|e| failed(format!("{shown}: {e}")))?;
+        Ok((shown, jpeg))
     }
 
-    /// `view` where nothing is closed.
-    fn view_any(&mut self, path: &Path, shown: String, ask: &Ask) -> Result<(String, Arc<[u8]>), NotShown> {
-        // Before you are asked: there is nothing to approve.
-        if !path.is_file() {
-            return Err(NotShown::Failed(format!("Not shown: there is no file {shown}")));
-        }
-        if self.access.asks_always() {
-            match ask(ApprovalScope::ShellCommand, &format!("Show this image to the model?\n\n{}", shown.replace('\n', "\\n"))) {
-                'y' => {}
-                's' => self.access.grant(),
-                _ => return Err(NotShown::Declined(shown)),
-            }
-        }
-        match crate::images::read(path) {
-            Ok(jpeg) => Ok((shown, jpeg)),
-            Err(e) => Err(NotShown::Failed(format!("Not shown: {shown}: {e}"))),
-        }
+    fn image_question(&self, shown: &str) -> Option<(ApprovalScope, String)> {
+        self.access.asks_always().then(|| (ApprovalScope::ShellCommand, format!("\n{}", shown.replace('\n', "\\n"))))
     }
 
     /// A path as the shell would take it: from its folder, `~` as home.
@@ -736,7 +691,11 @@ impl Ready {
 
     /// The start of the command, for a log line.
     pub fn name(&self) -> String {
-        truncate(&self.cmd, NAMED)
+        if self.cmd.len() <= NAMED {
+            return self.cmd.clone();
+        }
+        let cut = self.cmd.floor_char_boundary(NAMED);
+        format!("{}… [{} more bytes]", &self.cmd[..cut], self.cmd.len() - cut)
     }
 
     /// The whole command, as an approval shows it.
@@ -749,36 +708,33 @@ impl Ready {
         (self.cmd.len() > NAMED).then(|| self.shown())
     }
 
-    #[cfg(unix)]
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
-        // An earlier command could have left a pipe there, for this one to wait on.
-        let _ = std::fs::remove_file(&self.told);
-        match self.command(&telling(cmd, &self.told)) {
-            Ok(c) => self.ended(cmd, run(c, timeout, halt)),
-            Err(e) => Ran::said(format!("Not run: {e}")),
-        }
-    }
-
-    #[cfg(windows)]
-    fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
-        match platform::shell::run(self.plan.as_deref(), &telling(cmd, &self.told), &self.folder, Duration::from_secs_f64(timeout), halt) {
-            Ok(o) => self.ended(cmd, Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr)),
-            Err(e) => Ran::said(format!("Not run: {e}")),
-        }
+        let told = telling(cmd, &self.told);
+        #[cfg(unix)]
+        let ran = {
+            // An earlier command could have left a pipe there, for this one to wait on.
+            let _ = std::fs::remove_file(&self.told);
+            self.command(&told).map(|c| run(c, timeout, halt))
+        };
+        #[cfg(windows)]
+        let ran = platform::shell::run(self.plan.as_deref(), &told, &self.folder, Duration::from_secs_f64(timeout), halt)
+            .map(|o| Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr));
+        ran.map_or_else(|e| Ran::said(format!("Not run: {e}")), |ran| self.ended(cmd, ran))
     }
 
     /// The shell running `cmd`, not yet started.
     #[cfg(target_os = "macos")]
     fn command(&self, cmd: &str) -> Result<Launch, String> {
-        let sh = shell();
-        let start: Vec<std::ffi::OsString> = [sh.path.as_os_str()].into_iter().chain(sh.args.iter().map(std::ffi::OsStr::new)).chain([cmd.as_ref()]).map(Into::into).collect();
+        // Every macOS since 10.15 ships zsh. -f skips rc files except
+        // /etc/zshenv, which can't be skipped and is absent by default.
+        let start = ["/bin/zsh", "-f", "-c", cmd].map(Into::into);
         let boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
         Ok(Launch { command: boxed.command, network: boxed.door.zip(self.gate.clone()), named: self.named })
     }
 
     #[cfg(target_os = "linux")]
     fn command(&self, cmd: &str) -> Result<Launch, String> {
-        let sh = shell();
+        let (_, sh) = shell();
         // Run a small shell as PID 1. Its exit kills the namespace. On
         // timeout we kill it directly: --die-with-parent is only a backstop,
         // since AppArmor's bwrap profile (Ubuntu) clears it at exec.
@@ -796,8 +752,8 @@ impl Ready {
             kill -0 -1 2>/dev/null && printf x >&3
             exit "$status"
         "#;
-        let start = |c: &str| [sh.path.as_os_str()].into_iter().chain(sh.args.iter().map(std::ffi::OsStr::new)).chain([c.as_ref()]).map(Into::into).collect::<Vec<std::ffi::OsString>>();
-        let boxed = platform::sandbox::command(self.plan.as_deref(), &[start(init), start(cmd)].concat(), &self.folder)?;
+        let start = [sh.into(), "-c".into(), init.into(), sh.into(), "-c".into(), cmd.into()];
+        let boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
         let mut command = boxed.command;
         command.env_remove("BASH_ENV").env_remove("ENV");
         Ok(Launch { command, plan: self.plan.clone(), network: boxed.door.zip(self.gate.clone()), named: self.named })
@@ -834,19 +790,6 @@ struct Launch {
     network: Option<(platform::sandbox::Door, Arc<Gate>)>,
     /// It doesn't go on without that.
     named: bool,
-}
-
-#[cfg(unix)]
-impl From<Command> for Launch {
-    fn from(command: Command) -> Self {
-        Self {
-            command,
-            #[cfg(target_os = "linux")]
-            plan: None,
-            network: None,
-            named: false,
-        }
-    }
 }
 
 /// Run until the timeout or `halt`, and stop the command's processes before returning.
@@ -1196,7 +1139,7 @@ impl Tools {
 
 /// Whether to skip a test that takes bwrap. Never in CI: a broken sandbox
 /// would pass there.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, not(target_os = "linux")))]
 pub(crate) fn no_bwrap() -> bool {
     false
 }
@@ -1215,115 +1158,35 @@ pub(crate) fn no_bwrap() -> bool {
 fn started(program: &str, args: &[&str]) -> Launch {
     let mut c = Command::new(program);
     c.args(args);
-    c.into()
-}
-
-#[cfg(test)]
-mod view_tests {
-    use super::*;
-
-    #[test]
-    fn an_image_is_shown_once_approved() {
-        let dir = std::env::temp_dir().join(format!("cube-view-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false).unwrap();
-        std::fs::write(dir.join("a.png"), include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
-        std::fs::write(dir.join("notes.txt"), "text").unwrap();
-        let named = |p: &str| json!({ "path": p });
-        let never = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
-
-        for args in [json!({}), named(" "), named("no.png"), named(".")] {
-            assert!(matches!(t.view(&args, &never), Err(NotShown::Failed(_))), "{args}: nothing to approve");
-        }
-        let whole = t.folder().join("a.png").to_string_lossy().into_owned();
-        assert_eq!(t.view(&named("a.png"), &|_, _| 'n'), Err(NotShown::Declined(whole.clone())));
-        let (path, jpeg) = t.view(&named("a.png"), &|_, q| if q.contains(&whole) { 'y' } else { 'n' }).unwrap();
-        assert!(path == whole && jpeg.starts_with(&[0xFF, 0xD8]));
-        assert!(!t.access.is_granted());
-        assert!(t.view(&named(&whole), &|_, _| 's').is_ok() && t.access.is_granted());
-        assert!(t.view(&named("a.png"), &never).is_ok());
-        assert!(matches!(t.view(&named("notes.txt"), &never), Err(NotShown::Failed(why)) if why.contains("notes.txt")));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn paths_are_the_shells() {
-        let t = Tools::later("/scratch".into(), true).starting_in(Some("/project".into()));
-        assert_eq!(t.path_of("a b.png"), Path::new("/project").join("a b.png"));
-        if let Some(home) = std::env::home_dir() {
-            assert_eq!(t.path_of("~/a.png"), home.join("a.png"));
-        }
-        assert_eq!(t.path_of("~a.png"), Path::new("/project").join("~a.png"));
-    }
-}
-
-#[cfg(test)]
-mod job_tests {
-    use super::*;
-
-    fn until_halted(halt: &dyn Fn() -> bool) -> (String, Ran) {
-        while !halt() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        (format!("Shell \"x\" → {HALTED}"), Ran::said(HALTED.into()))
-    }
-
-    #[test]
-    fn a_job_ends_by_itself_or_is_stopped() {
-        let job = Job::start(|_| ("done".into(), Ran::said("exit 0".into())), || false);
-        assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), "exit 0");
-
-        let job = Job::start(until_halted, || false);
-        assert!(job.wait(Duration::from_millis(30)).is_none(), "it goes on");
-        let (summary, ran) = job.stop("another shell call replaced it");
-        assert_eq!(ran.text(), "Command stopped: another shell call replaced it");
-        assert!(!summary.contains(HALTED), "{summary}");
-    }
-
-    #[test]
-    fn pausing_stops_a_job() {
-        let paused = Arc::new(AtomicBool::new(false));
-        let p = paused.clone();
-        let job = Job::start(until_halted, move || p.load(Ordering::SeqCst));
-        paused.store(true, Ordering::SeqCst);
-        assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), HALTED);
-    }
-
-    /// The log line cuts a long command, and what opens under it is all of it.
-    #[test]
-    fn a_cut_command_can_be_read_whole() {
-        let dir = std::env::temp_dir().join(format!("cube-whole-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), true).unwrap();
-        let command = |cmd: &str| t.ready(cmd, TIMEOUT, None, None, None, &[]).run(&|| true).1.command;
-        let long = format!("cd /tmp\n{}ls", "echo hello; ".repeat(20));
-        assert_eq!(command(&long), Some(long.clone()));
-        assert_eq!(command("ls"), None, "the line has it all");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_job_whose_thread_fails_says_so() {
-        let job = Job::start(|_| panic!("on purpose"), || false);
-        assert!(job.wait(Duration::from_secs(5)).unwrap().1.text().contains("failed inside Cube"));
+    Launch {
+        command: c,
+        #[cfg(target_os = "linux")]
+        plan: None,
+        network: None,
+        named: false,
     }
 }
 
 #[cfg(all(test, unix))]
 mod process_tests {
     use super::*;
+    use crate::testing::Temp;
 
-    fn shell_command(cmd: &str, timeout: f64, name: &str) -> (String, Duration) {
+    /// What the model reads of `cmd`, and how long it took. None where the
+    /// sandbox can't be tested.
+    fn shell_command(cmd: &str, timeout: f64, name: &str) -> Option<(String, Duration)> {
         halted_command(cmd, timeout, name, None)
     }
 
     /// As `shell_command`, halted once `after` has passed.
-    fn halted_command(cmd: &str, timeout: f64, name: &str, after: Option<Duration>) -> (String, Duration) {
-        let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), false).unwrap();
+    fn halted_command(cmd: &str, timeout: f64, name: &str, after: Option<Duration>) -> Option<(String, Duration)> {
+        if no_bwrap() {
+            return None;
+        }
+        let (_dir, t) = Tools::in_temp(&format!("cube-{name}"), false);
         let start = Instant::now();
         let out = t.runner().run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
-        let elapsed = start.elapsed();
-        let _ = std::fs::remove_dir_all(dir);
-        (out, elapsed)
+        Some((out, start.elapsed()))
     }
 
     #[test]
@@ -1337,9 +1200,13 @@ mod process_tests {
         assert_sleep_gone("38.25");
     }
 
-    fn assert_sleep_gone(duration: &str) {
+    fn find_sleep(duration: &str) -> std::process::Output {
         let pattern = format!(r"(^|/)sleep {}$", duration.replace('.', "[.]"));
-        let found = Command::new("pgrep").args(["-f", &pattern]).output().unwrap();
+        Command::new("pgrep").args(["-f", &pattern]).output().unwrap()
+    }
+
+    fn assert_sleep_gone(duration: &str) {
+        let found = find_sleep(duration);
         assert_eq!(found.status.code(), Some(1), "sleep {duration}: {found:?}");
     }
 
@@ -1359,11 +1226,6 @@ mod process_tests {
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
     }
 
-    fn sleeping(duration: &str) -> bool {
-        let pattern = format!(r"(^|/)sleep {}$", duration.replace('.', "[.]"));
-        Command::new("pgrep").args(["-f", &pattern]).output().unwrap().status.success()
-    }
-
     /// What Cube's commands started ends with Cube, killed outright or not,
     /// unless you said to leave it. This test binary plays every part: the
     /// test starts it as Cube (`CUBE_TEST_ENDS`), whose watcher starts it as
@@ -1374,11 +1236,12 @@ mod process_tests {
         if let Some(token) = std::env::args().skip_while(|a| a != platform::left::STOP).nth(1).filter(|t| t.starts_with(|c: char| c.is_ascii_digit())) {
             return platform::left::stop(&token);
         }
+        let sleeping = |duration: &str| find_sleep(duration).status.success();
         // A group of its own, and deaf to SIGTERM: out of reach of `stop`. The
         // command ends once it is: W closes when `sleep` starts.
         let detach = |s: &str| format!("perl -e 'pipe R, W; if (!fork) {{ setpgrp; $SIG{{TERM}} = \"IGNORE\"; exec \"sleep\", \"{s}\" }} close W; <R>' >/dev/null 2>&1");
         if let Ok(ends) = std::env::var("CUBE_TEST_ENDS") {
-            let t = Tools::new(std::env::temp_dir().join(format!("cube-ends-{}", std::process::id())), false).unwrap();
+            let (_dir, t) = Tools::in_temp("cube-ends", false);
             let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
             t.runner().run_shell(&detach(&left), 10.0, &|| false);
             println!("left {:?}", platform::session::left_running());
@@ -1389,7 +1252,6 @@ mod process_tests {
             t.runner().run_shell(&format!("sleep {running}"), 40.0, &|| false);
             return;
         }
-        #[cfg(target_os = "linux")]
         if no_bwrap() {
             return;
         }
@@ -1433,65 +1295,72 @@ mod process_tests {
         });
     }
 
-    pub(super) fn background() {
-        let (out, elapsed) = shell_command("echo hi; sleep 37.3 &", 10.0, "background");
+    #[test]
+    fn stops_background_processes_on_exit() {
+        let Some((out, elapsed)) = shell_command("echo hi; sleep 37.3 &", 10.0, "background") else { return };
         assert_sleep_gone("37.3");
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
         assert!(out.starts_with("exit 0\nBackground processes") && out.contains("stdout:\nhi\n"), "{out}");
     }
 
-    pub(super) fn timeout() {
-        let (out, elapsed) = shell_command("echo before; sleep 38.4; echo after", 1.0, "timeout");
+    #[test]
+    fn stops_grandchildren_on_timeout() {
+        let Some((out, elapsed)) = shell_command("echo before; sleep 38.4; echo after", 1.0, "timeout") else { return };
         assert_sleep_gone("38.4");
         assert!((1.0..3.0).contains(&elapsed.as_secs_f64()), "{elapsed:?}");
         assert!(out.starts_with("Command stopped after the 1 s timeout") && out.contains("\nProcesses still running"), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
 
-    pub(super) fn halted() {
-        let (out, elapsed) = halted_command("echo before; sleep 39.5; echo after", 30.0, "halted", Some(Duration::from_millis(500)));
+    #[test]
+    fn stops_grandchildren_when_halted() {
+        let Some((out, elapsed)) = halted_command("echo before; sleep 39.5; echo after", 30.0, "halted", Some(Duration::from_millis(500))) else { return };
         assert_sleep_gone("39.5");
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
         assert!(out.starts_with("Command stopped: the user stopped Cube\nIts processes were stopped."), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
 
-    pub(super) fn normal() {
-        let (out, _) = shell_command("echo hi; echo err >&2; exit 7", 10.0, "normal");
+    #[test]
+    fn preserves_output_and_exit_code() {
+        let Some((out, _)) = shell_command("echo hi; echo err >&2; exit 7", 10.0, "normal") else { return };
         assert_eq!(out, "exit 7\nIt ran in Cube's sandbox. If it lacked access, ask for that with `needs`.\nstdout:\nhi\n\nstderr:\nerr\n");
     }
 
     /// The end of a long output is where the error is, and a command that
     /// prints without end is held in bounded memory.
-    pub(super) fn long_output() {
-        let (out, _) = shell_command("seq 1 20000; echo 'error: last line' >&2; exit 1", 10.0, "long");
+    #[test]
+    fn output_is_shown_from_both_ends() {
+        let Some((out, _)) = shell_command("seq 1 20000; echo 'error: last line' >&2; exit 1", 10.0, "long") else { return };
         assert!(out.starts_with("exit 1\n") && out.contains("\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
         assert!(out.contains("\n20000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
         assert!(out.len() < SHOWN + 300, "{}", out.len());
-        let (out, _) = shell_command("yes", 1.0, "endless");
+        let (out, _) = shell_command("yes", 1.0, "endless").unwrap();
         let shown = out.split_once("stdout:\n").map_or(0, |(_, o)| o.len());
         assert!(out.contains("timeout") && out.contains("bytes cut here") && shown < SHOWN + 300, "{shown}");
-    }
 
-    pub(super) fn progress_and_no_output() {
-        let (out, _) = shell_command("for i in $(seq 1 900); do printf '\\r%d%%' $i; done; echo; echo ok", 10.0, "progress");
+        let (out, _) = shell_command("for i in $(seq 1 900); do printf '\\r%d%%' $i; done; echo; echo ok", 10.0, "progress").unwrap();
         assert_eq!(out, "exit 0\nstdout:\n900%\nok\n");
-        let (out, _) = shell_command("true", 10.0, "quiet");
+        let (out, _) = shell_command("true", 10.0, "quiet").unwrap();
         assert_eq!(out, "exit 0\n(no output)");
     }
 
     /// Without a terminal a prompt fails at once. Meaningful only when the
     /// tests run in one (without one it always failed).
-    pub(super) fn no_terminal() {
-        let (out, elapsed) = shell_command("if read x </dev/tty; then echo read; else echo none; fi", 10.0, "tty");
+    #[test]
+    fn prompts_find_no_terminal() {
+        let Some((out, elapsed)) = shell_command("if read x </dev/tty; then echo read; else echo none; fi", 10.0, "tty") else { return };
         assert!(elapsed < Duration::from_secs(3) && out.contains("stdout:\nnone\n"), "{elapsed:?} {out}");
     }
 
     /// A command that can't say where it ended leaves the folder as it was.
     /// What the shell is asked to do at its end shows in nothing it prints.
-    pub(super) fn telling_the_folder() {
-        let dir = std::env::temp_dir().join(format!("cube-telling-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), true).unwrap();
+    #[test]
+    fn a_folder_that_is_not_told_stays() {
+        if no_bwrap() {
+            return;
+        }
+        let (dir, mut t) = Tools::in_temp("cube-telling", true);
         let mut sh = |cmd: &str| t.call(&json!({"command": cmd, "timeout_s": 1}), &|_, _| 'y', &|| false).1.unwrap().show(Some(&mut t), str::to_string);
         for cmd in ["cd /; exec true", "cd /; kill -9 $$", "cd /; sleep 36.5", "mkdir x; cd x; rmdir ../x"] {
             let out = sh(cmd);
@@ -1500,95 +1369,77 @@ mod process_tests {
         assert_eq!(sh("set -ex; (cd /; exit 3)").lines().next(), Some("exit 3"));
         assert_eq!(sh("set -x; true"), "exit 0\nstderr:\n+ true\n".replace("+ true", if cfg!(target_os = "macos") { "+zsh:1> true" } else { "+ true" }));
         assert!(sh("nosuch-command").contains(if cfg!(target_os = "macos") { "zsh:1:" } else { "line 1:" }), "line numbers are the command's");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// With everything allowed, writes land outside the work dir: in home, and in the real temp dir.
-    pub(super) fn writes_anywhere() {
-        let shell_command = |cmd: &str, timeout: f64, name: &str| {
-            let dir = std::env::temp_dir().join(format!("cube-{name}-{}", std::process::id()));
-            let out = Tools::new(dir.clone(), true).unwrap().runner().run_shell(cmd, timeout, &|| false).text();
-            let _ = std::fs::remove_dir_all(dir);
-            (out, ())
-        };
-        let probe = |dir: PathBuf| dir.join(format!(".cube-shell-write-{}", std::process::id()));
-        let home = probe(std::env::var_os("HOME").unwrap().into());
-        let temp = probe(std::env::temp_dir());
-        let (out, _) = shell_command(&format!("echo hi > '{}' && echo hi > '{}'", home.display(), temp.display()), 10.0, "anywhere");
-        let wrote = [&home, &temp].map(|p| std::fs::read_to_string(p).ok());
-        let _ = std::fs::remove_file(&home);
-        let _ = std::fs::remove_file(&temp);
-        assert_eq!(wrote, [Some("hi\n".to_string()), Some("hi\n".to_string())], "{out}");
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod linux_tests {
-    use super::*;
-
-    #[test]
-    fn stops_background_processes_on_exit() {
-        if no_bwrap() {
-            return;
-        }
-        process_tests::background();
-    }
-
-    #[test]
-    fn stops_grandchildren_on_timeout() {
-        if no_bwrap() {
-            return;
-        }
-        process_tests::timeout();
-    }
-
-    #[test]
-    fn stops_grandchildren_when_halted() {
-        if no_bwrap() {
-            return;
-        }
-        process_tests::halted();
-    }
-
-    #[test]
-    fn preserves_output_and_exit_code() {
-        if no_bwrap() {
-            return;
-        }
-        process_tests::normal();
-    }
-
     #[test]
     fn writes_anywhere() {
         if no_bwrap() {
             return;
         }
-        process_tests::writes_anywhere();
+        let probe = |dir: PathBuf| dir.join(format!(".cube-shell-write-{}", std::process::id()));
+        let home = probe(std::env::var_os("HOME").unwrap().into());
+        let temp = probe(std::env::temp_dir());
+        let cmd = format!("echo hi > '{}' && echo hi > '{}'", home.display(), temp.display());
+        let (_dir, t) = Tools::in_temp("cube-anywhere", true);
+        let out = t.runner().run_shell(&cmd, 10.0, &|| false).text();
+        let wrote = [&home, &temp].map(|p| std::fs::read_to_string(p).ok());
+        let _ = std::fs::remove_file(&home);
+        let _ = std::fs::remove_file(&temp);
+        assert_eq!(wrote, [Some("hi\n".to_string()), Some("hi\n".to_string())], "{out}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn output_is_shown_from_both_ends() {
+    fn shell_is_found_and_startup_files_are_skipped() {
+        let (_, path) = shell();
+        assert!(path.is_file(), "{}", path.display());
         if no_bwrap() {
             return;
         }
-        process_tests::long_output();
-        process_tests::progress_and_no_output();
+        let (_dir, t) = Tools::in_temp("cube-rc", false);
+        let c = t.runner().command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
+        let out = run(c, 10.0, &|| false).text();
+        assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn prompts_find_no_terminal() {
-        if no_bwrap() {
-            return;
-        }
-        process_tests::no_terminal();
+    fn user_zsh_startup_files_are_skipped() {
+        let (dir, t) = Tools::in_temp("cube-rc", false);
+        std::fs::write(dir.join(".zshenv"), "echo LOADED_ZSHENV\n").unwrap();
+        let mut c = t.runner().command("echo ran").unwrap();
+        c.command.env("ZDOTDIR", &*dir);
+        let out = run(c, 10.0, &|| false).text();
+        assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
     }
 
+    /// How long a command takes to start and end (lab 80). By hand:
+    /// `cargo test --release -p cube-core latency -- --ignored --nocapture`.
     #[test]
-    fn a_folder_that_is_not_told_stays() {
-        if no_bwrap() {
-            return;
+    #[ignore = "a measurement, not a check"]
+    fn latency() {
+        let dir = Temp::new("cube-latency");
+        let mut here = Access { works_in: launched(), ..Access::default() };
+        here.places.frames = Some(dir.join("frames"));
+        let asks = Access { ask_host: Some(Arc::new(|_, _| None)), ..here.clone() };
+        let nothing = Access { granted: Arc::new(AtomicBool::new(true)), ..here.clone() };
+        for (name, access) in [("no limits", nothing), ("limits", here), ("limits, may ask for a host", asks)] {
+            let t = Tools::new(dir.to_path_buf(), false).unwrap().with(access).starting_in(launched());
+            for cmd in ["true", "git status --short", "echo $RANDOM$RANDOM > ../../target/cube-latency"] {
+                let mut ms: Vec<[f64; 2]> = (0..200).map(|_| {
+                    let start = Instant::now();
+                    let runner = t.runner();
+                    let planned = start.elapsed().as_secs_f64() * 1000.0;
+                    let ran = runner.run_shell(cmd, 10.0, &|| false);
+                    assert!(ran.status.starts_with("exit 0"), "{}", ran.text());
+                    [start.elapsed().as_secs_f64() * 1000.0, planned]
+                }).collect();
+                ms.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                println!("{name:28} {cmd:20} median {:.1} ms · p90 {:.1} ms · plan {:.2} ms", ms[100][0], ms[180][0], ms[100][1]);
+            }
         }
-        process_tests::telling_the_folder();
+        let _ = std::fs::remove_file("../../target/cube-latency");
     }
 }
 
@@ -1609,8 +1460,7 @@ mod files_tests {
         if no_bwrap() {
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("cube-files-{name}-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), anything).unwrap();
+        let (_dir, t) = Tools::in_temp(&format!("cube-files-{name}"), anything);
         assert!(Command::new("sh").args(["-c", setup]).current_dir(&t.workdir).status().unwrap().success());
         let mut ran = t.runner().run_shell(cmd, 10.0, &|| false);
         let mut log = ran.files.take().unwrap().log;
@@ -1619,7 +1469,6 @@ mod files_tests {
             *paths = paths.iter().filter_map(|p| p.as_str()?.strip_prefix(&here).map(Value::from)).collect();
         }
         log.as_object_mut().unwrap().retain(|_, v| v != &json!([]));
-        let _ = std::fs::remove_dir_all(dir);
         Some((log, ran.text()))
     }
 
@@ -1670,101 +1519,91 @@ mod files_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod linux_shell_tests {
-    use super::*;
-
-    #[test]
-    fn shell_is_found_and_startup_files_are_skipped() {
-        assert!(Path::new(&shell().path).is_file(), "{}", shell().path.display());
-        if no_bwrap() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), false).unwrap();
-        let c = t.runner().command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
-        let out = run(c, 10.0, &|| false).text();
-        assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod macos_tests {
-    use super::*;
-
-    #[test]
-    fn stops_background_processes_on_exit() {
-        process_tests::background();
-    }
-
-    #[test]
-    fn stops_grandchildren_on_timeout() {
-        process_tests::timeout();
-    }
-
-    #[test]
-    fn stops_grandchildren_when_halted() {
-        process_tests::halted();
-    }
-
-    #[test]
-    fn preserves_output_and_exit_code() {
-        process_tests::normal();
-    }
-
-    #[test]
-    fn writes_anywhere() {
-        process_tests::writes_anywhere();
-    }
-
-    #[test]
-    fn output_is_shown_from_both_ends() {
-        process_tests::long_output();
-        process_tests::progress_and_no_output();
-    }
-
-    #[test]
-    fn prompts_find_no_terminal() {
-        process_tests::no_terminal();
-    }
-
-    #[test]
-    fn a_folder_that_is_not_told_stays() {
-        process_tests::telling_the_folder();
-    }
-
-    #[test]
-    fn user_zsh_startup_files_are_skipped() {
-        let dir = std::env::temp_dir().join(format!("cube-rc-{}", std::process::id()));
-        let zdot = dir.join("zdot");
-        std::fs::create_dir_all(&zdot).unwrap();
-        std::fs::write(zdot.join(".zshenv"), "echo LOADED_ZSHENV\n").unwrap();
-        let t = Tools::new(dir.join("work"), false).unwrap();
-        let mut c = t.runner().command("echo ran").unwrap();
-        c.command.env("ZDOTDIR", &zdot);
-        let out = run(c, 10.0, &|| false).text();
-        assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Temp;
+
+    #[test]
+    fn an_image_is_shown_once_approved() {
+        let (dir, mut t) = Tools::in_temp("cube-view", false);
+        std::fs::write(dir.join("a.png"), include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "text").unwrap();
+        let named = |p: &str| json!({ "path": p });
+        let never = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
+
+        for args in [json!({}), named(" "), named("no.png"), named(".")] {
+            assert!(matches!(t.view(&args, &never), Err(NotShown::Failed(_))), "{args}: nothing to approve");
+        }
+        let whole = t.folder().join("a.png").to_string_lossy().into_owned();
+        assert_eq!(t.view(&named("a.png"), &|_, _| 'n'), Err(NotShown::Declined(whole.clone())));
+        let (path, jpeg) = t.view(&named("a.png"), &|_, q| if q.contains(&whole) { 'y' } else { 'n' }).unwrap();
+        assert!(path == whole && jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(!t.access.is_granted());
+        assert!(t.view(&named(&whole), &|_, _| 's').is_ok() && t.access.is_granted());
+        assert!(t.view(&named("a.png"), &never).is_ok());
+        assert!(matches!(t.view(&named("notes.txt"), &never), Err(NotShown::Failed(why)) if why.contains("notes.txt")));
+    }
+
+    #[test]
+    fn paths_are_the_shells() {
+        let t = Tools::later("/scratch".into(), true).starting_in(Some("/project".into()));
+        assert_eq!(t.path_of("a b.png"), Path::new("/project").join("a b.png"));
+        if let Some(home) = std::env::home_dir() {
+            assert_eq!(t.path_of("~/a.png"), home.join("a.png"));
+        }
+        assert_eq!(t.path_of("~a.png"), Path::new("/project").join("~a.png"));
+    }
+
+    fn until_halted(halt: &dyn Fn() -> bool) -> (String, Ran) {
+        while !halt() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (format!("Shell \"x\" → {HALTED}"), Ran::said(HALTED.into()))
+    }
+
+    #[test]
+    fn a_job_ends_by_itself_or_is_stopped() {
+        let job = Job::start(|_| ("done".into(), Ran::said("exit 0".into())), || false);
+        assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), "exit 0");
+
+        let job = Job::start(until_halted, || false);
+        assert!(job.wait(Duration::from_millis(30)).is_none(), "it goes on");
+        let (summary, ran) = job.stop("another shell call replaced it");
+        assert_eq!(ran.text(), "Command stopped: another shell call replaced it");
+        assert!(!summary.contains(HALTED), "{summary}");
+
+        // Pausing stops it too.
+        let paused = Arc::new(AtomicBool::new(false));
+        let p = paused.clone();
+        let job = Job::start(until_halted, move || p.load(Ordering::SeqCst));
+        paused.store(true, Ordering::SeqCst);
+        assert_eq!(job.wait(Duration::from_secs(5)).unwrap().1.text(), HALTED);
+
+        let job = Job::start(|_| panic!("on purpose"), || false);
+        assert!(job.wait(Duration::from_secs(5)).unwrap().1.text().contains("failed inside Cube"));
+    }
+
+    /// The log line cuts a long command, and what opens under it is all of it.
+    #[test]
+    fn a_cut_command_can_be_read_whole() {
+        let (_dir, t) = Tools::in_temp("cube-whole", true);
+        let command = |cmd: &str| t.ready(cmd, TIMEOUT, None, None, None, &[]).run(&|| true).1.command;
+        let long = format!("cd /tmp\n{}ls", "echo hello; ".repeat(20));
+        assert_eq!(command(&long), Some(long.clone()));
+        assert_eq!(command("ls"), None, "the line has it all");
+    }
 
     /// With everything allowed, a command reaches a server on this machine, as
     /// the user's own would.
     #[test]
     fn commands_have_the_network() {
-        #[cfg(target_os = "linux")]
         if no_bwrap() {
             return;
         }
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let dir = std::env::temp_dir().join(format!("cube-net-{}", std::process::id()));
-        let t = Tools::new(dir.clone(), true).unwrap();
+        let (_dir, t) = Tools::in_temp("cube-net", true);
         // The backlog takes the connection: nothing has to accept it.
         let connect = if cfg!(windows) {
             format!("(New-Object Net.Sockets.TcpClient('127.0.0.1', {port})).Connected")
@@ -1772,7 +1611,6 @@ mod tests {
             format!("perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(\"127.0.0.1:{port}\") ? \"True\" : \"failed: $@\"'")
         };
         let out = t.runner().run_shell(&connect, 20.0, &|| false).text();
-        let _ = std::fs::remove_dir_all(dir);
         assert!(out.starts_with("exit 0") && out.contains("True"), "{out}");
     }
 
@@ -1780,12 +1618,10 @@ mod tests {
     /// hears of each move.
     #[test]
     fn a_command_starts_where_the_last_one_ended() {
-        #[cfg(target_os = "linux")]
         if no_bwrap() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cube-folder's {}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false).unwrap();
+        let (_dir, mut t) = Tools::in_temp("cube-folder's x", false);
         let (work, sub) = (t.workdir.clone(), t.workdir.join("a b"));
         let asked = std::cell::RefCell::new(String::new());
         let sh = |t: &mut Tools, cmd: &str| {
@@ -1813,7 +1649,6 @@ mod tests {
         assert!(out.starts_with("Not run") && out.contains(&moved(&work)) && !work.join("elsewhere.txt").exists(), "{out}");
         let (out, _) = sh(&mut t, "echo hi > elsewhere.txt");
         assert!(out.starts_with("exit 0") && work.join("elsewhere.txt").exists(), "{out}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The first command starts where Cube was told to, and the model hears
@@ -1826,11 +1661,10 @@ mod tests {
         assert!(said(Path::new("/other")).contains("The first starts in /other, which the user chose."));
         assert!(said(scratch).contains("The first starts in /scratch, an empty directory"));
 
-        #[cfg(target_os = "linux")]
         if no_bwrap() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cube-start-{}", std::process::id()));
+        let dir = Temp::new("cube-start");
         let start = dir.join("project");
         std::fs::create_dir_all(&start).unwrap();
         let mut t = Tools::later(dir.join("work"), true).starting_in(Some(start.clone()));
@@ -1839,13 +1673,11 @@ mod tests {
         ran.show(Some(&mut t), str::to_string);
         assert!(start.join("f.txt").exists() && t.left_in().is_some());
         assert_eq!(std::fs::read_dir(dir.join("work")).unwrap().count(), 0, "there, and empty");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn approval_once_session_or_no() {
-        let dir = std::env::temp_dir().join(format!("cube-tools-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false).unwrap();
+        let (dir, mut t) = Tools::in_temp("cube-tools", false);
         // Windows PowerShell 5.1 has no `&&`.
         let write = if cfg!(windows) { "Set-Content f.txt hi; Get-Content f.txt" } else { "echo hi > f.txt && cat f.txt" };
         let args = json!({"command": write});
@@ -1861,15 +1693,13 @@ mod tests {
         let (_, result) = t.call(&json!({"command": "echo late > late.txt"}), &|_, _| 'y', &|| true);
         assert_eq!(result.unwrap().text(), format!("{HALTED}: it was not run"));
         assert!(!dir.join("late.txt").exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Bad arguments go back to the model without asking you, and what it
     /// asked for that the tool doesn't do is said.
     #[test]
     fn unusable_arguments_are_reported_not_asked_about() {
-        let dir = std::env::temp_dir().join(format!("cube-args-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false).unwrap();
+        let (_dir, mut t) = Tools::in_temp("cube-args", false);
         for args in [json!({}), json!({"command": "  "}), json!({"script": "echo hi"}), json!({"command": ["echo", "hi"]}), json!({"command": "echo hi", "timeout_s": "soon"})] {
             let (summary, result) = t.call(&args, &|_, q| panic!("asked: {q}"), &|| false);
             assert!(result.unwrap().text().starts_with("Not run: ") && summary.contains("not run"), "{args}");
@@ -1877,15 +1707,13 @@ mod tests {
         let (_, result) = t.call(&json!({"cmd": "echo hi", "timeout_s": "20", "workdir": "/x"}), &|_, _| 'y', &|| false);
         let result = result.unwrap().text();
         assert_eq!(result.replace('\r', ""), "exit 0\nIgnored, not arguments of `shell`: workdir.\nstdout:\nhi\n");
-        let _ = std::fs::remove_dir_all(dir);
         assert_eq!(read_args(&json!({"command": "x", "timeout_s": 9999})), Ok(("x", 600.0)));
         assert_eq!(read_args(&json!({"command": "x"})), Ok(("x", 30.0)));
     }
 
     #[test]
     fn an_approval_shows_what_runs() {
-        let dir = std::env::temp_dir().join(format!("cube-shown-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false).unwrap();
+        let (_dir, mut t) = Tools::in_temp("cube-shown", false);
         let asked = std::cell::RefCell::new(String::new());
         let ask = |_: ApprovalScope, q: &str| { *asked.borrow_mut() = q.into(); 'n' };
         t.call(&json!({"command": "rm -rf x\r\u{1b}[2Kecho \u{202e}safe\n\tls é", "timeout_s": 300}), &ask, &|| false);
@@ -1895,11 +1723,10 @@ mod tests {
         // Windows has no such names.
         #[cfg(unix)]
         {
-            let odd = dir.join("a\nNetwork: none");
+            let odd = t.workdir.join("a\nNetwork: none");
             let mut t = Tools::new(odd, false).unwrap();
             t.call(&json!({"command": "ls"}), &|_, q| { assert!(q.contains("/a\\nNetwork: none\n\nls") && !q.contains("\nNetwork"), "{q}"); 'n' }, &|| false);
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Whichever stream is long, the other is whole; both long, stderr has a third.
@@ -1918,8 +1745,7 @@ mod tests {
     fn a_secret_is_hidden_before_the_cut() {
         let key = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n", "c2VjcmV0\n".repeat(SHOWN / 9));
         let out = Text { head: "log\n".repeat(SHOWN / 4) + &key + "after\n", ..Text::default() };
-        let dir = std::env::temp_dir().join(format!("cube-saved-{}", std::process::id()));
-        let mut t = Tools::new(dir.clone(), false).unwrap();
+        let (dir, mut t) = Tools::in_temp("cube-saved", false);
         let mut transcript = cube_llm::transcript::Transcript::new("", cube_llm::Ttl::Short);
         let ran = Ran::new(Some("exit 0".into()), 30.0, false, out, Text::default());
         crate::agent::note_shell(&mut transcript, &crate::security::Guard::new(&crate::config::Config::default().rules()), "Shell".into(), Some(ran), Some(&mut t));
@@ -1930,50 +1756,12 @@ mod tests {
         let whole = std::fs::read_to_string(&file).unwrap();
         assert!(!whole.contains("c2VjcmV0") && whole.contains("[redacted]") && whole.ends_with("after\n"));
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(crate::testing::mode(&file), 0o600);
         for _ in 0..SAVED_MAX {
             t.saved.write(&dir, "stdout", "x").unwrap();
         }
-        assert!(!file.exists() && std::fs::read_dir(&dir).unwrap().count() == SAVED_MAX, "the oldest went");
+        assert!(!file.exists() && std::fs::read_dir(&*dir).unwrap().count() == SAVED_MAX, "the oldest went");
         drop(t);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the files end with the session");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// How long a command takes to start and end (lab 80). By hand:
-/// `cargo test --release -p cube-core latency -- --ignored --nocapture`.
-#[cfg(all(test, unix))]
-mod latency_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn latency() {
-        let dir = std::env::temp_dir().join(format!("cube-latency-{}", std::process::id()));
-        let mut here = Access { works_in: launched(), ..Access::default() };
-        here.places.frames = Some(dir.join("frames"));
-        let asks = Access { ask_host: Some(Arc::new(|_, _| None)), ..here.clone() };
-        let nothing = Access { granted: Arc::new(AtomicBool::new(true)), ..here.clone() };
-        for (name, access) in [("no limits", nothing), ("limits", here), ("limits, may ask for a host", asks)] {
-            let t = Tools::new(dir.clone(), false).unwrap().with(access).starting_in(launched());
-            for cmd in ["true", "git status --short", "echo $RANDOM$RANDOM > ../../target/cube-latency"] {
-                let mut ms: Vec<[f64; 2]> = (0..200).map(|_| {
-                    let start = Instant::now();
-                    let runner = t.runner();
-                    let planned = start.elapsed().as_secs_f64() * 1000.0;
-                    let ran = runner.run_shell(cmd, 10.0, &|| false);
-                    assert!(ran.status.starts_with("exit 0"), "{}", ran.text());
-                    [start.elapsed().as_secs_f64() * 1000.0, planned]
-                }).collect();
-                ms.sort_by(|a, b| a[0].total_cmp(&b[0]));
-                println!("{name:28} {cmd:20} median {:.1} ms · p90 {:.1} ms · plan {:.2} ms", ms[100][0], ms[180][0], ms[100][1]);
-            }
-        }
-        let _ = std::fs::remove_file("../../target/cube-latency");
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0, "the files end with the session");
     }
 }

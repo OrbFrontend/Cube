@@ -228,18 +228,17 @@ impl Pod {
             self.0.push(0);
         }
     }
-    fn value(&mut self, ty: u32, words: &[u32]) {
-        self.0.extend([4 * words.len() as u32, ty]);
+    /// Property `key`, one value.
+    fn value(&mut self, key: u32, ty: u32, words: &[u32]) {
+        self.0.extend([key, 0, 4 * words.len() as u32, ty]);
         self.0.extend(words);
         self.pad();
     }
-    fn choice(&mut self, kind: u32, child_ty: u32, child_words: usize, values: &[u32]) {
-        self.0.extend([16 + 4 * values.len() as u32, T_CHOICE, kind, 0, 4 * child_words as u32, child_ty]);
+    /// Property `key`, a choice of values.
+    fn choice(&mut self, key: u32, kind: u32, child_ty: u32, child_words: usize, values: &[u32]) {
+        self.0.extend([key, 0, 16 + 4 * values.len() as u32, T_CHOICE, kind, 0, 4 * child_words as u32, child_ty]);
         self.0.extend(values);
         self.pad();
-    }
-    fn prop(&mut self, key: u32) {
-        self.0.extend([key, 0]);
     }
     fn object(obj_ty: u32, id: u32, body: impl FnOnce(&mut Pod)) -> Vec<u8> {
         let mut p = Pod(vec![0, T_OBJECT, obj_ty, id]);
@@ -253,16 +252,11 @@ impl Pod {
 /// compositor sends shared memory Cube can read directly.
 fn enum_format() -> Vec<u8> {
     Pod::object(OBJ_FORMAT, PARAM_ENUM_FORMAT, |p| {
-        p.prop(1);
-        p.value(T_ID, &[2]); // mediaType: video
-        p.prop(2);
-        p.value(T_ID, &[1]); // mediaSubtype: raw
-        p.prop(KEY_VIDEO_FORMAT);
-        p.choice(CHOICE_ENUM, T_ID, 1, &[BGRX, BGRX, BGRA, RGBX, RGBA, RGB, BGR]);
-        p.prop(KEY_VIDEO_SIZE);
-        p.choice(CHOICE_RANGE, T_RECT, 2, &[1920, 1080, 1, 1, 16384, 16384]);
-        p.prop(0x20004);
-        p.value(T_FRAC, &[0, 1]); // framerate: variable
+        p.value(1, T_ID, &[2]); // mediaType: video
+        p.value(2, T_ID, &[1]); // mediaSubtype: raw
+        p.choice(KEY_VIDEO_FORMAT, CHOICE_ENUM, T_ID, 1, &[BGRX, BGRX, BGRA, RGBX, RGBA, RGB, BGR]);
+        p.choice(KEY_VIDEO_SIZE, CHOICE_RANGE, T_RECT, 2, &[1920, 1080, 1, 1, 16384, 16384]);
+        p.value(0x20004, T_FRAC, &[0, 1]); // framerate: variable
         // No maxFramerate: the stream is paused between grabs anyway, and
         // xdg-desktop-portal-wlr's default offer is an empty range (1/1..0/1)
         // that no stated range intersects (lab note 15).
@@ -271,8 +265,8 @@ fn enum_format() -> Vec<u8> {
 
 fn buffers_param() -> Vec<u8> {
     Pod::object(OBJ_BUFFERS, PARAM_BUFFERS, |p| {
-        p.prop(6); // dataType
-        p.choice(CHOICE_FLAGS, T_INT, 1, &[(1 << DATA_MEMPTR) | (1 << DATA_MEMFD)]);
+        // dataType
+        p.choice(6, CHOICE_FLAGS, T_INT, 1, &[(1 << DATA_MEMPTR) | (1 << DATA_MEMFD)]);
     })
 }
 
@@ -280,10 +274,8 @@ fn buffers_param() -> Vec<u8> {
 fn cursor_meta_param() -> Vec<u8> {
     let size = |n: u32| 28 + 20 + n * n * 4; // spa_meta_cursor + spa_meta_bitmap + n×n RGBA
     Pod::object(OBJ_META, PARAM_META, |p| {
-        p.prop(1);
-        p.value(T_ID, &[META_CURSOR]);
-        p.prop(2);
-        p.choice(CHOICE_RANGE, T_INT, 1, &[size(64), size(1), size(512)]);
+        p.value(1, T_ID, &[META_CURSOR]);
+        p.choice(2, CHOICE_RANGE, T_INT, 1, &[size(64), size(1), size(512)]);
     })
 }
 
@@ -469,15 +461,8 @@ fn copy_data(d: &SpaData, off: usize, len: usize) -> Option<Vec<u8>> {
     if d.kind != DATA_MEMFD || d.fd < 0 {
         return None;
     }
-    let total = d.mapoffset as usize + off + len;
-    let map = unsafe { libc::mmap(std::ptr::null_mut(), total, libc::PROT_READ, libc::MAP_SHARED, d.fd as i32, 0) };
-    if map == libc::MAP_FAILED {
-        return None;
-    }
-    let src = unsafe { std::slice::from_raw_parts((map as *const u8).add(d.mapoffset as usize + off), len) };
-    let out = src.to_vec();
-    unsafe { libc::munmap(map, total) };
-    Some(out)
+    let from = d.mapoffset as usize + off;
+    crate::mapped(d.fd as i32, from + len, libc::MAP_SHARED, |all| all[from..].to_vec())
 }
 
 static EVENTS: StreamEvents = StreamEvents {
@@ -648,12 +633,9 @@ mod tests {
     fn format_parses_back() {
         // A fixated format as a producer would send it: plain values.
         let pod = Pod::object(OBJ_FORMAT, PARAM_FORMAT, |p| {
-            p.prop(1);
-            p.value(T_ID, &[2]);
-            p.prop(KEY_VIDEO_FORMAT);
-            p.value(T_ID, &[BGRA]);
-            p.prop(KEY_VIDEO_SIZE);
-            p.value(T_RECT, &[2560, 1440]);
+            p.value(1, T_ID, &[2]);
+            p.value(KEY_VIDEO_FORMAT, T_ID, &[BGRA]);
+            p.value(KEY_VIDEO_SIZE, T_RECT, &[2560, 1440]);
         });
         assert_eq!(parse_format(&pod), Some((BGRA, 2560, 1440)));
         // And with a choice wrapper (first value counts).

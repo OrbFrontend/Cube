@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::bus;
 use crate::desk::{Route, route};
@@ -112,10 +113,7 @@ pub fn setup() -> Vec<(bool, String, String)> {
     let input_what = format!("Mouse and keyboard ({})", crate::input::via().name());
     out.push((input.is_ok(), input_what, input.err().unwrap_or_default()));
     // The shortcut binds on its own thread; give it a moment (and the user the dialog).
-    let t = std::time::Instant::now();
-    while crate::shortcuts::status().is_none() && t.elapsed().as_secs() < 30 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    cube_frame::wait_until(Duration::from_secs(30), Duration::from_millis(100), || crate::shortcuts::status().is_some());
     match crate::shortcuts::status() {
         Some(Ok(trigger)) if trigger.is_empty() => out.push((
             false,
@@ -182,10 +180,7 @@ fn this_exe() -> Option<PathBuf> {
 }
 
 fn applications_dir() -> Option<PathBuf> {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(data.join("applications"))
+    Some(crate::portal::xdg_home("XDG_DATA_HOME", ".local/share")?.join("applications"))
 }
 
 /// The desktop entries in `dir` that `cube grant-capture` wrote, each with the binary it is for.
@@ -307,9 +302,7 @@ pub fn grant_capture() -> Result<String, String> {
     let exe = this_exe().ok_or("can't tell where this binary is")?;
     let file = write_grant(&applications_dir().ok_or("no HOME or XDG_DATA_HOME")?, &exe)?;
     // KWin reads desktop files through KService's cache (ksycoca).
-    let refreshed = ["kbuildsycoca6", "kbuildsycoca5"].iter().find(|c| which(c)).is_some_and(|c| {
-        std::process::Command::new(c).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
-    });
+    let refreshed = ["kbuildsycoca6", "kbuildsycoca5"].iter().find(|c| which(c)).is_some_and(|c| crate::quietly(&mut Command::new(c)));
     let mut msg = format!("wrote {} (Exec={})", file.display(), exe.display());
     if !refreshed {
         msg += "\nkbuildsycoca6 didn't run: log out and in if KWin keeps refusing";

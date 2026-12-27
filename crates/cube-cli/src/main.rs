@@ -1,9 +1,9 @@
 //! Cube’s terminal UI, ambient and task modes, and desktop diagnostics.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 mod commands;
 mod markdown;
@@ -150,12 +150,8 @@ struct Args {
 
 impl Args {
     fn flag(&mut self, name: &str) -> bool {
-        if let Some(i) = self.rest.iter().position(|a| a == name) {
-            self.rest.remove(i);
-            true
-        } else {
-            false
-        }
+        let at = self.rest.iter().position(|a| a == name);
+        at.map(|i| self.rest.remove(i)).is_some()
     }
     /// An option's value. One left without a value is an error, never the
     /// default: `--pid` with nothing after it must not act on the app in front.
@@ -247,11 +243,14 @@ fn print_tree(n: &Node, depth: usize) {
     n.children.iter().for_each(|c| print_tree(c, depth + 1));
 }
 
+fn in_terminal() -> bool {
+    std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+}
+
 fn run() -> Result<(), String> {
     let mut a = Args { rest: std::env::args().skip(1).collect() };
-    use std::io::IsTerminal;
     if a.rest.is_empty() {
-        if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        if !in_terminal() {
             return Err(usage());
         }
         // On disk only once you say something (`sessions::Store`).
@@ -264,7 +263,7 @@ fn run() -> Result<(), String> {
         if !choose {
             a.no_options().and_then(|_| a.done())?;
         }
-        if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        if !in_terminal() {
             return Err("Cube's terminal UI needs a terminal. Use cube ambient without one.".into());
         }
         return tui::run(session, choose);
@@ -284,49 +283,48 @@ fn run() -> Result<(), String> {
         #[cfg(target_os = "macos")]
         platform::left::STOP if a.rest.len() == 1 => {
             platform::left::stop(&a.rest[0]);
-            Ok(())
         }
-        "ambient" => ambient_cmd(a),
-        "sessions" => a.done().map(|_| list_sessions()),
-        "agent" => agent_cmd(a),
-        "click" => click(a),
-        "menu" => menu(a),
-        "hover" => hover(a),
-        "scroll" => scroll(a),
-        "type" | "key" => type_or_key(&sub, a),
-        "watch" => watch(a),
-        "ghost" => ghost(),
-        "ocr" => ocr(a),
-        "hear" => voice::hear_cmd(a.rest.first().map(String::as_str)),
-        "speak" => voice::speak_cmd(&a.rest.join(" ")),
-        "rehearse" => a.done().and_then(|_| rehearse::run()),
+        "ambient" => ambient_cmd(a)?,
+        "sessions" => a.done().map(|_| list_sessions())?,
+        "agent" => agent_cmd(a)?,
+        "click" => click(a)?,
+        "menu" => menu(a)?,
+        "hover" => hover(a)?,
+        "scroll" => scroll(a)?,
+        "type" | "key" => type_or_key(&sub, a)?,
+        "watch" => watch(a)?,
+        "ghost" => ghost()?,
+        "ocr" => ocr(a)?,
+        "hear" => voice::hear_cmd(a.rest.first().map(String::as_str))?,
+        "speak" => voice::speak_cmd(&a.rest.join(" "))?,
+        "rehearse" => a.done().and_then(|_| rehearse::run())?,
         "update" => {
             let check = a.flag("--check");
-            a.no_options().and_then(|_| a.done()).and_then(|_| update::command(check))
+            a.no_options().and_then(|_| a.done()).and_then(|_| update::command(check))?
         }
         #[cfg(not(target_os = "macos"))]
-        "setup" => a.done().and_then(|_| setup()),
+        "setup" => a.done().and_then(|_| setup())?,
         #[cfg(windows)]
-        "permissions" => permissions(a),
+        "permissions" => permissions(a)?,
         #[cfg(target_os = "linux")]
-        "grant-capture" => a.done().and_then(|_| grant_capture()),
+        "grant-capture" => a.done().and_then(|_| grant_capture())?,
         #[cfg(target_os = "linux")]
-        "pause" => match a.done().map(|_| platform::shortcuts::send_pause())? {
+        "pause" => {
+            a.done()?;
             // Presses the pause shortcut of the running Cube: bind a key to this.
-            0 => Err("No running Cube session found".into()),
-            _ => Ok(()),
-        },
+            if platform::shortcuts::send_pause() == 0 {
+                return Err("No running Cube session found".into());
+            }
+        }
         "front" => {
             // Bring the app's window to the front (debug).
             let pid = target_pid(&mut a)?;
             eprintln!("pid {pid} in front: {}", ax::bring_to_front(pid));
-            Ok(())
         }
         "windows" => {
             for w in platform::screen::windows() {
                 println!("{:>6} pid {:>6} @{:.0},{:.0} {:.0}x{:.0}", w.id, w.pid, w.bounds.x, w.bounds.y, w.bounds.w, w.bounds.h);
             }
-            Ok(())
         }
         "at" => {
             // Global points: which app a click there reaches (debug).
@@ -334,18 +332,17 @@ fn run() -> Result<(), String> {
             let pid = ax::app_at(x, y);
             let top = platform::screen::topmost_at(x, y).map(|w| w.pid);
             println!("accessibility: {:?} {:?} · window list: {:?} {:?}", pid, pid.and_then(ax::app_name), top, top.and_then(ax::app_name));
-            Ok(())
         }
         "displays" => {
             for (i, d) in platform::screen::displays().iter().enumerate() {
                 println!("{} · id {} · {} · @{:.0},{:.0}", i + 1, d.id, d.describe(), d.bounds.x, d.bounds.y);
             }
-            Ok(())
         }
-        "shot" => shot(a),
-        "ax" => ax_cmd(a),
-        _ => Err(format!("Unknown command '{sub}'. Run cube --help for the commands.")),
+        "shot" => shot(a)?,
+        "ax" => ax_cmd(a)?,
+        _ => return Err(format!("Unknown command '{sub}'. Run cube --help for the commands.")),
     }
+    Ok(())
 }
 
 /// The session `--new` or `--resume ID` names; one that can't be opened is an
@@ -387,7 +384,7 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let cube = host.cube.clone();
     cube.say(&a.rest.join(" "))?;
     // What Cube shows goes to stderr, from what it writes in `shared`.
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let printed = Arc::new(AtomicU64::default());
     let printer = {
         let (shared, done, printed) = (cube.shared.clone(), done.clone(), printed.clone());
@@ -395,7 +392,7 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
             let mut echo = Echo { printed, ..Echo::default() };
             let mut version = 0;
             loop {
-                let last = done.load(std::sync::atomic::Ordering::SeqCst);
+                let last = done.load(Ordering::SeqCst);
                 if shared.version() != version {
                     let s = shared.lock();
                     version = shared.version();
@@ -428,7 +425,7 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     // stdin may close: `host` keeps the engine's commands open, so approvals
     // then wait out their two minutes.
     let ran = ambient::run(cfg, &link, &ambient::Start { paused, session, ..Default::default() });
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    done.store(true, Ordering::SeqCst);
     let _ = printer.join();
     drop(host);
     ran
@@ -520,7 +517,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for note in levels.notes.iter().chain(&cfg.shell_also.notes).filter(|_| code_on) {
         eprintln!("Shell access · {note}");
     }
-    let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
+    let console = Arc::new(agent::Terminal { home: agent::home_pid() });
     let code = if code_on {
         let start = match workdir {
             Some(d) => Some(std::fs::create_dir_all(&d).and_then(|()| std::path::absolute(&d)).map_err(|e| format!("--workdir {}: {e}", d.display()))?),
@@ -528,8 +525,8 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         };
         let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
         let asks = console.clone();
-        let ask_host: access::AskHost = std::sync::Arc::new(move |q, over| asks.choose_until(q, &ambient::CHOICES, over));
-        let access = access::Access { levels, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(std::sync::Arc::default()) };
+        let ask_host: access::AskHost = Arc::new(move |q, over| asks.choose_until(q, &ambient::CHOICES, over));
+        let access = access::Access { levels, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(Arc::default()) };
         Some(tools::Tools::new(scratch, false)?.with(access).starting_in(start))
     } else {
         None
@@ -538,7 +535,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
     }
-    let opts = agent::Options { allow_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
+    let opts = agent::Options { allow_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {
@@ -574,7 +571,7 @@ fn click(mut a: Args) -> Result<(), String> {
         eprintln!("AX control at point: {} {:?}", n.role, n.label());
     }
     let route = if global { platform::input::Route::Global } else { platform::input::Route::Pid(pid) };
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     let prev = if borrow_focus { ax::frontmost_pid().ok() } else { None };
     let focus_wait = Duration::from_millis(std::env::var("CUBE_FOCUS_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(60));
     if borrow_focus {
@@ -610,7 +607,7 @@ fn menu(mut a: Args) -> Result<(), String> {
     let focus = a.flag("--focus");
     let want = if list { String::new() } else { a.rest.pop().ok_or("missing menu path")? };
     let pid = target_pid(&mut a)?;
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     let items = ax::menu_items(pid);
     eprintln!("{} menu commands in {} ms", items.len(), t.elapsed().as_millis());
     if list {
@@ -665,7 +662,7 @@ fn type_or_key(sub: &str, mut a: Args) -> Result<(), String> {
     }
     let text = a.rest.pop().ok_or("missing TEXT/COMBO")?;
     let pid = target_pid(&mut a)?;
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     if sub == "type" {
         platform::input::type_text(pid, &text)?;
         eprintln!("Text input requested for process {pid} · {} characters · {} ms", text.chars().count(), t.elapsed().as_millis());
@@ -704,7 +701,7 @@ fn ghost() -> Result<(), String> {
 fn ocr(a: Args) -> Result<(), String> {
     let file = a.rest.first().ok_or("missing FILE")?;
     let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     let marks = platform::ocr::recognize(&bytes)?;
     for (i, m) in marks.iter().enumerate() {
         let (cx, cy) = m.center();
@@ -787,10 +784,8 @@ fn setup() -> Result<(), String> {
     }
     println!("Settings and logs: {}", config::dir().display());
     let ready = key && !model.is_empty();
-    if all && ready {
-        println!("Next: run cube and tell it what to do.");
-    } else if all {
-        println!("Next: run cube and press Tab to finish Settings.");
+    if all {
+        println!("Next: run cube and {}.", if ready { "tell it what to do" } else { "press Tab to finish Settings" });
     }
     if all && ready { Ok(()) } else { Err(format!("Setup checks flagged the items marked {}", os::NO)) }
 }
@@ -827,7 +822,7 @@ fn shot(mut a: Args) -> Result<(), String> {
     if let Some(n) = a.opt("--display")? {
         let ds = platform::screen::displays();
         let d = n.parse::<usize>().ok().and_then(|n| ds.get(n.checked_sub(1)?)).ok_or(format!("Run cube displays to find a display number. Got {n:?}."))?;
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         let hidden = agent::own_pids(agent::home_pid());
         let f = match zoom(d.bounds)? {
             Some(z) => z.crop(&platform::screen::display_source(d, &hidden)?, agent::MAX_SIDE)?,
@@ -841,7 +836,7 @@ fn shot(mut a: Args) -> Result<(), String> {
     let pid = target_pid(&mut a)?;
     // Same choice as the agent: the AX main window, not just any window of the pid.
     let win = platform::screen::pick_window(pid, window.as_deref(), ax::main_window_frame(pid)).ok_or("no on-screen window")?;
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     let f = match zoom(win.bounds)? {
         Some(z) => z.crop(&platform::screen::capture_source(&win)?, agent::MAX_SIDE)?,
         None => platform::screen::capture(&win, agent::MAX_SIDE)?,
@@ -857,10 +852,7 @@ fn shot(mut a: Args) -> Result<(), String> {
 fn ax_cmd(mut a: Args) -> Result<(), String> {
     let cmd = if a.rest.is_empty() { String::new() } else { a.rest.remove(0) };
     match cmd.as_str() {
-        "trust" => {
-            println!("Accessibility access · {}", if ax::is_trusted() { "available" } else { "required" });
-            Ok(())
-        }
+        "trust" => println!("Accessibility access · {}", if ax::is_trusted() { "available" } else { "required" }),
         "dump" => {
             let tree = a.flag("--tree");
             let json = a.flag("--json");
@@ -893,7 +885,6 @@ fn ax_cmd(mut a: Args) -> Result<(), String> {
                 snap.elapsed_ms,
                 if snap.truncated { " · snapshot truncated" } else { "" }
             );
-            Ok(())
         }
         "info" | "press" => {
             let action = a.opt("--action")?.unwrap_or_else(|| "AXPress".into());
@@ -905,15 +896,10 @@ fn ax_cmd(mut a: Args) -> Result<(), String> {
                 ax::perform(pid, &path, &action).map_err(|e| e.to_string())?;
                 println!("performed {action}");
             }
-            Ok(())
         }
-        _ => Err(format!("Unknown command 'cube ax {cmd}'. Run cube --help for the ax commands.")),
+        _ => return Err(format!("Unknown command 'cube ax {cmd}'. Run cube --help for the ax commands.")),
     }
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn signal(sig: i32, handler: usize) -> usize;
+    Ok(())
 }
 
 /// End Cube now. On macOS and Linux a usual exit first runs the destructors of
@@ -930,7 +916,7 @@ fn exit(code: i32) -> ! {
 fn main() {
     // Die quietly on a closed pipe (`cube ax dump | head`) instead of panicking.
     #[cfg(unix)]
-    unsafe { signal(13 /* SIGPIPE */, 0 /* SIG_DFL */) };
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     platform::init();
     let code = match run() {
         Ok(()) => 0,

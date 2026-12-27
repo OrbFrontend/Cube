@@ -54,22 +54,12 @@ pub fn has_owner(name: &str) -> bool {
 }
 
 /// The signals `rule` matches, from now on, keeping up to `queue` unread.
-/// Subscribed when this returns, so nothing sent after is missed.
-pub fn signals(conn: &Connection, rule: zbus::match_rule::Builder<'_>, queue: usize) -> Result<Signals, String> {
+/// Subscribed when this returns, so nothing sent after is missed. Each `next`
+/// blocks until one comes.
+pub fn signals(conn: &Connection, rule: zbus::match_rule::Builder<'_>, queue: usize) -> Result<impl Iterator<Item = zbus::Result<Message>> + use<>, String> {
     let rule = rule.build().map_err(|e| format!("match rule: {e}"))?;
-    let stream = zbus::block_on(MessageStream::for_match_rule(rule, conn, NonZeroUsize::new(queue))).map_err(|e| format!("subscribe: {e}"))?;
-    Ok(Signals(stream))
-}
-
-/// A signal subscription, read one blocking message at a time.
-pub struct Signals(MessageStream);
-
-impl Iterator for Signals {
-    type Item = zbus::Result<Message>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        zbus::block_on(self.0.next())
-    }
+    let mut stream = zbus::block_on(MessageStream::for_match_rule(rule, conn, NonZeroUsize::new(queue))).map_err(|e| format!("subscribe: {e}"))?;
+    Ok(std::iter::from_fn(move || zbus::block_on(stream.next())))
 }
 
 /// A match rule for signals of `iface.member`.

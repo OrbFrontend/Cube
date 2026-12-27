@@ -3,6 +3,7 @@
 //! arrives later as that Request's `Response` signal.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -120,19 +121,24 @@ pub(crate) fn close_session(path: &str) {
     }
 }
 
+/// The folder in the variable `var`, else `~/<or>`.
+pub(crate) fn xdg_home(var: &str, or: &str) -> Option<PathBuf> {
+    std::env::var_os(var).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(or)))
+}
+
 /// `$XDG_CONFIG_HOME`, else `~/.config`.
-pub(crate) fn config_home() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+pub(crate) fn config_home() -> Option<PathBuf> {
+    xdg_home("XDG_CONFIG_HOME", ".config")
 }
 
 /// Where Cube keeps small state files (`$XDG_CONFIG_HOME/cube`).
-pub(crate) fn state_dir() -> std::path::PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     config_home().unwrap_or_else(std::env::temp_dir).join("cube")
 }
 
 /// Where Cube puts files only for this session (scripts for KWin, a
 /// screenshot spectacle took): `$XDG_RUNTIME_DIR/cube`, which is in memory
 /// and only yours, else the temporary folder.
-pub(crate) fn runtime_dir() -> std::path::PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("cube")
+pub(crate) fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("cube")
 }

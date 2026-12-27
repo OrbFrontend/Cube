@@ -34,38 +34,19 @@ pub(crate) struct Strip {
     pub flip_candidate: bool,
 }
 
-/// Python's round(): halves to even.
-pub(crate) fn round_half_even(v: f64) -> f64 {
-    v.round_ties_even()
-}
-
 /// OpenCV 4.x's bilinear weights table (INTER_BITS 5), fixed-point, with its sum fix-up.
 fn weights() -> &'static [[i16; 4]; 1024] {
     static T: std::sync::OnceLock<[[i16; 4]; 1024]> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut t = [[0i16; 4]; 1024];
-        for i in 0..32 {
-            for j in 0..32 {
-                let e = &mut t[i * 32 + j];
-                let ty = [1.0 - i as f32 / 32.0, i as f32 / 32.0];
-                let tx = [1.0 - j as f32 / 32.0, j as f32 / 32.0];
-                let mut sum = 0i32;
-                for k1 in 0..2 {
-                    for k2 in 0..2 {
-                        let v = (ty[k1] * tx[k2] * 32768.0).round_ties_even() as i32;
-                        e[k1 * 2 + k2] = v.clamp(-32768, 32767) as i16;
-                        sum += e[k1 * 2 + k2] as i32;
-                    }
-                }
-                // Only (0, 0) misses: 32768 saturates to 32767. OpenCV's fix-up, as written, then raises
-                // the last weight (it scans past the entry, where the next one is still zero).
-                if sum != 32768 {
-                    e[3] = (e[3] as i32 - (sum - 32768)) as i16;
-                }
-            }
+    T.get_or_init(|| std::array::from_fn(|i| {
+        // The fractions are exact multiples of 1/32, so the products scaled by 32768 are integers.
+        // Only (0, 0) saturates. OpenCV raises the last weight (it scans past the entry,
+        // where the next one is still zero).
+        if i == 0 {
+            return [32767, 0, 0, 1];
         }
-        t
-    })
+        let (x, y) = ((i % 32) as i16, (i / 32) as i16);
+        [(32 - y) * (32 - x), (32 - y) * x, y * (32 - x), y * x].map(|w| w * 32)
+    }))
 }
 
 fn sample(gray: &super::Gray, x: i32, y: i32) -> u8 {
@@ -87,14 +68,14 @@ fn pct(cum: &[u64; 256], n: u64, q: f64) -> f64 {
     let pos = (n - 1) as f64 * q / 100.0;
     let lo = pos.floor() as u64;
     let hi = (lo + 1).min(n - 1);
-    let right = |v: u64| cum.iter().position(|c| *c > v).unwrap_or(256) as f64;
+    let right = |v: u64| cum.partition_point(|c| *c <= v) as f64;
     right(lo) + (right(hi) - right(lo)) * (pos - lo as f64)
 }
 
 /// The line's ink map: sampled along `centre` with body height `h`.
 pub(crate) fn strip_ink(gray: &super::Gray, centre: &[[f32; 2]], h: f32, pol: Polarity) -> Strip {
     let hf = (h as f64).max(2.0);
-    let half = round_half_even(hf * (0.5 + PAD)) as i64;
+    let half = (hf * (0.5 + PAD)).round_ties_even() as i64;
     let ext = hf * PAD;
     let mut c = centre.to_vec();
     if c.len() == 1 {
@@ -123,54 +104,40 @@ pub(crate) fn strip_ink(gray: &super::Gray, centre: &[[f32; 2]], h: f32, pol: Po
     for v in &tmp {
         hist[*v as usize] += 1;
     }
-    let cumulate = |h: &[u64; 256]| {
-        let mut cum = [0u64; 256];
-        let mut acc = 0;
-        for k in 0..256 {
-            acc += h[k];
-            cum[k] = acc;
-        }
-        cum
+    let cumulate = |h: [u64; 256]| {
+        let mut sum = 0;
+        h.map(|n| {
+            sum += n;
+            sum
+        })
     };
-    let mut cum = cumulate(&hist);
-    // Median (searchsorted left of n / 2), and the share of pixels well below / above it.
-    let tails = |hist: &[u64; 256], cum: &[u64; 256]| {
-        let med = cum.iter().position(|c| *c >= total / 2).unwrap_or(256);
-        let dark: u64 = hist[..med.saturating_sub(40)].iter().sum();
-        let light: u64 = hist[(med + 41).min(256)..].iter().sum();
-        (med, dark as f64 / total as f64, light as f64 / total as f64)
-    };
+    let mut cum = cumulate(hist);
     let mut flip_candidate = false;
     let mut flip = pol == Polarity::Flip;
     if total >= 64 {
-        let (med, dark, light) = tails(&hist, &cum);
+        // Median (searchsorted left of n / 2), and the share of pixels well below / above it.
+        let med = cum.partition_point(|c| *c < total / 2);
         if med >= DARK_MEDIAN {
+            let dark = hist[..med.saturating_sub(40)].iter().sum::<u64>() as f64 / total as f64;
+            let light = hist[(med + 41).min(256)..].iter().sum::<u64>() as f64 / total as f64;
             flip_candidate = light >= DP_LIGHT && dark >= 0.005;
-            if !flip {
-                flip = dark < 0.005 && light >= 0.03;
-            }
+            flip |= light >= DP_LIGHT && dark < 0.005;
         }
     }
-    if flip {
+    if flip || pct(&cum, total, 50.0) < DARK_MEDIAN as f64 {
+        flip = true;
         hist.reverse();
-        cum = cumulate(&hist);
-    }
-    let inv = !flip && pct(&cum, total, 50.0) < DARK_MEDIAN as f64;
-    if inv {
-        let mut r = hist;
-        r.reverse();
-        cum = cumulate(&r);
+        cum = cumulate(hist);
     }
     let paper = pct(&cum, total, PAPER_PCT);
     let ink = pct(&cum, total, INK_PCT).min(paper - MIN_CONTRAST);
     let (p32, d32) = (paper as f32, (paper - ink) as f32);
     let mut lut = [0f32; 256];
     for (k, v) in lut.iter_mut().enumerate() {
-        let s = if inv { 255.0 - k as f32 } else { k as f32 };
+        let s = if flip { 255.0 - k as f32 } else { k as f32 };
         *v = ((p32 - s) / d32).clamp(0.0, 1.0);
     }
-    let table: Vec<f32> = (0..256).map(|k| if flip { lut[255 - k] } else { lut[k] }).collect();
-    Strip { rows, cols: n, px: tmp.iter().map(|v| table[*v as usize]).collect(), flip_candidate }
+    Strip { rows, cols: n, px: tmp.iter().map(|v| lut[*v as usize]).collect(), flip_candidate }
 }
 
 /// np.interp: y at x along the polyline (constant beyond the ends).
@@ -193,7 +160,7 @@ fn interp_f64(x: f64, c: &[[f32; 2]]) -> f64 {
 
 /// A crop for a reader of `height` rows: the width in proportion, at most 4096 × height / 32.
 pub(crate) fn to_height(s: &Strip, height: usize) -> (Vec<f32>, usize) {
-    let ow = (MAX_WIDTH * height / 32).min(8.max(round_half_even(s.cols as f64 * height as f64 / s.rows.max(1) as f64) as usize));
+    let ow = (MAX_WIDTH * height / 32).min(8.max((s.cols as f64 * height as f64 / s.rows.max(1) as f64).round_ties_even() as usize));
     (resize_f32(&s.px, s.cols, s.rows, ow, height, s.rows > height), ow)
 }
 
@@ -233,7 +200,7 @@ fn linear_tab(ssize: usize, dsize: usize) -> Vec<(usize, usize, f32)> {
 }
 
 /// Separable resize of a single-channel image (area when shrinking, else linear).
-pub(crate) fn resize_f32(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, area: bool) -> Vec<f32> {
+fn resize_f32(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, area: bool) -> Vec<f32> {
     let mut out = vec![0f32; dh * dw];
     resize_rows(src, sw, sh, dw, dh, area, |y, row| out[y * dw..(y + 1) * dw].copy_from_slice(row));
     out
@@ -305,9 +272,7 @@ mod tests {
         let (w, h) = (40, 20);
         let mut px = vec![230u8; w * h];
         for y in 8..12 {
-            for x in 5..35 {
-                px[y * w + x] = 20;
-            }
+            px[y * w + 5..y * w + 35].fill(20);
         }
         let g = Gray { w, h, px: px.clone() };
         let s = strip_ink(&g, &[[5.0, 10.0], [35.0, 10.0]], 8.0, Polarity::Auto);

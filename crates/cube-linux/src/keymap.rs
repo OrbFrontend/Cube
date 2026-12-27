@@ -23,7 +23,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 
 /// A character's key: evdev keycode, and the modifier keys (evdev) to hold.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,9 +52,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
+delegate_noop!(State: ignore wl_seat::WlSeat);
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(st: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -82,15 +80,9 @@ fn wayland_keymap() -> Result<String, String> {
         kb.release();
     }
     let (fd, size) = st.keymap.ok_or_else(|| err(&"no keymap was sent"))?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or(&[])).into_owned();
     // The keymap fd is shared memory, read-only (MAP_PRIVATE since wl_seat 7).
-    let p = unsafe { libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0) };
-    if p == libc::MAP_FAILED {
-        return Err(err(&"mmap failed"));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) };
-    let text = String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or(&[])).into_owned();
-    unsafe { libc::munmap(p, size as usize) };
-    Ok(text)
+    crate::mapped(fd.as_raw_fd(), size as usize, libc::MAP_PRIVATE, text).ok_or_else(|| err(&"mmap failed"))
 }
 
 // ---- libxkbcommon ----------------------------------------------------------------

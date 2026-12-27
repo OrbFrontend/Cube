@@ -58,8 +58,8 @@ fn fetch(text: &str, how: &Speech) -> Result<(Vec<i16>, u32), String> {
 /// System.Speech on Windows. The text goes on stdin or after `--`, never where
 /// it could be read as an option or a script.
 fn system(text: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
-    let (mut child, piped) = voice(text)?;
-    if piped && let Some(mut stdin) = child.stdin.take() {
+    let mut child = voice(text)?;
+    if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
     loop {
@@ -76,32 +76,23 @@ fn system(text: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
     }
 }
 
-/// The system voice's process, and whether it reads the text from stdin.
+/// Start `program`. `piped`: it reads the text from stdin.
+fn start(program: &str, args: &[&str], piped: bool) -> std::io::Result<Child> {
+    let stdin = if piped { Stdio::piped() } else { Stdio::null() };
+    Command::new(program).args(args).stdin(stdin).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
+/// The system voice's process.
 #[cfg(target_os = "macos")]
-fn voice(_text: &str) -> Result<(Child, bool), String> {
-    let child = Command::new("/usr/bin/say").args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("say: {e}"))?;
-    Ok((child, true))
+fn voice(_text: &str) -> Result<Child, String> {
+    start("/usr/bin/say", &["-f", "-"], true).map_err(|e| format!("say: {e}"))
 }
 
 #[cfg(target_os = "linux")]
-fn voice(text: &str) -> Result<(Child, bool), String> {
-    let quiet = |c: &mut Command| {
-        c.stdout(Stdio::null()).stderr(Stdio::null());
-    };
-    let mut spd = Command::new("spd-say");
-    spd.args(["--wait", "--", text]).stdin(Stdio::null());
-    quiet(&mut spd);
-    match spd.spawn() {
-        Ok(c) => return Ok((c, false)),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("spd-say: {e}")),
-        Err(_) => {}
-    }
-    for name in ["espeak-ng", "espeak"] {
-        let mut cmd = Command::new(name);
-        cmd.arg("--stdin").stdin(Stdio::piped());
-        quiet(&mut cmd);
-        match cmd.spawn() {
-            Ok(c) => return Ok((c, true)),
+fn voice(text: &str) -> Result<Child, String> {
+    for (name, args, piped) in [("spd-say", &["--wait", "--", text][..], false), ("espeak-ng", &["--stdin"], true), ("espeak", &["--stdin"], true)] {
+        match start(name, args, piped) {
+            Ok(c) => return Ok(c),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{name}: {e}")),
             Err(_) => {}
         }
@@ -110,17 +101,10 @@ fn voice(text: &str) -> Result<(Child, bool), String> {
 }
 
 #[cfg(windows)]
-fn voice(_text: &str) -> Result<(Child, bool), String> {
+fn voice(_text: &str) -> Result<Child, String> {
     const SCRIPT: &str = "[Console]::InputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech; \
         (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak([Console]::In.ReadToEnd())";
-    let child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("powershell: {e}"))?;
-    Ok((child, true))
+    start("powershell", &["-NoProfile", "-NonInteractive", "-Command", SCRIPT], true).map_err(|e| format!("powershell: {e}"))
 }
 
 /// Stop what the voice is saying when killing its process isn't enough:

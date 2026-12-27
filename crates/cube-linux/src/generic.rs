@@ -100,17 +100,17 @@ fn paired(tops: Vec<Top>, frames: &[Open]) -> Vec<Open> {
 
 pub(crate) fn desk() -> Result<Desk, String> {
     let (cx, cy) = cast::work_place().unwrap_or((0.0, 0.0));
-    let m = cast::monitor_at(cx, cy)?;
+    let at = cast::monitor_at(cx, cy)?.at;
     let win = |o: Open| Win {
         key: o.key,
         pid: o.pid,
         class: o.app,
         desktop: String::new(),
         caption: o.title,
-        x: m.x,
-        y: m.y,
-        w: m.w,
-        h: m.h,
+        x: at.x,
+        y: at.y,
+        w: at.w,
+        h: at.h,
         active: o.active,
         exact: false,
         boxes: vec![],

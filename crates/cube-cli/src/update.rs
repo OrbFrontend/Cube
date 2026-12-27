@@ -130,10 +130,7 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
         PathBuf::from("tar")
     };
     let out = Command::new(&tar)
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
+        .args([Path::new("-xf"), archive, Path::new("-C"), into])
         .output()
         .map_err(|e| format!("running {}: {e}", tar.display()))?;
     if out.status.success() {
@@ -242,24 +239,18 @@ fn keep(target: &Path) -> Result<Option<PathBuf>, String> {
 
 /// Put every staged file in place, or, if one can't be, put back the ones before it.
 fn commit(staged: Vec<Staged>) -> Result<(), String> {
-    let mut done: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+    let mut kept: Vec<(PathBuf, &PathBuf)> = vec![];
     let placed = staged.iter().try_for_each(|s| {
-        done.push((s.target.clone(), keep(&s.target)?));
+        kept.extend(keep(&s.target)?.map(|old| (old, &s.target)));
         std::fs::rename(&s.part, &s.target).map_err(|e| format!("{}: {e}", s.target.display()))
     });
-    if let Err(e) = placed {
-        for (target, kept) in done.into_iter().rev() {
-            if let Some(old) = kept {
-                let _ = std::fs::rename(&old, &target);
-            }
-        }
-        return Err(e);
+    if placed.is_err() {
+        kept.iter().rev().for_each(|(old, target)| _ = std::fs::rename(old, target));
+    } else if !cfg!(windows) {
+        // Windows keeps the old ones until they're no longer running (`tidy`).
+        kept.iter().for_each(|(old, _)| _ = std::fs::remove_file(old));
     }
-    // Windows keeps the old ones until they're no longer running (`tidy`).
-    if !cfg!(windows) {
-        done.iter().filter_map(|(_, k)| k.as_ref()).for_each(|old| _ = std::fs::remove_file(old));
-    }
-    Ok(())
+    placed
 }
 
 /// Remove the old files an update kept beside cube (`keep`): those still in
@@ -506,10 +497,9 @@ mod tests {
     #[test]
     fn replaces_files_in_place() {
         let dir = scratch("replace");
-        std::fs::write(dir.join("cube"), "old").unwrap();
-        std::fs::write(dir.join("lib"), "old lib").unwrap();
-        std::fs::write(dir.join("new"), "new").unwrap();
-        std::fs::write(dir.join("new lib"), "new lib").unwrap();
+        for (name, text) in [("cube", "old"), ("lib", "old lib"), ("new", "new"), ("new lib", "new lib")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
         let staged = vec![stage(&dir.join("lib"), &dir.join("new lib")).unwrap(), stage(&dir.join("cube"), &dir.join("new")).unwrap()];
         commit(staged).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("cube")).unwrap(), "new");

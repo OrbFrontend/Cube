@@ -14,7 +14,7 @@
 //! box, which comes from `xdg-output` (logical pixels).
 
 use std::io::Write;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -24,6 +24,8 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, deleg
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1};
+
+use crate::ax::Rect;
 
 #[derive(Default)]
 struct State {
@@ -158,10 +160,7 @@ fn open() -> Result<Devices, String> {
     let keyboard = globals.bind::<ZwpVirtualKeyboardManagerV1, _, _>(&qh, 1..=1, ()).ok().map(|km| km.create_virtual_keyboard(&seat, &qh, ()));
     let mut state = State::default();
     if let Ok(xm) = globals.bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ()) {
-        for g in globals.contents().clone_list().iter().filter(|g| g.interface == "wl_output") {
-            let out: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
-            xm.get_xdg_output(&out, &qh, ());
-        }
+        crate::wlcopy::ask_places(&globals, &xm, &qh);
     }
     queue.roundtrip(&mut state).map_err(|e| format!("Wayland: {e}"))?;
     let mut d = Devices { conn, queue, state, pointer, keyboard, chars: vec![], mods: 0, t0: Instant::now() };
@@ -178,13 +177,9 @@ impl Devices {
         let Some(kb) = &self.keyboard else { return Ok(()) };
         let mut text = keymap_text(&self.chars).into_bytes();
         text.push(0);
-        let fd = unsafe { libc::memfd_create(c"cube-keymap".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err("memfd_create failed".into());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?).write_all(&text).map_err(|e| e.to_string())?;
-        kb.keymap(1 /* XKB_V1 */, fd.as_fd(), text.len() as u32);
+        let mut file = crate::memory_file(c"cube-keymap").map_err(|_| "memfd_create failed")?;
+        file.write_all(&text).map_err(|e| e.to_string())?;
+        kb.keymap(1 /* XKB_V1 */, file.as_fd(), text.len() as u32);
         // A new keymap resets the compositor's keyboard state: re-hold the modifiers.
         if self.mods != 0 {
             kb.modifiers(self.mods, 0, 0, 0);
@@ -198,13 +193,8 @@ impl Devices {
     }
 
     /// The output layout's bounding box (logical pixels).
-    fn layout(&self) -> Option<(i32, i32, i32, i32)> {
-        let rs: Vec<_> = self.state.outputs.iter().map(|(_, r)| *r).filter(|r| r.2 > 0 && r.3 > 0).collect();
-        let x0 = rs.iter().map(|r| r.0).min()?;
-        let y0 = rs.iter().map(|r| r.1).min()?;
-        let x1 = rs.iter().map(|r| r.0 + r.2).max()?;
-        let y1 = rs.iter().map(|r| r.1 + r.3).max()?;
-        Some((x0, y0, x1 - x0, y1 - y0))
+    fn layout(&self) -> Option<Rect> {
+        Rect::around(crate::wlcopy::places(&self.state.outputs).map(|(_, r)| r))
     }
 
     fn key(&mut self, code: u32, down: bool) -> Result<(), String> {
@@ -276,11 +266,11 @@ pub(crate) fn available() -> bool {
 /// Move the pointer to a global point (logical pixels).
 pub(crate) fn motion(x: f64, y: f64) -> Result<(), String> {
     with(|d| {
-        let (lx, ly, lw, lh) = d.layout().ok_or("no outputs known")?;
-        let px = (x - lx as f64).clamp(0.0, lw as f64 - 1.0) as u32;
-        let py = (y - ly as f64).clamp(0.0, lh as f64 - 1.0) as u32;
+        let all = d.layout().ok_or("no outputs known")?;
+        let px = (x - all.x).clamp(0.0, all.w - 1.0) as u32;
+        let py = (y - all.y).clamp(0.0, all.h - 1.0) as u32;
         let t = d.time();
-        d.pointer.motion_absolute(t, px, py, lw as u32, lh as u32);
+        d.pointer.motion_absolute(t, px, py, all.w as u32, all.h as u32);
         d.pointer.frame();
         d.flush()
     })

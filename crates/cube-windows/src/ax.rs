@@ -482,20 +482,7 @@ fn walk_app(u: &Uia, pid: i32, opts: &WalkOptions, start: Instant) -> Result<Sna
         out
     }
     let mut w = Walk { u, opts, start, visited: 1, truncated: false, later: Default::default() };
-    let mut root = Node {
-        path: String::new(),
-        role: "AXApplication".into(),
-        subrole: None,
-        title: app_name(pid),
-        description: None,
-        value: None,
-        identifier: None,
-        frame: None,
-        enabled: Some(true),
-        state: None,
-        actions: vec![],
-        children: vec![],
-    };
+    let mut root = Node { role: "AXApplication".into(), title: app_name(pid), enabled: Some(true), ..Node::default() };
     for (i, (h, el)) in wins.iter().enumerate() {
         if w.visited >= opts.max_nodes {
             w.truncated = true;
@@ -543,10 +530,8 @@ fn resolve(pid: i32, path: &str) -> Result<(UIElement, Option<ControlType>), Err
     let (_, mut el) = windows_of(&u, pid)?.into_iter().nth(*first).ok_or_else(|| Error::NoSuchPath(path.into()))?;
     let mut parent = None;
     for &i in rest {
-        let ct = el.get_cached_control_type().ok();
-        let next = kids(&u, &el).into_iter().nth(i).ok_or_else(|| Error::NoSuchPath(path.into()))?;
-        parent = ct;
-        el = next;
+        parent = el.get_cached_control_type().ok();
+        el = kids(&u, &el).into_iter().nth(i).ok_or_else(|| Error::NoSuchPath(path.into()))?;
     }
     Ok((el, parent))
 }
@@ -812,37 +797,22 @@ fn parse_binding(b: &str) -> Option<(String, i64)> {
     }
     let parts: Vec<&str> = lower.split('+').map(str::trim).collect();
     let (last, rest) = parts.split_last()?;
-    // "Ctrl++" splits into ["ctrl", "", ""]
-    let key = if last.is_empty() { "+".to_string() } else { last.to_string() };
     let mods: Vec<&str> = rest.iter().copied().filter(|p| !p.is_empty()).collect();
-    let key = match key.as_str() {
-        "del" => "delete".to_string(),
-        "ins" => "insert".to_string(),
-        "esc" => "escape".to_string(),
-        _ => key,
+    let key = match *last {
+        "" => "+", // "Ctrl++" splits into ["ctrl", "", ""]
+        "del" => "delete",
+        "ins" => "insert",
+        "esc" => "escape",
+        key => key,
     };
-    Some((key, shortcut_bits(&mods)))
+    Some((key.to_string(), shortcut_bits(&mods)))
 }
 
 /// "&Save\tCtrl+S" → ("Save", Some("Ctrl+S")); "&&" is a literal ampersand.
 fn split_menu_text(raw: &str) -> (String, Option<String>) {
-    let (label, accel) = match raw.split_once('\t') {
-        Some((l, a)) => (l, Some(a.trim().to_string()).filter(|a| !a.is_empty())),
-        None => (raw, None),
-    };
-    let mut out = String::new();
-    let mut chars = label.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '&' {
-            if chars.peek() == Some(&'&') {
-                out.push('&');
-                chars.next();
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    (out.trim().to_string(), accel)
+    let (label, accel) = raw.split_once('\t').unwrap_or((raw, ""));
+    let label = label.split("&&").map(|part| part.replace('&', "")).collect::<Vec<_>>().join("&");
+    (label.trim().to_string(), Some(accel.trim().to_string()).filter(|a| !a.is_empty()))
 }
 
 /// A command at `crumbs > title`, with its accelerator text if it has one.

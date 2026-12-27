@@ -31,44 +31,30 @@ struct X {
     atoms: Atoms,
 }
 
-struct Atoms {
-    client_list_stacking: u32,
-    client_list: u32,
-    active_window: u32,
-    current_desktop: u32,
-    wm_desktop: u32,
-    wm_pid: u32,
-    wm_name: u32,
-    frame_extents: u32,
-    utf8: u32,
-    wm_window_type: u32,
-    type_normal: u32,
-    type_dialog: u32,
-    wm_state: u32,
-    state_hidden: u32,
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        client_list_stacking: "_NET_CLIENT_LIST_STACKING".as_bytes(),
+        client_list: "_NET_CLIENT_LIST".as_bytes(),
+        active_window: "_NET_ACTIVE_WINDOW".as_bytes(),
+        current_desktop: "_NET_CURRENT_DESKTOP".as_bytes(),
+        wm_desktop: "_NET_WM_DESKTOP".as_bytes(),
+        wm_pid: "_NET_WM_PID".as_bytes(),
+        wm_name: "_NET_WM_NAME".as_bytes(),
+        frame_extents: "_NET_FRAME_EXTENTS".as_bytes(),
+        utf8: "UTF8_STRING".as_bytes(),
+        wm_window_type: "_NET_WM_WINDOW_TYPE".as_bytes(),
+        type_normal: "_NET_WM_WINDOW_TYPE_NORMAL".as_bytes(),
+        type_dialog: "_NET_WM_WINDOW_TYPE_DIALOG".as_bytes(),
+        wm_state: "_NET_WM_STATE".as_bytes(),
+        state_hidden: "_NET_WM_STATE_HIDDEN".as_bytes(),
+    }
 }
 
 fn connect() -> Result<X, String> {
     let (c, screen) = x11rb::connect(None).map_err(|e| format!("X11: {e}"))?;
     let s = &c.setup().roots[screen];
     let (root, width, height) = (s.root, s.width_in_pixels, s.height_in_pixels);
-    let atom = |n: &str| -> Result<u32, String> { Ok(c.intern_atom(false, n.as_bytes()).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?.atom) };
-    let atoms = Atoms {
-        client_list_stacking: atom("_NET_CLIENT_LIST_STACKING")?,
-        client_list: atom("_NET_CLIENT_LIST")?,
-        active_window: atom("_NET_ACTIVE_WINDOW")?,
-        current_desktop: atom("_NET_CURRENT_DESKTOP")?,
-        wm_desktop: atom("_NET_WM_DESKTOP")?,
-        wm_pid: atom("_NET_WM_PID")?,
-        wm_name: atom("_NET_WM_NAME")?,
-        frame_extents: atom("_NET_FRAME_EXTENTS")?,
-        utf8: atom("UTF8_STRING")?,
-        wm_window_type: atom("_NET_WM_WINDOW_TYPE")?,
-        type_normal: atom("_NET_WM_WINDOW_TYPE_NORMAL")?,
-        type_dialog: atom("_NET_WM_WINDOW_TYPE_DIALOG")?,
-        wm_state: atom("_NET_WM_STATE")?,
-        state_hidden: atom("_NET_WM_STATE_HIDDEN")?,
-    };
+    let atoms = Atoms::new(&c).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
     Ok(X { c, root, width, height, atoms })
 }
 
@@ -414,11 +400,12 @@ pub(crate) fn wait_modifiers_up() -> Result<(), String> {
     }
 }
 
-/// Resolve Shift before sending anything so the focus guard also runs
-/// between Shift and the character. X keycodes start eight above evdev.
-pub(crate) fn stroke(sym: i32) -> Result<(i32, bool), String> {
+/// The key and modifiers (evdev) for a character. Shift is resolved before
+/// sending anything so the focus guard also runs between Shift and the
+/// character. X keycodes start eight above evdev.
+pub(crate) fn stroke(sym: i32) -> Result<(i32, Vec<i32>), String> {
     let (kc, shift) = keycode_for(sym as u32)?;
-    Ok((i32::from(kc) - 8, shift))
+    Ok((i32::from(kc) - 8, if shift { vec![42] } else { vec![] }))
 }
 
 // ---- watching: XInput2 raw events and the pause grab ---------------------------

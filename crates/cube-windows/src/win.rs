@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use cube_frame::Rect;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, Owned, PCWSTR, PWSTR};
 
 /// `dwExtraInfo` on every input event Cube sends, so the input hooks can tell
 /// Cube's events from the user's ("CUBE" in hex speak).
@@ -37,6 +37,11 @@ pub(crate) fn hwnd(id: u32) -> HWND {
 
 pub(crate) fn id_of(h: HWND) -> u32 {
     h.0 as usize as u32
+}
+
+/// The text in a buffer, up to its first 0.
+pub(crate) fn text_in(buf: &[u16]) -> String {
+    String::from_utf16_lossy(buf.split(|&c| c == 0).next().unwrap_or_default())
 }
 
 pub(crate) fn thread_pid(h: HWND) -> (u32, i32) {
@@ -202,12 +207,11 @@ pub(crate) fn exe_path(pid: i32) -> Option<String> {
         return None;
     }
     unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let p = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?);
         let mut buf = [0u16; MAX_PATH as usize * 2];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(p);
-        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        QueryFullProcessImageNameW(*p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
 
@@ -243,19 +247,16 @@ fn file_description(path: &str) -> Option<String> {
         }
         let mut data = vec![0u8; size as usize];
         GetFileVersionInfoW(PCWSTR(w.as_ptr()), None, size, data.as_mut_ptr() as *mut c_void).ok()?;
+        // Where a value is, and its length, if that is `least` or more.
+        let value = |key: &str, least: u32| {
+            let (key, mut ptr, mut len) = (wide(key), std::ptr::null_mut(), 0u32);
+            let found = VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(key.as_ptr()), &mut ptr, &mut len).as_bool();
+            (found && len >= least).then_some((ptr as *const u16, len as usize))
+        };
         // The first language/codepage pair, then its FileDescription.
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        let key = wide("\\VarFileInfo\\Translation");
-        if !VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(key.as_ptr()), &mut ptr, &mut len).as_bool() || len < 4 {
-            return None;
-        }
-        let pair = std::slice::from_raw_parts(ptr as *const u16, 2);
-        let key = wide(&format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", pair[0], pair[1]));
-        if !VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(key.as_ptr()), &mut ptr, &mut len).as_bool() || len == 0 {
-            return None;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len as usize));
+        let pair = std::slice::from_raw_parts(value("\\VarFileInfo\\Translation", 4)?.0, 2);
+        let (text, len) = value(&format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", pair[0], pair[1]), 1)?;
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
         let s = s.trim_end_matches('\0').trim();
         let s = s.strip_suffix(".exe").unwrap_or(s);
         Some(s.to_string()).filter(|s| !s.is_empty())
@@ -266,15 +267,13 @@ fn file_description(path: &str) -> Option<String> {
 pub(crate) fn processes() -> Vec<(i32, i32, String)> {
     let mut out = vec![];
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map(|h| Owned::new(h)) else { return out };
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        let mut ok = Process32FirstW(*snap, &mut e).is_ok();
         while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            out.push((e.th32ProcessID as i32, e.th32ParentProcessID as i32, String::from_utf16_lossy(&e.szExeFile[..n])));
-            ok = Process32NextW(snap, &mut e).is_ok();
+            out.push((e.th32ProcessID as i32, e.th32ParentProcessID as i32, text_in(&e.szExeFile)));
+            ok = Process32NextW(*snap, &mut e).is_ok();
         }
-        let _ = CloseHandle(snap);
     }
     out
 }

@@ -56,7 +56,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ambient::{Entry, Kind, LOG_KEPT};
 use crate::clock;
-use crate::config::Said;
+use crate::config::{Said, create_private, lock_file};
 use crate::images::{Pasted, marker};
 use crate::subagent::Status;
 
@@ -173,7 +173,7 @@ fn ids(root: &Path) -> Vec<(String, u64)> {
             let id = e.file_name().into_string().ok().filter(|id| valid(id))?;
             let dir = e.path();
             // Renaming a session writes only its meta.json: that isn't using it.
-            let saved = [CONTEXT, "meta.json"].iter().find_map(|f| fs::metadata(dir.join(f)).ok()?.modified().ok()).map(clock::ms_of)?;
+            let saved = [CONTEXT, META].iter().find_map(|f| fs::metadata(dir.join(f)).ok()?.modified().ok()).map(clock::ms_of)?;
             Some((id, saved))
         })
         .collect();
@@ -259,7 +259,11 @@ fn folder(root: &Path, id: &str) -> Result<PathBuf, String> {
 }
 
 fn read_meta(dir: &Path) -> Meta {
-    fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fs::read(dir.join(META)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_meta(dir: &Path, meta: &impl Serialize) -> io::Result<()> {
+    replace(&dir.join(META), &serde_json::to_vec_pretty(meta)?)
 }
 
 const NEWER: &str = "a newer version of Cube saved it. Update Cube to open it";
@@ -278,8 +282,7 @@ pub(crate) fn runs(root: &Path, id: &str) -> Option<String> {
 
 /// Hold the session: Err while another Cube does.
 fn hold(dir: &Path) -> Result<File, String> {
-    // Windows locks no file that is open only for appending.
-    let f = private().read(true).create(true).append(true).open(dir.join(LOCK)).map_err(|e| e.to_string())?;
+    let f = lock_file(&dir.join(LOCK)).map_err(|e| e.to_string())?;
     let mut locked = f.try_lock();
     // `held` has the lock for a moment to find out: that is no Cube with it open.
     for _ in 0..3 {
@@ -308,7 +311,7 @@ fn take_over(dir: &Path, mut wait: impl FnMut() -> bool) -> Result<File, String>
         done => return done,
     }
     let ask = dir.join(TAKE);
-    private().create(true).append(true).open(&ask).map_err(|e| e.to_string())?;
+    lock_file(&ask).map_err(|e| e.to_string())?;
     let since = Instant::now();
     let taken = loop {
         // Looked for before the lock is tried: whoever gets the lock removes it too.
@@ -331,20 +334,11 @@ fn take_over(dir: &Path, mut wait: impl FnMut() -> bool) -> Result<File, String>
     taken
 }
 
-/// Open files readable only by you.
-fn private() -> fs::OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut o = File::options();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o
-}
-
 /// Replace `path` at once, or not at all.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
-    let mut f = crate::config::create_private(&tmp)?;
+    let mut f = create_private(&tmp)?;
     f.write_all(bytes)?;
     // Else a power cut could leave the new name on an empty file.
     f.sync_all()?;
@@ -461,20 +455,13 @@ struct Files {
 
 impl Files {
     fn add_history(&mut self, dir: &Path, lines: &[u8]) -> io::Result<()> {
-        let f = match &mut self.history {
-            Some(f) => f,
-            none => none.insert(open_lines(&dir.join(HISTORY))?),
-        };
-        f.write_all(lines)
+        add(&mut self.history, &dir.join(HISTORY), lines)
     }
 
     fn add_context(&mut self, dir: &Path, lines: &[u8]) -> io::Result<()> {
-        let f = match &mut self.context {
-            Some(f) => f,
-            none => none.insert(open_lines(&dir.join(CONTEXT))?),
-        };
+        add(&mut self.context, &dir.join(CONTEXT), lines)?;
         self.added += lines.len() as u64;
-        f.write_all(lines)
+        Ok(())
     }
 
     /// Add what changed: the transcript's changes, and what differs in the state.
@@ -514,6 +501,15 @@ impl Files {
         (self.state, self.base, self.added) = (state, whole.len() as u64, 0);
         Ok(())
     }
+}
+
+/// Add `lines` to the file at `path`, which stays `open`.
+fn add(open: &mut Option<File>, path: &Path, lines: &[u8]) -> io::Result<()> {
+    let f = match open {
+        Some(f) => f,
+        none => none.insert(open_lines(path)?),
+    };
+    f.write_all(lines)
 }
 
 /// A state's fields, each saved when it changes.
@@ -655,7 +651,7 @@ impl Store {
     fn write_meta(&mut self) -> io::Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };
         self.meta.used = clock::now_ms();
-        replace(&dir.join("meta.json"), &serde_json::to_vec_pretty(&self.meta)?)
+        save_meta(dir, &self.meta)
     }
 
     fn add_history(&mut self, lines: &[u8]) -> io::Result<()> {
@@ -986,7 +982,7 @@ impl Store {
 
 /// Open a file of lines to add to, past a last line cut short.
 fn open_lines(path: &Path) -> io::Result<File> {
-    let mut f = private().create(true).read(true).append(true).open(path)?;
+    let mut f = lock_file(path)?;
     if f.metadata()?.len() > 0 {
         f.seek(SeekFrom::End(-1))?;
         let mut last = [0];
@@ -1218,8 +1214,7 @@ impl AgentStore {
 
     pub(crate) fn write_meta(&mut self, meta: &AgentMeta) {
         let Some(dir) = &self.dir else { return };
-        let bytes = serde_json::to_vec_pretty(&AgentMeta { v: VERSION, ..meta.clone() }).expect("plain data");
-        let written = replace(&dir.join(META), &bytes);
+        let written = save_meta(dir, &AgentMeta { v: VERSION, ..meta.clone() });
         self.did(written);
     }
 
@@ -1290,7 +1285,7 @@ pub(crate) fn rename(root: &Path, id: &str, title: &str) -> Result<(), String> {
     }
     let _lock = hold(&dir)?;
     meta.title = title_of(title);
-    replace(&dir.join("meta.json"), &serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    save_meta(&dir, &meta).map_err(|e| e.to_string())
 }
 
 /// Delete a session no Cube has open. The files its shell commands left go
@@ -1361,30 +1356,7 @@ pub(crate) fn import(root: &Path, said: &Said, ended: Option<String>, at: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A new folder for a test's sessions, gone at the end.
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("cube-sessions-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for Temp {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::testing::Temp;
 
     fn unread(text: &str) -> State {
         State { unread: vec![(5, text.into())], ..State::default() }
@@ -1438,7 +1410,7 @@ mod tests {
 
     #[test]
     fn an_unused_session_leaves_nothing() {
-        let root = Temp::new("unused");
+        let root = Temp::new("cube-sessions-unused");
         let mut s = Store::new(&root, true);
         s.log(&Entry::new("", Kind::Info, "Send a message to start watching"));
         s.save(vec![note("x")], State::default());
@@ -1456,7 +1428,7 @@ mod tests {
 
     #[test]
     fn a_message_is_kept_from_the_moment_it_is_sent() {
-        let root = Temp::new("sent");
+        let root = Temp::new("cube-sessions-sent");
         let mut s = Store::new(&root, true);
         s.log(&Entry::new("", Kind::Info, "before"));
         s.log(&Entry::status("", Kind::Info, "about this run"));
@@ -1480,7 +1452,7 @@ mod tests {
 
     #[test]
     fn a_line_cut_short_anywhere_still_loads() {
-        let root = Temp::new("torn");
+        let root = Temp::new("cube-sessions-torn");
         let (_, dir) = crashed(&root);
         let path = dir.join(CONTEXT);
         let bytes = fs::read(&path).unwrap();
@@ -1499,7 +1471,7 @@ mod tests {
 
     #[test]
     fn a_damaged_line_ends_the_loading_and_stays_on_disk() {
-        let root = Temp::new("damaged");
+        let root = Temp::new("cube-sessions-damaged");
         let (id, dir) = crashed(&root);
         let path = dir.join(CONTEXT);
         let text = fs::read_to_string(&path).unwrap().replace("\"two\"", "\"two");
@@ -1520,7 +1492,7 @@ mod tests {
 
     #[test]
     fn a_checkpoint_that_was_being_written_changes_nothing() {
-        let root = Temp::new("replaced");
+        let root = Temp::new("cube-sessions-replaced");
         let (id, dir) = crashed(&root);
         fs::write(dir.join("context.tmp"), "{\"v\":1,\"t\":\"checkpo").unwrap();
         let (mut s, l) = Store::open(&root, &id, true).unwrap();
@@ -1531,7 +1503,7 @@ mod tests {
 
     #[test]
     fn a_newer_session_is_refused_and_left_alone() {
-        let root = Temp::new("newer");
+        let root = Temp::new("cube-sessions-newer");
         let (id, dir) = crashed(&root);
         let path = dir.join(CONTEXT);
         let old = fs::read_to_string(&path).unwrap();
@@ -1541,14 +1513,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), newer);
         fs::write(&path, &old).unwrap();
         let _ = fs::remove_file(dir.join("lock"));
-        fs::write(dir.join("meta.json"), format!(r#"{{"v":{},"title":"t"}}"#, VERSION + 1)).unwrap();
+        fs::write(dir.join(META), format!(r#"{{"v":{},"title":"t"}}"#, VERSION + 1)).unwrap();
         assert!(Store::open(&root, &id, true).err().unwrap().contains("newer"));
         assert!(rename(&root, &id, "x").is_err() && !dir.join("lock").exists());
     }
 
     #[test]
     fn one_cube_at_a_time_has_a_session() {
-        let root = Temp::new("lock");
+        let root = Temp::new("cube-sessions-lock");
         let (id, _) = crashed(&root);
         let (mut s, l) = Store::open(&root, &id, true).unwrap();
         assert!(Store::open(&root, &id, true).err().unwrap().contains("another Cube"));
@@ -1570,7 +1542,7 @@ mod tests {
 
     #[test]
     fn others_see_the_command_that_runs() {
-        let root = Temp::new("running");
+        let root = Temp::new("cube-sessions-running");
         let (id, dir) = crashed(&root);
         let (s, _) = Store::open(&root, &id, true).unwrap();
         s.running(Some("cargo test"));
@@ -1587,7 +1559,7 @@ mod tests {
 
     #[test]
     fn a_session_moves_to_the_cube_that_asks() {
-        let root = Temp::new("take");
+        let root = Temp::new("cube-sessions-take");
         let (id, dir) = crashed(&root);
         let (mut s, l) = Store::open(&root, &id, true).unwrap();
         assert!(held(&dir) && list(&root)[0].held && !s.asked_for());
@@ -1616,7 +1588,7 @@ mod tests {
 
     #[test]
     fn pasted_images_come_back() {
-        let root = Temp::new("images");
+        let root = Temp::new("cube-sessions-images");
         let mut s = Store::new(&root, true);
         assert_eq!(s.next_image(), 1);
         s.sent(5, "like [Image 1]");
@@ -1633,7 +1605,7 @@ mod tests {
         assert_eq!((s.next_image(), s.image(1), s.image(3).as_deref()), (4, Some(one.clone()), Some(&b"two"[..])));
         assert_eq!(s.image(4), None);
         // Not saved: in memory only.
-        let root = Temp::new("no-images");
+        let root = Temp::new("cube-sessions-no-images");
         let mut s = Store::new(&root, false);
         s.sent(5, "[Image 1]");
         s.add_images("[Image 1]", vec![(1, one.clone())]);
@@ -1665,7 +1637,7 @@ mod tests {
 
     #[test]
     fn a_full_disk_is_told_once() {
-        let root = Temp::new("full");
+        let root = Temp::new("cube-sessions-full");
         // A file where the folder should be.
         fs::write(&*root, "").unwrap();
         let mut s = Store::new(&root, true);
@@ -1681,7 +1653,7 @@ mod tests {
 
     #[test]
     fn what_you_send_while_leaving_is_for_the_other_session() {
-        let root = Temp::new("leaving");
+        let root = Temp::new("cube-sessions-leaving");
         let mut s = Store::new(&root, true);
         s.sent(5, "first");
         s.took();
@@ -1706,7 +1678,7 @@ mod tests {
 
     #[test]
     fn the_newest_history_comes_back_marked() {
-        let root = Temp::new("history");
+        let root = Temp::new("cube-sessions-history");
         fs::create_dir_all(&*root).unwrap();
         let path = root.join(HISTORY);
         let now = clock::now_ms();
@@ -1731,11 +1703,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_you_can_read_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = Temp::new("private");
+        use crate::testing::mode;
+        let root = Temp::new("cube-sessions-private");
         let (id, dir) = crashed(&root);
         Store::open(&root, &id, true).unwrap().0.log(&Entry::new("", Kind::Tell, "x"));
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&root), mode(&dir)), (0o700, 0o700));
         for f in [CONTEXT, HISTORY, "meta.json", "lock"] {
             assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
@@ -1744,7 +1715,7 @@ mod tests {
 
     #[test]
     fn an_older_cubes_messages_become_a_session() {
-        let root = Temp::new("import");
+        let root = Temp::new("cube-sessions-import");
         let said = vec![("14:02:11".to_string(), "watch my mail".to_string()), ("14:03:00".into(), "and be brief".into())];
         let id = import(&root, &said, Some("done".into()), 1_766_000_000_000).unwrap();
         let (s, l) = Store::open(&root, &id, true).unwrap();

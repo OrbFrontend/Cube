@@ -168,10 +168,14 @@ mod tests {
         lines.map(|i| format!("Row {i} holds {} and its total is {}, so I check cell {} next. ", hash(i) % 9973, hash(i + 7) % 99_991, hash(i * 3) % 677)).collect()
     }
 
-    /// The characters taken in until it was found, in small pieces.
-    fn found(text: &str) -> Option<usize> {
+    /// The characters taken in until `add` found it, in small pieces.
+    fn found_by(add: fn(&mut Circles, &str) -> bool, text: &str) -> Option<usize> {
         let (mut c, chars) = (Circles::default(), text.chars().collect::<Vec<_>>());
-        chars.chunks(7).position(|p| c.add(&p.iter().collect::<String>())).map(|i| (i + 1) * 7)
+        chars.chunks(7).position(|p| add(&mut c, &p.iter().collect::<String>())).map(|i| (i + 1) * 7)
+    }
+
+    fn found(text: &str) -> Option<usize> {
+        found_by(Circles::add, text)
     }
 
     #[test]
@@ -196,10 +200,7 @@ mod tests {
 
     #[test]
     fn arguments_may_repeat_far_longer() {
-        let found = |text: &str| {
-            let (mut c, chars) = (Circles::default(), text.chars().collect::<Vec<_>>());
-            chars.chunks(7).any(|p| c.add_arguments(&p.iter().collect::<String>()))
-        };
+        let found = |text: &str| found_by(Circles::add_arguments, text).is_some();
         assert!(!found(&format!("{{\"command\": \"{}", "0, ".repeat(5_000))));
         assert!(found(&format!("{{\"command\": \"ls\",{}", "\n".repeat(20_000))));
     }

@@ -179,6 +179,13 @@ mod tests {
         Err(format!("HTTP {status}"))
     }
 
+    /// A client, and the hold that began when it was refused with `status`.
+    fn held(status: u16) -> (Client, Arc<Holds>, Instant) {
+        let (c, holds, t) = (Client::new("http://x", "k", "m"), Arc::new(Holds::default()), Instant::now());
+        holds.go(&c, t).unwrap().ended(&c, &refused(&c, status), t);
+        (c, holds, t)
+    }
+
     /// One caller tries at each time, each later than the last; the others
     /// wait, and all go on once a call is answered.
     #[test]
@@ -235,10 +242,7 @@ mod tests {
 
     #[test]
     fn a_refused_key_waits_for_you() {
-        let holds = Arc::new(Holds::default());
-        let c = Client::new("http://x", "k", "m");
-        let t = Instant::now();
-        holds.go(&c, t).unwrap().ended(&c, &refused(&c, 401), t);
+        let (c, holds, t) = held(401);
         let day = t + Duration::from_secs(86_400);
         let waits = || holds.waits(&c, day).unwrap().then;
         assert!(waits().contains("change the settings"));
@@ -253,10 +257,7 @@ mod tests {
 
     #[test]
     fn a_hold_that_lasts_is_told_once() {
-        let holds = Arc::new(Holds::default());
-        let c = Client::new("http://x", "k", "m");
-        let t = Instant::now();
-        holds.go(&c, t).unwrap().ended(&c, &refused(&c, 503), t);
+        let (_, holds, t) = held(503);
         assert_eq!(holds.to_tell(t + Duration::from_secs(59)), None);
         assert_eq!(holds.to_tell(t + Duration::from_secs(60)), Some("HTTP 503".into()));
         assert_eq!(holds.to_tell(t + Duration::from_secs(600)), None);

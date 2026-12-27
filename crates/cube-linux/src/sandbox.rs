@@ -369,13 +369,6 @@ pub fn sockets(dirs: &[&Path]) -> Vec<PathBuf> {
 
 // ---- the guard --------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
-const ARCH: Option<u32> = Some(0xC000_003E);
-#[cfg(target_arch = "aarch64")]
-const ARCH: Option<u32> = Some(0xC000_00B7);
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const ARCH: Option<u32> = None;
-
 /// Calls answered "not supported": the kernel's key store, which knows no
 /// namespaces, and io_uring, whose work no filter sees. clone3 keeps its flags
 /// in memory, where a filter can't read them: programs fall back to clone.
@@ -399,7 +392,7 @@ fn guard(no_unix: bool) -> Option<Vec<libc::sock_filter>> {
     let fail = |errno: i32| ret(libc::SECCOMP_RET_ERRNO | errno as u32);
     let (number, arch, first) = (0, 4, 16);
     // Another processor's calls have other numbers: 32-bit programs end here.
-    let mut f = vec![load(arch), equal(ARCH?, 1, 0), ret(libc::SECCOMP_RET_KILL_PROCESS), load(number)];
+    let mut f = vec![load(arch), equal(crate::files::arch::AUDIT?, 1, 0), ret(libc::SECCOMP_RET_KILL_PROCESS), load(number)];
     if cfg!(target_arch = "x86_64") {
         // x32: the same calls under other numbers.
         f.extend([has(0x4000_0000, 0, 1), fail(libc::ENOSYS)]);
@@ -421,14 +414,7 @@ fn guard(no_unix: bool) -> Option<Vec<libc::sock_filter>> {
 
 /// The filter in memory, for bwrap to read.
 fn held(filter: &[libc::sock_filter]) -> std::io::Result<OwnedFd> {
-    // SAFETY: the name is a C string, and the descriptor is ours alone.
-    let mut file = unsafe {
-        let fd = libc::memfd_create(c"cube-guard".as_ptr(), libc::MFD_CLOEXEC);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        std::fs::File::from_raw_fd(fd)
-    };
+    let mut file = crate::memory_file(c"cube-guard")?;
     let mut bytes = Vec::with_capacity(filter.len() * 8);
     for f in filter {
         bytes.extend(f.code.to_ne_bytes());

@@ -30,10 +30,8 @@ pub const WEIGHTS: Pinned = Pinned {
 
 /// Where the weights are kept: `CUBE_WHISPER_MODELS`, else `whisper-small` in Cube's data folder.
 pub fn models_dir() -> Result<std::path::PathBuf, String> {
-    if let Some(d) = std::env::var_os("CUBE_WHISPER_MODELS").filter(|d| !d.is_empty()) {
-        return Ok(d.into());
-    }
-    Ok(cube_onnx::data_dir().join("whisper-small"))
+    let named = std::env::var_os("CUBE_WHISPER_MODELS").filter(|d| !d.is_empty());
+    Ok(named.map_or_else(|| cube_onnx::data_dir().join("whisper-small"), Into::into))
 }
 
 /// Whether all of `WEIGHTS` is in `dir` (`fetch` verifies them).
@@ -101,21 +99,16 @@ fn mel_filters(n_mels: usize) -> Vec<Vec<(usize, f64)>> {
         })
         .collect();
 
-    let mut filters = Vec::with_capacity(n_mels);
-    for band in points.windows(3) {
-        let mut row = Vec::new();
-        for bin in 0..=N_FFT / 2 {
+    let row = |band: &[f64]| {
+        let weigh = |bin: usize| {
             let hz = (bin * SAMPLE_RATE) as f64 / N_FFT as f64;
             let down = (hz - band[0]) / (band[1] - band[0]);
             let up = (band[2] - hz) / (band[2] - band[1]);
-            let weight = down.min(up).max(0.0) * (2.0 / (band[2] - band[0]));
-            if weight > 0.0 {
-                row.push((bin, weight));
-            }
-        }
-        filters.push(row);
-    }
-    filters
+            (bin, down.min(up).max(0.0) * (2.0 / (band[2] - band[0])))
+        };
+        (0..=N_FFT / 2).map(weigh).filter(|(_, weight)| *weight > 0.0).collect()
+    };
+    points.windows(3).map(row).collect()
 }
 
 /// Whisper's log-mel features for a fixed 30 s window: `n_mels` rows of 3000 frames, row-major.
@@ -299,7 +292,7 @@ pub struct Whisper {
     max_length: usize,
 }
 
-fn err(e: impl std::fmt::Display) -> String {
+pub(crate) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 

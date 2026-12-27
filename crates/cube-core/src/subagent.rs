@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::access::Access;
 use crate::agent::{self, BatchEnd, Completion, Ctx, DeadSpots, Gate, Interruption, MarkUse, Observation, OnInput, Plan, Scope};
-use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking};
+use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking, shell_log};
 use crate::clock;
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Desk, Turn, Who};
@@ -512,7 +512,7 @@ impl Hub {
             _ => None,
         };
         if let Some((n, text)) = said {
-            let e = Entry::new(clock::time(clock::now_ms()), Kind::Info, text);
+            let e = Entry::new(now(), Kind::Info, text);
             match self.find(&n) {
                 Some(a) => self.log(&a, e),
                 None => self.shared.lock().push_log(Entry { agent: Some(n), ..e }),
@@ -654,8 +654,7 @@ impl Hub {
         for (a, read) in news {
             let mut b = a.book();
             b.meta.unread.drain(..read.len());
-            let Book { meta, store, .. } = &mut *b;
-            store.write_meta(meta);
+            b.keep_meta();
         }
     }
 
@@ -670,7 +669,7 @@ impl Hub {
         let agents = loaded.into_iter().map(revive).collect();
         *lock(&self.roster) = Roster { session: id, agents };
         for why in damaged {
-            self.shared.lock().push_log(Entry::new(clock::time(clock::now_ms()), Kind::Error, why));
+            self.shared.lock().push_log(Entry::new(now(), Kind::Error, why));
         }
         self.publish();
     }
@@ -817,7 +816,7 @@ impl Hub {
         if running.len() < AT_ONCE {
             return Ok(());
         }
-        Err(format!("{AT_ONCE} agents are at work, the most at once: {}", running.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")))
+        Err(format!("{AT_ONCE} agents are at work, the most at once: {}", names(&running)))
     }
 
     /// Give the agent a thread.
@@ -852,7 +851,7 @@ impl Hub {
                 return Err("no agent is at work".into());
             }
             running.iter().for_each(|a| self.deliver(a, "", text));
-            return Ok(format!("Sent to {}.", running.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")));
+            return Ok(format!("Sent to {}.", names(&running)));
         }
         let agent = self.known(to)?;
         if agent.running() {
@@ -871,8 +870,8 @@ impl Hub {
 
     fn known(&self, name: &str) -> Result<Arc<Agent>, String> {
         self.find(name).ok_or_else(|| {
-            let names: Vec<String> = self.all().iter().map(|a| a.name.clone()).collect();
-            if names.is_empty() { format!("there is no agent {name:?}") } else { format!("there is no agent {name:?}, only {}", names.join(", ")) }
+            let all = names(&self.all());
+            if all.is_empty() { format!("there is no agent {name:?}") } else { format!("there is no agent {name:?}, only {all}") }
         })
     }
 
@@ -892,12 +891,11 @@ impl Hub {
 
     /// Something for the main agent, which wakes it.
     fn tell_main(&self, from: &Agent, text: &str) {
-        let at = clock::time(clock::now_ms());
+        let at = now();
         {
             let mut b = from.book();
             b.meta.unread.push(format!("FROM AGENT {} ({at}): {text}", from.name));
-            let Book { meta, store, .. } = &mut *b;
-            store.write_meta(meta);
+            b.keep_meta();
         }
         self.log(from, Entry::new(at, Kind::Agent, format!("{} → main: {text}", from.name)));
     }
@@ -911,6 +909,14 @@ impl Hub {
         self.wait_for(std::slice::from_ref(&agent), Duration::from_secs(3));
         Ok(format!("Stopped agent {}. {}", agent.name, kept(agent.book().state.turns)))
     }
+}
+
+fn now() -> String {
+    clock::time(clock::now_ms())
+}
+
+fn names(agents: &[Arc<Agent>]) -> String {
+    agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 /// How far an agent got, and that it can go on.
@@ -930,8 +936,11 @@ impl Book {
         if let Some(r) = report {
             self.meta.unread.push(format!("AGENT {} {r}", agent.name));
         }
-        let Self { meta, store, .. } = self;
-        store.write_meta(meta);
+        self.keep_meta();
+    }
+
+    fn keep_meta(&mut self) {
+        self.store.write_meta(&self.meta);
     }
 }
 
@@ -1277,7 +1286,7 @@ impl Worker {
         let stop = self.agent.book().stop.clone();
         let turns = self.agent.book().state.turns;
         let cost = Some(self.agent.book().state.cost).filter(|c| *c > 0.0).map(|c| format!(", ${c:.2}")).unwrap_or_default();
-        let at = format!("({}, {turns} turn{}{cost})", clock::time(clock::now_ms()), if turns == 1 { "" } else { "s" });
+        let at = format!("({}, {turns} turn{}{cost})", now(), if turns == 1 { "" } else { "s" });
         let (status, shown, report) = match end {
             End::Finished(summary, evidence) => {
                 let cited = evidence.iter().map(|(look, shows)| format!("\nLook {look}: {shows}")).collect::<String>();
@@ -1290,7 +1299,7 @@ impl Worker {
                 (Status::Stopped, format!("stopped: {why}"), (!told).then(|| format!("was stopped: {why}. {}", kept(turns))))
             }
         };
-        self.hub.log(&self.agent, Entry::new(clock::time(clock::now_ms()), Kind::Agent, format!("{} {shown}", self.agent.name)));
+        self.hub.log(&self.agent, Entry::new(now(), Kind::Agent, format!("{} {shown}", self.agent.name)));
         agent::audit(audit(&self.agent, json!({"ended": shown, "turns": turns, "model": self.client.model})));
         let Self { hub, agent, run, transcript, .. } = self;
         let mut b = agent.book();
@@ -1322,12 +1331,12 @@ impl Worker {
 
     /// In its own log and in the activity log.
     fn log(&self, kind: Kind, text: impl Into<String>) {
-        self.hub.log(&self.agent, Entry::new(clock::time(clock::now_ms()), kind, text));
+        self.hub.log(&self.agent, Entry::new(now(), kind, text));
     }
 
     /// In its own log only.
     fn note(&self, kind: Kind, text: impl Into<String>) {
-        self.agent.log(Entry::new(clock::time(clock::now_ms()), kind, text));
+        self.agent.log(Entry::new(now(), kind, text));
         // Someone may be reading that log.
         self.hub.shared.touch();
     }
@@ -1364,12 +1373,12 @@ impl Worker {
     /// the provider isn't serving.
     fn held_up(&mut self) -> Option<Doing> {
         if self.hub.pause.is_on() {
-            self.paused_at.get_or_insert_with(|| clock::time(clock::now_ms()));
+            self.paused_at.get_or_insert_with(now);
             return Some(Doing::Paused);
         }
         self.refresh();
         if let Some(at) = self.paused_at.take() {
-            self.transcript.note_next(format!("The user paused Cube at {at} and resumed it at {}.", clock::time(clock::now_ms())));
+            self.transcript.note_next(format!("The user paused Cube at {at} and resumed it at {}.", now()));
         }
         let limit = self.cfg.budget_per_hour * OF_BUDGET;
         if limit > 0.0 && self.hub.spent_hour() >= limit {
@@ -1525,7 +1534,7 @@ impl Worker {
         let place = self.screen.place.get_or_insert(Place { window, seen: 0, acted: 0 });
         if self.ctx.hidden.contains(&front.pid) || place.left_for(window, watch::user_input_since) {
             self.note(Kind::Yield, "You moved to another window");
-            self.transcript.note_next(format!("The user moved to another window at {}: you gave the computer back. You get it again once they pause.", clock::time(clock::now_ms())));
+            self.transcript.note_next(format!("The user moved to another window at {}: you gave the computer back. You get it again once they pause.", now()));
             *lock(&self.hub.yours) = None;
             self.give_back(true);
             return Ok(false);
@@ -1666,7 +1675,7 @@ impl Worker {
         let mut look = Look {
             number: Some(number),
             preface: letters(&inbox),
-            text: format!("Now {}.{}{last}", clock::time(clock::now_ms()), self.hub.roster(Some(&self.agent.name))),
+            text: format!("Now {}.{}{last}", now(), self.hub.roster(Some(&self.agent.name))),
             id: agent::look_id(),
             ..Look::default()
         };
@@ -2197,34 +2206,20 @@ impl Worker {
             self.unapproved(&what);
             return Ok(());
         }
-        let picture = viewed.as_ref().ok().map(|(_, jpeg)| jpeg.clone());
-        let viewed = viewed.map(|(path, jpeg)| {
-            let number = {
-                let mut b = self.agent.book();
-                b.state.images += 1;
-                b.state.images
-            };
-            self.images.push(Image { number, jpeg });
-            (path, number)
+        let (summary, picture) = agent::note_view(&mut self.transcript, viewed, |jpeg| {
+            let mut b = self.agent.book();
+            b.state.images += 1;
+            self.images.push(Image { number: b.state.images, jpeg });
+            b.state.images
         });
-        let summary = agent::note_view(&mut self.transcript, viewed);
         self.log_shell(json!({"tool": tools::VIEW, "args": args}), &summary, None);
         self.circles(tools::VIEW, args, picture, Duration::ZERO)
     }
 
     /// As `Engine::log_shell`.
-    fn log_shell(&self, mut entry: Value, summary: &str, mut ran: Option<&mut Ran>) {
+    fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut Ran>) {
         entry["summary"] = summary.into();
-        let command = ran.as_mut().and_then(|r| r.command.take());
-        let files = agent::audit_shell(audit(&self.agent, entry), ran);
-        let shown = summary.strip_prefix("Shell ").unwrap_or(summary);
-        let now = || clock::time(clock::now_ms());
-        self.hub.log(&self.agent, Entry { more: command, ..Entry::new(now(), Kind::Shell, shown) });
-        for (kind, shown) in files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]) {
-            if let Some(s) = shown {
-                self.hub.log(&self.agent, Entry { more: s.list, ..Entry::new(now(), kind, s.line) });
-            }
-        }
+        shell_log(audit(&self.agent, entry), summary, ran).into_iter().for_each(|e| self.hub.log(&self.agent, e));
     }
 }
 
@@ -2286,45 +2281,34 @@ fn client(hub: &Hub, agent: &Arc<Agent>, cfg: &Config, route: &str) -> Client {
 mod tests {
     use super::*;
     use crate::ambient::{Handle, Link, Session, Start, State, channel};
-    use crate::fake::{Answer, Fake, told, until};
+    use crate::fake::{Answer, Fake, Temp, told, turn, until};
+
+    /// Its agents stop with the test.
+    struct Over(Arc<Hub>);
+
+    impl Drop for Over {
+        fn drop(&mut self) {
+            self.0.stop_all("the test is over", Duration::from_secs(5));
+        }
+    }
 
     /// A Cube with a session in a folder of the test's own, and no engine.
-    fn cube(name: &str, cfg: &Config) -> (PathBuf, Handle, Link) {
-        let dir = std::env::temp_dir().join(format!("cube-subagent-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn cube(name: &str, cfg: &Config) -> (Temp, Handle, Link, Over) {
+        let root = Temp::new(&format!("subagent-{name}"));
         let (h, rx) = channel();
         let link = Link::without_gesture(&h, rx);
-        link.open(&Config { save_sessions: true, ..Config::default() }, &Start { paused: false, session: Session::New, root: dir.join("sessions") });
+        link.open(&Config { save_sessions: true, ..Config::default() }, &Start { paused: false, session: Session::New, root: root.clone() });
         h.pause.set(false, "test");
         link.agents.enter();
         link.agents.configure(cfg, None);
-        (dir, h, link)
-    }
-
-    fn over(dir: PathBuf, h: Handle, link: Link) {
-        link.agents.stop_all("the test is over", Duration::from_secs(5));
-        drop((h, link));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    fn cfg(fake: &Fake) -> Config {
-        let mut c = fake.config("m");
-        c.set_tool(tools::NAME, true);
-        c.set_tool(TOOL, true);
-        c.ask_commands = false;
-        c.budget_per_hour = 0.0;
-        c
+        let over = Over(link.agents.clone());
+        (root, h, link, over)
     }
 
     /// Who asks: an agent's name.
     fn who(request: &Value) -> String {
         let told = told(request);
         told.strip_prefix("You are ").and_then(|t| t.split(',').next()).unwrap_or("main").to_string()
-    }
-
-    /// Its turn, from 0: the replies it had.
-    fn turn(request: &Value) -> usize {
-        request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").count()
     }
 
     fn done(summary: &str) -> Answer {
@@ -2381,11 +2365,10 @@ mod tests {
         assert!(check_name("price-check-2").is_ok() && check_name(&"x".repeat(NAME)).is_ok());
         let mut c = Config { settings_only: true, ..Config::default() };
         c.set_tool(TOOL, true);
-        let (dir, h, link) = cube("names", &c);
+        let (_root, _h, link, _over) = cube("names", &c);
         assert!(start(&link, "a").contains("the shell tool is off"));
         assert!(says(&link, "a", "hi").contains("there is no agent"));
         assert!(link.agents.call(STOP, &json!({"name": "a"}), None, None).starts_with("Not done"));
-        over(dir, h, link);
     }
 
     #[test]
@@ -2396,7 +2379,7 @@ mod tests {
             1 => done("said hello"),
             _ => done("went on"),
         });
-        let (dir, h, link) = cube("works", &cfg(&fake));
+        let (_root, h, link, _over) = cube("works", &fake.with_agents());
         assert!(start(&link, "greeter").starts_with("Started agent greeter."));
         assert!(start(&link, "Greeter").contains("there is an agent Greeter already"));
         let r = result(&link, "greeter", Status::Finished);
@@ -2421,7 +2404,6 @@ mod tests {
         assert!(h.agent_log("greeter", (0, 0)).new.iter().any(|e| e.kind == Kind::Look), "its turns are only in its own");
         assert!(h.shared.lock().agents[0].context.is_some_and(|(used, most)| 0 < used && used < most));
         assert_eq!(h.shared.lock().agents[0].doing, Doing::Ended(Status::Finished));
-        over(dir, h, link);
     }
 
     #[test]
@@ -2434,7 +2416,7 @@ mod tests {
             ("b", 0) => Answer::Call(MESSAGE, json!({"to": "a", "text": "who are you?", "wait_for_reply": true})),
             (_, _) => done("answered"),
         });
-        let (dir, h, link) = cube("messages", &cfg(&fake));
+        let (_root, _h, link, _over) = cube("messages", &fake.with_agents());
         start(&link, "a");
         start(&link, "b");
         let r = result(&link, "a", Status::Finished);
@@ -2445,7 +2427,6 @@ mod tests {
         assert!(heard.contains("FROM AGENT a (") && !heard.contains("\nFROM THE USER"), "{heard}");
         assert!(says(&link, "nobody", "x").contains("there is no agent \"nobody\", only a, b"));
         assert!(says(&link, "all", "x").contains("no agent is at work"));
-        over(dir, h, link);
     }
 
     #[test]
@@ -2458,7 +2439,7 @@ mod tests {
             (_, 1) => Answer::Call(MESSAGE, json!({"to": "main", "text": "well?", "wait_for_reply": true})),
             _ => done("gave up waiting"),
         });
-        let (dir, h, link) = cube("waits", &cfg(&fake));
+        let (_root, _h, link, _over) = cube("waits", &fake.with_agents());
         *lock(&link.agents.reply_within) = Duration::from_millis(400);
         start(&link, "a");
         start(&link, "b");
@@ -2466,7 +2447,6 @@ mod tests {
             assert!(result(&link, name, Status::Finished).contains("gave up waiting"));
         }
         assert!(fake.asked().iter().any(|r| told(r).contains("No answer in 0 minutes.")));
-        over(dir, h, link);
     }
 
     #[test]
@@ -2476,8 +2456,8 @@ mod tests {
             0 => Answer::Call(tools::NAME, json!({"command": format!("echo ran-{}", who(r)), "needs": ["network *"]})),
             _ => done("over"),
         });
-        let c = Config { ask_commands: true, ..cfg(&fake) };
-        let (dir, h, link) = cube("approvals", &c);
+        let c = Config { ask_commands: true, ..fake.with_agents() };
+        let (_root, h, link, _over) = cube("approvals", &c);
         // Your question hides them, and their time doesn't run.
         h.shared.lock().state = State::Question("Which one?".into());
         start(&link, "a");
@@ -2509,14 +2489,13 @@ mod tests {
             let last = fake.asked().into_iter().rfind(|r| who(r) == *name).unwrap();
             assert_eq!(told(&last).contains("exit 0"), runs, "{name}: {}", told(&last));
         }
-        over(dir, h, link);
     }
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn pausing_halts_an_agent_and_stopping_ends_it() {
         let fake = Fake::new(|r| if turn(r) == 0 { Answer::Call(tools::NAME, json!({"command": "echo one"})) } else { Answer::Silence });
-        let (dir, h, link) = cube("pause", &cfg(&fake));
+        let (_root, h, link, _over) = cube("pause", &fake.with_agents());
         start(&link, "a");
         let a = link.agents.find("a").unwrap();
         until("it thinks", || fake.asked().len() == 2);
@@ -2536,16 +2515,15 @@ mod tests {
         until("it asks", || fake.asked().len() == sent + 2);
         h.stop_agent("a").unwrap();
         assert!(result(&link, "a", Status::Stopped).contains("AGENT a was stopped: the user stopped it"));
-        over(dir, h, link);
     }
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn agents_leave_a_part_of_the_budget() {
         let fake = Fake::new(|r| if turn(r) < 20 { Answer::Call(tools::NAME, json!({"command": format!("echo {}", turn(r))})) } else { done("all") });
-        let mut c = cfg(&fake);
+        let mut c = fake.with_agents();
         c.budget_per_hour = 0.055;
-        let (dir, h, link) = cube("budget", &c);
+        let (_root, _h, link, _over) = cube("budget", &c);
         start(&link, "a");
         let a = link.agents.find("a").unwrap();
         until("it is held", || matches!(a.book().doing, Doing::Held(..)));
@@ -2554,7 +2532,6 @@ mod tests {
         c.budget_per_hour = 0.0;
         link.agents.configure(&c, None);
         assert!(result(&link, "a", Status::Finished).contains("all"));
-        over(dir, h, link);
     }
 
     /// On an endpoint of their own nothing of theirs goes to Cube's, and they
@@ -2563,9 +2540,9 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn agents_can_have_an_endpoint_of_their_own() {
         let (cubes, theirs) = (Fake::new(|_| Answer::Refused(500)), Fake::new(|_| done("from the other server")));
-        let mut c = cfg(&cubes);
+        let mut c = cubes.with_agents();
         c.set_endpoint(Role::Agents, &theirs.url);
-        let (dir, h, link) = cube("own-endpoint", &c);
+        let (_root, _h, link, _over) = cube("own-endpoint", &c);
         let refused = link.agents.call(START, &json!({"name": "a", "task": "t"}), None, None);
         assert!(refused.starts_with("Not done") && refused.contains("No model chosen") && refused.contains("Subagent model"), "{refused}");
         c.set_model(Role::Agents, "small");
@@ -2573,7 +2550,6 @@ mod tests {
         start(&link, "a");
         assert!(result(&link, "a", Status::Finished).contains("from the other server"));
         assert!(cubes.asked().is_empty() && theirs.asked().iter().all(|r| r["model"] == "small"));
-        over(dir, h, link);
     }
 
     /// Out of credits, then a limited rate: everyone on the model waits, one
@@ -2588,9 +2564,9 @@ mod tests {
             0 => done("went through"),
             s => Answer::Refused(s as u16),
         });
-        let mut c = cfg(&fake);
+        let mut c = fake.with_agents();
         c.set_model(Role::Agents, "cheap");
-        let (dir, h, link) = cube("refused", &c);
+        let (_root, _h, link, _over) = cube("refused", &c);
         status.store(402, Ordering::SeqCst);
         start(&link, "a");
         start(&link, "b");
@@ -2612,7 +2588,6 @@ mod tests {
             let r = result(&link, name, Status::Finished);
             assert!(r.contains("went through") && r.contains("3 turns"), "{r}");
         }
-        over(dir, h, link);
     }
 
     #[test]
@@ -2623,13 +2598,12 @@ mod tests {
             (_, 0..8) => Answer::Call(tools::NAME, json!({"command": format!("echo {}", turn(r))})),
             _ => done("fine"),
         });
-        let (dir, h, link) = cube("content", &cfg(&fake));
+        let (_root, _h, link, _over) = cube("content", &fake.with_agents());
         start(&link, "bad");
         start(&link, "good");
         let r = result(&link, "bad", Status::Failed);
         assert!(r.contains("3 times in a row") && r.contains("It had not begun.") && r.contains("400"), "{r}");
         assert!(result(&link, "good", Status::Finished).contains("fine"));
-        over(dir, h, link);
     }
 
     /// It fails, says so, and can go on. The others don't notice.
@@ -2643,7 +2617,7 @@ mod tests {
             (_, 0..3) => Answer::Call(tools::NAME, json!({"command": "echo hi"})),
             _ => done("fine"),
         });
-        let (dir, h, link) = cube("panics", &cfg(&fake));
+        let (_root, _h, link, _over) = cube("panics", &fake.with_agents());
         start(&link, "a");
         start(&link, "b");
         let r = result(&link, "a", Status::Failed);
@@ -2653,7 +2627,6 @@ mod tests {
         says(&link, "a", "go on");
         assert!(result(&link, "a", Status::Finished).contains("fine"));
         assert!(told(fake.asked().last().unwrap()).contains("This call failed inside Cube."));
-        over(dir, h, link);
     }
 
     /// The next in line gets the computer from one that panics.
@@ -2666,7 +2639,7 @@ mod tests {
             until("it has the computer", || now.load(Ordering::SeqCst));
             Answer::Call("panic", json!({}))
         });
-        let (dir, h, link) = cube("panics-on-screen", &cfg(&fake));
+        let (_root, h, link, _over) = cube("panics-on-screen", &fake.with_agents());
         start(&link, "a");
         let hub = &link.agents;
         let agent = |name: &str| Who::Agent(name.into());
@@ -2689,7 +2662,6 @@ mod tests {
         assert_eq!(hub.on_screen().map(|(name, _)| name).as_deref(), Some("b"));
         hub.give_computer(&agent("b"), None);
         assert_eq!(h.shared.lock().computer, None);
-        over(dir, h, link);
     }
 
     /// Waiting for the computer costs nothing, and a message ends it. The
@@ -2707,10 +2679,10 @@ mod tests {
             2 => done("saw nothing"),
             _ => done("went on"),
         });
-        let mut c = cfg(&fake);
+        let mut c = fake.with_agents();
         c.set_tool(COMPUTER, true);
         c.scope = Scope::Auto;
-        let (dir, h, link) = cube("in-line", &c);
+        let (_root, h, link, _over) = cube("in-line", &c);
         assert!(link.agents.main_looks());
         start(&link, "a");
         let a = link.agents.find("a").unwrap();
@@ -2738,7 +2710,6 @@ mod tests {
         assert!(result(&link, "a", Status::Finished).contains("went on"));
         assert!(told(fake.asked().last().unwrap()).contains("You no longer have the computer."));
         assert_eq!(h.shared.lock().computer, None);
-        over(dir, h, link);
     }
 
     /// The look before the action shows nothing of it, so `done` can't cite it.
@@ -2772,11 +2743,11 @@ mod tests {
                 _ => cites(3),
             }
         });
-        let mut c = cfg(&fake);
+        let mut c = fake.with_agents();
         c.set_tool(COMPUTER, true);
         c.scope = Scope::Auto;
         c.quiet_secs = 0.0;
-        let (dir, h, link) = cube("on-screen", &c);
+        let (_root, _h, link, _over) = cube("on-screen", &c);
         start(&link, "a");
         let r = result(&link, "a", Status::Finished);
         assert!(r.contains("5 turns") && r.ends_with("typed it\nLook 3: the text"), "{r}");
@@ -2786,20 +2757,18 @@ mod tests {
         let told = told(fake.asked().last().unwrap());
         assert!(told.contains("Not done: `done` with success=true needs evidence"), "{told}");
         assert!(told.contains("Not done: every cited look is from before your last action, which came after look 2"), "{told}");
-        over(dir, h, link);
     }
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn an_agent_that_goes_in_circles_or_never_reports_is_ended() {
         let fake = Fake::new(|_| Answer::Call(tools::NAME, json!({"command": "echo again"})));
-        let (dir, h, link) = cube("circles", &cfg(&fake));
+        let (_root, _h, link, _over) = cube("circles", &fake.with_agents());
         start(&link, "a");
         let r = result(&link, "a", Status::Failed);
         assert!(r.contains("the same calls 12 times in a row"), "{r}");
         let told = told(fake.asked().last().unwrap());
         assert_eq!(told.matches("with the same results 5 times in a row").count(), 1, "{told}");
-        over(dir, h, link);
     }
 
     /// What an agent's model thinks is only in the agent's own log.
@@ -2807,7 +2776,7 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn an_agents_reasoning_is_in_its_log() {
         let fake = Fake::new(|_| Answer::Rambling);
-        let (dir, h, link) = cube("thinks", &cfg(&fake));
+        let (_root, h, link, _over) = cube("thinks", &fake.with_agents());
         start(&link, "a");
         result(&link, "a", Status::Failed);
         let thoughts = |log: &[Entry]| log.iter().filter(|e| e.kind == Kind::Thought).count();
@@ -2819,8 +2788,6 @@ mod tests {
         assert_eq!((since(log.of, end), since(log.of, end - 1), since(log.of + 1, end)), (0, 1, log.new.len()), "only what is new, or all of another log");
         let s = h.shared.lock();
         assert!(s.log().iter().all(|e| e.kind != Kind::Thought) && s.thinking.entry().is_none());
-        drop(s);
-        over(dir, h, link);
     }
 
     /// A folder outside Cube's own is yours to give.

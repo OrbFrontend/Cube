@@ -7,17 +7,18 @@ use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 #[cfg(target_os = "linux")]
 use crate::access::Need;
 use crate::access::{Access, Level, Levels, Places, Privilege, private};
 use crate::ambient::ApprovalScope;
+use crate::testing::{World, asked, git, run, write};
 use crate::tools::{NotShown, Tools, no_bwrap};
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -31,24 +32,6 @@ const REFUSED: &str = if MAC { "Operation not permitted" } else { "Permission de
 /// Shell code that succeeds if something listens on this port of the loopback.
 fn reaches(port: u16) -> String {
     if MAC { format!("nc -z 127.0.0.1 {port} 2>/dev/null") } else { format!("(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null") }
-}
-
-/// A computer of its own, more or less.
-struct World {
-    dir: PathBuf,
-    home: PathBuf,
-    access: Access,
-}
-
-fn write(at: &Path, text: &str) {
-    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-    std::fs::write(at, text).unwrap();
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@b"]).args(args).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
 impl World {
@@ -88,35 +71,6 @@ impl World {
         let access = Access { asks_each: false, works_in: Some(project), session: Some(home.join(".config/cube/sessions/s")), keys: vec!["decoy-model-key".into()], places, ..Access::default() };
         Some(Self { dir, home, access })
     }
-
-    fn project(&self) -> PathBuf {
-        self.home.join("project")
-    }
-
-    fn work(&self) -> PathBuf {
-        self.home.join(".config/cube/sessions/s/work")
-    }
-
-    fn tools(&self) -> Tools {
-        self.tools_with(self.access.clone())
-    }
-
-    fn tools_with(&self, access: Access) -> Tools {
-        let start = access.works_in.clone();
-        Tools::later(self.work(), false).with(access).starting_in(start)
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        // Frames have folders that nobody may look into.
-        let _ = Command::new("chmod").args(["-R", "u+rwX"]).arg(&self.dir).stderr(std::process::Stdio::null()).status();
-        // On a Mac it isn't next to the work dir.
-        for work in [self.work(), self.home.join(".config/cube/sessions/s/agents/1/work")] {
-            let _ = std::fs::remove_dir_all(private(&work));
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn all(level: Level) -> Levels {
@@ -125,25 +79,8 @@ fn all(level: Level) -> Levels {
     l
 }
 
-/// Run a call that must not ask, and what the model reads.
-fn run(t: &mut Tools, args: Value) -> String {
-    let ran = t.call(&args, &|_, q| panic!("asked: {q}"), &|| false).1.unwrap();
-    ran.show(Some(t), str::to_string)
-}
-
 fn sh(t: &mut Tools, cmd: &str) -> String {
     run(t, json!({ "command": cmd }))
-}
-
-/// Run a call that asks, answered with `key`: what the model reads, and the question.
-fn asked(t: &mut Tools, args: Value, key: char) -> (String, String) {
-    let question = RefCell::new(String::new());
-    let (summary, ran) = t.call(&args, &|scope, q| {
-        assert!(scope == ApprovalScope::Access, "{q}");
-        assert!(question.replace(q.into()).is_empty(), "one question for all: {q}");
-        key
-    }, &|| false);
-    (ran.map_or(summary, |r| r.show(Some(t), str::to_string)), question.into_inner())
 }
 
 /// What a command could do in the first table of SANDBOX.md.
@@ -791,7 +728,7 @@ fn the_desktop_is_open_but_for_cube() {
         return;
     }
     let places = Access::default().places;
-    let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|r| r.join("bus").exists() && places.closed.iter().any(|c| c.parent() == Some(r))) else {
+    let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|r| r.join("bus").exists() && places.closed.iter().any(|c| c.parent() == Some(r))) else {
         eprintln!("NOT TESTED: there is no session bus here");
         return;
     };

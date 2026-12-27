@@ -15,25 +15,8 @@ use serde_json::{Value, json};
 
 use crate::access::{self, Access, Level, Levels, Places, Privilege, private};
 use crate::ambient::ApprovalScope;
+use crate::testing::{World, asked, git, run, write};
 use crate::tools::{Ask, NotShown, Tools};
-
-/// A computer of its own, more or less.
-struct World {
-    dir: PathBuf,
-    home: PathBuf,
-    access: Access,
-}
-
-fn write(at: &Path, text: &str) {
-    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-    std::fs::write(at, text).unwrap();
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@b", "-c", "core.autocrlf=false"]).args(args).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap().trim().into()
-}
 
 /// A link to a folder, which takes no privilege.
 fn junction(at: &Path, to: &Path) {
@@ -86,23 +69,6 @@ impl World {
         Self { dir, home, access }
     }
 
-    fn project(&self) -> PathBuf {
-        self.home.join("project")
-    }
-
-    fn work(&self) -> PathBuf {
-        self.home.join(SETTINGS).join(r"sessions\s\work")
-    }
-
-    fn tools(&self) -> Tools {
-        self.tools_with(self.access.clone())
-    }
-
-    fn tools_with(&self, access: Access) -> Tools {
-        let start = access.works_in.clone();
-        Tools::later(self.work(), false).with(access).starting_in(start)
-    }
-
     /// The tools with these levels, and Ask for the others.
     fn at(&self, levels: &[(Privilege, Level)]) -> Tools {
         let mut l = Levels::default();
@@ -119,8 +85,7 @@ impl World {
 
     /// Run a call that must not ask, and what the model reads.
     fn run(&self, t: &mut Tools, cmd: &str, needs: &[&str]) -> String {
-        let ran = t.call(&self.call(cmd, needs), &|_, q| panic!("asked: {q}"), &|| false).1.unwrap();
-        ran.show(Some(t), str::to_string)
+        run(t, self.call(cmd, needs))
     }
 
     fn sh(&self, t: &mut Tools, cmd: &str) -> String {
@@ -129,23 +94,11 @@ impl World {
 
     /// Run a call that asks, answered with `key`: what the model reads, and the question.
     fn asked(&self, t: &mut Tools, cmd: &str, needs: &[&str], key: char) -> (String, String) {
-        let question = RefCell::new(String::new());
-        let (summary, ran) = t.call(&self.call(cmd, needs), &|scope, q| {
-            assert!(scope == ApprovalScope::Access, "{q}");
-            assert!(question.replace(q.into()).is_empty(), "one question for all: {q}");
-            key
-        }, &|| false);
-        (ran.map_or(summary, |r| r.show(Some(t), str::to_string)), question.into_inner())
+        asked(t, self.call(cmd, needs), key)
     }
 
     fn read(&self, p: &str) -> String {
         std::fs::read_to_string(self.home.join(p)).unwrap()
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

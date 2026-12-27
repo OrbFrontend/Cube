@@ -23,10 +23,7 @@ use zbus::{OwnedObjectPath, Variant};
 use crate::desk::{self, Route as DeskRoute};
 use crate::{bus, cast, keymap, portal, screen, watch};
 
-const CTRL: u64 = 1 << 0;
-const SHIFT: u64 = 1 << 1;
-const OPT: u64 = 1 << 2; // Alt
-const SUPER: u64 = 1 << 3;
+use cube_frame::input::{ALT as OPT, CTRL, SHIFT, SUPER, key_char};
 
 const KEY_LEFTCTRL: i32 = 29;
 const KEY_LEFTSHIFT: i32 = 42;
@@ -62,9 +59,7 @@ fn named(name: &str) -> Option<i32> {
         "pagedown" | "page_down" => 109,
         "forwarddelete" | "fwddelete" | "del" => 111,
         "insert" => 110,
-        "f1" => 59, "f2" => 60, "f3" => 61, "f4" => 62, "f5" => 63, "f6" => 64,
-        "f7" => 65, "f8" => 66, "f9" => 67, "f10" => 68, "f11" => 87, "f12" => 88,
-        _ => return None,
+        _ => return cube_frame::input::function_key(name, [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88]),
     })
 }
 
@@ -74,42 +69,8 @@ fn keysym(c: char) -> i32 {
     if (0x20..=0x7e).contains(&cp) || (0xa0..=0xff).contains(&cp) { cp as i32 } else { (0x0100_0000 | cp) as i32 }
 }
 
-/// Parse "ctrl+shift+n" into (modifier flags, key). `cmd` means Ctrl here,
-/// so a Mac-style combo still does the usual thing; `meta`/`super` is the logo key.
-fn parse_combo(combo: &str) -> Result<(u64, Key), String> {
-    let mut flags = 0;
-    let mut key = None;
-    for part in combo.to_lowercase().split('+').map(str::trim) {
-        match part {
-            "cmd" | "command" | "ctrl" | "control" => flags |= CTRL,
-            "shift" => flags |= SHIFT,
-            "opt" | "option" | "alt" => flags |= OPT,
-            "meta" | "super" | "win" | "logo" => flags |= SUPER,
-            k => {
-                key = Some(match named(k) {
-                    Some(code) => Key::Code(code),
-                    None => Key::Sym(keysym(key_char(k).ok_or_else(|| format!("unknown key {k:?}"))?)),
-                })
-            }
-        }
-    }
-    Ok((flags, key.ok_or("combo has no key")?))
-}
-
-/// The character a key name types: itself when one character long, else a punctuation name.
-fn key_char(k: &str) -> Option<char> {
-    let mut chars = k.chars();
-    if let (Some(c), None) = (chars.next(), chars.next()) {
-        return Some(c);
-    }
-    Some(match k {
-        "comma" => ',',
-        "period" => '.',
-        "slash" => '/',
-        "minus" => '-',
-        "equal" | "plus" => '=',
-        _ => return None,
-    })
+fn parse_combo(combo: &str) -> Result<(u8, Key), String> {
+    cube_frame::input::parse_combo(combo, |k| named(k).map(Key::Code).or_else(|| key_char(k).map(|c| Key::Sym(keysym(c)))))
 }
 
 // ---- where events go: the RemoteDesktop portal, or XTest on X11 -----------------
@@ -193,14 +154,14 @@ fn motion(x: f64, y: f64) -> Result<(), String> {
 fn portal_motion(x: f64, y: f64) -> Result<(), String> {
     let (_, monitors) = cast::input_session()?;
     let m = *cast::holding(&monitors, x, y).ok_or("no screen shared")?;
-    let (rx, ry) = (x - m.x, y - m.y);
+    let (rx, ry) = (x - m.at.x, y - m.at.y);
     call("NotifyPointerMotionAbsolute", |s, _| Ok((s, no_opts(), m.node, rx, ry)))?;
     let went = match cast::landing(m.node) {
-        Some((kx, ky)) => (m.x + rx * kx, m.y + ry * ky),
+        Some((kx, ky)) => (m.at.x + rx * kx, m.at.y + ry * ky),
         None => {
             let seen = if desk::route() == DeskRoute::Generic { cast::cursor_near(x, y) } else { desk::cursor() };
             let Some(c) = seen else { return Ok(()) }; // unknown: trust the spec
-            if let Some(k) = landing_fit((rx, ry), (c.0 - m.x, c.1 - m.y), cast::logical_per_pixel(m.node)) {
+            if let Some(k) = landing_fit((rx, ry), (c.0 - m.at.x, c.1 - m.at.y), cast::logical_per_pixel(m.node)) {
                 cast::learn_landing(m.node, k);
             }
             c
@@ -303,9 +264,8 @@ fn button(code: i32, down: bool) -> Result<(), String> {
 fn key(k: Key, down: bool) -> Result<(), String> {
     match (via(), k) {
         (Via::X11, Key::Code(c)) => crate::x11::key_code(c, down),
-        (Via::X11, Key::Sym(_)) => unreachable!("resolved before pressing"),
         (Via::Wlr, Key::Code(c)) => crate::vinput::key_code(c, down),
-        (Via::Wlr, Key::Sym(_)) => unreachable!("resolved before pressing"),
+        (Via::X11 | Via::Wlr, Key::Sym(_)) => unreachable!("resolved before pressing"),
         (Via::Portal, Key::Code(c)) => call("NotifyKeyboardKeycode", |s, _| Ok((s, no_opts(), c, down as u32))),
         (Via::Portal, Key::Sym(sym)) => call("NotifyKeyboardKeysym", |s, _| Ok((s, no_opts(), sym, down as u32))),
     }
@@ -365,15 +325,8 @@ impl Focus {
             let mut failed_release = None;
             let mut r = (|| {
                 for (mut k, mut mods) in plan {
-                    if let (Via::X11, Key::Sym(sym)) = (via(), k) {
-                        let (code, shift) = crate::x11::stroke(sym)?;
-                        k = Key::Code(code);
-                        if shift && !mods.contains(&KEY_LEFTSHIFT) {
-                            mods.push(KEY_LEFTSHIFT);
-                        }
-                    }
-                    if let (Via::Wlr, Key::Sym(sym)) = (via(), k) {
-                        let (code, more) = crate::vinput::stroke(sym)?;
+                    if let (Via::X11 | Via::Wlr, Key::Sym(sym)) = (via(), k) {
+                        let (code, more) = if wlr() { crate::vinput::stroke(sym)? } else { crate::x11::stroke(sym)? };
                         k = Key::Code(code);
                         mods.extend(more.into_iter().filter(|m| !mods.contains(m)).collect::<Vec<_>>());
                     }
@@ -606,21 +559,8 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
         motion(x1, y1)?;
         sleep(Duration::from_millis(40));
         press_at(BTN_LEFT, x1, y1).map_err(|e| format!("{e}; nothing was dragged"))?;
-        sleep(Duration::from_millis(80));
-        let steps = 16;
-        let mut at = (x1, y1);
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let next = (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
-            if let Err(e) = step(at, next) {
-                let _ = button(BTN_LEFT, false);
-                return Err(e);
-            }
-            at = next;
-            sleep(Duration::from_millis(16));
-        }
-        sleep(Duration::from_millis(60));
-        button(BTN_LEFT, false)
+        let dragged = cube_frame::input::drag_path((x1, y1), (x2, y2), step);
+        dragged.and(button(BTN_LEFT, false))
     })
 }
 

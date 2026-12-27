@@ -358,13 +358,18 @@ mod tests {
         (heard, runs.into_inner().unwrap())
     }
 
+    /// `listened` with the model there already.
+    fn loaded(record: impl FnOnce(&AtomicBool, &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String>) -> (Result<Option<String>, NotHeard>, Vec<usize>) {
+        listened(&mut Some(()), || unreachable!(), record)
+    }
+
     fn said(n: usize) -> Vec<f32> {
         vec![0.1; n]
     }
 
     #[test]
     fn a_pause_that_was_the_end_is_transcribed_once() {
-        let (heard, runs) = listened(&mut Some(()), || unreachable!(), |_, on| {
+        let (heard, runs) = loaded(|_, on| {
             on(Moment::Pause(said(4)));
             Ok((said(10), Ended::Paused))
         });
@@ -373,7 +378,7 @@ mod tests {
 
     #[test]
     fn going_on_cancels_the_transcript() {
-        let (heard, runs) = listened(&mut Some(()), || unreachable!(), |_, on| {
+        let (heard, runs) = loaded(|_, on| {
             on(Moment::Pause(said(3)));
             std::thread::sleep(Duration::from_millis(50));
             on(Moment::Speech);
@@ -384,12 +389,12 @@ mod tests {
 
     #[test]
     fn nothing_said_or_no_microphone_waits_for_no_transcript() {
-        let (heard, _) = listened(&mut Some(()), || unreachable!(), |_, on| {
+        let (heard, _) = loaded(|_, on| {
             on(Moment::Pause(said(3)));
             Err("no microphone".into())
         });
         assert_eq!(heard, Err(NotHeard::Failed("no microphone".into())));
-        let (heard, runs) = listened(&mut Some(()), || unreachable!(), |_, _| Ok((said(10), Ended::NothingSaid)));
+        let (heard, runs) = loaded(|_, _| Ok((said(10), Ended::NothingSaid)));
         assert_eq!((heard, runs), (Ok(None), vec![]));
     }
 

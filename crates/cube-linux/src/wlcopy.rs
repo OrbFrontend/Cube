@@ -12,11 +12,11 @@
 //! asked for (`capture_output_region`), into shared memory, at the output's
 //! pixel scale. The pointer isn't drawn in.
 
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1};
@@ -55,25 +55,43 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ()> for State {
     }
 }
 
-/// Logical (x, y, w, h) per xdg_output, by the xdg_output's protocol id.
-pub(crate) type Logical = Vec<(u32, (i32, i32, i32, i32))>;
+/// Logical place per xdg_output, by the xdg_output's protocol id.
+pub(crate) type Logical = Vec<(u32, Rect)>;
 
 /// Record an xdg_output's logical position or size (also used by `vinput`).
 pub(crate) fn note_logical(list: &mut Logical, o: &zxdg_output_v1::ZxdgOutputV1, e: zxdg_output_v1::Event) {
     let id = o.id().protocol_id();
-    let i = match list.iter().position(|(k, _)| *k == id) {
-        Some(i) => i,
-        None => {
-            list.push((id, (0, 0, 0, 0)));
-            list.len() - 1
-        }
-    };
+    let i = list.iter().position(|(k, _)| *k == id).unwrap_or_else(|| {
+        list.push((id, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }));
+        list.len() - 1
+    });
     let r = &mut list[i].1;
     match e {
-        zxdg_output_v1::Event::LogicalPosition { x, y } => (r.0, r.1) = (x, y),
-        zxdg_output_v1::Event::LogicalSize { width, height } => (r.2, r.3) = (width, height),
+        zxdg_output_v1::Event::LogicalPosition { x, y } => (r.x, r.y) = (x.into(), y.into()),
+        zxdg_output_v1::Event::LogicalSize { width, height } => (r.w, r.h) = (width.into(), height.into()),
         _ => {}
     }
+}
+
+/// The places known so far, with the xdg_outputs' protocol ids.
+pub(crate) fn places(list: &Logical) -> impl Iterator<Item = (u32, Rect)> {
+    list.iter().copied().filter(|(_, r)| r.w > 0.0 && r.h > 0.0)
+}
+
+/// Ask where every output is (`note_logical` gets the answers): each output,
+/// and the protocol id of its xdg_output.
+pub(crate) fn ask_places<S>(globals: &GlobalList, xm: &ZxdgOutputManagerV1, qh: &QueueHandle<S>) -> Vec<(wl_output::WlOutput, u32)>
+where
+    S: Dispatch<wl_output::WlOutput, ()> + Dispatch<zxdg_output_v1::ZxdgOutputV1, ()> + 'static,
+{
+    let mut all = globals.contents().clone_list();
+    all.retain(|g| g.interface == "wl_output");
+    let ask = |g: wayland_client::globals::Global| {
+        let out: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), qh, ());
+        let id = xm.get_xdg_output(&out, qh, ()).id().protocol_id();
+        (out, id)
+    };
+    all.into_iter().map(ask).collect()
 }
 delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
@@ -127,12 +145,7 @@ fn open() -> Result<Copier, String> {
     let manager: ZwlrScreencopyManagerV1 = globals.bind(&qh, 1..=3, ()).map_err(|_| "this compositor has no wlr-screencopy".to_string())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("no wl_shm: {e}"))?;
     let xm: ZxdgOutputManagerV1 = globals.bind(&qh, 1..=3, ()).map_err(|_| "this compositor has no xdg-output".to_string())?;
-    let mut outputs = vec![];
-    for g in globals.contents().clone_list().iter().filter(|g| g.interface == "wl_output") {
-        let out: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
-        let xo = xm.get_xdg_output(&out, &qh, ());
-        outputs.push((out, xo.id().protocol_id()));
-    }
+    let outputs = ask_places(&globals, &xm, &qh);
     let mut state = State::default();
     queue.roundtrip(&mut state).map_err(|e| format!("Wayland: {e}"))?;
     Ok(Copier { conn, queue, state, shm, manager, outputs })
@@ -141,8 +154,7 @@ fn open() -> Result<Copier, String> {
 impl Copier {
     /// An output's place, global logical pixels.
     fn logical(&self, xdg_id: u32) -> Option<Rect> {
-        let (_, (x, y, w, h)) = *self.state.logical.iter().find(|(k, _)| *k == xdg_id)?;
-        (w > 0 && h > 0).then_some(Rect { x: x as f64, y: y as f64, w: w as f64, h: h as f64 })
+        places(&self.state.logical).find(|(k, _)| *k == xdg_id).map(|(_, r)| r)
     }
 
     fn outputs(&self) -> Vec<Rect> {
@@ -174,14 +186,9 @@ impl Copier {
             }
             let (format, w, h, stride) = self.state.frame.shm.ok_or("no shared-memory format Cube can read (only GPU buffers offered)")?;
             let size = stride as usize * h as usize;
-            let fd = unsafe { libc::memfd_create(c"cube-screencopy".as_ptr(), libc::MFD_CLOEXEC) };
-            if fd < 0 {
-                return Err("memfd_create failed".to_string());
-            }
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let file = std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?);
+            let file = crate::memory_file(c"cube-screencopy").map_err(|_| "memfd_create failed")?;
             file.set_len(size as u64).map_err(|e| e.to_string())?;
-            let pool = self.shm.create_pool(fd.as_fd(), size as i32, &qh, ());
+            let pool = self.shm.create_pool(file.as_fd(), size as i32, &qh, ());
             let buffer = pool.create_buffer(0, w as i32, h as i32, stride as i32, format, &qh, ());
             frame.copy(&buffer);
             let done = wait(self, |f| f.ready);
@@ -191,14 +198,9 @@ impl Copier {
             if self.state.frame.failed {
                 return Err("the screen copy failed".to_string());
             }
-            let map = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
-            if map == libc::MAP_FAILED {
-                return Err("mmap of the screen copy failed".to_string());
-            }
-            let src = unsafe { std::slice::from_raw_parts(map as *const u8, size) };
-            let rgba = to_rgba(src, w as usize, h as usize, stride as usize, layout(format).expect("chosen readable"), self.state.frame.y_invert);
-            unsafe { libc::munmap(map, size) };
-            Ok((w as usize, h as usize, rgba))
+            let (w, h, rgb) = (w as usize, h as usize, layout(format).expect("chosen readable"));
+            let rgba = crate::mapped(file.as_raw_fd(), size, libc::MAP_SHARED, |src| to_rgba(src, w, h, stride as usize, rgb, self.state.frame.y_invert));
+            Ok((w, h, rgba.ok_or("mmap of the screen copy failed")?))
         })();
         frame.destroy();
         let _ = self.conn.flush();
@@ -257,19 +259,10 @@ pub(crate) fn output_places() -> Result<Vec<Rect>, String> {
     let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| format!("Wayland: {e}"))?;
     let qh = queue.handle();
     let xm: ZxdgOutputManagerV1 = globals.bind(&qh, 1..=3, ()).map_err(|_| "this compositor has no xdg-output".to_string())?;
-    let ids: Vec<u32> = globals
-        .contents()
-        .clone_list()
-        .iter()
-        .filter(|g| g.interface == "wl_output")
-        .map(|g| {
-            let out: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
-            xm.get_xdg_output(&out, &qh, ()).id().protocol_id()
-        })
-        .collect();
+    ask_places(&globals, &xm, &qh);
     let mut state = State::default();
     queue.roundtrip(&mut state).map_err(|e| format!("Wayland: {e}"))?;
-    Ok(state.logical.iter().filter(|(id, r)| ids.contains(id) && r.2 > 0 && r.3 > 0).map(|(_, r)| Rect { x: r.0 as f64, y: r.1 as f64, w: r.2 as f64, h: r.3 as f64 }).collect())
+    Ok(places(&state.logical).map(|(_, r)| r).collect())
 }
 
 /// The outputs, global logical pixels.

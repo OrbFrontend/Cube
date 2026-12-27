@@ -26,16 +26,7 @@ use crate::{bus, portal, pw};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Monitor {
     pub node: u32,
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
-impl Monitor {
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
+    pub at: Rect,
 }
 
 struct Session {
@@ -149,7 +140,7 @@ fn direct_monitors() -> Result<Vec<Monitor>, String> {
     if outs.is_empty() {
         return Err("the compositor lists no outputs".into());
     }
-    Ok(outs.iter().enumerate().map(|(i, o)| Monitor { node: i as u32, x: o.x, y: o.y, w: o.w, h: o.h }).collect())
+    Ok(outs.iter().enumerate().map(|(i, o)| Monitor { node: i as u32, at: *o }).collect())
 }
 
 /// Restoring silently is useful only if the grant covers what we asked for.
@@ -164,17 +155,13 @@ fn open() -> Result<Session, String> {
     }
     let kind = if input { "RemoteDesktop" } else { "ScreenCast" };
     let session = portal::create_session(kind)?;
-    let restore = saved_token(input);
     // A later step failing leaves no half-open session behind (KDE notifies per session).
-    struct Closer(Option<OwnedObjectPath>);
-    impl Drop for Closer {
-        fn drop(&mut self) {
-            if let Some(p) = self.0.take() {
-                portal::close_session(p.as_str());
-            }
-        }
-    }
-    let mut closer = Closer(Some(session.clone()));
+    share(kind, input, &session).inspect_err(|_| portal::close_session(session.as_str()))
+}
+
+/// Ask for the monitors, and for input, on a session just made.
+fn share(kind: &str, input: bool, session: &OwnedObjectPath) -> Result<Session, String> {
+    let restore = saved_token(input);
     let persist = |o: &mut HashMap<&str, Variant>, restore: Option<String>| {
         o.insert("persist_mode", Variant::from(2u32)); // until revoked
         if let Some(t) = restore {
@@ -241,7 +228,7 @@ fn open() -> Result<Session, String> {
             None => place((w, h), outputs.get_or_insert_with(|| crate::wlcopy::output_places().unwrap_or_default())),
         };
         match at {
-            Ok((x, y)) => monitors.push(Monitor { node, x, y, w, h }),
+            Ok((x, y)) => monitors.push(Monitor { node, at: Rect { x, y, w, h } }),
             Err(e) => unplaced = Some(e),
         }
     }
@@ -256,8 +243,7 @@ fn open() -> Result<Session, String> {
         let why = unplaced.unwrap_or_else(|| "the portal shared no screen".into());
         return Err(format!("{NO_MONITOR}{why}"));
     }
-    closer.0 = None;
-    Ok(Session { path: session, input, devices, monitors, remote: None, pixel: HashMap::new(), landing: HashMap::new() })
+    Ok(Session { path: session.clone(), input, devices, monitors, remote: None, pixel: HashMap::new(), landing: HashMap::new() })
 }
 
 /// Where a stream the portal gave without a `position` sits, from the
@@ -266,13 +252,9 @@ fn open() -> Result<Session, String> {
 /// output is that output. A single stream with no outputs known is at 0,0.
 fn place((w, h): (f64, f64), outputs: &[Rect]) -> Result<(f64, f64), String> {
     let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
-    if outputs.is_empty() {
-        return Ok((0.0, 0.0));
-    }
-    let (x0, y0) = outputs.iter().fold((f64::MAX, f64::MAX), |(x, y), o| (x.min(o.x), y.min(o.y)));
-    let (x1, y1) = outputs.iter().fold((f64::MIN, f64::MIN), |(x, y), o| (x.max(o.x + o.w), y.max(o.y + o.h)));
-    if near(w, x1 - x0) && near(h, y1 - y0) {
-        return Ok((x0, y0));
+    let Some(all) = Rect::around(outputs.iter().copied()) else { return Ok((0.0, 0.0)) };
+    if near(w, all.w) && near(h, all.h) {
+        return Ok((all.x, all.y));
     }
     let same: Vec<&Rect> = outputs.iter().filter(|o| near(o.w, w) && near(o.h, h)).collect();
     match same[..] {
@@ -344,7 +326,7 @@ pub(crate) fn ask_input_again() -> Result<(OwnedObjectPath, Vec<Monitor>), Strin
 
 /// The monitor of `ms` holding a global point, else the first.
 pub(crate) fn holding(ms: &[Monitor], x: f64, y: f64) -> Option<&Monitor> {
-    ms.iter().find(|m| m.contains(x, y)).or(ms.first())
+    ms.iter().find(|m| m.at.contains(x, y)).or(ms.first())
 }
 
 /// The monitor at a global point (else the first).
@@ -440,12 +422,12 @@ fn grab_at(cx: f64, cy: f64) -> Result<(std::sync::Arc<pw::Image>, Monitor), Str
             s.remote = Some(pw::Remote::connect(fd.into(), source())?);
         }
         let (img, cursor) = s.remote.as_ref().expect("connected").grab(m.node)?;
-        let (sx, sy) = (m.w / img.width.max(1) as f64, m.h / img.height.max(1) as f64);
+        let (sx, sy) = (m.at.w / img.width.max(1) as f64, m.at.h / img.height.max(1) as f64);
         s.pixel.insert(m.node, (sx, sy));
         if let Some((px, py)) = cursor {
             // Off-stream metadata means unknown, even if we had a position before.
             match img.contains(px, py) {
-                true => note_cursor(m.x + px as f64 * sx, m.y + py as f64 * sy),
+                true => note_cursor(m.at.x + px as f64 * sx, m.at.y + py as f64 * sy),
                 false => forget_cursor(),
             }
         }
@@ -468,9 +450,9 @@ pub(crate) fn capture(x: f64, y: f64, w: f64, h: f64) -> Result<(usize, usize, V
         return crate::wlcopy::capture(x, y, w, h);
     }
     let (img, m) = grab_at(x + w / 2.0, y + h / 2.0)?;
-    let (sx, sy) = (img.width as f64 / m.w.max(1.0), img.height as f64 / m.h.max(1.0));
-    let px = ((x - m.x).max(0.0) * sx).round() as usize;
-    let py = ((y - m.y).max(0.0) * sy).round() as usize;
+    let (sx, sy) = (img.width as f64 / m.at.w.max(1.0), img.height as f64 / m.at.h.max(1.0));
+    let px = ((x - m.at.x).max(0.0) * sx).round() as usize;
+    let py = ((y - m.at.y).max(0.0) * sy).round() as usize;
     Ok(img.rgba(px, py, (w * sx).round() as usize, (h * sy).round() as usize))
 }
 
@@ -488,7 +470,7 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
         // On another monitor: GNOME says so, and that one's frames say where.
         let seen = *monitor_at(x, y).ok().as_ref()?;
         for m in monitors().ok()?.iter().filter(|m| m.node != seen.node) {
-            if grab_at(m.x + m.w / 2.0, m.y + m.h / 2.0).is_err() || last_cursor().is_some() {
+            if grab_at(m.at.x + m.at.w / 2.0, m.at.y + m.at.h / 2.0).is_err() || last_cursor().is_some() {
                 break;
             }
         }
@@ -550,7 +532,7 @@ mod tests {
     #[ignore]
     fn live_grabs_are_fresh() {
         let m = super::monitors().expect("screen sharing");
-        let (x, y, w, h) = (m[0].x, m[0].y, m[0].w, m[0].h);
+        let super::Rect { x, y, w, h } = m[0].at;
         let mut frames = vec![];
         for i in 0..4 {
             let t = std::time::Instant::now();

@@ -99,8 +99,8 @@ const SET_FLAGS: u64 = 0x4008_2104;
 const WAIT_KILLABLE: libc::c_ulong = 1 << 5;
 
 #[cfg(target_arch = "x86_64")]
-mod arch {
-    pub const AUDIT: u32 = 0xC000_003E;
+pub(crate) mod arch {
+    pub const AUDIT: Option<u32> = Some(0xC000_003E);
     /// Calls that open a file, and which argument has the flags.
     pub const OPENS: &[(i64, u32)] = &[(libc::SYS_openat, 2), (libc::SYS_open, 1)];
     /// The rest, but for those that every processor has (`super::PATHS`).
@@ -111,15 +111,15 @@ mod arch {
 }
 
 #[cfg(target_arch = "aarch64")]
-mod arch {
-    pub const AUDIT: u32 = 0xC000_00B7;
+pub(crate) mod arch {
+    pub const AUDIT: Option<u32> = Some(0xC000_00B7);
     pub const OPENS: &[(i64, u32)] = &[(libc::SYS_openat, 2)];
     pub const OLD: &[i64] = &[libc::SYS_renameat];
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-mod arch {
-    pub const AUDIT: u32 = 0;
+pub(crate) mod arch {
+    pub const AUDIT: Option<u32> = None;
     pub const OPENS: &[(i64, u32)] = &[];
     pub const OLD: &[i64] = &[];
 }
@@ -141,12 +141,9 @@ fn filter() -> Option<Vec<libc::sock_filter>> {
     let load = |at: u32| op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at, 0, 0);
     let equal = |k: u32, jt, jf| op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, k, jt, jf);
     let ret = |k: u32| op(libc::BPF_RET | libc::BPF_K, k, 0, 0);
-    if arch::OPENS.is_empty() {
-        return None;
-    }
     // `seccomp_data`: the call's number, the processor, then (at 16) its
     // arguments, 8 bytes each, low half first.
-    let mut f = vec![load(4), equal(arch::AUDIT, 1, 0), ret(libc::SECCOMP_RET_ALLOW), load(0)];
+    let mut f = vec![load(4), equal(arch::AUDIT?, 1, 0), ret(libc::SECCOMP_RET_ALLOW), load(0)];
     for (call, flags) in arch::OPENS {
         f.push(equal(*call as u32, 0, 4));
         f.push(load(16 + 8 * flags));

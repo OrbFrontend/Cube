@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,10 +55,41 @@ impl Fake {
         c
     }
 
+    /// The same with a shell that asks nobody, agents, and no budget.
+    pub(crate) fn with_agents(&self) -> Config {
+        let mut c = Config { ask_commands: false, budget_per_hour: 0.0, ..self.config("m") };
+        c.set_tool(crate::tools::NAME, true);
+        c.set_tool(crate::subagent::TOOL, true);
+        c
+    }
+
     /// The requests so far, oldest first.
     pub(crate) fn asked(&self) -> Vec<Value> {
         self.asked.lock().unwrap().clone()
     }
+}
+
+/// A folder for a test's sessions, in one of the test's own that goes with
+/// this: declare it before what uses it.
+pub(crate) struct Temp(PathBuf, #[allow(dead_code)] crate::testing::Temp);
+
+impl Temp {
+    pub(crate) fn new(name: &str) -> Self {
+        let dir = crate::testing::Temp::new(&format!("cube-{name}"));
+        Self(dir.join("sessions"), dir)
+    }
+}
+
+impl std::ops::Deref for Temp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+/// The turn of a request, from 0: the replies it has.
+pub(crate) fn turn(request: &Value) -> usize {
+    request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").count()
 }
 
 /// Everything the model was told in a request, as one text.

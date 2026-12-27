@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::Mutex;
 
 use crate::ax::Rect;
@@ -147,7 +147,7 @@ pub fn displays() -> Vec<Display> {
     let found = match route() {
         Route::X11 => crate::x11::root_size().map(|(w, h)| vec![Display { id: 1, bounds: Rect { x: 0.0, y: 0.0, w, h }, main: true, label: "screen".into() }]),
         Route::Kwin | Route::Hypr | Route::Generic => crate::cast::monitors().map(|ms| {
-            ms.iter().enumerate().map(|(i, m)| Display { id: m.node, bounds: Rect { x: m.x, y: m.y, w: m.w, h: m.h }, main: i == 0, label: "monitor".into() }).collect()
+            ms.iter().enumerate().map(|(i, m)| Display { id: m.node, bounds: m.at, main: i == 0, label: "monitor".into() }).collect()
         }),
     };
     match found {
@@ -252,16 +252,11 @@ pub fn kwin_capture_allowed() -> bool {
 fn capture_kwin(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
     use zbus::{Fd, OwnedVariant, Variant};
     let conn = bus::session()?;
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe failed".into());
-    }
-    let (read_end, write_end) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (mut read_end, write_end) = std::io::pipe().map_err(|_| "pipe failed")?;
     // Read while KWin writes: a window is far bigger than a pipe buffer.
     let reader = std::thread::spawn(move || {
-        let mut f = std::fs::File::from(read_end);
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map(|_| buf)
+        read_end.read_to_end(&mut buf).map(|_| buf)
     });
     let opts: HashMap<&str, Variant> = ["include-decoration", "include-shadow", "include-cursor", "native-resolution"].map(|k| (k, Variant::from(false))).into();
     let reply: Result<HashMap<String, OwnedVariant>, String> = bus::call(
@@ -273,13 +268,7 @@ fn capture_kwin(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
         &(uuid, opts, Fd::from(write_end.as_fd())),
     );
     drop(write_end);
-    let meta = match reply {
-        Ok(m) => m,
-        Err(e) => {
-            drop(reader); // the read end closes when KWin's copy of the write end is gone
-            return Err(e);
-        }
-    };
+    let meta = reply?; // on Err the reader ends by itself, once KWin's copy of the write end is gone
     let data = reader.join().map_err(|_| "reader panicked")?.map_err(|e| e.to_string())?;
     let num = |k: &str| meta.get(k).and_then(|v| u32::try_from(v.clone()).ok()).map(|n| n as usize);
     let (w, h, stride, format) = (num("width").ok_or("no width")?, num("height").ok_or("no height")?, num("stride").ok_or("no stride")?, num("format").ok_or("no format")?);
@@ -325,13 +314,7 @@ fn capture_spectacle(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
     let dir = crate::portal::runtime_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("shot-{}.ppm", std::process::id()));
-    let ok = std::process::Command::new("spectacle")
-        .args(["-b", "-n", "-a", "-e", "-S", "-o"])
-        .arg(&file)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = crate::quietly(std::process::Command::new("spectacle").args(["-b", "-n", "-a", "-e", "-S", "-o"]).arg(&file));
     let bytes = std::fs::read(&file).map_err(|e| format!("spectacle: {e}"));
     let _ = std::fs::remove_file(&file);
     if !ok {
@@ -342,31 +325,23 @@ fn capture_spectacle(uuid: &str) -> Result<(usize, usize, Vec<u8>), String> {
 
 /// Binary PPM (P6, maxval 255) → RGBA.
 fn parse_ppm(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    let mut fields = vec![];
-    let mut i = 0;
-    while fields.len() < 4 && i < b.len() {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
+    let mut rest = b;
+    let mut field = || {
+        rest = rest.trim_ascii_start();
+        while rest.starts_with(b"#") {
+            rest = rest[rest.iter().position(|c| *c == b'\n').unwrap_or(rest.len())..].trim_ascii_start();
         }
-        if b.get(i) == Some(&b'#') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let s = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        fields.push(String::from_utf8_lossy(&b[s..i]).to_string());
-    }
-    i += 1;
-    if fields.first().map(String::as_str) != Some("P6") || fields.get(3).map(String::as_str) != Some("255") {
+        let (field, after) = rest.split_at(rest.iter().position(u8::is_ascii_whitespace).unwrap_or(rest.len()));
+        rest = after;
+        String::from_utf8_lossy(field)
+    };
+    let (magic, w, h, max) = (field(), field(), field(), field());
+    if magic != "P6" || max != "255" {
         return Err("spectacle wrote an unexpected image format".into());
     }
-    let w: usize = fields[1].parse().map_err(|_| "bad ppm width")?;
-    let h: usize = fields[2].parse().map_err(|_| "bad ppm height")?;
-    let px = b.get(i..i + w * h * 3).ok_or("short ppm")?;
+    let w: usize = w.parse().map_err(|_| "bad ppm width")?;
+    let h: usize = h.parse().map_err(|_| "bad ppm height")?;
+    let px = rest.get(1..1 + w * h * 3).ok_or("short ppm")?;
     let mut rgba = Vec::with_capacity(w * h * 4);
     for p in px.as_chunks::<3>().0 {
         rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
@@ -389,7 +364,7 @@ pub(crate) fn encode_jpeg(rgba: &[u8], w: usize, h: usize, quality: u8) -> Resul
 /// The window on top at a global point. Includes protected prompts, so a
 /// prompt over the target counts as covering it.
 pub fn topmost_at(x: f64, y: f64) -> Option<WindowInfo> {
-    desk().ok()?.windows.iter().find(|w| w.contains(x, y)).map(info)
+    desk().ok()?.windows.iter().find(|w| w.rect().contains(x, y)).map(info)
 }
 
 /// Pick a window of `pid`: by id or title substring when given, else the

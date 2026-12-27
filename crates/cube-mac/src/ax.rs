@@ -6,7 +6,6 @@
 //! changes: callers must snapshot again after acting.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -71,15 +70,11 @@ pub use cube_frame::Rect;
 /// The platform contract's element handle.
 pub type Element = CFRetained<AXUIElement>;
 pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Focused, Node, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
-use cube_frame::ax::{Want, climb, is_chrome};
+use cube_frame::ax::{Want, climb, is_chrome, number, truncate};
 use cube_frame::{WindowInfo, wait_until};
 
 // ---- small CF helpers -------------------------------------------------------
 
-unsafe extern "C" {
-    fn CFArrayGetCount(a: &CFArray) -> isize;
-    fn CFArrayGetValueAtIndex(a: &CFArray, i: isize) -> *const c_void;
-}
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
@@ -91,15 +86,9 @@ fn cfstr(s: &str) -> CFRetained<CFString> {
     CFString::from_str(s)
 }
 
-/// Borrowed items of an untyped CFArray, each retained.
+/// The items of an untyped CFArray.
 fn array_items(a: &CFArray) -> Vec<CFRetained<CFType>> {
-    let n = unsafe { CFArrayGetCount(a) };
-    (0..n)
-        .filter_map(|i| {
-            let p = unsafe { CFArrayGetValueAtIndex(a, i) } as *mut CFType;
-            NonNull::new(p).map(|p| unsafe { CFRetained::retain(p) })
-        })
-        .collect()
+    unsafe { a.cast_unchecked() }.to_vec()
 }
 
 fn as_string(v: &CFType) -> Option<String> {
@@ -111,8 +100,7 @@ fn value_to_display(v: &CFType) -> Option<String> {
         return Some(b.as_bool().to_string());
     }
     if let Some(n) = v.downcast_ref::<CFNumber>() {
-        let f = n.as_f64()?;
-        return Some(if f.fract() == 0.0 { format!("{}", f as i64) } else { format!("{f}") });
+        return n.as_f64().map(number);
     }
     as_string(v)
 }
@@ -133,13 +121,6 @@ fn frame(pos: &CFType, size: &CFType) -> Option<Rect> {
 
 fn is_ax_error_value(v: &CFType) -> bool {
     v.downcast_ref::<AXValue>().is_some_and(|v| unsafe { v.r#type() } == AXValueType::AXError)
-}
-
-fn truncate(mut s: String, max: usize) -> String {
-    if s.chars().count() > max {
-        s = s.chars().take(max).collect::<String>() + "…";
-    }
-    s
 }
 
 /// AXError to Result.
@@ -320,7 +301,7 @@ fn read_node(el: &AXUIElement, path: String) -> (Node, Vec<CFRetained<AXUIElemen
     }
     let vals = NAMES.with(|names| read_attrs(el, names)).unwrap_or_default();
     let get = |i: usize| vals.get(i).map(|v| &**v).filter(|v| !is_ax_error_value(v));
-    let s = |i: usize| get(i).and_then(value_to_display).filter(|s| !s.is_empty()).map(|s| truncate(s, 120));
+    let s = |i: usize| get(i).and_then(value_to_display).filter(|s| !s.is_empty()).map(|s| truncate(&s, 120));
 
     let kids = get(9).map(elements).unwrap_or_default();
 
@@ -697,6 +678,30 @@ impl MenuItem {
     pub fn has_shortcut(&self, key: &str, shift: bool, option: bool, control: bool) -> bool {
         cube_frame::ax::is_shortcut(self.cmd_char.as_deref(), self.cmd_mods, key, shift, option, control)
     }
+
+    /// Reuse the just-resolved item when already active. A focus switch may
+    /// rebuild the menu, so resolve it again after activation in that case.
+    pub fn press_active(&self, pid: i32) -> Result<(), String> {
+        if frontmost_pid().ok() == Some(pid) {
+            self.press_when_ready().map(|_| ())
+        } else {
+            press_menu_active(pid, &self.path).map(|_| ())
+        }
+    }
+
+    fn press_when_ready(&self) -> Result<(String, u128), String> {
+        let t = Instant::now();
+        // AXEnabled read now: the walk's copy goes stale while the app is inactive.
+        wait_until(Duration::from_millis(1200), Duration::from_millis(40), || attr_bool(&self.el, "AXEnabled") == Some(true));
+        let waited = t.elapsed().as_millis();
+        match self.press() {
+            // The command was sent; a slow one (a dialog opening) doesn't
+            // answer in time. The look after it tells, and it isn't retried.
+            Err(e) if !e.is_timeout() => return Err(e.to_string()),
+            _ => {}
+        }
+        Ok((self.path.clone(), waited))
+    }
 }
 
 /// Find a menu command by path ("Edit > Select All"), case- and
@@ -778,32 +783,6 @@ pub fn press_menu_active(pid: i32, path: &str) -> Result<(String, u128), String>
         let item = find_menu(&items, path).ok_or_else(|| format!("no menu command {path:?}"))?;
         item.press_when_ready()
     })
-}
-
-impl MenuItem {
-    /// Reuse the just-resolved item when already active. A focus switch may
-    /// rebuild the menu, so resolve it again after activation in that case.
-    pub fn press_active(&self, pid: i32) -> Result<(), String> {
-        if frontmost_pid().ok() == Some(pid) {
-            self.press_when_ready().map(|_| ())
-        } else {
-            press_menu_active(pid, &self.path).map(|_| ())
-        }
-    }
-
-    fn press_when_ready(&self) -> Result<(String, u128), String> {
-        let t = Instant::now();
-        // AXEnabled read now: the walk's copy goes stale while the app is inactive.
-        wait_until(Duration::from_millis(1200), Duration::from_millis(40), || attr_bool(&self.el, "AXEnabled") == Some(true));
-        let waited = t.elapsed().as_millis();
-        match self.press() {
-            // The command was sent; a slow one (a dialog opening) doesn't
-            // answer in time. The look after it tells, and it isn't retried.
-            Err(e) if !e.is_timeout() => return Err(e.to_string()),
-            _ => {}
-        }
-        Ok((self.path.clone(), waited))
-    }
 }
 
 /// Make `pid` the active app and wait until it is ready for input: frontmost,

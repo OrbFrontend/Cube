@@ -5,7 +5,7 @@
 //! unloads it. A round trip takes a few tens of milliseconds, so for
 //! typing we keep one script until the last key is up.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
@@ -15,21 +15,19 @@ use crate::bus;
 
 const SINK_PATH: &str = "/org/cube/Sink";
 
-struct Sink {
-    waiting: &'static Mutex<HashMap<String, Sender<String>>>,
-}
+struct Sink;
 
 #[zbus::interface(name = "org.cube.Sink")]
 impl Sink {
     /// Called from a KWin script with the token it was given and its result.
     fn put(&self, token: String, data: String) {
-        if let Some(tx) = self.waiting.lock().unwrap().get(&token) {
+        if let Some(tx) = WAITING.lock().unwrap().get(&token) {
             let _ = tx.send(data);
         }
     }
 }
 
-static WAITING: OnceLock<Mutex<HashMap<String, Sender<String>>>> = OnceLock::new();
+static WAITING: Mutex<BTreeMap<String, Sender<String>>> = Mutex::new(BTreeMap::new());
 static SERVED: OnceLock<Result<String, String>> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -38,8 +36,7 @@ fn sink_name() -> Result<String, String> {
     SERVED
         .get_or_init(|| {
             let conn = bus::session()?;
-            let waiting = WAITING.get_or_init(|| Mutex::new(HashMap::new()));
-            zbus::block_on(conn.object_server().at(SINK_PATH, Sink { waiting })).map_err(|e| format!("export sink: {e}"))?;
+            zbus::block_on(conn.object_server().at(SINK_PATH, Sink)).map_err(|e| format!("export sink: {e}"))?;
             conn.unique_name().map(|n| n.to_string()).ok_or_else(|| "no unique bus name".to_string())
         })
         .clone()
@@ -53,7 +50,7 @@ pub(crate) struct Script {
 
 impl Drop for Script {
     fn drop(&mut self) {
-        WAITING.get().expect("sink exported").lock().unwrap().remove(&self.token);
+        WAITING.lock().unwrap().remove(&self.token);
         if let Ok(conn) = bus::session() {
             let _: Result<bool, String> = bus::call(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", &(self.plugin.as_str(),));
         }
@@ -86,7 +83,7 @@ fn run(expr: &str, watch_focus: bool) -> Result<(String, Script), String> {
     std::fs::write(&file, js).map_err(|e| format!("{}: {e}", file.display()))?;
 
     let (tx, rx) = channel();
-    WAITING.get().expect("sink exported").lock().unwrap().insert(token.clone(), tx);
+    WAITING.lock().unwrap().insert(token.clone(), tx);
     let script = Script { token, plugin: plugin.clone(), rx };
     let conn = bus::session()?;
     let result = (|| {

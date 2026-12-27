@@ -107,16 +107,11 @@ pub type Graded = Result<(), Option<Failure>>;
 pub fn tally(runs: &[Graded]) -> String {
     let passed = runs.iter().filter(|r| r.is_ok()).count();
     let mut parts = vec![format!("{passed}/{} passed", runs.len())];
-    let count = |f: Option<Failure>| runs.iter().filter(|r| **r == Err(f)).count();
-    for f in Failure::ALL {
-        match count(Some(f)) {
+    for (f, name) in Failure::ALL.map(|f| (Some(f), f.label())).into_iter().chain([(None, "not triaged")]) {
+        match runs.iter().filter(|r| **r == Err(f)).count() {
             0 => {}
-            n => parts.push(format!("{} {n}", f.label())),
+            n => parts.push(format!("{name} {n}")),
         }
-    }
-    match count(None) {
-        0 => {}
-        n => parts.push(format!("not triaged {n}")),
     }
     parts.join(" · ")
 }

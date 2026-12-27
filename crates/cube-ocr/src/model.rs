@@ -6,7 +6,6 @@
 //! (Cube's copy of Myna's files) at a pinned revision, checked by SHA-256, and kept in `$XDG_DATA_HOME/cube/myna-1.0.0`
 //! (macOS: `~/Library/Application Support/Cube/myna-1.0.0`; `CUBE_MYNA_MODELS` names another folder).
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use cube_onnx::Pinned;
@@ -14,8 +13,7 @@ use cube_onnx::ort;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use super::detect;
-use super::read::{Batch, Frames, Nets};
+use super::read::{Batch, Frames};
 
 /// An unmodified copy of these four files from greasebird/myna-ocr at cb972d4a (Apache-2.0, with
 /// its LICENSE, NOTICE and DATA.md), kept so the pinned files can't go away with the upstream repo.
@@ -37,7 +35,8 @@ pub(crate) struct Myna {
     /// The reader, once per thread: its batches are small, and spreading each one over threads
     /// takes longer than reading several at once (lab note 57).
     rec: Vec<Session>,
-    chars: Vec<char>,
+    /// Class k is chars[k − 1], 0 is blank.
+    pub(crate) chars: Vec<char>,
 }
 
 static MYNA: Mutex<Loaded> = Mutex::new(Loaded::No);
@@ -55,13 +54,8 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Run `f` with the nets, loading them (and fetching the weights) on first use.
-pub(crate) fn with<T>(f: impl FnOnce(&mut Myna) -> Result<T, String>) -> Result<T, String> {
-    use_nets(false, f)
-}
-
 /// `retry`: try a failed load again now rather than after `RETRY`.
-fn use_nets<T>(retry: bool, f: impl FnOnce(&mut Myna) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with<T>(retry: bool, f: impl FnOnce(&mut Myna) -> Result<T, String>) -> Result<T, String> {
     let mut g = MYNA.lock().unwrap_or_else(|e| e.into_inner());
     if let Loaded::Failed(e, at) = &*g
         && !retry
@@ -83,13 +77,14 @@ fn use_nets<T>(retry: bool, f: impl FnOnce(&mut Myna) -> Result<T, String>) -> R
 }
 
 /// Load everything now (again, if it failed before); describes what was loaded.
-pub(crate) fn prepare() -> Result<String, String> {
-    use_nets(true, |_| Ok(()))?;
+pub fn prepare() -> Result<String, String> {
+    with(true, |_| Ok(()))?;
     Ok(format!("Myna OCR 1.0.0 on {}", cube_onnx::runtime().unwrap_or_default()))
 }
 
 fn load() -> Result<Myna, String> {
-    let dir = models_dir()?;
+    let dir = std::env::var_os("CUBE_MYNA_MODELS").filter(|d| !d.is_empty())
+        .map_or_else(|| cube_onnx::data_dir().join("myna-1.0.0"), Into::into);
     WEIGHTS.fetch(&dir)?;
     let open = |name: &str| cube_onnx::session(&dir.join(name));
     let (det, refine) = (open("det.onnx")?, open("refine.onnx")?);
@@ -108,16 +103,9 @@ fn load() -> Result<Myna, String> {
     Ok(Myna { det, refine, rec, chars })
 }
 
-/// `CUBE_MYNA_MODELS`, else `myna-1.0.0` in Cube's data folder.
-fn models_dir() -> Result<PathBuf, String> {
-    if let Some(d) = std::env::var_os("CUBE_MYNA_MODELS").filter(|d| !d.is_empty()) {
-        return Ok(d.into());
-    }
-    Ok(cube_onnx::data_dir().join("myna-1.0.0"))
-}
-
-impl detect::Net for Myna {
-    fn detect(&mut self, ink: Vec<f32>, h: usize, w: usize) -> Result<(Vec<f32>, usize, usize), String> {
+impl Myna {
+    /// 1×1×H×W ink map → 3×h×w output.
+    pub(crate) fn detect(&mut self, ink: Vec<f32>, h: usize, w: usize) -> Result<(Vec<f32>, usize, usize), String> {
         let x = Tensor::from_array(([1usize, 1, h, w], ink)).map_err(err)?;
         let out = self.det.run(ort::inputs!["x" => x]).map_err(err)?;
         let (shape, data) = out["out"].try_extract_tensor::<f32>().map_err(err)?;
@@ -126,10 +114,9 @@ impl detect::Net for Myna {
         }
         Ok((data.to_vec(), shape[2] as usize, shape[3] as usize))
     }
-}
 
-impl Nets for Myna {
-    fn refine(&mut self, x: Vec<f32>, b: usize, w: usize, widths: Vec<i64>) -> Result<Vec<[f32; 2]>, String> {
+    /// B × 1 × 48 × W crops → (log height scale, centre shift) per line.
+    pub(crate) fn refine(&mut self, x: Vec<f32>, b: usize, w: usize, widths: Vec<i64>) -> Result<Vec<[f32; 2]>, String> {
         let x = Tensor::from_array(([b, 1, 48, w], x)).map_err(err)?;
         let wd = Tensor::from_array(([b], widths)).map_err(err)?;
         let out = self.refine.run(ort::inputs!["x" => x, "w" => wd]).map_err(err)?;
@@ -137,14 +124,14 @@ impl Nets for Myna {
         Ok(data.chunks(2).map(|p| [p[0], p[1]]).collect())
     }
 
-    fn read(&mut self, batches: Vec<Batch>) -> Result<Vec<Frames>, String> {
+    pub(crate) fn read(&mut self, batches: Vec<Batch>) -> Result<Vec<Frames>, String> {
         let n = batches.len();
         // They come narrowest first: each thread takes the widest left, so none starts a long one last.
-        let left = Mutex::new(batches.into_iter().enumerate().collect::<Vec<_>>());
+        let left = Mutex::new(batches.into_iter().enumerate());
         let work = |rec: &mut Session| {
             let mut out = vec![];
             loop {
-                let next = left.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let next = left.lock().unwrap_or_else(|e| e.into_inner()).next_back();
                 let Some((i, batch)) = next else { return Ok(out) };
                 out.push((i, read_batch(rec, batch)?));
             }
@@ -156,10 +143,6 @@ impl Nets for Myna {
         let mut done: Vec<(usize, Frames)> = done.into_iter().flatten().collect();
         done.sort_by_key(|d| d.0);
         Ok(done.into_iter().map(|d| d.1).collect())
-    }
-
-    fn chars(&self) -> &[char] {
-        &self.chars
     }
 }
 

@@ -127,12 +127,9 @@ impl<'a> Page<'a> {
         match tag {
             Tag::Emphasis => self.style(Style::new().italic()),
             Tag::Strong => self.style(Style::new().bold()),
-            Tag::Link { link_type, dest_url, .. } => {
-                // One written as its address says where it goes.
-                let to = if matches!(link_type, LinkType::Autolink | LinkType::Email) { "".into() } else { dest_url };
-                self.links.push((to, String::new()));
-            }
-            Tag::Image { dest_url, .. } => self.links.push((dest_url, String::new())),
+            // One written as its address says where it goes.
+            Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. } => self.links.push(("".into(), String::new())),
+            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => self.links.push((dest_url, String::new())),
             Tag::TableHead => {
                 self.table.push(vec![]);
                 self.style(Style::new().bold());
@@ -160,9 +157,7 @@ impl<'a> Page<'a> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Emphasis | TagEnd::Strong => {
-                self.styles.pop();
-            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::TableHead => _ = self.styles.pop(),
             TagEnd::Link | TagEnd::Image => {
                 if let Some((to, said)) = self.links.pop()
                     && !to.is_empty()
@@ -170,9 +165,6 @@ impl<'a> Page<'a> {
                 {
                     self.write(&format!(" ({to})"), DIM);
                 }
-            }
-            TagEnd::TableHead => {
-                self.styles.pop();
             }
             TagEnd::TableCell => {
                 let cell = std::mem::take(&mut self.lines);
@@ -193,9 +185,7 @@ impl<'a> Page<'a> {
                 self.flush();
                 self.styles.pop();
             }
-            TagEnd::List(_) => {
-                self.lists.pop();
-            }
+            TagEnd::List(_) => _ = self.lists.pop(),
             TagEnd::Item | TagEnd::BlockQuote(_) => {
                 self.flush();
                 if self.around.last().is_some_and(|a| a.mark.is_some()) {

@@ -8,7 +8,8 @@
 //! type and light type on dark ground. Lines joined across a column gutter are cut apart.
 
 use super::Gray;
-use super::crop::{resize_rows, round_half_even};
+use super::crop::resize_rows;
+use super::model::Myna;
 
 const STRIDE: f64 = 2.0;
 const MULTIPLE: usize = 32;
@@ -24,29 +25,20 @@ const BIG_H: f32 = 2.0 * TARGET_H;
 const DARK_SHARE: f64 = 0.15;
 
 /// A detected line: centre polyline and body height in page pixels, and its band's box.
-#[derive(Debug, Clone)]
 pub(crate) struct Line {
     pub centre: Vec<[f32; 2]>,
     pub h: f32,
-    pub score: f32,
     pub bx: [f32; 4],
 }
 
-/// A decoded line at the detector's scale: (centre, H, score).
-type Raw = (Vec<[f32; 2]>, f32, f32);
+/// A decoded line at the detector's scale: (centre, H).
+type Raw = (Vec<[f32; 2]>, f32);
 /// Lines and their scale.
 type Pass = (Vec<Raw>, f64);
 
-/// Runs the detector net on a 1×1×H×W ink map; returns the 3×h×w output.
-pub(crate) trait Net {
-    fn detect(&mut self, ink: Vec<f32>, h: usize, w: usize) -> Result<(Vec<f32>, usize, usize), String>;
-}
-
 /// All lines of a page, after the extra passes and the gutter cuts.
-pub(crate) fn lines(net: &mut impl Net, gray: &Gray) -> Result<Vec<Line>, String> {
-    let (found, s, base) = find(net, gray)?;
-    let mut out = to_lines(&found, s, gray);
-    let (lb, sb) = base;
+pub(crate) fn lines(net: &mut Myna, gray: &Gray) -> Result<Vec<Line>, String> {
+    let (mut out, s, (lb, sb)) = find(net, gray)?;
     if s > sb * 1.01 {
         // Small type made the page read larger; large type breaks up there, so take it from the page-scale pass.
         let big: Vec<Line> = to_lines(&lb, sb, gray).into_iter().filter(|l| (l.h as f64) * sb >= BIG_H as f64).collect();
@@ -65,8 +57,8 @@ pub(crate) fn lines(net: &mut impl Net, gray: &Gray) -> Result<Vec<Line>, String
 /// The page as the net's input: scaled so its long side is `long_side`, padded to a multiple of 32.
 fn page_to_input(gray: &Gray, long_side: usize) -> (Vec<f32>, usize, usize, f64) {
     let scale = long_side as f64 / gray.w.max(gray.h) as f64;
-    let nh = (round_half_even(gray.h as f64 * scale) as usize).max(1);
-    let nw = (round_half_even(gray.w as f64 * scale) as usize).max(1);
+    let nh = ((gray.h as f64 * scale).round_ties_even() as usize).max(1);
+    let nw = ((gray.w as f64 * scale).round_ties_even() as usize).max(1);
     let ph = nh.div_ceil(MULTIPLE) * MULTIPLE;
     let pw = nw.div_ceil(MULTIPLE) * MULTIPLE;
     let mut out = vec![0f32; ph * pw];
@@ -88,26 +80,26 @@ fn page_to_input(gray: &Gray, long_side: usize) -> (Vec<f32>, usize, usize, f64)
     (out, ph, pw, scale)
 }
 
-fn at(net: &mut impl Net, gray: &Gray, long_side: usize) -> Result<Pass, String> {
+fn at(net: &mut Myna, gray: &Gray, long_side: usize) -> Result<Pass, String> {
     let (x, h, w, s) = page_to_input(gray, long_side);
     let (out, oh, ow) = net.detect(x, h, w)?;
     Ok((decode(&out, oh, ow), s))
 }
 
 /// Lines of the page and their scale, read larger when they come out tiny; also the page-scale pass.
-fn find(net: &mut impl Net, gray: &Gray) -> Result<(Vec<Raw>, f64, Pass), String> {
+fn find(net: &mut Myna, gray: &Gray) -> Result<(Vec<Line>, f64, Pass), String> {
     let (lines, s) = at(net, gray, DET_LONG)?;
     if lines.len() >= 8 {
         let med = median_f32(lines.iter().map(|l| l.1).collect());
         if med < SMALL_H {
             let ls = ((DET_LONG_MAX as f32).min(DET_LONG as f32 * TARGET_H / med.max(1.0)) as usize) / MULTIPLE * MULTIPLE;
             if ls > DET_LONG {
-                let (l2, s2) = at(net, gray, ls.max(MULTIPLE))?;
-                return Ok((l2, s2, (lines, s)));
+                let (l2, s2) = at(net, gray, ls)?;
+                return Ok((to_lines(&l2, s2, gray), s2, (lines, s)));
             }
         }
     }
-    Ok((lines.clone(), s, (lines, s)))
+    Ok((to_lines(&lines, s, gray), s, (lines, s)))
 }
 
 fn sigmoid(v: f32) -> f32 {
@@ -122,43 +114,29 @@ fn decode(out: &[f32], h: usize, w: usize) -> Vec<Raw> {
     }
     // sigmoid(−1) ≈ 0.27 is below both thresholds: lower scores need no exp.
     let prob: Vec<f32> = out[..n].iter().map(|v| if *v > -1.0 { sigmoid(*v) } else { 0.0 }).collect();
-    let mut mask: Vec<bool> = prob.iter().map(|p| *p > 0.5).collect();
     // Hysteresis along each row: a run above 0.3 that holds a seed above 0.5 joins the mask.
-    for y in 0..h {
-        let row = y * w;
-        let mut x = 0;
-        while x < w {
-            if prob[row + x] > HYST {
-                let a = x;
-                while x < w && prob[row + x] > HYST {
-                    x += 1;
-                }
-                if mask[row + a..row + x].iter().any(|m| *m) {
-                    mask[row + a..row + x].iter_mut().for_each(|m| *m = true);
-                }
-            } else {
-                x += 1;
-            }
+    let mut mask = Vec::with_capacity(n);
+    for row in prob.chunks_exact(w) {
+        for run in row.chunk_by(|a, b| (*a > HYST) == (*b > HYST)) {
+            mask.extend(std::iter::repeat_n(run.iter().any(|p| *p > 0.5), run.len()));
         }
     }
-    // Connected components (4-connected), labelled in raster order of their first pixel.
-    let mut label = vec![0u32; n];
-    let mut comps: Vec<Vec<usize>> = vec![];
+    // Connected components (4-connected), in raster order of their first pixel.
     let mut stack = vec![];
+    let mut lines = vec![];
     for i in 0..n {
-        if !mask[i] || label[i] != 0 {
+        if !mask[i] {
             continue;
         }
-        let id = comps.len() as u32 + 1;
-        label[i] = id;
+        mask[i] = false;
         stack.push(i);
         let mut pts = vec![];
         while let Some(p) = stack.pop() {
             pts.push(p);
             let (py, px) = (p / w, p % w);
             let mut visit = |q: usize| {
-                if mask[q] && label[q] == 0 {
-                    label[q] = id;
+                if mask[q] {
+                    mask[q] = false;
                     stack.push(q);
                 }
             };
@@ -175,45 +153,37 @@ fn decode(out: &[f32], h: usize, w: usize) -> Vec<Raw> {
                 visit(p + w);
             }
         }
-        pts.sort_unstable();
-        comps.push(pts);
-    }
-    let mut lines = vec![];
-    for pts in comps {
         if pts.len() < 3 {
             continue;
         }
+        pts.sort_unstable();
         let m = pts.len();
-        let mut hh = Vec::with_capacity(m);
+        let mut heights = Vec::with_capacity(m);
         let mut px = Vec::with_capacity(m);
         let mut cy = Vec::with_capacity(m);
-        let mut sc = 0f64;
         for &p in &pts {
             let (yy, xx) = (p / w, p % w);
             let height = out[2 * n + p].exp();
-            hh.push(height);
+            heights.push(height);
             px.push((xx as f64 + 0.5) * STRIDE);
             cy.push((yy as f64 + 0.5) * STRIDE + (out[n + p] * height) as f64);
-            sc += prob[p] as f64;
         }
-        let score = (sc / m as f64) as f32;
         // Body height: the 60th percentile of the heights (NumPy's linear method in float32).
-        let mut v = hh.clone();
-        v.sort_by(f32::total_cmp);
+        heights.sort_by(f32::total_cmp);
         let q = H_PCT / 100.0;
         let vi = (m - 1) as f32 * q;
         let prev = vi.floor();
         let gamma = vi - prev;
         let pi = prev as usize;
         let ni = (pi + 1).min(m - 1);
-        let (a, b) = (v[pi], v[ni]);
+        let (a, b) = (heights[pi], heights[ni]);
         let d = b - a;
         let height = if gamma >= 0.5 { b - d * (1.0 - gamma) } else { a + d * gamma };
         let hf = height as f64;
         let x0 = px.iter().copied().fold(f64::INFINITY, f64::min);
         let x1 = px.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let step = (STRIDE * 2.0).max(0.5 * hf);
-        let nb = (round_half_even((x1 - x0) / step) as i64).max(1) as usize;
+        let nb = (((x1 - x0) / step).round_ties_even() as i64).max(1) as usize;
         let den = (x1 - x0).max(1e-3) as f32 as f64;
         let mut bins: Vec<(Vec<f64>, Vec<f64>)> = vec![(vec![], vec![]); nb];
         for i in 0..m {
@@ -245,7 +215,7 @@ fn decode(out: &[f32], h: usize, w: usize) -> Vec<Raw> {
         c[0] = [(x0 - ext) as f32, c[1][1]];
         let last_y = c[np][1];
         c.push([(x1 + ext) as f32, last_y]);
-        lines.push((c, height, score));
+        lines.push((c, height));
     }
     join(lines)
 }
@@ -271,8 +241,8 @@ fn join(mut lines: Vec<Raw>) -> Vec<Raw> {
             continue;
         }
         used[i] = true;
-        let (mut c, h0, s0) = lines[i].clone();
-        let (mut hcur, mut sc) = (h0 as f64, s0 as f64);
+        let (mut c, h0) = lines[i].clone();
+        let mut hcur = h0 as f64;
         loop {
             let ex = c[c.len() - 1][0] as f64;
             let ey = c[c.len() - 1][1] as f64;
@@ -296,15 +266,14 @@ fn join(mut lines: Vec<Raw>) -> Vec<Raw> {
             }
             let Some((_, j)) = best else { break };
             used[j] = true;
-            let (c2, h2, s2) = &lines[j];
+            let (c2, h2) = &lines[j];
             let w1 = (c[c.len() - 1][0] - c[0][0]) as f64;
             let w2 = (c2[c2.len() - 1][0] - c2[0][0]) as f64;
             let ww = (w1 + w2).max(1e-3);
             hcur = (hcur * w1 + *h2 as f64 * w2) / ww;
-            sc = (sc * w1 + *s2 as f64 * w2) / ww;
             c.extend_from_slice(c2);
         }
-        out.push((c, hcur as f32, sc as f32));
+        out.push((c, hcur as f32));
     }
     out
 }
@@ -313,7 +282,7 @@ fn join(mut lines: Vec<Raw>) -> Vec<Raw> {
 fn to_lines(raw: &[Raw], s: f64, gray: &Gray) -> Vec<Line> {
     let (w, h) = (gray.w as f32, gray.h as f32);
     let mut out = vec![];
-    for (c, hh, sc) in raw {
+    for (c, hh) in raw {
         let centre: Vec<[f32; 2]> = c.iter().map(|p| [((p[0] as f64 / s) as f32).clamp(0.0, w), (p[1] as f64 / s) as f32]).collect();
         let lh = (*hh as f64 / s) as f32;
         let b = line_box(&centre, lh);
@@ -321,7 +290,7 @@ fn to_lines(raw: &[Raw], s: f64, gray: &Gray) -> Vec<Line> {
         if b[2] - b[0] < 2.0 || b[3] - b[1] < 2.0 {
             continue;
         }
-        out.push(Line { centre, h: lh, score: *sc, bx: b });
+        out.push(Line { centre, h: lh, bx: b });
     }
     out
 }
@@ -345,12 +314,7 @@ fn overlap(a: &[f32; 4], e: &[f32; 4]) -> bool {
 
 /// Whether box `b` overlaps none of `boxes` (by 30% of the smaller one).
 fn free(b: &[f32; 4], boxes: &[[f32; 4]]) -> bool {
-    let ab = ((b[2] - b[0]) * (b[3] - b[1])).max(1.0);
-    boxes.iter().all(|e| {
-        let iw = b[2].min(e[2]) - b[0].max(e[0]);
-        let ih = b[3].min(e[3]) - b[1].max(e[1]);
-        !(iw > 0.0 && ih > 0.0 && iw * ih >= 0.3 * ab.min(((e[2] - e[0]) * (e[3] - e[1])).max(1.0)))
-    })
+    !boxes.iter().any(|e| overlap(b, e))
 }
 
 /// Every 8th pixel of every 8th row.
@@ -366,12 +330,11 @@ fn reduced(gray: &Gray) -> (Vec<u8>, usize, usize) {
 }
 
 /// Dark ink on the page that no line covers (a title too big for the page-scale pass).
-fn unexplained_ink(gray: &Gray, lines: &[Line]) -> bool {
-    let (sm, w8, h8) = reduced(gray);
+fn unexplained_ink(sm: &[u8], w8: usize, h8: usize, lines: &[Line]) -> bool {
     if sm.is_empty() {
         return false;
     }
-    let bg = median_u8(&sm) as i64;
+    let bg = median_u8(sm) as i64;
     let thr = 160.min(bg - 60);
     if thr <= 0 {
         return false;
@@ -383,7 +346,7 @@ fn unexplained_ink(gray: &Gray, lines: &[Line]) -> bool {
     }
     let mut cov = vec![false; sm.len()];
     for ln in lines {
-        let b: Vec<i64> = ln.bx.iter().map(|v| (v / 8.0) as i64).collect();
+        let b = ln.bx.map(|v| (v / 8.0) as i64);
         for y in b[1].max(0)..(b[3] + 1).min(h8 as i64) {
             for x in b[0].max(0)..(b[2] + 1).min(w8 as i64) {
                 cov[y as usize * w8 + x as usize] = true;
@@ -395,10 +358,11 @@ fn unexplained_ink(gray: &Gray, lines: &[Line]) -> bool {
 }
 
 /// Lines the page pass misses: very large type, and light type on dark ground.
-fn extra(net: &mut impl Net, gray: &Gray, mut base: Vec<Line>, s: f64) -> Result<Vec<Line>, String> {
+fn extra(net: &mut Myna, gray: &Gray, mut base: Vec<Line>, s: f64) -> Result<Vec<Line>, String> {
     let mut add: Vec<Line> = vec![];
-    if base.len() < BIG_MAX_LINES && unexplained_ink(gray, &base) {
-        let (l2, s2) = at(net, gray, MULTIPLE.max(DET_LONG / 2))?;
+    let (small, w8, h8) = reduced(gray);
+    if base.len() < BIG_MAX_LINES && unexplained_ink(&small, w8, h8, &base) {
+        let (l2, s2) = at(net, gray, DET_LONG / 2)?;
         for ln in to_lines(&l2, s2, gray) {
             if ln.h as f64 * s >= BIG_H as f64 {
                 // Lines under it much shorter than it are its fragments: it replaces them.
@@ -410,11 +374,10 @@ fn extra(net: &mut impl Net, gray: &Gray, mut base: Vec<Line>, s: f64) -> Result
             }
         }
     }
-    let (small, _, _) = reduced(gray);
     let dark = small.iter().filter(|v| **v < 110).count() as f64 / small.len().max(1) as f64;
     if !small.is_empty() && dark >= DARK_SHARE {
         let ground = |b: &[f32; 4]| -> f64 {
-            let b: Vec<i64> = b.iter().map(|v| *v as i64).collect();
+            let b = b.map(|v| v as i64);
             let (y0, y1) = (b[1].max(0), b[3].max(b[1] + 1).min(gray.h as i64));
             let (x0, x1) = (b[0].max(0), b[2].max(b[0] + 1).min(gray.w as i64));
             let mut reg = vec![];
@@ -423,11 +386,11 @@ fn extra(net: &mut impl Net, gray: &Gray, mut base: Vec<Line>, s: f64) -> Result
                     reg.push(gray.px[y as usize * gray.w + x as usize]);
                 }
             }
-            if reg.is_empty() { 255.0 } else { median_u8(&reg) }
+            median_u8(&reg)
         };
         let inv = Gray { w: gray.w, h: gray.h, px: gray.px.iter().map(|v| 255 - v).collect() };
-        let (l3, s3, _) = find(net, &inv)?;
-        let light: Vec<Line> = to_lines(&l3, s3, gray).into_iter().filter(|l| ground(&l.bx) < 128.0).collect();
+        let (l3, _, _) = find(net, &inv)?;
+        let light: Vec<Line> = l3.into_iter().filter(|l| ground(&l.bx) < 128.0).collect();
         if !light.is_empty() {
             // A page-pass line on dark ground under a light-type line is the ground's texture read as type.
             base.retain(|l| !(ground(&l.bx) < 128.0 && light.iter().any(|m| overlap(&l.bx, &m.bx))));
@@ -460,11 +423,11 @@ const CHAN_GAP: f32 = 0.6;
 const CHAN_SIDE: f32 = 12.0;
 const CHAN_MINLINES: usize = 200;
 
-/// The page's median gray.
-fn page_bg(gray: &Gray) -> i64 {
+/// Of no pixels: 255.
+fn median_u8(pixels: &[u8]) -> f64 {
     // Four tables, summed after: a flat page repeats one value, and one table would wait on each count.
     let mut part = [[0u32; 256]; 4];
-    let (quads, rest) = gray.px.as_chunks::<4>();
+    let (quads, rest) = pixels.as_chunks::<4>();
     for q in quads {
         for (t, v) in part.iter_mut().zip(q) {
             t[*v as usize] += 1;
@@ -474,20 +437,15 @@ fn page_bg(gray: &Gray) -> i64 {
         part[0][*v as usize] += 1;
     }
     let hist: [u64; 256] = std::array::from_fn(|k| part.iter().map(|t| t[k] as u64).sum());
-    let n = gray.px.len() as u64;
-    let search = |target: u64| {
+    let n = pixels.len();
+    let nth = |k: usize| {
         let mut cum = 0;
-        for (k, c) in hist.iter().enumerate() {
+        hist.iter().position(|c| {
             cum += c;
-            if cum >= target {
-                return k;
-            }
-        }
-        255
+            cum > k as u64
+        }).unwrap_or(255) as f64
     };
-    let lo = search((n.saturating_sub(1)) / 2 + 1);
-    let hi = search(n / 2 + 1);
-    ((lo + hi) as f64 / 2.0) as i64
+    (nth(n.saturating_sub(1) / 2) + nth(n / 2)) / 2.0
 }
 
 /// Ink: whatever differs from the page background (light type on dark pages too).
@@ -499,7 +457,7 @@ struct Ink<'a> {
 
 impl<'a> Ink<'a> {
     fn new(g: &'a Gray) -> Self {
-        let bg = page_bg(g);
+        let bg = median_u8(&g.px) as i64;
         let dark = bg >= 128;
         Ink { g, dark, t: if dark { 160.min(bg - 40) } else { 95.max(bg + 40) } }
     }
@@ -517,21 +475,10 @@ impl<'a> Ink<'a> {
 
 /// The blank columns lying in a blank run at least `min_w` wide.
 fn blank_runs(inked: &[bool], min_w: usize) -> Vec<bool> {
-    let mut out = vec![false; inked.len()];
-    let mut i = 0;
-    while i < inked.len() {
-        if !inked[i] {
-            let mut j = i;
-            while j < inked.len() && !inked[j] {
-                j += 1;
-            }
-            if j - i >= min_w {
-                out[i..j].iter_mut().for_each(|v| *v = true);
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
+    let mut out = inked.to_vec();
+    for run in out.chunk_by_mut(|a, b| a == b) {
+        let wide = !run[0] && run.len() >= min_w;
+        run.fill(wide);
     }
     out
 }
@@ -539,18 +486,13 @@ fn blank_runs(inked: &[bool], min_w: usize) -> Vec<bool> {
 /// Runs of true values: [start, end).
 fn runs(v: &[bool]) -> Vec<(usize, usize)> {
     let mut out = vec![];
-    let mut i = 0;
-    while i < v.len() {
-        if v[i] {
-            let mut j = i;
-            while j < v.len() && v[j] {
-                j += 1;
-            }
-            out.push((i, j));
-            i = j;
-        } else {
-            i += 1;
+    let mut start = 0;
+    for run in v.chunk_by(|a, b| a == b) {
+        let end = start + run.len();
+        if run[0] {
+            out.push((start, end));
         }
+        start = end;
     }
     out
 }
@@ -574,7 +516,7 @@ fn cut(ln: &Line, a: f32, b: f32) -> Line {
     let mut c = vec![[a, interp(a, &ln.centre)]];
     c.extend(ln.centre.iter().filter(|p| a < p[0] && p[0] < b));
     c.push([b, interp(b, &ln.centre)]);
-    Line { centre: c, h: ln.h, score: ln.score, bx: [a, ln.bx[1], b, ln.bx[3]] }
+    Line { centre: c, h: ln.h, bx: [a, ln.bx[1], b, ln.bx[3]] }
 }
 
 fn inked_between(x0: usize, inked: &[bool], p: f32, q: f32) -> bool {
@@ -628,8 +570,8 @@ fn split_gutters(ink: &Ink, lines: Vec<Line>) -> Vec<Line> {
         masks.push(m);
     }
     let mut gut: Vec<bool> = (0..w).map(|x| span[x] >= GUTTER_LINES as i32 && gap[x] as f64 >= GUTTER_SHARE * span[x].max(1) as f64).collect();
-    gut[..(0.15 * w as f64) as usize].iter_mut().for_each(|v| *v = false);
-    gut[(0.85 * w as f64) as usize..].iter_mut().for_each(|v| *v = false);
+    gut[..(0.15 * w as f64) as usize].fill(false);
+    gut[(0.85 * w as f64) as usize..].fill(false);
     let gutters: Vec<(usize, usize)> = runs(&gut).into_iter().filter(|(i, j)| (j - i) as f64 <= GUTTER_MAXW * w as f64).collect();
     if gutters.is_empty() {
         return lines;
@@ -646,16 +588,13 @@ fn split_gutters(ink: &Ink, lines: Vec<Line>) -> Vec<Line> {
         for (r0, r1) in &gutters {
             let mid = (r0 + r1) / 2;
             let midf = mid as f32;
-            if (x0 as f32 + minc) < midf && midf < (x1 as f32 - minc) && g[mid - x0] && midf - a >= minc {
-                let (mut l, mut r) = (mid - x0, mid - x0);
-                while l > 0 && g[l - 1] {
-                    l -= 1;
-                }
-                while r + 1 < g.len() && g[r + 1] {
-                    r += 1;
-                }
+            if (x0 as f32 + minc) < midf
+                && midf < (x1 as f32 - minc)
+                && midf - a >= minc
+                && let Some((l, r)) = runs(&g).into_iter().find(|(l, r)| (*l..*r).contains(&(mid - x0)))
+            {
                 pieces.push((a, (x0 + l) as f32));
-                a = (x0 + r + 1) as f32;
+                a = (x0 + r) as f32;
             }
         }
         keep_pieces(&mut out, ln, pieces, a, x0, &inked);
@@ -685,9 +624,9 @@ fn split_aligned(ink: &Ink, lines: Vec<Line>) -> Vec<Line> {
     let boxes: Vec<[f32; 4]> = lines.iter().map(|l| l.bx).collect();
     let cy: Vec<f32> = boxes.iter().map(|b| (b[1] + b[3]) / 2.0).collect();
     let mut out = vec![];
-    for (k, ln) in lines.iter().enumerate() {
-        let Some((x0, x1, inked)) = scan(ink, ln) else {
-            out.push(ln.clone());
+    for (k, ln) in lines.into_iter().enumerate() {
+        let Some((x0, x1, inked)) = scan(ink, &ln) else {
+            out.push(ln);
             continue;
         };
         let g = blank_runs(&inked, 2.max((GUTTER_GAP * ln.h) as usize));
@@ -708,14 +647,14 @@ fn split_aligned(ink: &Ink, lines: Vec<Line>) -> Vec<Line> {
                 a = r;
             }
         }
-        keep_pieces(&mut out, ln.clone(), pieces, a, x0, &inked);
+        keep_pieces(&mut out, ln, pieces, a, x0, &inked);
     }
     out
 }
 
 /// Cut a long line where a vertical blank channel runs through it (dense pages only).
 fn split_channels(ink: &Ink, lines: Vec<Line>) -> Vec<Line> {
-    if lines.len() < 4.max(CHAN_MINLINES) {
+    if lines.len() < CHAN_MINLINES {
         return lines;
     }
     let gray = ink.g;
@@ -757,39 +696,20 @@ fn median_f32(mut v: Vec<f32>) -> f32 {
     if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
 }
 
-fn median_u8(v: &[u8]) -> f64 {
-    let mut hist = [0usize; 256];
-    for x in v {
-        hist[*x as usize] += 1;
-    }
-    let n = v.len();
-    let nth = |k: usize| {
-        let mut cum = 0;
-        for (val, c) in hist.iter().enumerate() {
-            cum += c;
-            if cum > k {
-                return val as f64;
-            }
-        }
-        255.0
-    };
-    if n % 2 == 1 { nth(n / 2) } else { (nth(n / 2 - 1) + nth(n / 2)) / 2.0 }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn pieces_of_one_line_join_and_distant_ones_do_not() {
-        let a = (vec![[0.0, 10.0], [50.0, 10.0]], 10.0, 0.9);
-        let b = (vec![[55.0, 10.5], [100.0, 10.5]], 10.0, 0.8);
-        let far = (vec![[300.0, 10.0], [350.0, 10.0]], 10.0, 0.9);
-        let other_row = (vec![[105.0, 40.0], [150.0, 40.0]], 10.0, 0.9);
-        let out = join(vec![far.clone(), b, a, other_row]);
+        let a = (vec![[0.0, 10.0], [50.0, 10.0]], 10.0);
+        let b = (vec![[55.0, 10.5], [100.0, 10.5]], 12.0);
+        let far = (vec![[300.0, 10.0], [350.0, 10.0]], 10.0);
+        let other_row = (vec![[105.0, 40.0], [150.0, 40.0]], 10.0);
+        let out = join(vec![far, b, a, other_row]);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].0.len(), 4, "the two pieces became one line");
-        assert!((out[0].2 - 0.8526).abs() < 1e-3, "score weighted by width");
+        assert!((out[0].1 - 10.947).abs() < 1e-3, "height weighted by width");
     }
 
     #[test]
@@ -804,16 +724,15 @@ mod tests {
         // 4 rows × 20 columns at stride 2: row 1, columns 2..18 are text, height e^2 ≈ 7.4.
         let (h, w) = (4, 20);
         let mut out = vec![0f32; 3 * h * w];
-        out[..h * w].iter_mut().for_each(|v| *v = -10.0);
+        out[..h * w].fill(-10.0);
         for x in 2..18 {
             out[w + x] = 5.0;
             out[2 * h * w + w + x] = 2.0;
         }
         let lines = decode(&out, h, w);
         assert_eq!(lines.len(), 1);
-        let (c, hh, sc) = &lines[0];
+        let (c, hh) = &lines[0];
         assert!((hh - 2f32.exp()).abs() < 1e-4);
-        assert!(*sc > 0.99);
         assert!(c.iter().all(|p| (p[1] - 3.0).abs() < 1e-4), "centre at (row 1 + 0.5) × 2");
         assert!(c[0][0] < 5.0 && c[c.len() - 1][0] > 35.0);
     }
@@ -833,7 +752,7 @@ mod tests {
             }
             let c = vec![[5.0, cy as f32], [195.0, cy as f32]];
             let bx = line_box(&c, 6.0);
-            lines.push(Line { centre: c, h: 6.0, score: 0.9, bx });
+            lines.push(Line { centre: c, h: 6.0, bx });
         }
         let out = split_gutters(&Ink::new(&Gray { w, h, px }), lines);
         assert_eq!(out.len(), 16);

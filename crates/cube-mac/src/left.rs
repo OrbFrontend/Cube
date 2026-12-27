@@ -13,24 +13,18 @@
 //! included), then runs `cube stop_left`, which stops them all.
 
 use std::collections::BTreeSet;
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_char, c_int};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use libc::{SIGKILL, SIGTERM, getpgid, kill, proc_listallpids, proc_pidinfo, setsid};
+
 unsafe extern "C" {
     fn sandbox_check(pid: c_int, operation: *const c_char, filter: c_int, ...) -> c_int;
-    fn proc_listallpids(buffer: *mut c_void, size: c_int) -> c_int;
-    fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, size: c_int) -> c_int;
-    fn getpgid(pid: c_int) -> c_int;
-    fn kill(pid: c_int, signal: c_int) -> c_int;
-    fn setsid() -> c_int;
 }
-
-const SIGKILL: c_int = 9;
-const SIGTERM: c_int = 15;
 
 /// How long processes get to end by themselves after SIGTERM.
 const GRACE: Duration = Duration::from_secs(2);

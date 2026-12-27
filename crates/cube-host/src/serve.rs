@@ -11,7 +11,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -360,14 +360,12 @@ struct Client {
 impl Client {
     /// Queue `text` for the client; false if it can't take more, or is gone.
     fn send(&self, text: String) -> bool {
-        match self.out.try_send(text) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                // Its reader ends too, and the app is no longer connected.
-                sock::close(&self.stream);
-                false
-            }
+        let sent = self.out.try_send(text).is_ok();
+        if !sent {
+            // Its reader ends too, and the app is no longer connected.
+            sock::close(&self.stream);
         }
+        sent
     }
 }
 

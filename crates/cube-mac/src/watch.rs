@@ -6,82 +6,51 @@
 //! ignored (by source pid, and wholesale while a borrow is in progress).
 
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use cube_frame::watch::{borrowing, saw_click, saw_input, saw_key, saw_pause_modifier};
 pub use cube_frame::watch::{cancelled, esc_since, now, pause_taps, set_borrowing, user_click_since, user_input_since, user_key_since};
-use objc2_core_foundation::CGPoint;
-
-type Ref = *mut c_void;
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventTapCreate(
-        tap: u32,
-        place: u32,
-        options: u32,
-        mask: u64,
-        callback: extern "C" fn(Ref, u32, Ref, Ref) -> Ref,
-        refcon: Ref,
-    ) -> Ref;
-    fn CGEventTapEnable(tap: Ref, enable: bool);
-    fn CGEventGetIntegerValueField(ev: Ref, field: u32) -> i64;
-    fn CGEventGetLocation(ev: Ref) -> CGPoint;
-    fn CGEventGetFlags(ev: Ref) -> u64;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFMachPortCreateRunLoopSource(alloc: Ref, port: Ref, order: isize) -> Ref;
-    fn CFRunLoopGetCurrent() -> Ref;
-    fn CFRunLoopAddSource(rl: Ref, src: Ref, mode: Ref);
-    fn CFRunLoopRun();
-    static kCFRunLoopCommonModes: Ref;
-}
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+};
 
 static TAP_START_MS: AtomicU64 = AtomicU64::new(0);
-static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(std::ptr::null_mut());
 
-const LEFT_MOUSE_DOWN: u32 = 1;
-const RIGHT_MOUSE_DOWN: u32 = 3;
-const KEY_DOWN: u32 = 10;
-const FLAGS_CHANGED: u32 = 12;
 const RIGHT_OPTION: i64 = 61;
-const FLAG_OPTION: u64 = 0x0008_0000;
 const ESC: i64 = 53;
-const FIELD_KEYCODE: u32 = 9;
-const FIELD_SOURCE_PID: u32 = 41;
-const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
-const TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
 
-extern "C" fn on_event(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
-    if ty == TAP_DISABLED_BY_TIMEOUT || ty == TAP_DISABLED_BY_USER {
-        let tap = TAP.load(Ordering::Relaxed);
-        if !tap.is_null() {
-            unsafe { CGEventTapEnable(tap, true) };
+unsafe extern "C-unwind" fn on_event(_proxy: CGEventTapProxy, ty: CGEventType, event: NonNull<CGEvent>, _refcon: *mut c_void) -> *mut CGEvent {
+    if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
+        // SAFETY: once stored, the tap is never released.
+        if let Some(tap) = unsafe { TAP.load(Ordering::Relaxed).as_ref() } {
+            CGEvent::tap_enable(tap, true);
         }
-        return ev;
+        return event.as_ptr();
     }
-    let ours = unsafe { CGEventGetIntegerValueField(ev, FIELD_SOURCE_PID) } == std::process::id() as i64;
-    if ours || borrowing() {
-        return ev;
+    // SAFETY: macOS lends the event for as long as this runs.
+    let ev = Some(unsafe { event.as_ref() });
+    if CGEvent::integer_value_field(ev, CGEventField::EventSourceUnixProcessID) == std::process::id() as i64 || borrowing() {
+        return event.as_ptr();
     }
+    let key = || CGEvent::integer_value_field(ev, CGEventField::KeyboardEventKeycode);
     match ty {
-        FLAGS_CHANGED => {
-            // Modifiers alone are not "using the computer".
-            let key = unsafe { CGEventGetIntegerValueField(ev, FIELD_KEYCODE) };
-            if key == RIGHT_OPTION && unsafe { CGEventGetFlags(ev) } & FLAG_OPTION != 0 {
+        // Modifiers alone are not "using the computer".
+        CGEventType::FlagsChanged => {
+            if key() == RIGHT_OPTION && CGEvent::flags(ev).contains(CGEventFlags::MaskAlternate) {
                 saw_pause_modifier();
             }
         }
-        KEY_DOWN => saw_key(unsafe { CGEventGetIntegerValueField(ev, FIELD_KEYCODE) } == ESC),
-        LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN => {
-            let p = unsafe { CGEventGetLocation(ev) };
+        CGEventType::KeyDown => saw_key(key() == ESC),
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown => {
+            let p = CGEvent::location(ev);
             saw_click(p.x, p.y);
         }
         _ => saw_input(now()),
     }
-    ev
+    event.as_ptr()
 }
 
 /// Start the tap on its own thread. Returns false if macOS refused it
@@ -89,21 +58,24 @@ extern "C" fn on_event(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
 pub fn start() -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
-        // Key down, modifiers, left/right down, move, left/right drag, scroll, other button down and drag.
-        let mask: u64 = (1 << KEY_DOWN) | (1 << FLAGS_CHANGED) | (1 << LEFT_MOUSE_DOWN) | (1 << RIGHT_MOUSE_DOWN)
-            | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 22) | (1 << 25) | (1 << 27);
-        let tap = CGEventTapCreate(1 /* session */, 0 /* head */, 1 /* listen only */, mask, on_event, std::ptr::null_mut());
-        if tap.is_null() {
+        use CGEventType as T;
+        let seen = [T::KeyDown, T::FlagsChanged, T::LeftMouseDown, T::RightMouseDown, T::MouseMoved, T::LeftMouseDragged, T::RightMouseDragged, T::ScrollWheel, T::OtherMouseDown, T::OtherMouseDragged];
+        let mask = seen.iter().fold(0, |m, t| m | 1 << t.0);
+        let (at, first, listen) = (CGEventTapLocation::SessionEventTap, CGEventTapPlacement::HeadInsertEventTap, CGEventTapOptions::ListenOnly);
+        let Some(tap) = CGEvent::tap_create(at, first, listen, mask, Some(on_event), std::ptr::null_mut()) else {
             let _ = tx.send(false);
             return;
+        };
+        let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0);
+        let tap = CFRetained::into_raw(tap);
+        TAP.store(tap.as_ptr(), Ordering::Relaxed);
+        if let Some(here) = CFRunLoop::current() {
+            here.add_source(source.as_deref(), kCFRunLoopCommonModes);
         }
-        TAP.store(tap, Ordering::Relaxed);
-        let src = CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0);
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
+        CGEvent::tap_enable(tap.as_ref(), true);
         TAP_START_MS.store(now(), Ordering::Relaxed);
         let _ = tx.send(true);
-        CFRunLoopRun();
+        CFRunLoop::run();
     });
     rx.recv().unwrap_or(false)
 }

@@ -40,7 +40,7 @@ use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoi
 #[cfg(test)]
 use cube_core::ambient::Cmd;
 use cube_core::agent::{Scope, over_ssh};
-use cube_core::config::{Config, KeySource, Role};
+use cube_core::config::{Config, KeySource, Role, TOOLS};
 use cube_core::folders::{self, Finder, Folder, Why};
 use cube_core::images::{self, Pasted};
 use cube_core::{clock, files, sessions};
@@ -336,25 +336,13 @@ impl Editor {
     /// Where the word before the cursor starts, as readline sees words:
     /// runs of letters and digits (`in_word`; Ctrl+W: of anything but spaces).
     fn word_back(&self, in_word: fn(char) -> bool) -> usize {
-        let mut i = self.at;
-        while i > 0 && !in_word(self.text[i - 1]) {
-            i -= 1;
-        }
-        while i > 0 && in_word(self.text[i - 1]) {
-            i -= 1;
-        }
-        i
+        let last = self.text[..self.at].iter().rposition(|&c| in_word(c)).unwrap_or(0);
+        self.text[..last].iter().rposition(|&c| !in_word(c)).map_or(0, |i| i + 1)
     }
     /// Where the word after the cursor ends.
     fn word_forward(&self) -> usize {
-        let mut i = self.at;
-        while i < self.text.len() && !self.text[i].is_alphanumeric() {
-            i += 1;
-        }
-        while i < self.text.len() && self.text[i].is_alphanumeric() {
-            i += 1;
-        }
-        i
+        let start = self.at + self.text[self.at..].iter().take_while(|c| !c.is_alphanumeric()).count();
+        start + self.text[start..].iter().take_while(|c| c.is_alphanumeric()).count()
     }
     /// The text as dots: for a key.
     fn masked(&self) -> Self {
@@ -509,28 +497,18 @@ impl Field {
             Field::Model(role) => model_line(c, role),
             Field::Screen => c.scope.label().into(),
             Field::Cursor => onoff(c.allow_cursor),
-            Field::Tools => {
-                let on = c.tools_on();
-                if on.is_empty() { "None".into() } else { on.join(", ") }
-            }
+            Field::Tools if c.tools_on().is_empty() => "None".into(),
+            Field::Tools => c.tools_on().join(", "),
             Field::Access => access_line(c),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
-            Field::BusyLook => if c.busy_look_secs <= 0.0 { "Off".into() } else { format!("{:.0} s", c.busy_look_secs) },
-            Field::Budget => if c.budget_per_hour <= 0.0 { "No limit".into() } else { format!("${:.2}", c.budget_per_hour) },
+            Field::BusyLook if c.busy_look_secs <= 0.0 => "Off".into(),
+            Field::BusyLook => format!("{:.0} s", c.busy_look_secs),
+            Field::Budget if c.budget_per_hour <= 0.0 => "No limit".into(),
+            Field::Budget => format!("${:.2}", c.budget_per_hour),
             Field::Security => {
-                let rules = c.rules();
-                let mut counts = vec![];
-                for action in Action::ALL {
-                    let n = rules.iter().filter(|r| r.action == action).count();
-                    if n == rules.len() {
-                        return format!("{n} rules, all {}", action.label());
-                    }
-                    if n > 0 {
-                        counts.push(format!("{} {n}", action.label()));
-                    }
-                }
-                counts.join(", ")
+                let actions: Vec<Action> = c.rules().iter().map(|r| r.action).collect();
+                tally(&Action::ALL, &actions, Action::label).unwrap_or_else(|all| format!("{} rules, all {all}", actions.len()))
             }
             Field::Suggest => onoff(c.suggest),
             Field::Notify => onoff(c.notify),
@@ -591,11 +569,15 @@ fn level_of(c: &Config, row: AccessRow) -> Option<Level> {
 /// One line on what commands may do.
 fn access_line(c: &Config) -> String {
     let levels: Vec<Level> = access_rows().into_iter().filter_map(|r| level_of(c, r)).collect();
-    let count = |l| (l, levels.iter().filter(|x| **x == l).count());
-    let counts: Vec<_> = Level::ALL.map(count).into_iter().filter(|(_, n)| *n > 0).collect();
+    tally(&Level::ALL, &levels, Level::label).unwrap_or_else(|all| format!("All set to {all}"))
+}
+
+/// How many are set to each of `all`, like "Ask 3, Allow 2". Err: what every one is set to.
+fn tally<T: Copy + PartialEq>(all: &[T], set: &[T], label: fn(T) -> &'static str) -> Result<String, &'static str> {
+    let counts: Vec<_> = all.iter().map(|&a| (label(a), set.iter().filter(|&&s| s == a).count())).filter(|c| c.1 > 0).collect();
     match counts[..] {
-        [(l, _)] => format!("All set to {}", l.label()),
-        _ => counts.iter().map(|(l, n)| format!("{} {n}", l.label())).collect::<Vec<_>>().join(", "),
+        [(one, _)] => Err(one),
+        _ => Ok(counts.iter().map(|(label, n)| format!("{label} {n}")).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -623,11 +605,8 @@ fn access_help(c: &Config, row: AccessRow) -> String {
     } else {
         c.shell_access.undoes(p)
     };
-    let description = format!("{lead} {}", access::help(p));
-    match warning {
-        Some(warning) => format!("{warning} {description}"),
-        None => description,
-    }
+    let warning = warning.map(|w| format!("{w} ")).unwrap_or_default();
+    format!("{warning}{lead} {}", access::help(p))
 }
 
 type AlsoList = fn(&mut access::Also) -> &mut Vec<String>;
@@ -869,6 +848,23 @@ pub fn wrap_hard(text: &str, width: usize) -> Vec<(Join, String)> {
     rows
 }
 
+type Flash = Option<(String, Color)>;
+
+/// Something was done.
+fn green(text: impl Into<String>) -> Flash {
+    Some((text.into(), Color::Green))
+}
+
+/// You need to do something.
+fn yellow(text: impl Into<String>) -> Flash {
+    Some((text.into(), Color::Yellow))
+}
+
+/// It failed.
+fn red(text: impl Into<String>) -> Flash {
+    Some((text.into(), Color::LightRed))
+}
+
 struct App {
     shared: Arc<Board>,
     /// Everything sent to Cube goes through here.
@@ -886,7 +882,7 @@ struct App {
     log_path: String,
     /// One message in the bottom border of the lowest box, cleared by the
     /// next key. There it never takes the footer's keys or moves anything.
-    flash: Option<(String, Color)>,
+    flash: Flash,
     /// What you're typing to Cube; kept while you visit settings.
     input: Editor,
     reply: Editor,
@@ -948,12 +944,7 @@ struct App {
     picker_only: bool,
     /// The endpoint's model list, fetched in the background.
     models: Arc<Mutex<ModelList>>,
-    /// The endpoint, key, model and options of one role.
-    model_panel: Option<ModelPanel>,
-    /// The tools panel, open at this row of `config::TOOLS`.
-    tool_sel: Option<usize>,
-    security: Option<SecurityPanel>,
-    access: Option<AccessPanel>,
+    panel: Option<Panel>,
     /// A newer release (`update::check`), and the screen that offers it.
     offer: Option<Offer>,
     update_view: RefCell<Pane>,
@@ -1066,6 +1057,9 @@ impl Pane {
         let to = self.top.saturating_add_signed(by).min(self.max());
         std::mem::replace(&mut self.top, to) != to
     }
+    fn key(&mut self, code: KeyCode) -> bool {
+        scroll_step(code, self.rows).is_some_and(|by| self.scroll(by))
+    }
     fn range(&self) -> String {
         format!("lines {}–{} of {}", self.top + 1, self.top + self.rows, self.all)
     }
@@ -1111,11 +1105,17 @@ struct Picker {
     role: Role,
 }
 
+/// A match contains every word of the filter, in any order.
+fn search(filter: &Editor) -> impl Fn(&str) -> bool {
+    let words: Vec<_> = filter.value().split_whitespace().map(str::to_lowercase).collect();
+    move |s| words.iter().all(|word| s.to_lowercase().contains(word))
+}
+
 impl Picker {
     /// Models with every word of the filter in them.
     fn matches<'a>(&self, models: &'a [String]) -> Vec<&'a String> {
-        let words: Vec<String> = self.filter.value().split_whitespace().map(str::to_lowercase).collect();
-        models.iter().filter(|m| words.iter().all(|w| m.to_lowercase().contains(w))).collect()
+        let matches = search(&self.filter);
+        models.iter().filter(|m| matches(m)).collect()
     }
 
     fn selected(&self, matches: &[&String], current: &str) -> usize {
@@ -1176,7 +1176,7 @@ impl LogRows {
 struct SessionPicker {
     filter: Editor,
     sel: usize,
-    doing: Doing,
+    rename: Option<Editor>,
     /// Read in the background: counting their files can take a moment.
     list: Arc<Mutex<Option<Vec<sessions::Listed>>>>,
 }
@@ -1193,15 +1193,9 @@ impl RewindPicker {
     }
 }
 
-/// What the keys in the session list do.
-enum Doing {
-    Choosing,
-    Renaming(Editor),
-}
-
 impl SessionPicker {
     fn new(cube: &Handle) -> Self {
-        let p = Self { filter: Editor::default(), sel: 0, doing: Doing::Choosing, list: Default::default() };
+        let p = Self { filter: Editor::default(), sel: 0, rename: None, list: Default::default() };
         p.load(cube);
         p
     }
@@ -1217,10 +1211,10 @@ impl SessionPicker {
 
     /// Sessions with every word of the filter in their title. None: not read yet.
     fn matches(&self) -> Option<Vec<sessions::Listed>> {
-        let words: Vec<String> = self.filter.value().split_whitespace().map(str::to_lowercase).collect();
+        let matches = search(&self.filter);
         let list = self.list.lock().unwrap();
         let all = list.as_ref()?.iter();
-        Some(all.filter(|s| words.iter().all(|w| s.title.to_lowercase().contains(w))).cloned().collect())
+        Some(all.filter(|s| matches(&s.title)).cloned().collect())
     }
 
     fn selected(&self) -> Option<sessions::Listed> {
@@ -1230,37 +1224,51 @@ impl SessionPicker {
     }
 }
 
+fn match_count(title: &str, found: usize, all: usize) -> String {
+    if found == all { format!("{title} ({all})") } else { format!("{title} ({found} of {all})") }
+}
+
 /// A session as the list names it.
 fn title_shown(title: &str) -> &str {
     if title.is_empty() { "(untitled)" } else { title }
 }
 
-/// The panel of a model: a row of `Part::all` selected, maybe one being typed.
-struct ModelPanel {
-    role: Role,
+/// A panel over the settings: one of its rows selected, maybe being typed.
+struct Panel {
+    of: PanelOf,
     sel: usize,
     edit: Option<Editor>,
-}
-
-/// The panel of Shell access: one of `access_rows` selected, maybe a list
-/// being typed.
-#[derive(Default)]
-struct AccessPanel {
-    sel: usize,
-    edit: Option<Editor>,
-}
-
-#[derive(Default)]
-struct SecurityPanel {
-    sel: usize,
-    edit: Option<RuleEdit>,
-}
-
-/// A draft until all three fields have been confirmed.
-struct RuleEdit {
+    /// The security rule being typed, a draft until all three fields have
+    /// been confirmed, and the field `edit` is for.
     rule: Rule,
     field: RuleField,
-    ed: Editor,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PanelOf {
+    /// The endpoint, key, model and options of one role: `Part::all`.
+    Model(Role),
+    /// `config::TOOLS`.
+    Tools,
+    /// What shell commands may do: `access_rows`.
+    Access,
+    /// Cube's rules, yours, then the row for adding one.
+    Security,
+}
+
+impl Panel {
+    fn new(of: PanelOf) -> Self {
+        Self { of, sel: 0, edit: None, rule: Rule::default(), field: RuleField::Name }
+    }
+
+    fn rows(&self, c: &Config) -> usize {
+        match self.of {
+            PanelOf::Model(_) => Part::all().len(),
+            PanelOf::Tools => TOOLS.len(),
+            PanelOf::Access => access_rows().len(),
+            PanelOf::Security => BUILTIN.len() + c.security_rules.len() + 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1268,44 +1276,6 @@ enum RuleField {
     Name,
     Pattern,
     Until,
-}
-
-impl RuleEdit {
-    fn new(rule: Rule) -> Self {
-        Self { ed: Editor::new(&rule.name), rule, field: RuleField::Name }
-    }
-
-    /// Advance to the next field, returning the finished rule at the last.
-    fn confirm(&mut self) -> Result<Option<Rule>, String> {
-        let value = self.ed.value();
-        if (self.field == RuleField::Pattern || self.field == RuleField::Until && !value.is_empty())
-            && let Some(error) = pattern_error(&value)
-        {
-            let mut chars = error.chars();
-            let first = chars.next().unwrap_or_default().to_uppercase();
-            return Err(format!("{first}{}", chars.as_str()));
-        }
-        match self.field {
-            RuleField::Name => {
-                self.rule.name = value.trim().into();
-                self.field = RuleField::Pattern;
-                self.ed = Editor::new(&self.rule.pattern);
-            }
-            RuleField::Pattern => {
-                self.rule.pattern = value;
-                self.field = RuleField::Until;
-                self.ed = Editor::new(&self.rule.until);
-            }
-            RuleField::Until => {
-                self.rule.until = value;
-                if self.rule.name.is_empty() {
-                    self.rule.name.clone_from(&self.rule.pattern);
-                }
-                return Ok(Some(std::mem::take(&mut self.rule)));
-            }
-        }
-        Ok(None)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1372,10 +1342,6 @@ fn step<T: PartialEq + Clone>(list: &[T], cur: &T, dir: i32) -> T {
     list[next as usize].clone()
 }
 
-fn num(v: f64) -> String {
-    format!("{v}")
-}
-
 fn tokens(n: u64) -> String {
     format!("{} tokens", cube_llm::options::token_count(n))
 }
@@ -1400,38 +1366,30 @@ impl Opt {
     }
     fn value(self, o: &Options, protocol: Protocol) -> String {
         match self {
-            Opt::Temperature => o.temperature.map_or("Provider default".into(), num),
-            Opt::TopP => o.top_p.map_or("Provider default".into(), num),
+            Opt::MaxTokens if let Some(n) = o.max_tokens => tokens(n),
             // Messages requires one.
-            Opt::MaxTokens if o.max_tokens.is_none() && protocol == Protocol::Anthropic => "The model’s maximum".into(),
-            Opt::MaxTokens => o.max_tokens.map_or("Provider default".into(), tokens),
+            Opt::MaxTokens if protocol == Protocol::Anthropic => "The model’s maximum".into(),
             Opt::Context => tokens(o.context.unwrap_or(CONTEXT)),
-            Opt::Reasoning => o.reasoning.clone().unwrap_or_else(|| "Provider default".into()),
-            Opt::ToolChoice => match o.tool_choice {
-                ToolChoice::Auto => "Auto".into(),
-                ToolChoice::Forced => "Required".into(),
-                ToolChoice::Off => "Provider default".into(),
-            },
-            Opt::KeepReasoning if o.drop_reasoning => "Off".into(),
-            Opt::KeepReasoning => "On".into(),
+            Opt::ToolChoice if o.tool_choice == ToolChoice::Auto => "Auto".into(),
+            Opt::ToolChoice if o.tool_choice == ToolChoice::Forced => "Required".into(),
+            Opt::KeepReasoning => if o.drop_reasoning { "Off" } else { "On" }.into(),
             Opt::Extra if o.extra.is_empty() => "None".into(),
-            Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
+            _ => self.set(o).unwrap_or_else(|| "Provider default".into()),
         }
     }
     fn steps(self) -> bool {
         self != Opt::Extra
     }
-    /// What typing starts from: the value you set, else nothing.
-    fn edit_value(self, o: &Options) -> String {
+    /// What typing starts from: the value you set, if you did.
+    fn set(self, o: &Options) -> Option<String> {
         match self {
-            Opt::Temperature => o.temperature.map(num).unwrap_or_default(),
-            Opt::TopP => o.top_p.map(num).unwrap_or_default(),
-            Opt::MaxTokens => o.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
-            Opt::Context => o.context.map(|n| n.to_string()).unwrap_or_default(),
-            Opt::Reasoning => o.reasoning.clone().unwrap_or_default(),
-            Opt::ToolChoice | Opt::KeepReasoning => String::new(),
-            Opt::Extra if o.extra.is_empty() => String::new(),
-            Opt::Extra => serde_json::Value::Object(o.extra.clone()).to_string(),
+            Opt::Temperature => o.temperature.map(|v| v.to_string()),
+            Opt::TopP => o.top_p.map(|v| v.to_string()),
+            Opt::MaxTokens => o.max_tokens.map(|n| n.to_string()),
+            Opt::Context => o.context.map(|n| n.to_string()),
+            Opt::Reasoning => o.reasoning.clone(),
+            Opt::ToolChoice | Opt::KeepReasoning => None,
+            Opt::Extra => (!o.extra.is_empty()).then(|| serde_json::Value::Object(o.extra.clone()).to_string()),
         }
     }
     fn adjust(self, o: &mut Options, dir: i32) {
@@ -1476,13 +1434,10 @@ impl Opt {
             Opt::ToolChoice => o.tool_choice = ToolChoice::default(),
             Opt::KeepReasoning => o.drop_reasoning = false,
             Opt::Extra => {
-                o.extra = match v {
-                    "" => Default::default(),
-                    _ => match serde_json::from_str(v) {
-                        Ok(serde_json::Value::Object(m)) => m,
-                        Ok(_) => return Err("Extra fields must be a JSON object: {…}".into()),
-                        Err(e) => return Err(format!("Not JSON: {e}")),
-                    },
+                o.extra = match serde_json::from_str(if v.is_empty() { "{}" } else { v }) {
+                    Ok(serde_json::Value::Object(m)) => m,
+                    Ok(_) => return Err("Extra fields must be a JSON object: {…}".into()),
+                    Err(e) => return Err(format!("Not JSON: {e}")),
                 };
                 if let Some(k) = o.extra.keys().find(|k| RESERVED.contains(&k.as_str())) {
                     return Err(format!("“{k}” carries the conversation and can’t be set here"));
@@ -1523,14 +1478,8 @@ enum Hit {
     Point(usize),
     /// A background agent: select it; once selected, open its log.
     Agent(usize),
-    /// A row in the panel of a model: select it; once selected, change it.
-    Part(usize),
-    /// A tool: select it; once selected, turn it on or off.
-    Tool(usize),
-    /// A row of Shell access.
-    Access(usize),
-    /// A security rule: select it, then change its action or edit it.
-    Rule(usize),
+    /// A row of the panel: select it; once selected, change or edit it.
+    Row(usize),
 }
 
 /// How long quitting waits for the engine to stop on its own.
@@ -1624,7 +1573,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         app.screen = Screen::Sessions(SessionPicker::new(&app.cube));
     }
     if update::just_updated() {
-        app.flash = Some((format!("Updated to {}", update::version()), Color::Green));
+        app.flash = green(format!("Updated to {}", update::version()));
     }
     let mut input = true;
     let mut wide = vec![];
@@ -1647,7 +1596,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         input |= app.tend_thought();
         if let Some(Ok((text, set))) = copying.as_ref().map(mpsc::Receiver::try_recv) {
             copying = None;
-            app.flash = Some(copied(&text, set));
+            app.flash = copied(&text, set);
             input = true;
         }
         if let Ok(r) = offered.try_recv() {
@@ -1676,34 +1625,25 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         // Redraw for anything but the pointer moving (resizes included),
         // unless it is selecting.
         input = app.select.is_some() || !matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
+        let mut quits = false;
         match ev {
             Event::Key(k) if asks_for_image(&k) && app.takes_images() => app.paste_image(clipboard_image(), true),
             // What some terminals make of pasting an image.
             Event::Paste(text) if text.is_empty() && app.takes_images() => app.paste_image(clipboard_image(), false),
-            Event::Key(k) if k.kind == KeyEventKind::Press => {
-                if !app.key(k) {
-                    break Ok(app.quit());
-                }
-            }
+            Event::Key(k) if k.kind == KeyEventKind::Press => quits = !app.key(k),
             Event::Mouse(m) if is_wheel(&m) => {
                 let (turns, after) = wheel_turns(m, || read(Duration::ZERO));
                 held = after;
-                if !turns.into_iter().all(|m| app.mouse(m)) {
-                    break Ok(app.quit());
-                }
+                quits = !turns.into_iter().all(|m| app.mouse(m));
             }
-            Event::Mouse(m) => {
-                if !app.mouse(m) {
-                    break Ok(app.quit());
-                }
-            }
-            Event::Paste(text) => {
-                if !(app.takes_images() && app.paste_files(&text)) {
-                    app.paste(&text);
-                }
-            }
+            Event::Mouse(m) => quits = !app.mouse(m),
+            Event::Paste(text) if app.takes_images() && app.paste_files(&text) => {}
+            Event::Paste(text) => app.paste(&text),
             Event::Resize(..) => app.select = None,
             _ => {}
+        }
+        if quits {
+            break Ok(app.quit());
         }
         // One at a time, so the last one stays on the clipboard.
         if copying.is_none()
@@ -1754,12 +1694,12 @@ fn copy(mut text: String) -> mpsc::Receiver<(String, Result<(), String>)> {
 }
 
 /// What to say about a copy, which the terminal gets to make if Cube couldn't.
-fn copied(text: &str, set: Result<(), String>) -> (String, Color) {
-    let Err(why) = set else { return ("Copied".into(), Color::Green) };
+fn copied(text: &str, set: Result<(), String>) -> Flash {
+    let Err(why) = set else { return green("Copied") };
     // Terminals don't answer, and some ignore it.
     match execute!(std::io::stdout(), crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)) {
-        Ok(()) => (format!("Asked the terminal to copy it ({why})"), Color::Yellow),
-        Err(e) => (format!("Couldn’t copy: {why} ({e})"), Color::LightRed),
+        Ok(()) => yellow(format!("Asked the terminal to copy it ({why})")),
+        Err(e) => red(format!("Couldn’t copy: {why} ({e})")),
     }
 }
 
@@ -1869,30 +1809,36 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
 
 fn kind_style(k: Kind) -> Style {
     match k {
-        Kind::Info | Kind::Idle | Kind::Files => Style::new().dark_gray(),
+        Kind::Info | Kind::Idle | Kind::Files => DIM,
         Kind::Look | Kind::Thought => Style::new().magenta(),
         Kind::Act | Kind::Shell => Style::new().light_red().bold(),
         Kind::Step => Style::new().red(),
         Kind::Edit => Style::new().light_cyan().bold(),
         Kind::Tell => Style::new().light_yellow().bold(),
-        Kind::End => Style::new().yellow(),
         Kind::Yield => Style::new().cyan(),
         Kind::Hold => Style::new().blue(),
-        Kind::Pause => Style::new().yellow(),
+        Kind::End | Kind::Pause => Style::new().yellow(),
         Kind::Agent => Style::new().light_blue().bold(),
         Kind::User => Style::new().green().bold(),
         Kind::Error => Style::new().light_red(),
     }
 }
 
+/// What matters less, and what a setting is set to.
+const DIM: Style = Style::new().fg(Color::DarkGray);
+const CYAN: Style = Style::new().fg(Color::Cyan);
+
 fn panel(title: &str) -> Block<'static> {
-    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().dark_gray()).padding(Padding::horizontal(1)).title(Span::styled(format!(" {title} "), Style::new().bold()))
+    Block::bordered().border_type(BorderType::Rounded).border_style(DIM).padding(Padding::horizontal(1)).title(Span::styled(format!(" {title} "), Style::new().bold()))
 }
 
 /// How far a key scrolls text in a box of `rows`, if it does. A page keeps
 /// one row of the last.
 fn scroll_step(code: KeyCode, rows: usize) -> Option<isize> {
-    let page = rows.saturating_sub(1).max(1) as isize;
+    movement(code, rows.saturating_sub(1).max(1) as isize)
+}
+
+fn movement(code: KeyCode, page: isize) -> Option<isize> {
     match code {
         KeyCode::Up => Some(-1),
         KeyCode::Down => Some(1),
@@ -1900,6 +1846,36 @@ fn scroll_step(code: KeyCode, rows: usize) -> Option<isize> {
         KeyCode::PageDown => Some(page),
         _ => None,
     }
+}
+
+/// Pickers stop at the ends and move ten items per page. Other keys
+/// go to the filter where there is one.
+fn list_key(k: KeyEvent, at: usize, len: usize, filter: Option<&mut Editor>) -> usize {
+    let last = len.saturating_sub(1);
+    match movement(k.code, 10) {
+        Some(by) => at.min(last).saturating_add_signed(by).min(last),
+        None if let Some(ed) = filter => {
+            ed.key(k);
+            0
+        }
+        None => at,
+    }
+}
+
+/// Settings wrap at the ends. Translate their alternate keys only when
+/// no editor is taking text.
+fn settings_move(code: KeyCode, sel: &mut usize, len: usize) -> KeyCode {
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => *sel = (*sel + len - 1) % len,
+        KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1) % len,
+        KeyCode::Char('h') => return KeyCode::Left,
+        KeyCode::Char('l') => return KeyCode::Right,
+        KeyCode::Char('q') => return KeyCode::Esc,
+        KeyCode::Char(' ') => return KeyCode::Enter,
+        KeyCode::Backspace => return KeyCode::Delete,
+        _ => {}
+    }
+    code
 }
 
 /// What scrolls a box, in its title where the footer has no room for it.
@@ -1982,7 +1958,7 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), model_panel: None, tool_sel: None, security: None, access: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2067,194 +2043,149 @@ impl App {
                     self.commit(cfg);
                 }
             }
-            KeyCode::Up => p.sel = Some(at.saturating_sub(1)),
-            KeyCode::Down => p.sel = Some((at + 1).min(matches.len().saturating_sub(1))),
-            KeyCode::PageUp => p.sel = Some(at.saturating_sub(10)),
-            KeyCode::PageDown => p.sel = Some((at + 10).min(matches.len().saturating_sub(1))),
-            _ => {
-                p.filter.key(k);
-                p.sel = Some(0);
-            }
+            _ => p.sel = Some(list_key(k, at, matches.len(), Some(&mut p.filter))),
         }
     }
 
     fn panel_key(&mut self, k: KeyEvent) {
-        let Some(p) = &mut self.model_panel else { return };
-        let (role, parts) = (p.role, Part::all());
-        let part = parts[p.sel];
-        let mut cfg = self.cfg.clone();
-        let mut o = cfg.options_of(role);
+        let Some(p) = &mut self.panel else { return };
         if let Some(ed) = &mut p.edit {
-            match k.code {
+            return match k.code {
                 KeyCode::Esc => p.edit = None,
-                KeyCode::Enter => {
-                    match part {
-                        // Left as it was, they still follow Cube's.
-                        Part::Endpoint if role == Role::Agents && ed.value().trim() == cfg.endpoint_of(role) => {}
-                        Part::Endpoint => cfg.set_endpoint(role, &ed.value()),
-                        Part::ApiKey => cfg.set_key(role, &ed.value()),
-                        Part::Opt(opt) => match opt.set_text(&mut o, &ed.value()) {
-                            Ok(()) => cfg.set_options(role, o),
-                            Err(e) => return self.flash = Some((e, Color::LightRed)),
-                        },
-                        Part::Model => {}
-                    }
-                    p.edit = None;
-                    self.commit(cfg);
-                }
+                KeyCode::Enter => self.typed(),
                 _ => ed.key(k),
-            }
-            return;
+            };
         }
-        let enter = matches!(k.code, KeyCode::Enter | KeyCode::Char(' '));
-        let way = match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return self.model_panel = None,
-            KeyCode::Up | KeyCode::Char('k') => return p.sel = (p.sel + parts.len() - 1) % parts.len(),
-            KeyCode::Down | KeyCode::Char('j') => return p.sel = (p.sel + 1) % parts.len(),
-            KeyCode::Left | KeyCode::Char('h') if part.steps() => -1,
-            KeyCode::Right | KeyCode::Char('l') if part.steps() => 1,
-            KeyCode::Delete | KeyCode::Backspace => 0,
-            _ if enter => 1,
-            _ => return,
-        };
-        match part {
-            Part::Endpoint if enter => return p.edit = Some(Editor::new(&cfg.endpoint_of(role))),
-            Part::Endpoint if way == 0 => return self.delete_endpoint(role),
-            Part::Endpoint => {
-                cfg.step_endpoint(role, way);
-                return self.browse(cfg);
-            }
-            // A key is typed afresh.
-            Part::ApiKey if enter => return p.edit = Some(Editor::default()),
-            Part::ApiKey => return,
-            Part::Model if enter => return self.open_picker(role),
-            Part::Model => cfg.set_model(role, ""),
-            Part::Opt(opt) => {
-                match way {
-                    0 => _ = opt.set_text(&mut o, ""),
-                    _ if enter && !matches!(opt, Opt::ToolChoice | Opt::KeepReasoning) => return p.edit = Some(Editor::new(&opt.edit_value(&o))),
-                    _ => opt.adjust(&mut o, way),
-                }
-                cfg.set_options(role, o);
-            }
-        }
-        self.commit(cfg);
-    }
-
-    fn tools_key(&mut self, k: KeyEvent) {
-        let Some(sel) = &mut self.tool_sel else { return };
-        let n = cube_core::config::TOOLS.len();
-        match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.tool_sel = None,
-            KeyCode::Up | KeyCode::Char('k') => *sel = (*sel + n - 1) % n,
-            KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1) % n,
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
-                let name = cube_core::config::TOOLS[*sel].0;
-                let mut cfg = self.cfg.clone();
-                cfg.set_tool(name, !cfg.tool_on(name));
-                if cfg.tools_on().is_empty() {
-                    self.flash = Some(("Keep at least one tool on. With none, Cube can’t answer a look.".into(), Color::Yellow));
-                } else {
-                    self.commit(cfg);
-                }
-            }
+        let (sel, rows) = (p.sel, p.rows(&self.cfg));
+        match settings_move(k.code, &mut p.sel, rows) {
+            KeyCode::Esc => self.panel = None,
+            KeyCode::Left => self.change(sel, -1, false),
+            KeyCode::Right => self.change(sel, 1, false),
+            KeyCode::Enter => self.change(sel, 1, true),
+            KeyCode::Delete => self.change(sel, 0, false),
             _ => {}
         }
     }
 
-    fn access_key(&mut self, k: KeyEvent) {
-        let Some(p) = &mut self.access else { return };
-        let rows = access_rows();
-        let (sel, all, row) = (p.sel, rows.len(), rows[p.sel]);
-        let list = if let AccessRow::List(i) = row { Some(ALSO[i].3) } else { None };
+    /// Step row `sel` of the panel `way`, reset it (0), or with `enter`, do
+    /// what Enter does there.
+    fn change(&mut self, sel: usize, way: i32, enter: bool) {
+        let Some(p) = &mut self.panel else { return };
         let mut cfg = self.cfg.clone();
-        if let (Some(ed), Some(list)) = (&mut p.edit, list) {
-            match k.code {
-                KeyCode::Esc => p.edit = None,
-                KeyCode::Enter => {
-                    *list(&mut cfg.shell_also) = ed.value().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                    cfg.shell_also.notes.clear();
-                    p.edit = None;
-                    self.commit(cfg);
+        match p.of {
+            PanelOf::Model(role) => {
+                let mut o = cfg.options_of(role);
+                match Part::all()[sel] {
+                    Part::Endpoint if enter => return p.edit = Some(Editor::new(&cfg.endpoint_of(role))),
+                    Part::Endpoint if way == 0 => return self.delete_endpoint(role),
+                    Part::Endpoint => {
+                        cfg.step_endpoint(role, way);
+                        return self.browse(cfg);
+                    }
+                    // A key is typed afresh.
+                    Part::ApiKey if enter => return p.edit = Some(Editor::default()),
+                    Part::Model if enter => return self.open_picker(role),
+                    Part::Model if way == 0 => cfg.set_model(role, ""),
+                    Part::Opt(opt) if way == 0 => _ = opt.set_text(&mut o, ""),
+                    Part::Opt(opt) if enter && !matches!(opt, Opt::ToolChoice | Opt::KeepReasoning) => return p.edit = Some(Editor::new(&opt.set(&o).unwrap_or_default())),
+                    Part::ApiKey | Part::Model | Part::Opt(Opt::Extra) => return,
+                    Part::Opt(opt) => opt.adjust(&mut o, way),
                 }
-                _ => ed.key(k),
+                if matches!(Part::all()[sel], Part::Opt(_)) {
+                    cfg.set_options(role, o);
+                }
             }
-            return;
-        }
-        let way = match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return self.access = None,
-            KeyCode::Up | KeyCode::Char('k') => return p.sel = (sel + all - 1) % all,
-            KeyCode::Down | KeyCode::Char('j') => return p.sel = (sel + 1) % all,
-            KeyCode::Left | KeyCode::Char('h') => -1,
-            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => 1,
-            KeyCode::Delete | KeyCode::Backspace => 0,
-            _ => return,
-        };
-        match row {
-            AccessRow::Each => cfg.ask_commands = way == 0 || !cfg.ask_commands,
-            AccessRow::Level(p) if access::limited(p).is_err() => return,
-            AccessRow::Level(p) => {
-                let level = if way == 0 { Level::default() } else { step(&Level::ALL, &cfg.shell_access.get(p), way) };
-                cfg.shell_access.set(p, level);
-                cfg.shell_access.notes.clear();
+            PanelOf::Tools if way == 0 => return,
+            PanelOf::Tools => {
+                cfg.set_tool(TOOLS[sel].0, !cfg.tool_on(TOOLS[sel].0));
+                if cfg.tools_on().is_empty() {
+                    return self.flash = yellow("Keep at least one tool on. With none, Cube can’t answer a look.");
+                }
             }
-            AccessRow::List(i) if way == 0 => ALSO[i].3(&mut cfg.shell_also).clear(),
-            AccessRow::List(i) => return p.edit = Some(Editor::new(&ALSO[i].3(&mut cfg.shell_also).join(", "))),
+            PanelOf::Access => match access_rows()[sel] {
+                AccessRow::Each => cfg.ask_commands = way == 0 || !cfg.ask_commands,
+                AccessRow::Level(p) if access::limited(p).is_err() => return,
+                AccessRow::Level(p) => {
+                    let level = if way == 0 { Level::default() } else { step(&Level::ALL, &cfg.shell_access.get(p), way) };
+                    cfg.shell_access.set(p, level);
+                    cfg.shell_access.notes.clear();
+                }
+                AccessRow::List(i) if way == 0 => ALSO[i].3(&mut cfg.shell_also).clear(),
+                AccessRow::List(i) => return p.edit = Some(Editor::new(&ALSO[i].3(&mut cfg.shell_also).join(", "))),
+            },
+            PanelOf::Security => match (BUILTIN.get(sel), cfg.security_rules.get_mut(sel.saturating_sub(BUILTIN.len()))) {
+                (Some(b), _) => {
+                    let action = if way == 0 { Action::Redact } else { step(&Action::ALL, &cfg.rules()[sel].action, way) };
+                    cfg.set_builtin_action(b.id, action);
+                }
+                (None, rule) if enter => {
+                    (p.rule, p.field) = (rule.cloned().unwrap_or_default(), RuleField::Name);
+                    return p.edit = Some(Editor::new(&p.rule.name));
+                }
+                (None, None) => return,
+                (None, Some(_)) if way == 0 => return self.ask(Doubt::DeleteRule(sel - BUILTIN.len())),
+                (None, Some(rule)) => rule.action = step(&Action::ALL, &rule.action, way),
+            },
         }
         self.commit(cfg);
     }
 
-    fn security_key(&mut self, k: KeyEvent) {
-        let Some(p) = &mut self.security else { return };
-        let sel = p.sel;
-        let add = BUILTIN.len() + self.cfg.security_rules.len();
-        if let Some(edit) = &mut p.edit {
-            match k.code {
-                KeyCode::Esc => p.edit = None,
-                KeyCode::Enter => match edit.confirm() {
-                    Ok(Some(rule)) => {
-                        let mut cfg = self.cfg.clone();
-                        if sel == add {
-                            cfg.security_rules.push(rule);
-                        } else {
-                            cfg.security_rules[sel - BUILTIN.len()] = rule;
-                        }
-                        p.edit = None;
-                        self.commit(cfg);
-                    }
-                    Ok(None) => {}
-                    Err(e) => self.flash = Some((e, Color::LightRed)),
-                },
-                _ => edit.ed.key(k),
-            }
-            return;
-        }
-        let dir = match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return self.security = None,
-            KeyCode::Up | KeyCode::Char('k') => return p.sel = (sel + add) % (add + 1),
-            KeyCode::Down | KeyCode::Char('j') => return p.sel = (sel + 1) % (add + 1),
-            KeyCode::Enter | KeyCode::Char(' ') if sel >= BUILTIN.len() => {
-                let rule = self.cfg.security_rules.get(sel - BUILTIN.len()).cloned().unwrap_or_default();
-                return p.edit = Some(RuleEdit::new(rule));
-            }
-            _ if sel == add => return,
-            KeyCode::Delete | KeyCode::Backspace => {
-                let Some(b) = BUILTIN.get(sel) else { return self.ask(Doubt::DeleteRule(sel - BUILTIN.len())) };
-                let mut cfg = self.cfg.clone();
-                cfg.set_builtin_action(b.id, Action::Redact);
-                return self.commit(cfg);
-            }
-            KeyCode::Left | KeyCode::Char('h') => -1,
-            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => 1,
-            _ => return,
-        };
+    /// Take what was typed in the panel. If it is refused, it stays.
+    fn typed(&mut self) {
+        let Some(p @ Panel { edit: Some(_), .. }) = &mut self.panel else { return };
+        let text = p.edit.as_ref().map(Editor::value).unwrap_or_default();
         let mut cfg = self.cfg.clone();
-        let action = step(&Action::ALL, &cfg.rules()[sel].action, dir);
-        if let Some(b) = BUILTIN.get(sel) {
-            cfg.set_builtin_action(b.id, action);
-        } else {
-            cfg.security_rules[sel - BUILTIN.len()].action = action;
+        match p.of {
+            PanelOf::Model(role) => match Part::all()[p.sel] {
+                // Left as it was, they still follow Cube's.
+                Part::Endpoint if role == Role::Agents && text.trim() == cfg.endpoint_of(role) => {}
+                Part::Endpoint => cfg.set_endpoint(role, &text),
+                Part::ApiKey => cfg.set_key(role, &text),
+                Part::Opt(opt) => {
+                    let mut o = cfg.options_of(role);
+                    if let Err(e) = opt.set_text(&mut o, &text) {
+                        return self.flash = red(e);
+                    }
+                    cfg.set_options(role, o);
+                }
+                Part::Model => {}
+            },
+            PanelOf::Access => {
+                if let AccessRow::List(i) = access_rows()[p.sel] {
+                    *ALSO[i].3(&mut cfg.shell_also) = text.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    cfg.shell_also.notes.clear();
+                }
+            }
+            PanelOf::Security => {
+                let checked = p.field == RuleField::Pattern || p.field == RuleField::Until && !text.is_empty();
+                if let Some(e) = pattern_error(&text).filter(|_| checked) {
+                    return self.flash = red(capitalized(&e));
+                }
+                match p.field {
+                    RuleField::Name => {
+                        p.rule.name = text.trim().into();
+                        p.field = RuleField::Pattern;
+                        return p.edit = Some(Editor::new(&p.rule.pattern));
+                    }
+                    RuleField::Pattern => {
+                        p.rule.pattern = text;
+                        p.field = RuleField::Until;
+                        return p.edit = Some(Editor::new(&p.rule.until));
+                    }
+                    RuleField::Until => p.rule.until = text,
+                }
+                let mut rule = std::mem::take(&mut p.rule);
+                if rule.name.is_empty() {
+                    rule.name.clone_from(&rule.pattern);
+                }
+                match cfg.security_rules.get_mut(p.sel - BUILTIN.len()) {
+                    Some(old) => *old = rule,
+                    None => cfg.security_rules.push(rule),
+                }
+            }
+            PanelOf::Tools => {}
         }
+        p.edit = None;
         self.commit(cfg);
     }
 
@@ -2274,7 +2205,7 @@ impl App {
 
     /// Send a stepped-to endpoint once its row is left (or settings closed).
     fn settle(&mut self) {
-        let browsing = self.model_panel.as_ref().is_some_and(|p| p.edit.is_none() && Part::all()[p.sel] == Part::Endpoint);
+        let browsing = matches!(&self.panel, Some(Panel { of: PanelOf::Model(_), sel, edit: None, .. }) if Part::all()[*sel] == Part::Endpoint);
         if self.unsent && !browsing {
             self.unsent = false;
             let _ = self.cube.configure(self.cfg.clone());
@@ -2298,15 +2229,15 @@ impl App {
             self.saved = cfg.clone();
         }
         // Whose settings these are: a key can be shared.
-        let role = self.model_panel.as_ref().map_or(Role::Cube, |p| p.role);
+        let role = if let Some(Panel { of: PanelOf::Model(role), .. }) = self.panel { role } else { Role::Cube };
         let (moved, new_key) = (cfg.endpoint_of(role) != self.cfg.endpoint_of(role), cfg.key_of(role).0 != self.cfg.key_of(role).0);
-        self.flash = Some(match saved {
-            Err(e) => (format!("Couldn’t save settings: {e}"), Color::LightRed),
-            Ok(()) if moved && cfg.model_of(role).is_empty() => ("Endpoint saved. Choose a model for it under Model.".into(), Color::Yellow),
-            Ok(()) if moved => (format!("Endpoint saved. The model is {}.", cfg.model_of(role)), Color::Green),
-            Ok(()) if new_key => ("API key saved".into(), Color::Green),
-            Ok(()) => ("Settings saved".into(), Color::Green),
-        });
+        self.flash = match saved {
+            Err(e) => red(format!("Couldn’t save settings: {e}")),
+            Ok(()) if moved && cfg.model_of(role).is_empty() => yellow("Endpoint saved. Choose a model for it under Model."),
+            Ok(()) if moved => green(format!("Endpoint saved. The model is {}.", cfg.model_of(role))),
+            Ok(()) if new_key => green("API key saved"),
+            Ok(()) => green("Settings saved"),
+        };
         self.perms.key = cfg.api_key().1;
         if new_key && !moved && cfg.key_of(role).1 == KeySource::Settings {
             // A new key: try it on the model list, which sends nothing of yours.
@@ -2420,18 +2351,12 @@ impl App {
             match k.code {
                 // Typed before you could read it.
                 KeyCode::Char(_) | KeyCode::Esc if !settled => {}
-                KeyCode::Char(c) if alone(&k) && ambient::choice_key(c).is_some() => {
-                    let _ = self.cube.answer(q.id, c);
-                }
-                KeyCode::Esc => {
-                    let _ = self.cube.answer(q.id, 'n');
-                }
+                KeyCode::Char(c) if alone(&k) && ambient::choice_key(c).is_some() => _ = self.cube.answer(q.id, c),
+                KeyCode::Esc => _ = self.cube.answer(q.id, 'n'),
                 // Only what has been drawn scrolls.
                 code => {
-                    if let Some(v) = self.approval.get_mut().as_mut().filter(|v| v.q == q)
-                        && let Some(by) = scroll_step(code, v.pane.rows)
-                    {
-                        v.pane.scroll(by);
+                    if let Some(v) = self.approval.get_mut().as_mut().filter(|v| v.q == q) {
+                        v.pane.key(code);
                     }
                 }
             }
@@ -2444,10 +2369,7 @@ impl App {
             Screen::Agents(_) => self.agents_key(k),
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
-            Screen::Settings { .. } if self.model_panel.is_some() => self.panel_key(k),
-            Screen::Settings { .. } if self.tool_sel.is_some() => self.tools_key(k),
-            Screen::Settings { .. } if self.access.is_some() => self.access_key(k),
-            Screen::Settings { .. } if self.security.is_some() => self.security_key(k),
+            Screen::Settings { .. } if self.panel.is_some() => self.panel_key(k),
             Screen::Settings { .. } => self.settings_key(k),
             Screen::Help => {
                 let help = self.help.get_mut();
@@ -2471,7 +2393,7 @@ impl App {
     fn page_notes(&mut self, code: KeyCode) -> bool {
         let pages = matches!(code, KeyCode::PageUp | KeyCode::PageDown);
         let pane = self.update_view.get_mut();
-        _ = pages && scroll_step(code, pane.rows).is_some_and(|by| pane.scroll(by));
+        _ = pages && pane.key(code);
         pages
     }
 
@@ -2510,21 +2432,17 @@ impl App {
     /// What the confirmation says, and its buttons.
     fn asking(&self, what: &Doubt) -> Asking {
         const UNSAVED: &str = "Save sessions is off, so this conversation will be lost.";
-        let no = ('n', "Cancel");
-        match what {
+        let mut title = "Confirm";
+        let mut no = "Cancel";
+        let (lines, mut buttons) = match what {
             Doubt::DeleteRule(i) => {
                 let name = self.cfg.security_rules.get(*i).map_or("", |r| r.name.as_str());
-                Asking {
-                    title: "Confirm",
-                    lines: vec![format!("Delete the security rule “{name}”?"), "Cube no longer looks for the text it covers.".into()],
-                    buttons: vec![('y', "Delete"), no],
-                }
+                (vec![format!("Delete the security rule “{name}”?"), "Cube no longer looks for the text it covers.".into()], vec![('y', "Delete")])
             }
-            Doubt::DeleteEndpoint(role) => Asking {
-                title: "Confirm",
-                lines: vec![format!("Delete the endpoint “{}”?", self.cfg.endpoint_of(*role)), "The API key, model and request options saved for it are deleted too.".into()],
-                buttons: vec![('y', "Delete"), no],
-            },
+            Doubt::DeleteEndpoint(role) => {
+                let ask = format!("Delete the endpoint “{}”?", self.cfg.endpoint_of(*role));
+                (vec![ask, "The API key, model and request options saved for it are deleted too.".into()], vec![('y', "Delete")])
+            }
             Doubt::DeleteSession(s) => {
                 let mut lines = vec![format!("Delete the session “{}”?", title_shown(&s.title)), "Its conversation can’t be brought back.".into()];
                 let mut buttons = vec![('y', "Delete")];
@@ -2532,49 +2450,44 @@ impl App {
                     lines.push(if s.files == 1 { "The file its commands left is deleted too, unless you keep it.".into() } else { format!("The {} files its commands left are deleted too, unless you keep them.", s.files) });
                     buttons.push(('k', "Delete, keep its files"));
                 }
-                buttons.push(no);
-                Asking { title: "Confirm", lines, buttons }
+                (lines, buttons)
             }
             Doubt::OpenSession { session, runs, loses } => {
                 let mut lines = vec![format!("Open the session “{}” here?", title_shown(&session.title))];
                 lines.extend(runs.as_ref().map(|c| format!("The command another Cube runs in it stops: {}", ellipsize(&one_line(c), 80))));
                 lines.extend(loses.then(|| UNSAVED.to_string()));
-                Asking { title: "Confirm", lines, buttons: vec![('y', if runs.is_some() { "Stop it and open" } else { "Open" }), no] }
+                (lines, vec![('y', if runs.is_some() { "Stop it and open" } else { "Open" })])
             }
-            Doubt::Rewind(point) => Asking {
-                title: "Confirm",
-                lines: vec![
-                    format!("Go back to before “{}”?", ellipsize(&one_line(&point.texts.join(" · ")), 60)),
-                    "Save sessions is off, so what came after it will be lost.".into(),
-                ],
-                buttons: vec![('y', "Go back"), no],
-            },
-            Doubt::NewSession { .. } => Asking { title: "Confirm", lines: vec!["Start a new session?".into(), UNSAVED.into()], buttons: vec![('y', "Start a new session"), no] },
+            Doubt::Rewind(point) => {
+                let ask = format!("Go back to before “{}”?", ellipsize(&one_line(&point.texts.join(" · ")), 60));
+                (vec![ask, "Save sessions is off, so what came after it will be lost.".into()], vec![('y', "Go back")])
+            }
+            Doubt::NewSession { .. } => (vec!["Start a new session?".into(), UNSAVED.into()], vec![('y', "Start a new session")]),
             Doubt::Quit(left) => {
-                let restart = self.restart.is_some();
-                let lines = [if restart { "Restart Cube to finish updating?" } else { "Quit Cube?" }.to_string(), "Commands Cube ran left these running:".into()];
-                Asking {
-                    title: "Confirm",
-                    lines: lines.into_iter().chain(left.iter().map(|l| format!("  {}", one_line(l)))).collect(),
-                    buttons: if restart {
-                        vec![('y', "Stop them and restart"), ('l', "Leave them running and restart"), ('n', "Not now")]
-                    } else {
-                        vec![('y', "Stop them and quit"), ('l', "Leave them running and quit"), no]
-                    },
-                }
+                let (ask, buttons) = if self.restart.is_some() {
+                    no = "Not now";
+                    ("Restart Cube to finish updating?", vec![('y', "Stop them and restart"), ('l', "Leave them running and restart")])
+                } else {
+                    ("Quit Cube?", vec![('y', "Stop them and quit"), ('l', "Leave them running and quit")])
+                };
+                let lines = [ask.to_string(), "Commands Cube ran left these running:".into()];
+                (lines.into_iter().chain(left.iter().map(|l| format!("  {}", one_line(l)))).collect(), buttons)
             }
             Doubt::Update => {
+                no = "Not now";
                 let tag = self.offer.as_ref().map_or("", |o| o.release.tag.as_str());
-                let failed = self.offer.as_ref().is_some_and(|o| matches!(o.state, Install::Failed(_)));
-                let restarts = "Cube will restart.".to_string();
-                if failed {
-                    Asking { title: "Update failed", lines: vec![format!("Try again to update Cube to {tag}?"), restarts], buttons: vec![('y', "Try again"), ('n', "Not now")] }
+                let (ask, yes) = if matches!(&self.offer, Some(Offer { state: Install::Failed(_), .. })) {
+                    title = "Update failed";
+                    (format!("Try again to update Cube to {tag}?"), "Try again")
                 } else {
-                    let ask = format!("Update Cube from {} to {tag}?", update::version());
-                    Asking { title: "Update available", lines: vec![ask, restarts], buttons: vec![('y', "Update and restart"), ('n', "Not now")] }
-                }
+                    title = "Update available";
+                    (format!("Update Cube from {} to {tag}?", update::version()), "Update and restart")
+                };
+                (vec![ask, "Cube will restart.".into()], vec![('y', yes)])
             }
-        }
+        };
+        buttons.push(('n', no));
+        Asking { title, lines, buttons }
     }
 
     /// A key while a confirmation is open. False means quit.
@@ -2585,12 +2498,7 @@ impl App {
             KeyCode::Char(key) if alone(&k) && (!c.waits.get() || c.settled()) => return self.decide(key.to_ascii_lowercase()),
             // The update screen has the release notes to scroll.
             code if matches!(c.what, Doubt::Update) => _ = self.page_notes(code),
-            code => {
-                let mut pane = c.pane.borrow_mut();
-                if let Some(by) = scroll_step(code, pane.rows) {
-                    pane.scroll(by);
-                }
-            }
+            code => _ = c.pane.borrow_mut().key(code),
         }
         true
     }
@@ -2613,7 +2521,7 @@ impl App {
             (Doubt::Quit(_), 'n') if self.restart.take().is_some() => {
                 self.screen = Screen::Home;
                 self.offer = None;
-                self.flash = Some(("Updated. Restart Cube to finish.".into(), Color::Yellow));
+                self.flash = yellow("Updated. Restart Cube to finish.");
             }
             // It took the place of the question on that screen.
             (Doubt::Quit(_), 'n') if matches!(self.screen, Screen::Update) && self.offer.as_ref().is_some_and(|o| !matches!(o.state, Install::Running(_))) => self.ask_unasked(Doubt::Update),
@@ -2641,7 +2549,7 @@ impl App {
                         self.commit(cfg);
                         self.saved_as(format!("Endpoint deleted, now using {}", endpoint_name(&self.cfg.endpoint_of(role))));
                     }
-                    Err(why) => self.flash = Some((why.into(), Color::Yellow)),
+                    Err(why) => self.flash = yellow(why),
                 }
             }
             (Doubt::DeleteSession(s), key) => self.delete_session(&s, key == 'k'),
@@ -2668,14 +2576,14 @@ impl App {
     /// Say what a saved change was, unless there is something else to know of it.
     fn saved_as(&mut self, done: String) {
         if matches!(self.flash, Some((_, Color::Green))) {
-            self.flash = Some((done, Color::Green));
+            self.flash = green(done);
         }
     }
 
     /// `/update`: open the screen of the release found at start. False if there is none.
     fn open_update(&mut self) -> bool {
         if self.offer.is_none() {
-            self.flash = Some(("No update to install. To check again, run: cube update --check".into(), Color::Yellow));
+            self.flash = yellow("No update to install. To check again, run: cube update --check");
             return false;
         }
         self.screen = Screen::Update;
@@ -2718,7 +2626,7 @@ impl App {
         let (about, setup) = (self.about.get_mut(), self.setup.get_mut());
         let order = if code == KeyCode::PageDown { [about, setup] } else { [setup, about] };
         for pane in order {
-            if scroll_step(code, pane.rows).is_some_and(|by| pane.scroll(by)) {
+            if pane.key(code) {
                 break;
             }
         }
@@ -2752,12 +2660,10 @@ impl App {
                 p.filter.paste(text);
                 p.sel = Some(0);
             }
-            Screen::Settings { .. } if let Some(ModelPanel { edit: Some(ed), .. }) = &mut self.model_panel => ed.paste(text),
-            Screen::Settings { .. } if let Some(AccessPanel { edit: Some(ed), .. }) = &mut self.access => ed.paste(text),
-            Screen::Settings { .. } if let Some(SecurityPanel { edit: Some(edit), .. }) = &mut self.security => edit.ed.paste(text),
+            Screen::Settings { .. } if let Some(Panel { edit: Some(ed), .. }) = &mut self.panel => ed.paste(text),
             Screen::Home => self.input.paste(text),
-            Screen::Sessions(SessionPicker { doing: Doing::Renaming(ed), .. }) => ed.paste(text),
-            Screen::Sessions(p) if matches!(p.doing, Doing::Choosing) => {
+            Screen::Sessions(SessionPicker { rename: Some(ed), .. }) => ed.paste(text),
+            Screen::Sessions(p) => {
                 p.filter.paste(text);
                 p.sel = 0;
             }
@@ -2777,20 +2683,12 @@ impl App {
     fn paste_image(&mut self, image: Result<Option<platform::screen::Frame>, String>, asked: bool) {
         self.flash = None;
         self.select = None;
-        let jpeg = match image.and_then(|i| i.map(|f| images::encode(&f)).transpose()) {
-            Ok(Some(jpeg)) => jpeg,
-            Ok(None) => {
-                if asked {
-                    self.flash = Some(("No image on the clipboard".into(), Color::Yellow));
-                }
-                return;
-            }
-            Err(e) => {
-                self.flash = Some((format!("Couldn’t paste the image: {e}"), Color::LightRed));
-                return;
-            }
-        };
-        self.attach(jpeg);
+        match image.and_then(|i| i.map(|f| images::encode(&f)).transpose()) {
+            Ok(Some(jpeg)) => self.attach(jpeg),
+            Ok(None) if asked => self.flash = yellow("No image on the clipboard"),
+            Ok(None) => {}
+            Err(e) => self.flash = red(format!("Couldn’t paste the image: {e}")),
+        }
     }
 
     /// Take a paste that is only the paths of image files, as dropping files
@@ -2814,7 +2712,7 @@ impl App {
             // The path is still worth something.
             Err(e) => {
                 self.paste(text);
-                self.flash = Some((e, Color::LightRed));
+                self.flash = red(e);
             }
         }
         true
@@ -2928,23 +2826,23 @@ impl App {
         let text = self.input.value();
         let acts = self.cfg.tool_on("computer");
         if now && !acts && text.trim().is_empty() {
-            return self.flash = Some(("Ctrl+R needs the computer tool. Turn it on in Settings › Tools.".into(), Color::Yellow));
+            return self.flash = yellow("Ctrl+R needs the computer tool. Turn it on in Settings › Tools.");
         }
         let now = now && acts;
         let sent = match commands::parse(&text) {
             Parsed::Message if now => self.cube.run_with(&text, &self.pasted),
             Parsed::Message => self.cube.say_with(&text, &self.pasted),
             Parsed::Command(command, text) => return self.command(command, text.as_deref()),
-            Parsed::Wrong(why) => return self.flash = Some((why, Color::Yellow)),
+            Parsed::Wrong(why) => return self.flash = yellow(why),
         };
         match sent {
             Ok(true) => {
                 self.written();
                 self.log_view.get_mut().hold = None;
             }
-            Ok(false) if now => self.flash = Some(("Nothing to act on yet. Write what Cube should do.".into(), Color::Yellow)),
+            Ok(false) if now => self.flash = yellow("Nothing to act on yet. Write what Cube should do."),
             Ok(false) => {}
-            Err(e) => self.flash = Some((format!("Couldn’t send it: {e}"), Color::LightRed)),
+            Err(e) => self.flash = red(format!("Couldn’t send it: {e}")),
         }
     }
 
@@ -2957,47 +2855,28 @@ impl App {
     /// Do a command, given the text after it if there is any. One refused
     /// stays in the message box.
     fn command(&mut self, command: Command, text: Option<&str>) {
-        let done = match command {
-            Command::Compact if self.shared.lock().pause.is_on() => {
-                self.flash = Some((ambient::COMPACT_PAUSED.into(), Color::Yellow));
-                false
-            }
-            Command::Compact => {
-                let asked = self.cube.compact(text);
-                self.flash = Some(match &asked {
-                    Ok(()) => ("Compacting the conversation. The activity log says when it is done.".into(), Color::Green),
-                    Err(e) => (format!("Couldn’t compact the conversation: {e}"), Color::LightRed),
-                });
-                asked.is_ok()
-            }
-            Command::Clear if self.loses_session() => {
-                self.ask(Doubt::NewSession { typed: true });
-                false
-            }
-            Command::Clear => {
-                self.new_session();
-                true
-            }
-            Command::Cd => self.change_folder(text),
-            Command::Rewind => self.open_rewind(),
-            Command::Agents => self.open_agents(),
-            Command::Resume => {
-                self.open_sessions();
-                true
-            }
+        let mut done = true;
+        match command {
+            Command::Compact if self.shared.lock().pause.is_on() => return self.flash = yellow(ambient::COMPACT_PAUSED),
+            Command::Compact => match self.cube.compact(text) {
+                Ok(()) => self.flash = green("Compacting the conversation. The activity log says when it is done."),
+                Err(e) => return self.flash = red(format!("Couldn’t compact the conversation: {e}")),
+            },
+            Command::Clear if self.loses_session() => return self.ask(Doubt::NewSession { typed: true }),
+            Command::Clear => self.new_session(),
+            Command::Cd => done = self.change_folder(text),
+            Command::Rewind => done = self.open_rewind(),
+            Command::Agents => done = self.open_agents(),
+            Command::Resume => self.open_sessions(),
             Command::Model => {
                 let sel = FIELDS.iter().position(|f| f.0 == Field::Model(Role::Cube)).unwrap_or(0);
                 self.screen = Screen::Settings { sel };
                 self.open_picker(Role::Cube);
                 self.picker_only = true;
-                true
             }
-            Command::Update => self.open_update(),
-            Command::Help => {
-                self.open_help(None);
-                true
-            }
-        };
+            Command::Update => done = self.open_update(),
+            Command::Help => self.open_help(None),
+        }
         if done {
             self.written();
         }
@@ -3006,7 +2885,7 @@ impl App {
     /// Work in the folder `typed`; without one, list some to choose from.
     fn change_folder(&mut self, typed: Option<&str>) -> bool {
         if !self.shared.lock().is_new() {
-            self.flash = Some((ambient::NOT_NEW.into(), Color::Yellow));
+            self.flash = yellow(ambient::NOT_NEW);
             return false;
         }
         let Some(typed) = typed else {
@@ -3014,11 +2893,10 @@ impl App {
             return false;
         };
         let base = cube_core::tools::launched().unwrap_or_default();
-        let moved = folders::resolve(typed, &base).and_then(|f| self.cube.work_in(&f).map(|()| f));
-        let folder = match moved {
+        let folder = match folders::resolve(typed, &base).and_then(|f| self.cube.work_in(&f).map(|()| f)) {
             Ok(f) => f,
             Err(e) => {
-                self.flash = Some((e, Color::LightRed));
+                self.flash = red(e);
                 return false;
             }
         };
@@ -3026,17 +2904,17 @@ impl App {
             self.finder.remember(&folder);
         }
         let shell = if self.cfg.tool_on(cube_core::tools::NAME) { "" } else { ". Turn on the shell in Settings › Tools to use it." };
-        self.flash = Some((format!("Working in {}{shell}", files::shown(&folder)), Color::Green));
+        self.flash = green(format!("Working in {}{shell}", files::shown(&folder)));
         true
     }
 
     fn new_session(&mut self) {
         let left = !self.cube.session().1.is_empty();
-        self.flash = Some(match self.cube.new_session() {
-            Ok(()) if left && self.cfg.save_sessions => ("New session. Press Ctrl+S to open the one before.".into(), Color::Green),
-            Ok(()) => ("New session".into(), Color::Green),
-            Err(e) => (format!("Couldn’t start a new session: {e}"), Color::LightRed),
-        });
+        self.flash = match self.cube.new_session() {
+            Ok(()) if left && self.cfg.save_sessions => green("New session. Press Ctrl+S to open the one before."),
+            Ok(()) => green("New session"),
+            Err(e) => red(format!("Couldn’t start a new session: {e}")),
+        };
     }
 
     /// Choose a message to go back to. False with none: it says why.
@@ -3047,7 +2925,7 @@ impl App {
         };
         if points.is_empty() {
             let why = if said { "Nothing to go back to. Your messages so far are only in the summary." } else { "Nothing to go back to. Cube hasn’t read a message yet." };
-            self.flash = Some((why.into(), Color::Yellow));
+            self.flash = yellow(why);
             return false;
         }
         self.screen = Screen::Rewind(RewindPicker { points, sel: 0 });
@@ -3056,36 +2934,31 @@ impl App {
 
     fn rewind_key(&mut self, k: KeyEvent) {
         let Screen::Rewind(p) = &mut self.screen else { return };
-        let last = p.points.len().saturating_sub(1);
         match k.code {
             KeyCode::Esc => self.screen = Screen::Home,
-            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
-            KeyCode::Down => p.sel = (p.sel + 1).min(last),
-            KeyCode::PageUp => p.sel = p.sel.saturating_sub(10),
-            KeyCode::PageDown => p.sel = (p.sel + 10).min(last),
             KeyCode::Enter => {
                 let Some(point) = p.selected().cloned() else { return };
                 if self.cfg.save_sessions { self.go_back(&point) } else { self.ask(Doubt::Rewind(point)) }
             }
-            _ => {}
+            _ => p.sel = list_key(k, p.sel, p.points.len(), None),
         }
     }
 
     fn go_back(&mut self, point: &RewindPoint) {
         // The conversation went on while you chose.
         if !self.shared.lock().rewind_points.iter().any(|q| q.look == point.look) {
-            self.flash = Some(("That message was summarized just now. Choose a newer one.".into(), Color::Yellow));
+            self.flash = yellow("That message was summarized just now. Choose a newer one.");
             return self.refresh_rewind();
         }
         if let Err(e) = self.cube.rewind(point.look) {
-            return self.flash = Some((format!("Couldn’t go back: {e}"), Color::LightRed));
+            return self.flash = red(format!("Couldn’t go back: {e}"));
         }
         // To change and send again. Its images are in the new session too.
         self.input = Editor::default();
         self.input.paste(&commands::literal(&point.texts.join("\n")));
         self.log_view.get_mut().hold = None;
         self.screen = Screen::Home;
-        self.flash = Some(("Going back. Change the message and send it, or write another.".into(), Color::Green));
+        self.flash = green("Going back. Change the message and send it, or write another.");
     }
 
     /// Show the messages there are now, or go back if there are none.
@@ -3098,7 +2971,7 @@ impl App {
     fn open_agents(&mut self) -> bool {
         if self.shared.lock().agents.is_empty() {
             let why = if self.cfg.tool_on(cube_core::subagent::TOOL) { "No background agents in this session. Cube starts them when a task calls for it, or when you ask." } else { "No background agents. Turn agents on in Settings › Tools, and Cube can start them." };
-            self.flash = Some((why.into(), Color::Yellow));
+            self.flash = yellow(why);
             return false;
         }
         self.screen = Screen::Agents(AgentList::default());
@@ -3116,11 +2989,11 @@ impl App {
                 None => names.get(p.sel),
             };
             self.flash = match chosen {
-                Some((name, true)) => Some((format!("{name} isn’t at work"), Color::Yellow)),
-                Some((name, false)) => Some(match self.cube.stop_agent(name) {
-                    Ok(()) => (format!("Stopping {name}. Cube can let it go on later."), Color::Green),
-                    Err(e) => (format!("Couldn’t stop it: {e}"), Color::LightRed),
-                }),
+                Some((name, true)) => yellow(format!("{name} isn’t at work")),
+                Some((name, false)) => match self.cube.stop_agent(name) {
+                    Ok(()) => green(format!("Stopping {name}. Cube can let it go on later.")),
+                    Err(e) => red(format!("Couldn’t stop it: {e}")),
+                },
                 None => None,
             };
             return;
@@ -3129,22 +3002,14 @@ impl App {
             let log = p.log.get_mut();
             match k.code {
                 KeyCode::Esc => (p.open, *log) = (None, Pane::default()),
-                code => {
-                    if let Some(by) = scroll_step(code, log.rows) {
-                        log.scroll(by);
-                    }
-                }
+                code => _ = log.key(code),
             }
             return;
         }
         match k.code {
             KeyCode::Esc => self.screen = Screen::Home,
-            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
-            KeyCode::Down => p.sel = (p.sel + 1).min(last),
-            KeyCode::PageUp => p.sel = p.sel.saturating_sub(10),
-            KeyCode::PageDown => p.sel = (p.sel + 10).min(last),
             KeyCode::Enter => p.open = names.get(p.sel).map(|n| n.0.clone()),
-            _ => {}
+            _ => p.sel = list_key(k, p.sel, names.len(), None),
         }
     }
 
@@ -3173,10 +3038,7 @@ impl App {
             }
             // The switch itself, not a message: it takes effect while the
             // engine is busy, and the header shows it at once.
-            KeyCode::Esc => {
-                let s = self.shared.lock();
-                s.pause.toggle("Esc in Cube");
-            }
+            KeyCode::Esc => _ = self.shared.lock().pause.toggle("Esc in Cube"),
             KeyCode::Enter => self.submit(false),
             KeyCode::Up | KeyCode::Down => self.expand_next(k.code == KeyCode::Up),
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -3198,7 +3060,7 @@ impl App {
                 };
                 match open {
                     Some(e) => self.copy = Some(e.more.iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
-                    None => self.flash = Some(("No activity entry is open. Press ↑ to open one, then Ctrl+O to copy it.".into(), Color::Yellow)),
+                    None => self.flash = yellow("No activity entry is open. Press ↑ to open one, then Ctrl+O to copy it."),
                 }
             }
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3213,48 +3075,34 @@ impl App {
         let Screen::Sessions(p) = &mut self.screen else { return };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let chosen = p.selected();
-        match (&mut p.doing, k.code) {
-            (Doing::Renaming(ed), KeyCode::Enter) => {
+        match (&mut p.rename, k.code) {
+            (Some(ed), KeyCode::Enter) => {
                 let title = ed.value();
-                p.doing = Doing::Choosing;
+                p.rename = None;
                 if let Some(s) = chosen {
                     self.flash = self.cube.rename_session(&s.id, &title).err().map(|e| (format!("Couldn’t rename it: {e}"), Color::LightRed));
                     p.load(&self.cube);
                 }
             }
-            (Doing::Renaming(_), KeyCode::Esc) => p.doing = Doing::Choosing,
-            (Doing::Renaming(ed), _) => ed.key(k),
-            (Doing::Choosing, KeyCode::Esc) => self.screen = Screen::Home,
-            (Doing::Choosing, KeyCode::Enter) => {
+            (Some(_), KeyCode::Esc) => p.rename = None,
+            (Some(ed), _) => ed.key(k),
+            (None, KeyCode::Esc) => self.screen = Screen::Home,
+            (None, KeyCode::Enter) => {
                 if let Some(session) = chosen {
                     let other = session.id != self.cube.session().0;
                     let (runs, loses) = (self.cube.runs_elsewhere(&session.id), other && self.loses_session());
                     if runs.is_some() || loses { self.ask(Doubt::OpenSession { session, runs, loses }) } else { self.open_session(&session) }
                 }
             }
-            (Doing::Choosing, KeyCode::Char('r')) if ctrl => {
-                if let Some(s) = chosen {
-                    p.doing = Doing::Renaming(Editor::new(&s.title));
-                }
-            }
-            (Doing::Choosing, KeyCode::Delete) => {
+            (None, KeyCode::Char('r')) if ctrl => p.rename = chosen.map(|s| Editor::new(&s.title)),
+            (None, KeyCode::Delete) => {
                 if let Some(s) = chosen {
                     self.ask(Doubt::DeleteSession(s));
                 }
             }
-            (Doing::Choosing, code) => {
+            (None, _) => {
                 let all = p.matches().map_or(0, |m| m.len());
-                let at = p.sel.min(all.saturating_sub(1));
-                match code {
-                    KeyCode::Up => p.sel = at.saturating_sub(1),
-                    KeyCode::Down => p.sel = (at + 1).min(all.saturating_sub(1)),
-                    KeyCode::PageUp => p.sel = at.saturating_sub(10),
-                    KeyCode::PageDown => p.sel = (at + 10).min(all.saturating_sub(1)),
-                    _ => {
-                        p.filter.key(k);
-                        p.sel = 0;
-                    }
-                }
+                p.sel = list_key(k, p.sel, all, Some(&mut p.filter));
             }
         }
     }
@@ -3262,8 +3110,8 @@ impl App {
     fn open_session(&mut self, s: &sessions::Listed) {
         let moves = s.held && s.id != self.cube.session().0;
         self.flash = match self.cube.open_session(&s.id) {
-            Err(e) => Some((format!("Couldn’t open it: {e}"), Color::LightRed)),
-            Ok(()) if moves => Some(("Moving it here. The other Cube saves it and lets it go.".into(), Color::Green)),
+            Err(e) => red(format!("Couldn’t open it: {e}")),
+            Ok(()) if moves => green("Moving it here. The other Cube saves it and lets it go."),
             Ok(()) => None,
         };
         self.log_view.get_mut().hold = None;
@@ -3281,37 +3129,32 @@ impl App {
         {
             all.retain(|o| o.id != s.id);
         }
-        self.flash = Some(match done {
-            Ok(Some(kept)) => (format!("Deleted “{title}” and kept its files in {}", kept.display()), Color::Green),
-            Ok(None) => (format!("Deleted “{title}”"), Color::Green),
-            Err(e) => (format!("Couldn’t delete it: {e}"), Color::LightRed),
-        });
+        self.flash = match done {
+            Ok(Some(kept)) => green(format!("Deleted “{title}” and kept its files in {}", kept.display())),
+            Ok(None) => green(format!("Deleted “{title}”")),
+            Err(e) => red(format!("Couldn’t delete it: {e}")),
+        };
     }
 
     fn settings_key(&mut self, k: KeyEvent) {
         let Screen::Settings { sel } = &mut self.screen else { return };
-        let field = FIELDS[*sel].0;
-        let dir = match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return self.screen = Screen::Home,
-            KeyCode::Tab => {
-                let from = Some(*sel);
-                return self.open_help(from);
-            }
-            KeyCode::Up | KeyCode::Char('k') => return *sel = (*sel + FIELDS.len() - 1) % FIELDS.len(),
-            KeyCode::Down | KeyCode::Char('j') => return *sel = (*sel + 1) % FIELDS.len(),
-            KeyCode::Char('r') => return self.perms = Perms::check(&self.cfg),
-            KeyCode::Enter | KeyCode::Char(' ') if let Field::Model(role) = field => return self.model_panel = Some(ModelPanel { role, sel: 0, edit: None }),
-            KeyCode::Delete | KeyCode::Backspace if field == Field::Model(Role::Agents) => {
+        let (at, field) = (*sel, FIELDS[*sel].0);
+        let dir = match (settings_move(k.code, sel, FIELDS.len()), field) {
+            (KeyCode::Esc, _) => return self.screen = Screen::Home,
+            (KeyCode::Tab, _) => return self.open_help(Some(at)),
+            (KeyCode::Char('r'), _) => return self.perms = Perms::check(&self.cfg),
+            (KeyCode::Enter, Field::Model(role)) => return self.panel = Some(Panel::new(PanelOf::Model(role))),
+            (KeyCode::Enter, Field::Tools) => return self.panel = Some(Panel::new(PanelOf::Tools)),
+            (KeyCode::Enter, Field::Security) => return self.panel = Some(Panel::new(PanelOf::Security)),
+            (KeyCode::Enter, Field::Access) => return self.panel = Some(Panel::new(PanelOf::Access)),
+            (KeyCode::Delete, Field::Model(Role::Agents)) => {
                 let mut cfg = self.cfg.clone();
                 cfg.follow_cube();
                 return self.commit(cfg);
             }
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Security => return self.security = Some(SecurityPanel::default()),
-            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Access => return self.access = Some(AccessPanel::default()),
-            KeyCode::Enter | KeyCode::Char(' ') => 0,
-            KeyCode::Left | KeyCode::Char('h') => -1,
-            KeyCode::Right | KeyCode::Char('l') => 1,
+            (KeyCode::Enter, _) => 0,
+            (KeyCode::Left, _) => -1,
+            (KeyCode::Right, _) => 1,
             _ => return,
         };
         let mut cfg = self.cfg.clone();
@@ -3322,7 +3165,7 @@ impl App {
     /// Delete `role`'s endpoint if it's one you added; providers stay.
     fn delete_endpoint(&mut self, role: Role) {
         match self.cfg.clone().delete_endpoint(role) {
-            Err(why) => self.flash = Some((why.into(), Color::Yellow)),
+            Err(why) => self.flash = yellow(why),
             Ok(()) => self.ask(Doubt::DeleteEndpoint(role)),
         }
     }
@@ -3330,11 +3173,7 @@ impl App {
     /// Something to answer came up, or went: stop selecting, and show it.
     /// True when the screen has to be drawn again.
     fn tend_select(&mut self) -> bool {
-        let ends = self.select.as_ref().is_some_and(|sel| sel.at.elapsed() > SELECT_IDLE || sel.asks != asks(&self.shared.lock()));
-        if ends {
-            self.select = None;
-        }
-        ends
+        self.select.take_if(|sel| sel.at.elapsed() > SELECT_IDLE || sel.asks != asks(&self.shared.lock())).is_some()
     }
 
     /// The reasoning that was open while it came is in the log now: it stays
@@ -3420,7 +3259,7 @@ impl App {
                 return if now.max() > 0 && now.area.contains(at) { _ = now.scroll(by) } else { self.scroll_log(by) };
             }
             Screen::Help => self.help.get_mut().max() > 0,
-            Screen::Sessions(p) => matches!(p.doing, Doing::Choosing),
+            Screen::Sessions(p) => p.rename.is_none(),
             Screen::Rewind(_) | Screen::Agents(_) => true,
             Screen::Update => {
                 self.update_view.get_mut().scroll(by);
@@ -3432,12 +3271,9 @@ impl App {
                     pane.scroll(by);
                     return;
                 }
-                let (sel, all, list) = match (&self.model_panel, self.tool_sel, &self.security) {
-                    _ if let Some(p) = &self.access => (p.sel, access_rows().len(), self.opt_list.get_mut()),
-                    (Some(p), _, _) => (p.sel, Part::all().len(), self.opt_list.get_mut()),
-                    (_, Some(t), _) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
-                    (_, _, Some(p)) => (p.sel, BUILTIN.len() + self.cfg.security_rules.len() + 1, self.opt_list.get_mut()),
-                    _ => (*sel, FIELDS.len(), self.list.get_mut()),
+                let (sel, all, list) = match &self.panel {
+                    Some(p) => (p.sel, p.rows(&self.cfg), self.opt_list.get_mut()),
+                    None => (*sel, FIELDS.len(), self.list.get_mut()),
                 };
                 // It stops at the ends, where the keys go around.
                 list.max() > 0 && if down { sel + 1 < all } else { sel > 0 }
@@ -3494,84 +3330,36 @@ impl App {
                 self.flash = None;
                 self.fill_in(i);
             }
-            Hit::Session(i) => {
-                let Screen::Sessions(p @ SessionPicker { doing: Doing::Choosing, .. }) = &mut self.screen else { return true };
-                if p.sel != i {
-                    p.sel = i;
-                    return true;
+            // What it warned of stays until a key is pressed.
+            Hit::Row(i) if let Some(p @ Panel { of: PanelOf::Tools, .. }) = &mut self.panel => {
+                if std::mem::replace(&mut p.sel, i) == i {
+                    self.panel_key(KeyEvent::from(KeyCode::Enter));
                 }
-                self.key(KeyEvent::from(KeyCode::Enter));
             }
-            Hit::Point(i) => {
-                let Screen::Rewind(p) = &mut self.screen else { return true };
-                if p.sel != i {
-                    self.flash = None;
-                    p.sel = i;
-                    return true;
-                }
-                self.key(KeyEvent::from(KeyCode::Enter));
-            }
-            Hit::Agent(i) => {
-                let Screen::Agents(p @ AgentList { open: None, .. }) = &mut self.screen else { return true };
-                if p.sel != i {
-                    self.flash = None;
-                    p.sel = i;
-                    return true;
-                }
-                self.key(KeyEvent::from(KeyCode::Enter));
-            }
-            Hit::Part(i) => {
-                let Some(p) = &mut self.model_panel else { return true };
-                if p.edit.is_some() || p.sel != i {
-                    self.flash = None;
-                    p.edit = None;
-                    p.sel = i;
-                    return true;
-                }
-                self.key(KeyEvent::from(KeyCode::Enter));
-            }
-            Hit::Tool(i) => {
-                let Some(sel) = &mut self.tool_sel else { return true };
-                if *sel != i {
-                    *sel = i;
-                    return true;
-                }
-                self.tools_key(KeyEvent::from(KeyCode::Enter));
-            }
-            Hit::Access(i) => {
-                let Some(p) = &mut self.access else { return true };
-                if p.edit.is_some() || p.sel != i {
-                    self.flash = None;
-                    (p.edit, p.sel) = (None, i);
-                    return true;
-                }
-                self.key(KeyEvent::from(KeyCode::Enter));
-            }
-            Hit::Rule(i) => {
-                let Some(p) = &mut self.security else { return true };
-                if p.edit.is_some() {
-                    return true;
-                }
-                if p.sel != i {
-                    self.flash = None;
-                    p.sel = i;
-                    return true;
-                }
-                self.key(KeyEvent::from(KeyCode::Enter));
-            }
-            Hit::Field(i, dir) => {
-                let Screen::Settings { sel } = &mut self.screen else { return true };
-                if *sel != i {
-                    self.flash = None;
-                    *sel = i;
-                    return true;
-                }
-                let code = match dir {
-                    -1 => KeyCode::Left,
-                    1 => KeyCode::Right,
-                    _ => KeyCode::Enter,
+            // A click selects a row. Another on the same row activates it.
+            row => {
+                let (sel, i, editing) = match (row, &mut self.screen) {
+                    (Hit::Session(i), Screen::Sessions(p)) if p.rename.is_none() => (&mut p.sel, i, false),
+                    (Hit::Point(i), Screen::Rewind(p)) => (&mut p.sel, i, false),
+                    (Hit::Agent(i), Screen::Agents(p)) if p.open.is_none() => (&mut p.sel, i, false),
+                    (Hit::Field(i, _), Screen::Settings { sel }) => (sel, i, false),
+                    (Hit::Row(_), _) if let Some(Panel { of: PanelOf::Security, edit: Some(_), .. }) = self.panel => return true,
+                    (Hit::Row(i), _) if let Some(p) = &mut self.panel => (&mut p.sel, i, p.edit.take().is_some()),
+                    _ => return true,
                 };
-                self.key(KeyEvent::from(code));
+                if !editing && *sel == i {
+                    let code = match row {
+                        Hit::Field(_, -1) => KeyCode::Left,
+                        Hit::Field(_, 1) => KeyCode::Right,
+                        _ => KeyCode::Enter,
+                    };
+                    self.key(KeyEvent::from(code));
+                } else {
+                    *sel = i;
+                    if !matches!(row, Hit::Session(_)) {
+                        self.flash = None;
+                    }
+                }
             }
         }
         true
@@ -3645,90 +3433,75 @@ impl App {
     fn footer_keys(&self, s: &Shared) -> Vec<FootKey> {
         const NONE: KeyModifiers = KeyModifiers::NONE;
         const CHOOSE: FootKey = ("↑↓", "choose", None);
-        const SCROLL: FootKey = ("↑↓", "scroll", None);
+        const SEARCH: FootKey = ("type", "search", None);
         const QUIT: FootKey = ("Ctrl+C", "quit", None);
         const CHANGE: FootKey = ("←→ Enter", "change", None);
-        const OPEN: FootKey = ("Enter", "open", Some((KeyCode::Enter, NONE)));
-        const EDIT: FootKey = ("Enter", "edit", Some((KeyCode::Enter, NONE)));
-        const DELETE: FootKey = ("Del", "delete", Some((KeyCode::Delete, NONE)));
-        const RESET: FootKey = ("Del", "reset", Some((KeyCode::Delete, NONE)));
+        const STEP: FootKey = ("←→", "change", None);
         const RECHECK: FootKey = ("r", "recheck setup", Some((KeyCode::Char('r'), NONE)));
-        const HELP: FootKey = ("Tab", "help", Some((KeyCode::Tab, NONE)));
-        const BACK: FootKey = ("Esc", "back", Some((KeyCode::Esc, NONE)));
-        const CANCEL: FootKey = ("Esc", "cancel", Some((KeyCode::Esc, NONE)));
-        const SAVE: FootKey = ("Enter", "save", Some((KeyCode::Enter, NONE)));
-        const ANY: FootKey = ("any key", "back", Some((KeyCode::Esc, NONE)));
-        let talk = if s.hearing == Hearing::Listening { "done talking" } else { "talk" };
+        let enter = |what| ("Enter", what, Some((KeyCode::Enter, NONE)));
+        let del = |what| ("Del", what, Some((KeyCode::Delete, NONE)));
+        let tab = |what| ("Tab", what, Some((KeyCode::Tab, NONE)));
+        let esc = |what| ("Esc", what, Some((KeyCode::Esc, NONE)));
+        let ctrl = |key, c, what| (key, what, Some((KeyCode::Char(c), KeyModifiers::CONTROL)));
         let keys: &[FootKey] = match &self.screen {
             // The letters are on its buttons.
             _ if let Some(c) = self.on_top(s) => match c.what {
-                Doubt::Update => &[("Esc", "not now", Some((KeyCode::Esc, NONE))), QUIT],
-                Doubt::Quit(_) if self.restart.is_some() => &[("Esc", "not now", Some((KeyCode::Esc, NONE))), ("Ctrl+C", "stop them and quit", None)],
-                Doubt::Quit(_) => &[CANCEL, ("Ctrl+C", "stop them and quit", None)],
-                _ => &[CANCEL, QUIT],
+                Doubt::Update => &[esc("not now"), QUIT],
+                Doubt::Quit(_) => &[esc(if self.restart.is_some() { "not now" } else { "cancel" }), ("Ctrl+C", "stop them and quit", None)],
+                _ => &[esc("cancel"), QUIT],
             },
             _ if matches!(s.state, State::Question(_)) => &[("Enter", "reply", None), ("Ctrl+T", "talk", None), ("Esc or empty answer", "cancel", None)],
-            _ if s.pending.is_some() => &[("Esc", "decline", Some((KeyCode::Esc, NONE))), QUIT],
-            Screen::Home if let (found, _) = self.slash_list(s) && matches!(found.first(), Some(Choice::Folder(_))) => &[
-                ("Enter", "work there", Some((KeyCode::Enter, NONE))),
-                CHOOSE,
-                ("Tab", "look inside", Some((KeyCode::Tab, NONE))),
-                ("Esc", "close", Some((KeyCode::Esc, NONE))),
-                QUIT,
-            ],
-            Screen::Home if let (found, _) = self.slash_list(s) && !found.is_empty() => &[
-                ("Enter", if matches!(commands::parse(&self.input.value()), Parsed::Command(..)) { "run" } else { "fill in" }, Some((KeyCode::Enter, NONE))),
-                CHOOSE,
-                ("Tab", "fill in", Some((KeyCode::Tab, NONE))),
-                ("Esc", "close", Some((KeyCode::Esc, NONE))),
-                QUIT,
-            ],
+            _ if s.pending.is_some() => &[esc("decline"), QUIT],
+            Screen::Home if let (found, _) = self.slash_list(s) && !found.is_empty() => {
+                let (go, fill) = match found[0] {
+                    Choice::Folder(_) => ("work there", "look inside"),
+                    Choice::Command(_) if matches!(commands::parse(&self.input.value()), Parsed::Command(..)) => ("run", "fill in"),
+                    Choice::Command(_) => ("fill in", "fill in"),
+                };
+                &[enter(go), CHOOSE, tab(fill), esc("close"), QUIT]
+            }
             Screen::Home => &[
-                if self.suggested(s).is_some() { ("→", "use suggestion", Some((KeyCode::Right, NONE))) } else { ("Enter", "send", Some((KeyCode::Enter, NONE))) },
-                ("Ctrl+T", talk, Some((KeyCode::Char('t'), KeyModifiers::CONTROL))),
-                ("Tab", "settings", Some((KeyCode::Tab, NONE))),
-                ("Ctrl+L", "new", Some((KeyCode::Char('l'), KeyModifiers::CONTROL))),
-                ("Ctrl+S", "sessions", Some((KeyCode::Char('s'), KeyModifiers::CONTROL))),
+                if self.suggested(s).is_some() { ("→", "use suggestion", Some((KeyCode::Right, NONE))) } else { enter("send") },
+                ctrl("Ctrl+T", 't', if s.hearing == Hearing::Listening { "done talking" } else { "talk" }),
+                tab("settings"),
+                ctrl("Ctrl+L", 'l', "new"),
+                ctrl("Ctrl+S", 's', "sessions"),
                 (cube_core::os::PAUSE_KEYS, "pause", Some((KeyCode::Esc, NONE))),
                 QUIT,
             ],
-            Screen::Rewind(_) => &[("Enter", "go back to before it", Some((KeyCode::Enter, NONE))), CHOOSE, BACK],
-            Screen::Agents(p) if p.open.is_some() => &[("↑↓ PgUp PgDn", "scroll", None), ("Ctrl+D", "stop it", Some((KeyCode::Char('d'), KeyModifiers::CONTROL))), BACK],
-            Screen::Agents(_) => &[("Enter", "open its log", Some((KeyCode::Enter, NONE))), CHOOSE, ("Ctrl+D", "stop it", Some((KeyCode::Char('d'), KeyModifiers::CONTROL))), BACK],
-            Screen::Sessions(p) => match p.doing {
-                Doing::Renaming(_) => &[SAVE, CANCEL],
-                Doing::Choosing => &[OPEN, CHOOSE, ("type", "search", None), ("Ctrl+R", "rename", Some((KeyCode::Char('r'), KeyModifiers::CONTROL))), DELETE, BACK],
+            Screen::Rewind(_) => &[enter("go back to before it"), CHOOSE, esc("back")],
+            Screen::Agents(p) if p.open.is_some() => &[("↑↓ PgUp PgDn", "scroll", None), ctrl("Ctrl+D", 'd', "stop it"), esc("back")],
+            Screen::Agents(_) => &[enter("open its log"), CHOOSE, ctrl("Ctrl+D", 'd', "stop it"), esc("back")],
+            Screen::Sessions(p) if p.rename.is_some() => &[enter("save"), esc("cancel")],
+            Screen::Sessions(_) => &[enter("open"), CHOOSE, SEARCH, ctrl("Ctrl+R", 'r', "rename"), del("delete"), esc("back")],
+            Screen::Settings { .. } if self.picker.is_some() => &[enter("use it"), CHOOSE, SEARCH, esc("cancel")],
+            Screen::Settings { .. } if let Some(p) = &self.panel => match p.of {
+                PanelOf::Model(_) if p.edit.is_some() && matches!(Part::all()[p.sel], Part::Opt(_)) => &[enter("save"), ("Blank", "use default", None), esc("cancel")],
+                PanelOf::Security if p.edit.is_some() && p.field != RuleField::Until => &[enter("next"), esc("cancel")],
+                _ if p.edit.is_some() => &[enter("save"), esc("cancel")],
+                PanelOf::Model(_) => match Part::all()[p.sel] {
+                    Part::Endpoint => &[enter("type a URL"), CHOOSE, STEP, del("delete"), esc("back")],
+                    Part::ApiKey => &[enter("edit"), CHOOSE, esc("back")],
+                    Part::Model => &[enter("list models"), CHOOSE, del("reset"), esc("back")],
+                    Part::Opt(o) => &[if o.steps() { CHANGE } else { enter("edit") }, CHOOSE, del("reset"), esc("back")],
+                },
+                PanelOf::Tools => &[CHANGE, CHOOSE, esc("back")],
+                PanelOf::Access => match access_rows()[p.sel] {
+                    AccessRow::Level(p) if access::limited(p).is_err() => &[CHOOSE, esc("back")],
+                    AccessRow::List(_) => &[enter("edit"), CHOOSE, del("reset"), esc("back")],
+                    _ => &[CHANGE, CHOOSE, del("reset"), esc("back")],
+                },
+                PanelOf::Security if p.sel < BUILTIN.len() => &[CHANGE, CHOOSE, del("reset"), esc("back")],
+                PanelOf::Security if p.sel + 1 == p.rows(&self.cfg) => &[enter("add"), CHOOSE, esc("back")],
+                PanelOf::Security => &[enter("edit"), CHOOSE, STEP, del("delete"), esc("back")],
             },
-            Screen::Settings { .. } if self.picker.is_some() => &[("Enter", "use it", Some((KeyCode::Enter, NONE))), CHOOSE, ("type", "search", None), CANCEL],
-            Screen::Settings { .. } if let Some(p) = &self.model_panel => match (Part::all()[p.sel], &p.edit) {
-                (Part::Opt(_), Some(_)) => &[SAVE, ("Blank", "use default", None), CANCEL],
-                (_, Some(_)) => &[SAVE, CANCEL],
-                (Part::Endpoint, _) => &[("Enter", "type a URL", Some((KeyCode::Enter, NONE))), CHOOSE, ("←→", "change", None), DELETE, BACK],
-                (Part::ApiKey, _) => &[EDIT, CHOOSE, BACK],
-                (Part::Model, _) => &[("Enter", "list models", Some((KeyCode::Enter, NONE))), CHOOSE, RESET, BACK],
-                (Part::Opt(o), _) if !o.steps() => &[EDIT, CHOOSE, RESET, BACK],
-                _ => &[CHANGE, CHOOSE, RESET, BACK],
+            Screen::Settings { sel } => match FIELDS[*sel].0 {
+                Field::Model(Role::Agents) => &[enter("open"), CHOOSE, del("use Cube’s"), RECHECK, tab("help"), esc("back")],
+                field => &[if field.steps() { CHANGE } else { enter("open") }, CHOOSE, RECHECK, tab("help"), esc("back")],
             },
-            Screen::Settings { .. } if self.tool_sel.is_some() => &[CHANGE, CHOOSE, BACK],
-            Screen::Settings { .. } if let Some(p) = &self.access => match (&p.edit, access_rows()[p.sel]) {
-                (Some(_), _) => &[SAVE, CANCEL],
-                (_, AccessRow::Level(p)) if access::limited(p).is_err() => &[CHOOSE, BACK],
-                (_, AccessRow::Each | AccessRow::Level(_)) => &[CHANGE, CHOOSE, RESET, BACK],
-                _ => &[EDIT, CHOOSE, RESET, BACK],
-            },
-            Screen::Settings { .. } if let Some(p) = &self.security => match &p.edit {
-                Some(edit) => &[("Enter", if edit.field == RuleField::Until { "save" } else { "next" }, Some((KeyCode::Enter, NONE))), CANCEL],
-                None if p.sel < BUILTIN.len() => &[CHANGE, CHOOSE, RESET, BACK],
-                None if p.sel == BUILTIN.len() + self.cfg.security_rules.len() => &[("Enter", "add", Some((KeyCode::Enter, NONE))), CHOOSE, BACK],
-                None => &[EDIT, CHOOSE, ("←→", "change", None), DELETE, BACK],
-            },
-            Screen::Settings { sel } if FIELDS[*sel].0 == Field::Model(Role::Agents) => &[OPEN, CHOOSE, ("Del", "use Cube’s", Some((KeyCode::Delete, NONE))), RECHECK, HELP, BACK],
-            Screen::Settings { sel } if !FIELDS[*sel].0.steps() => &[OPEN, CHOOSE, RECHECK, HELP, BACK],
-            Screen::Settings { .. } => &[CHANGE, CHOOSE, RECHECK, HELP, BACK],
-            Screen::Help if self.help.borrow().max() > 0 => &[SCROLL, ("any other key", "back", Some((KeyCode::Esc, NONE)))],
-            Screen::Help => &[ANY],
+            Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Update if self.offer.is_some() => &[QUIT],
-            Screen::Update => &[ANY],
+            Screen::Help | Screen::Update => &[("any key", "back", Some((KeyCode::Esc, NONE)))],
         };
         keys.to_vec()
     }
@@ -3759,7 +3532,7 @@ impl App {
                     self.hit(Rect { x: foot.x + x, y, width: w, height: 1 }.intersection(foot), Hit::Key(code, mods));
                 }
                 spans.push(Span::styled(k, Style::new().bold()));
-                spans.push(Span::styled(format!(" {what}{}", " ".repeat(gap as usize)), Style::new().dark_gray()));
+                spans.push(Span::styled(format!(" {what}{}", " ".repeat(gap as usize)), DIM));
             }
             f.render_widget(Line::from(spans), Rect { y, height: 1, ..foot });
         }
@@ -3792,7 +3565,7 @@ impl App {
         // The footer's keys wrap onto more rows in a narrow window (a phone),
         // so every one of them can still be read and tapped.
         let keys = self.footer_keys(&s);
-        let (gap, rows) = pack_keys(&keys, area.width);
+        let (_, rows) = pack_keys(&keys, area.width);
         let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(rows.len() as u16)]).areas(area);
 
         // Header: name, state badge, model and spend.
@@ -3800,9 +3573,10 @@ impl App {
         let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
         let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
         let right = if s.cost_unknown { format!("{model}  spend unknown ") } else { format!("{model}  ${:.3}{budget} past hour ", s.spent_hour) };
-        let mut left = vec![
+        let state = |text, color| Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(color).bold());
+        let mut spans = vec![
             Span::styled(" Cube ", Style::new().bold()),
-            Span::styled(format!(" {badge} "), Style::new().fg(Color::Black).bg(color).bold()),
+            state(badge, color),
         ];
         let voice = match s.hearing {
             Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),
@@ -3812,28 +3586,22 @@ impl App {
             Hearing::Transcribing => Some(("TRANSCRIBING", Color::Magenta)),
         };
         if let Some((what, color)) = voice {
-            left.push(Span::raw(" "));
-            left.push(Span::styled(format!(" {what} "), Style::new().fg(Color::Black).bg(color).bold()));
+            spans.extend([Span::raw(" "), state(what, color)]);
         }
-        let used: usize = left.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
-        let mut spans = left;
+        let used: usize = spans.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
         spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
-        spans.push(Span::styled(right, Style::new().dark_gray()));
+        spans.push(Span::styled(right, DIM));
         f.render_widget(Line::from(spans), head);
 
-        if let State::Question(q) = &s.state {
-            let (height, lines_shown, reply) = input_box(&self.reply, body.width, (body.height / 2).saturating_sub(2));
-            let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
-            let lines = markdown::rows(q, question.width.saturating_sub(4) as usize);
-            let mut asked = self.asked.borrow_mut();
-            asked.show(q);
-            self.text_box(f, question, "Cube asks", &[], "↑↓", lines, &mut asked);
-            self.boxed(f, answer, &with_facts("Your answer", lines_shown), reply);
-            self.draw_flash(f, body);
-            self.draw_footer(f, foot, &keys, gap, &rows);
-            return self.draw_confirm(f, body, foot, &s);
-        }
         match &self.screen {
+            _ if let State::Question(q) = &s.state => {
+                let (height, lines_shown, reply) = input_box(&self.reply, body.width, (body.height / 2).saturating_sub(2));
+                let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
+                let mut asked = self.asked.borrow_mut();
+                asked.show(q);
+                self.text_box(f, question, "Cube asks", &[], "↑↓", markdown::rows(q, text_width(question)), &mut asked);
+                self.boxed(f, answer, &with_facts("Your answer", lines_shown), reply);
+            }
             Screen::Home => self.draw_home(f, body, &s),
             Screen::Settings { sel } => self.draw_settings(f, body, *sel),
             Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
@@ -3849,9 +3617,11 @@ impl App {
         self.draw_flash(f, body);
         self.draw_footer(f, foot, &keys, gap, &rows);
         // What came up last is on top.
-        let confirming = self.on_top(&s).is_some();
         self.draw_confirm(f, body, foot, &s);
-        if let Some(q) = s.pending.as_ref().filter(|_| !confirming) {
+        if let Some(q) = &s.pending
+            && !matches!(s.state, State::Question(_))
+            && self.on_top(&s).is_none()
+        {
             self.draw_approval(f, body, q);
         }
     }
@@ -3925,13 +3695,13 @@ impl App {
             self.hit(at.intersection(inner), hit(key));
         }
         t.lines.extend(buttons);
-        t.lines.extend(note.map(|n| Line::styled(n, Style::new().dark_gray())));
+        t.lines.extend(note.map(|n| Line::styled(n, DIM)));
         let block = Block::bordered().border_type(BorderType::Double).border_style(Style::new().light_yellow()).padding(Padding::horizontal(1)).title(format!(" {title} "));
         f.render_widget(Paragraph::new(t).block(block), r);
     }
 
     fn draw_home(&self, f: &mut Frame, area: Rect, s: &Shared) {
-        let width = area.width.saturating_sub(4) as usize;
+        let width = text_width(area);
         let room = width.saturating_sub(NOW_LABEL);
         let mut items = self.now(s, false, room);
         // The rest at its smallest: a message, the log and where you type.
@@ -3953,7 +3723,7 @@ impl App {
             .zip(values)
             .flat_map(|(&(label, _, style), rows)| {
                 let labels = std::iter::once(label).chain(std::iter::repeat(""));
-                labels.zip(rows).map(move |(l, v)| Row::from(v).style(style).after(Span::styled(format!("{l:<NOW_LABEL$}"), Style::new().dark_gray())))
+                labels.zip(rows).map(move |(l, v)| Row::from(v).style(style).after(Span::styled(format!("{l:<NOW_LABEL$}"), DIM)))
             })
             .collect();
         let now = lines.len() as u16 + 2;
@@ -3970,7 +3740,7 @@ impl App {
         let suggested = self.suggested(s).map(|text| Editor { at: 0, ..Editor::new(text) });
         let (height, lines_shown, mut message) = input_box(suggested.as_ref().unwrap_or(&self.input), area.width, area.height.saturating_sub(now + told.rows.len() as u16 + 2 + 3 + 2));
         if suggested.is_some() {
-            message = message.into_iter().map(|r| r.style(Style::new().dark_gray())).collect();
+            message = message.into_iter().map(|r| r.style(DIM)).collect();
         }
         // Where shell commands start, in what the rest of the title leaves:
         // two corners, two spaces and the parentheses around that.
@@ -3995,12 +3765,10 @@ impl App {
         }
         self.boxed(f, told_area, &told.title, told.rows);
 
-        let (log_title, lines, hits) = self.activity(s, activity.height.saturating_sub(2) as usize, activity.width.saturating_sub(4) as usize);
+        let (log_title, lines, hits) = self.activity(s, activity.height.saturating_sub(2) as usize, text_width(activity));
         let inner = panel("").inner(activity);
-        for (n, hit) in hits.into_iter().enumerate() {
-            if let Some(hit) = hit {
-                self.hit(Rect { y: inner.y + n as u16, height: 1, ..inner }.intersection(inner), hit);
-            }
+        for (hit, row) in hits.into_iter().zip(inner.rows()) {
+            hit.into_iter().for_each(|hit| self.hit(row, hit));
         }
         if let Some((before, _)) = log_title.split_once(COPY_TIP) {
             let tip = Rect { x: activity.x + 2 + before.width() as u16, width: COPY_TIP.width() as u16, height: 1, ..activity };
@@ -4024,21 +3792,27 @@ impl App {
         self.hit(tip.intersection(input), key);
     }
 
+    /// One hit per visible item, scrolling just enough to show the selection.
+    fn list_lines<T>(&self, area: Rect, items: &[T], sel: usize, hit: fn(usize) -> Hit, text: impl Fn(&T, usize) -> String) -> Vec<Line<'static>> {
+        let inner = panel("").inner(area);
+        let top = (sel + 1).saturating_sub(inner.height as usize);
+        let mut lines = vec![];
+        for ((i, item), row) in items.iter().enumerate().skip(top).zip(inner.rows()) {
+            self.hit(row, hit(i));
+            let style = if i == sel { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            lines.push(Line::from(Span::styled(text(item, inner.width as usize), style)));
+        }
+        lines
+    }
+
     /// The list of commands or folders. In a short window, those around the selected one.
     fn draw_slash(&self, f: &mut Frame, area: Rect, found: &[Choice], sel: usize) {
         f.render_widget(Clear, area);
         // Nothing under it takes clicks.
         self.hits.borrow_mut().retain(|(h, _)| !h.intersects(area));
-        let inner = panel("").inner(area);
-        let room = inner.height as usize;
-        let top = (sel + 1).saturating_sub(room);
         let usage = COMMANDS.iter().map(|c| c.usage().width()).max().unwrap_or(0);
-        let mut rows = vec![];
-        for (i, c) in found.iter().enumerate().skip(top).take(room) {
-            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Slash(i));
-            let style = if i == sel { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            let width = inner.width as usize;
-            let text = match c {
+        let lines = self.list_lines(area, found, sel, Hit::Slash, |c, width| {
+            match c {
                 Choice::Command(c) => ellipsize(&format!("{:<usage$}  {}", c.usage(), c.about), width),
                 Choice::Folder(f) => {
                     let why = match f.why {
@@ -4048,11 +3822,10 @@ impl App {
                     };
                     ellipsize(&(ellipsize_start(&files::shown(&f.path), width.saturating_sub(why.width())) + why), width)
                 }
-            };
-            rows.push(Line::from(Span::styled(text, style)).into());
-        }
+            }
+        });
         let title = if matches!(found.first(), Some(Choice::Folder(_))) { "Folders (type part of a name)" } else { "Commands" };
-        self.boxed(f, area, title, rows);
+        self.boxed(f, area, title, lines.into_iter().map(Row::from).collect());
     }
 
     /// What the Now panel says: label, value and its style. A value of several
@@ -4153,34 +3926,31 @@ impl App {
     }
 
     fn draw_settings(&self, f: &mut Frame, area: Rect, sel: usize) {
-        let width = area.width.saturating_sub(4) as usize;
+        let width = text_width(area);
         let full = FIELDS.len() as u16 + 2;
         // Side by side where they fit, or else one list, which scrolls.
         let wide = COLUMN_ROWS + 2;
         let columns = width as u16 >= LEFT + RIGHT;
         let mut about = self.about.borrow_mut();
-        type Panel = (OptsText, String, fn(usize) -> Hit);
-        let opts: Option<Panel> = if self.picker.is_some() {
-            None
-        } else if let Some(p) = &self.model_panel {
-            about.show(Part::all()[p.sel].help(&self.cfg, p.role));
-            Some((self.model_text(p, width), p.role.label().into(), Hit::Part))
-        } else if let Some(i) = self.tool_sel {
-            about.show(tool_help(cube_core::config::TOOLS[i].0));
-            Some((self.tools_text(i, width), "Tools".into(), Hit::Tool))
-        } else if let Some(p) = &self.access {
-            let t = self.access_text(p, width);
-            about.show(&access_help(&self.cfg, access_rows()[p.sel]));
-            Some((t, "Shell access".into(), Hit::Access))
-        } else if let Some(p) = &self.security {
-            Some((self.security_text(p, width, &mut about), "Security rules".into(), Hit::Rule))
-        } else {
-            None
-        };
+        let opts = self.panel.as_ref().filter(|_| self.picker.is_none()).map(|p| match p.of {
+            PanelOf::Model(role) => {
+                about.show(Part::all()[p.sel].help(&self.cfg, role));
+                (self.model_text(p, role, width), role.label())
+            }
+            PanelOf::Tools => {
+                about.show(tool_help(TOOLS[p.sel].0));
+                (self.tools_text(p.sel, width), "Tools")
+            }
+            PanelOf::Access => {
+                about.show(&access_help(&self.cfg, access_rows()[p.sel]));
+                (self.access_text(p, width), "Shell access")
+            }
+            PanelOf::Security => (self.security_text(p, width, &mut about), "Security rules"),
+        });
         // A short window takes rows from the list first, then from the texts.
         let setup = self.setup_text(width);
         let ([list, help, perms], columns) = match &opts {
-            Some((t, _, _)) => {
+            Some((t, _)) => {
                 let columns = columns && area.height >= wide + t.height();
                 let full = if columns { wide } else { full };
                 let [list, panel] = share(area.height, &[(0, 3), (1, t.height()), (0, full), (1, u16::MAX)]);
@@ -4208,13 +3978,13 @@ impl App {
         let line = |i: usize, row: Rect, pad: usize| {
             let (fl, label, _) = FIELDS[i];
             let on = i == sel;
-            let label = Span::raw(format!(" {} {label:<pad$}", if on { "▸" } else { " " }));
+            let label = Span::raw(row_label(on, label, pad));
             let room = (row.width as usize).saturating_sub(label.width());
-            let arrows = on && fl.steps();
+            let steps = on && fl.steps();
             let value = fl.value(&self.cfg);
-            let shown = ellipsize(&value, room.saturating_sub(if arrows { 4 } else { 0 }));
+            let shown = ellipsize(&value, room.saturating_sub(if steps { 4 } else { 0 }));
             if self.picker.is_none() && opts.is_none() {
-                if arrows {
+                if steps {
                     // The ‹ › arrows around the value step it down and up.
                     let x = row.x + label.width() as u16;
                     let v = shown.width() as u16;
@@ -4224,11 +3994,11 @@ impl App {
                 self.hit(row, Hit::Field(i, 0));
             }
             let value = match &self.picker {
-                Some(p) if on => p.filter.scrolled(room).spans,
-                _ => vec![Span::raw(if arrows { format!("‹ {shown} ›") } else { shown })],
+                Some(p) if on => p.filter.scrolled(room),
+                _ => Line::from(arrows(steps, shown)),
             };
             let mut spans = vec![label];
-            spans.extend(value.into_iter().map(|span| span.patch_style(Style::new().cyan())));
+            spans.extend(cyan(value));
             Line::from(spans)
         };
         let title = with_facts("Settings", (pane.max() > 0).then(|| pane.range()));
@@ -4244,7 +4014,7 @@ impl App {
                 for (n, (heading, count)) in groups.into_iter().enumerate() {
                     let above = if n > 0 { 1 + COLUMNS[0][0].1.max(COLUMNS[1][0].1) - groups[0].1 } else { 0 };
                     if let Some(row) = rows.nth(above) {
-                        f.render_widget(Line::styled(heading, Style::new().dark_gray().bold()), row);
+                        f.render_widget(Line::styled(heading, DIM.bold()), row);
                     }
                     for (i, row) in (next..next + count).zip(rows.by_ref()) {
                         f.render_widget(line(i, row, pad), row);
@@ -4261,17 +4031,16 @@ impl App {
             self.draw_models(f, Rect { height: area.bottom().saturating_sub(help.y), ..help }, p);
             return;
         }
-        if let Some((t, title, hit)) = opts {
+        if let Some((t, title)) = opts {
             // The list gave up rows for this: it comes back as it was.
             pane.top = before;
             self.setup.take();
-            self.draw_opts(f, help, t, &mut about, &title, hit);
+            self.draw_opts(f, help, t, &mut about, title);
             return;
         }
         let help_text = FIELDS[sel].0.help(&self.cfg);
         about.show(help_text);
-        let text = wrap_rows(help_text, width).into_iter().map(|l| Row::from(l).style(Style::new().dark_gray())).collect();
-        self.text_box(f, help, "About this setting", &[], PAGE_KEYS, text, &mut about);
+        self.text_box(f, help, "About this setting", &[], PAGE_KEYS, dim_rows(help_text, width), &mut about);
         self.text_box(f, perms, "Setup", &[], PAGE_KEYS, setup, &mut self.setup.borrow_mut());
     }
 
@@ -4283,35 +4052,32 @@ impl App {
             Span::styled(format!("{mark} "), style.bold())
         };
         let p = &self.perms;
-        let note = Line::styled(cube_core::os::PERM_NOTE, Style::new().dark_gray());
-        let log = Line::styled(format!("Log: {}", self.log_path), Style::new().dark_gray());
-        if p.ready() {
-            let mut lines = vec![Line::from(vec![mark(true), Span::raw("Ready")])];
-            // There the note is about apps no check can see.
-            if cfg!(windows) {
-                lines.push(note);
-            }
-            lines.push(log);
-            return lines.iter().flat_map(|l| wrap_line(l, width)).collect();
-        }
-        let mut lines = vec![
-            Line::from(vec![mark(p.ax), Span::raw(cube_core::os::PERM_AX)]),
-            Line::from(vec![mark(p.screen), Span::raw(cube_core::os::PERM_SCREEN)]),
-            Line::from(vec![mark(p.input), Span::raw(cube_core::os::PERM_INPUT)]),
-            Line::from(vec![mark(p.key != KeySource::Missing), Span::raw(p.key.describe())]),
-            note,
-            log,
-        ];
+        let checks = if p.ready() {
+            vec![(true, "Ready".to_string())]
+        } else {
+            vec![
+                (p.ax, cube_core::os::PERM_AX.into()),
+                (p.screen, cube_core::os::PERM_SCREEN.into()),
+                (p.input, cube_core::os::PERM_INPUT.into()),
+                (p.key != KeySource::Missing, p.key.describe()),
+            ]
+        };
+        let mut lines: Vec<Line> = checks.into_iter().map(|(ok, text)| Line::from(vec![mark(ok), Span::raw(text)])).collect();
         if let Some(cmd) = &p.capture_fix {
             lines.insert(2, Line::from(vec![mark(false), Span::raw("Enable direct window capture with this command, then press r: "), Span::styled(cmd.clone(), Style::new().yellow())]));
         }
+        // Once ready, it is about apps no check can see.
+        if !p.ready() || cfg!(windows) {
+            lines.push(Line::styled(cube_core::os::PERM_NOTE, DIM));
+        }
+        lines.push(Line::styled(format!("Log: {}", self.log_path), DIM));
         lines.iter().flat_map(|l| wrap_line(l, width)).collect()
     }
 
     /// A model's endpoint, key, ID and options, wrapped to `width` columns.
-    fn model_text(&self, p: &ModelPanel, width: usize) -> OptsText {
+    fn model_text(&self, p: &Panel, role: Role, width: usize) -> OptsText {
         const LABEL: usize = 23;
-        let (c, role, parts) = (&self.cfg, p.role, Part::all());
+        let (c, parts) = (&self.cfg, Part::all());
         let room = width.saturating_sub(LABEL).max(1);
         let mut rows = vec![];
         let mut at = 0..0;
@@ -4331,7 +4097,7 @@ impl App {
                     {
                         value += &format!(". Couldn’t list models: {e}");
                     }
-                    let value = wrap(&if on && part.steps() { format!("‹ {value} ›") } else { value }, room);
+                    let value = wrap(&arrows(on && part.steps(), value), room);
                     if on {
                         at = first..first + value.len();
                     }
@@ -4339,16 +4105,15 @@ impl App {
                 }
             };
             for (n, value) in value.into_iter().enumerate() {
-                let label = if n == 0 { format!(" {} {:<20}", if on { "▸" } else { " " }, part.label()) } else { " ".repeat(LABEL) };
+                let label = if n == 0 { row_label(on, part.label(), LABEL - 3) } else { " ".repeat(LABEL) };
                 let mut spans = vec![Span::raw(label)];
-                spans.extend(value.spans.into_iter().map(|span| span.patch_style(Style::new().cyan())));
+                spans.extend(cyan(value));
                 rows.push((i, Line::from(spans)));
             }
         }
-        let dim = Style::new().dark_gray();
         let sends = wrap_line(&self.sends(role), width);
         let most = tallest(Part::helps(role), width) + 1 + sends.len();
-        let mut about: Vec<Row> = wrap_rows(parts[p.sel].help(c, role), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
+        let mut about = dim_rows(parts[p.sel].help(c, role), width);
         about.push(Line::default().into());
         about.extend(sends);
         OptsText { rows, at, about, most }
@@ -4366,28 +4131,20 @@ impl App {
             Protocol::OpenAi => "chat/completions",
             Protocol::Anthropic => "Messages",
         };
-        Line::from(vec![Span::styled(format!("Sends ({shape}): "), Style::new().dark_gray()), Span::raw(serde_json::Value::Object(sends).to_string())])
+        Line::from(vec![Span::styled(format!("Sends ({shape}): "), DIM), Span::raw(serde_json::Value::Object(sends).to_string())])
     }
 
     /// The tools, on or off, wrapped to `width` columns.
     fn tools_text(&self, sel: usize, width: usize) -> OptsText {
-        const LABEL: usize = 14;
-        let mut rows = vec![];
-        for (i, &(name, _)) in cube_core::config::TOOLS.iter().enumerate() {
-            let on = i == sel;
+        let rows = TOOLS.iter().enumerate().map(|(i, &(name, _))| {
             let value = if self.cfg.tool_on(name) { "On" } else { "Off" };
-            let value = if on { format!("‹ {value} ›") } else { value.into() };
-            let label = format!(" {} {name:<width$}", if on { "▸" } else { " " }, width = LABEL - 3);
-            rows.push((i, Line::from(vec![Span::raw(label), Span::styled(value, Style::new().cyan())])));
-        }
-        let dim = Style::new().dark_gray();
-        let about = wrap_rows(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
-        let most = tallest(cube_core::config::TOOLS.iter().map(|t| tool_help(t.0)), width);
-        OptsText { rows, at: sel..sel + 1, about, most }
+            Line::from(vec![Span::raw(row_label(i == sel, name, 11)), Span::styled(arrows(i == sel, value.into()), CYAN)])
+        });
+        OptsText::one_line_each(rows.collect(), sel, dim_rows(tool_help(TOOLS[sel].0), width), tallest(TOOLS.iter().map(|t| tool_help(t.0)), width))
     }
 
     /// What commands may do: a level for each privilege, then what is open besides.
-    fn access_text(&self, p: &AccessPanel, width: usize) -> OptsText {
+    fn access_text(&self, p: &Panel, width: usize) -> OptsText {
         let all = access_rows();
         let label = |row: AccessRow| match row {
             AccessRow::Each => "Run commands",
@@ -4396,76 +4153,68 @@ impl App {
         };
         let pad = all.iter().map(|r| label(*r).len()).max().unwrap_or(0) + 2;
         let mut also = self.cfg.shell_also.clone();
-        let dim = Style::new().dark_gray();
         let mut rows = vec![];
         for (i, &row) in all.iter().enumerate() {
             let on = i == p.sel;
-            let label = label(row);
-            let label = format!(" {} {label:<pad$}", if on { "▸" } else { " " });
+            let label = row_label(on, label(row), pad);
             let room = width.saturating_sub(label.width());
             let (value, style) = match (row, level_of(&self.cfg, row)) {
                 (AccessRow::List(i), _) => {
                     let list = ALSO[i].3(&mut also).join(", ");
-                    (if list.is_empty() { "None".into() } else { ellipsize(&list, room) }, Style::new().cyan())
+                    (if list.is_empty() { "None".into() } else { ellipsize(&list, room) }, CYAN)
                 }
-                (_, None) => (ellipsize(NOT_LIMITED, room), dim),
+                (_, None) => (ellipsize(NOT_LIMITED, room), DIM),
                 (_, Some(level)) => {
-                    let level = level.label();
                     let undoes = matches!(row, AccessRow::Level(p) if self.cfg.shell_access.undoes(p).is_some());
-                    let mark = if undoes { "  !" } else { "" };
-                    (if on { format!("‹ {level} ›{mark}") } else { format!("{level}{mark}") }, if undoes { Style::new().yellow() } else { Style::new().cyan() })
+                    let (mark, style) = if undoes { ("  !", Style::new().yellow()) } else { ("", CYAN) };
+                    (arrows(on, level.label().into()) + mark, style)
                 }
             };
             let mut spans = vec![Span::raw(label)];
             match &p.edit {
-                Some(ed) if on => spans.extend(ed.scrolled(room).spans.into_iter().map(|s| s.patch_style(Style::new().cyan()))),
+                Some(ed) if on => spans.extend(cyan(ed.scrolled(room))),
                 _ => spans.push(Span::styled(value, style)),
             }
-            rows.push((i, Line::from(spans)));
+            rows.push(Line::from(spans));
         }
-        let about: Vec<Row> = wrap_rows(&access_help(&self.cfg, all[p.sel]), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
         // The longest there can be: a warning on top of the help.
         let mut open = self.cfg.clone();
         Privilege::ALL.into_iter().skip(1).for_each(|p| open.shell_access.set(p, Level::Allow));
         let most = all.iter().map(|r| wrap(&access_help(&open, *r), width).len()).max().unwrap_or(0) + 1;
-        OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
+        OptsText::one_line_each(rows, p.sel, dim_rows(&access_help(&self.cfg, all[p.sel]), width), most)
     }
 
     /// Cube's rules, yours, then the row for adding one.
-    fn security_text(&self, p: &SecurityPanel, width: usize, pane: &mut Pane) -> OptsText {
+    fn security_text(&self, p: &Panel, width: usize, pane: &mut Pane) -> OptsText {
         const PATTERNS: &str = "Use a Rust regular expression. Add (?i) to ignore case. Cube also checks each line without spaces.";
         const UNTIL: &str = "The rule extends through the Until match or to the bottom of the screen.";
         let rules = self.cfg.rules();
         // Leave room for the selection mark, the gap and “‹ Redact ›”.
         let names = rules.iter().map(|r| r.name.width()).max().unwrap_or(0).min(width.saturating_sub(15));
-        let cyan = Style::new().cyan();
         let mut rows = vec![];
         for i in 0..=rules.len() {
             let on = i == p.sel;
-            let mark = if on { " ▸ " } else { "   " };
-            let mut spans = vec![Span::raw(mark)];
-            if on && let Some(edit) = &p.edit {
-                let label = match edit.field {
+            let mut spans = vec![Span::raw(row_label(on, "", 0))];
+            if on && let Some(ed) = &p.edit {
+                let label = match p.field {
                     RuleField::Name => "Name  ",
                     RuleField::Pattern => "Pattern  ",
                     RuleField::Until => "Until (optional)  ",
                 };
                 spans.push(Span::raw(label));
-                let room = width.saturating_sub(mark.width() + label.width());
-                spans.extend(edit.ed.scrolled(room).spans.into_iter().map(|s| s.patch_style(cyan)));
+                spans.extend(cyan(ed.scrolled(width.saturating_sub(3 + label.width()))));
             } else if let Some(rule) = rules.get(i) {
                 let name = ellipsize(&rule.name, names);
                 let gap = " ".repeat(names.saturating_sub(name.width()) + 2);
-                let action = rule.action.label();
-                spans.push(Span::raw(format!("{name}{gap}")));
-                spans.push(Span::styled(if on { format!("‹ {action} ›") } else { action.into() }, cyan));
+                spans.push(Span::raw(name + &gap));
+                spans.push(Span::styled(arrows(on, rule.action.label().into()), CYAN));
             } else {
                 spans.push(Span::raw("+ Add a rule"));
             }
-            rows.push((i, Line::from(spans)));
+            rows.push(Line::from(spans));
         }
         let mut lines = vec![];
-        let note = match p.edit.as_ref().map(|edit| edit.field) {
+        let note = match p.edit.as_ref().map(|_| p.field) {
             Some(RuleField::Name) => "Leave blank to use the pattern as the name.",
             Some(RuleField::Until) => {
                 lines.extend(wrap_rows("Leave empty to cover only the match.", width));
@@ -4484,14 +4233,13 @@ impl App {
         };
         lines.extend(wrap_rows(note, width));
         pane.show(&lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
-        let dim = Style::new().dark_gray();
-        let about: Vec<_> = lines.into_iter().map(|l| Row::from(l).style(dim)).collect();
+        let about = lines.into_iter().map(|l| Row::from(l).style(DIM)).collect();
         let most = 2 + wrap(UNTIL, width).len() + tallest(Action::ALL.iter().map(|a| a.describe()), width);
-        OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
+        OptsText::one_line_each(rows, p.sel, about, most)
     }
 
     /// A settings panel, with what the selected row does.
-    fn draw_opts(&self, f: &mut Frame, area: Rect, t: OptsText, about: &mut Pane, title: &str, hit: fn(usize) -> Hit) {
+    fn draw_opts(&self, f: &mut Frame, area: Rect, t: OptsText, about: &mut Pane, title: &str) {
         let inner = panel("").inner(area);
         // Too short for both, the options and the text about them each get
         // what the other leaves, and at least half.
@@ -4510,7 +4258,7 @@ impl App {
             if line.spans.last().is_some_and(|s| s.content.ends_with(" ›")) {
                 self.hit(Rect { x: row.x + line.width().saturating_sub(2) as u16, width: 2, ..row }.intersection(row), Hit::Key(KeyCode::Right, KeyModifiers::NONE));
             }
-            self.hit(row, hit(i));
+            self.hit(row, Hit::Row(i));
             f.render_widget(line, row);
         }
         about.fit(text, text.height as usize, t.about.len());
@@ -4525,68 +4273,48 @@ impl App {
     /// The endpoint's models under the settings, filtered by what you type.
     fn draw_models(&self, f: &mut Frame, area: Rect, p: &Picker) {
         let current = self.cfg.model_of(p.role);
-        let room = area.height.saturating_sub(2) as usize;
-        let dim = Style::new().dark_gray();
         let (title, lines) = match self.models(p.role) {
-            Models::Loading => ("Models (loading)".into(), vec![Line::from(Span::styled("Press Enter to use what you type.", dim))]),
+            Models::Loading => ("Models (loading)".into(), vec![Line::from(Span::styled("Press Enter to use what you type.", DIM))]),
             Models::Failed(e) => {
-                let lines = [Line::from(e), Line::from(""), Line::styled("Type a model ID and press Enter.", dim)];
-                let rows = lines.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
+                let lines = [Line::from(e), Line::from(""), Line::styled("Type a model ID and press Enter.", DIM)];
+                let rows = lines.iter().flat_map(|l| wrap_line(l, text_width(area))).collect();
                 return self.boxed(f, area, "Models (couldn’t list them)", rows);
             }
             Models::Ready(all) => {
                 let matches = p.matches(&all);
                 let at = p.selected(&matches, &current);
-                let top = (at + 1).saturating_sub(room);
-                let inner = panel("").inner(area);
-                let mut lines: Vec<Line> = matches
-                    .iter()
-                    .enumerate()
-                    .skip(top)
-                    .take(room)
-                    .map(|(i, m)| {
-                        self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Model(i));
-                        let mark = if **m == current { cube_core::os::YES } else { " " };
-                        let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
-                        Line::from(Span::styled(format!("{mark} {m}"), style))
-                    })
-                    .collect();
+                let mut lines = self.list_lines(area, &matches, at, Hit::Model, |m, _| {
+                    let mark = if **m == current { cube_core::os::YES } else { " " };
+                    format!("{mark} {m}")
+                });
                 if matches.is_empty() {
-                    lines.push(Line::from(Span::styled(format!("No match. Press Enter to use “{}” as the model ID.", p.filter.value().trim()), dim)));
+                    lines.push(Line::from(Span::styled(format!("No match. Press Enter to use “{}” as the model ID.", p.filter.value().trim()), DIM)));
                 }
-                let title = if matches.len() == all.len() { format!("Models ({})", all.len()) } else { format!("Models ({} of {})", matches.len(), all.len()) };
-                (title, lines)
+                (match_count("Models", matches.len(), all.len()), lines)
             }
         };
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(&title)), area);
     }
 
     fn draw_sessions(&self, f: &mut Frame, area: Rect, p: &SessionPicker, s: &Shared) {
-        let dim = Style::new().dark_gray();
-        let (title, ed) = match &p.doing {
-            Doing::Renaming(ed) => ("New title", ed),
+        let (title, ed) = match &p.rename {
+            Some(ed) => ("New title", ed),
             _ => ("Search", &p.filter),
         };
         let (height, lines_shown, typed) = input_box(ed, area.width, 1);
         let title = with_facts(title, lines_shown);
         let [list, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(height)]).areas(area);
-        let room = list.height.saturating_sub(2) as usize;
-        let inner = panel("").inner(list);
         let all = p.list.lock().unwrap().as_ref().map(Vec::len);
         let found = p.matches().unwrap_or_default();
         let open = s.session().0;
         let at = p.sel.min(found.len().saturating_sub(1));
-        let top = (at + 1).saturating_sub(room);
-        let mut rows: Vec<Row> = vec![];
-        for (i, s) in found.iter().enumerate().skip(top).take(room) {
-            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Session(i));
+        let lines = self.list_lines(list, &found, at, Hit::Session, |s, width| {
             let mark = if s.id == open { cube_core::os::YES } else { " " };
             let facts = format!("{mark} {}  {:>7}  ", clock::stamp(s.used), sessions::size(s.bytes));
             let facts = if s.held && s.id != open { facts + "In another Cube  " } else { facts };
-            let title = ellipsize(title_shown(&s.title), (inner.width as usize).saturating_sub(2 + facts.width()));
-            let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            rows.push(Line::from(Span::styled(facts + &title, style)).into());
-        }
+            let room = width.saturating_sub(2 + facts.width());
+            facts + &ellipsize(title_shown(&s.title), room)
+        });
         let say = match all {
             None => Some("Reading the sessions…"),
             Some(0) if !self.cfg.save_sessions => Some("No saved sessions. Save sessions is off in Settings."),
@@ -4594,8 +4322,8 @@ impl App {
             Some(_) if found.is_empty() => Some("No title matches."),
             _ => None,
         };
-        rows.extend(say.map(|s| Line::styled(s, dim).into()));
-        let count = all.map_or("Sessions".into(), |all| if found.len() == all { format!("Sessions ({all})") } else { format!("Sessions ({} of {all})", found.len()) });
+        let rows = lines.into_iter().chain(say.map(|s| Line::styled(s, DIM))).map(Row::from).collect();
+        let count = all.map_or("Sessions".into(), |all| match_count("Sessions", found.len(), all));
         self.boxed(f, list, &count, rows);
         self.boxed(f, input, &title, typed);
     }
@@ -4603,38 +4331,19 @@ impl App {
     /// Your messages, and under them the selected one in full with what going
     /// back does and doesn't do.
     fn draw_rewind(&self, f: &mut Frame, area: Rect, p: &RewindPicker, s: &Shared) {
-        let width = area.width.saturating_sub(4) as usize;
-        let dim = Style::new().dark_gray();
+        let width = text_width(area);
         let mut says = vec!["Only the conversation goes back. Files, windows and anything sent stay as they are."];
         says.push(if self.cfg.save_sessions { "It goes on in a new session. This one stays as it is, under Ctrl+S." } else { "It goes on in a new session. This one isn’t saved and will be lost." });
         if s.background.is_some() || matches!(s.state, State::Running(_)) {
             says.push("The shell command still running will be stopped.");
         }
-        let says: Vec<Row> = says.into_iter().flat_map(|t| wrap_rows(t, width)).map(|r| Row::from(r).style(dim)).collect();
-        // The message gives up rows first: what it means has to show.
-        let most = (area.height as usize).saturating_sub(3 + 2 + says.len()).min(INPUT_ROWS as usize);
+        let says = says.into_iter().flat_map(|t| dim_rows(t, width)).collect();
         let text = p.selected().map(|p| p.texts.join("\n")).unwrap_or_default();
-        let mut rows: Vec<Row> = text.lines().flat_map(|l| wrap_rows(l, width)).map(Row::from).collect();
-        if rows.len() > most {
-            rows.truncate(most);
-            if let Some(last) = rows.last_mut() {
-                let cut = format!("{} …", last.line);
-                *last = Line::from(ellipsize(&cut, width)).into();
-            }
-        }
-        rows.extend(says);
-        let [list, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(rows.len() as u16 + 2)]).areas(area);
-        let inner = panel("").inner(list);
-        let room = inner.height as usize;
-        let top = (p.sel + 1).saturating_sub(room);
-        let mut lines = vec![];
-        for (i, point) in p.points.iter().enumerate().skip(top).take(room) {
-            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Point(i));
-            let style = if i == p.sel { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            let text = ellipsize(&format!("{}  {}", point.clock, one_line(&point.texts.join(" · "))), inner.width as usize);
-            lines.push(Line::from(Span::styled(text, style)).into());
-        }
-        self.boxed(f, list, "Go back to before (newest first)", lines);
+        let (list, about, rows) = preview(area, &text, says);
+        let lines = self.list_lines(list, &p.points, p.sel, Hit::Point, |point, width| {
+            ellipsize(&format!("{}  {}", point.clock, one_line(&point.texts.join(" · "))), width)
+        });
+        self.boxed(f, list, "Go back to before (newest first)", lines.into_iter().map(Row::from).collect());
         self.boxed(f, about, "This message", rows);
     }
 
@@ -4649,7 +4358,7 @@ impl App {
             });
             let facts: Vec<String> = facts.collect();
             let rows = p.rows.borrow();
-            let nothing = Row::from(Line::styled("Nothing yet.", Style::new().dark_gray()));
+            let nothing = Row::from(Line::styled("Nothing yet.", DIM));
             let none = (rows.len() == 0).then_some(&nothing);
             let mut pane = p.log.borrow_mut();
             // At the end it stays there as more comes.
@@ -4662,7 +4371,7 @@ impl App {
         }
         let at = p.sel.min(s.agents.len().saturating_sub(1));
         let Some(chosen) = s.agents.get(at) else {
-            return self.boxed(f, area, "Agents", vec![Line::styled("No background agents in this session.", Style::new().dark_gray()).into()]);
+            return self.boxed(f, area, "Agents", vec![Line::styled("No background agents in this session.", DIM).into()]);
         };
         let doing = match &chosen.doing {
             Working::Running(cmd) => format!("Running: {}", command_line(cmd)),
@@ -4670,19 +4379,7 @@ impl App {
             Working::Ended(_) => "Not at work. Cube can send it a message to let it go on where it left off.".into(),
             other => format!("{}.", capitalized(&other.label())),
         };
-        let doing: Vec<Row> = wrap_rows(&doing, width).into_iter().map(|r| Row::from(r).style(Style::new().dark_gray())).collect();
-        // The task gives up rows first.
-        let most = (area.height as usize).saturating_sub(3 + 2 + doing.len()).min(INPUT_ROWS as usize);
-        let mut rows: Vec<Row> = chosen.task.lines().flat_map(|l| wrap_rows(l, width)).map(Row::from).collect();
-        if rows.len() > most {
-            rows.truncate(most);
-            if let Some(last) = rows.last_mut() {
-                let cut = format!("{} …", last.line);
-                *last = Line::from(ellipsize(&cut, width)).into();
-            }
-        }
-        rows.extend(doing);
-        let [list, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(rows.len() as u16 + 2)]).areas(area);
+        let (list, about, rows) = preview(area, &chosen.task, dim_rows(&doing, width));
         let inner = panel("").inner(list);
         // The headings go first in a short window.
         let headed = inner.height > 1;
@@ -4703,20 +4400,19 @@ impl App {
         let shown = (0..=columns.len()).rev().find(|&n| left(n) >= states.min(16)).unwrap_or(0);
         let state = states.min(left(shown));
         let cells = |cell: &dyn Fn(usize) -> String| (0..shown).map(|n| format!("  {:>w$}", cell(n), w = widths[n])).collect::<String>();
-        let dim = Style::new().dark_gray();
         let mut lines = vec![];
         if headed {
-            lines.push(Line::styled(format!("  {:<names$}  {:<state$}{}", "Agent", "State", cells(&|n| columns[n].0.into())), dim).into());
+            lines.push(Line::styled(format!("  {:<names$}  {:<state$}{}", "Agent", "State", cells(&|n| columns[n].0.into())), DIM).into());
         }
-        for (i, a) in s.agents.iter().enumerate().skip(top).take(room) {
-            self.hit(Rect { y: inner.y + lines.len() as u16, height: 1, ..inner }.intersection(inner), Hit::Agent(i));
+        for ((i, a), row) in s.agents.iter().enumerate().skip(top).zip(inner.rows().skip(lines.len())) {
+            self.hit(row, Hit::Agent(i));
             let (mark, style) = if i == at { ("▸", Style::new().cyan().bold()) } else { (" ", Style::new()) };
             let label = ellipsize(&a.doing.label(), state);
             let gap = " ".repeat(state.saturating_sub(label.width()));
             let line = vec![
                 Span::styled(format!("{mark} {:<names$}  ", a.name), style),
                 Span::styled(label, agent_style(&a.doing)),
-                Span::styled(gap + &cells(&|n| columns[n].1[i].clone()), dim),
+                Span::styled(gap + &cells(&|n| columns[n].1[i].clone()), DIM),
             ];
             lines.push(Line::from(line).into());
         }
@@ -4726,50 +4422,53 @@ impl App {
     }
 
     fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let h = |s: &str| Line::from(Span::styled(s.to_string(), Style::new().bold()));
-        let mut t = vec![
-            h("Getting started"),
-            Line::from("Choose an endpoint and model in Settings. Add a key if your provider requires one. Cube waits for your first message before looking at your screen."),
-            Line::from(""),
-            h("Messages"),
-            Line::from("Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act."),
-            Line::from("Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction. With the computer tool off, it only sends your message."),
-            Line::from("After a reply, the empty message box can suggest your next message. → puts it in the box, to change or send. Turn Suggest messages off in Settings to stop that."),
-            Line::from("Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path."),
-            Line::from("Cube starts in a new session, saved once you send a message. Ctrl+S opens, renames or deletes older ones, and Ctrl+L starts another new one."),
-            Line::from("Cube works in the folder you start it in: shell commands run there, and it follows the AGENTS.md there. Before your first message, /cd chooses another: the list begins with the last five you worked in, then what is in the folder you are in. Type part of a folder’s name to find it, there or in your home folder, Tab to look inside, Enter to work there."),
-            Line::from("You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first."),
-            Line::from("Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only."),
-            Line::from(""),
-            h("What the model sees"),
-            Line::from("Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). Each look sends the model a screenshot, screen text, available controls and recent context."),
-            Line::from(""),
-            h("Desktop actions"),
-            Line::from("Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan."),
-            Line::from(cube_core::os::INPUT_STOPS_ACTIONS),
-            Line::from("Cube doesn’t ask before it clicks or types. Shell requests can be approved one at a time or for the session."),
-            Line::from(""),
-            h("Background agents"),
-            Line::from("With the agents tool on, Cube can hand tasks to agents that work on their own while it goes on with you. They run shell commands, and take turns on the computer if Capture scope isn’t Active window. Nobody acts while you do, and what Cube itself does on screen goes first."),
-            Line::from("They only talk to Cube, which tells you what comes of it. /agents shows what each did, and stops one. Quitting or opening another session stops them all."),
-            Line::from(""),
-            h("Pause and resume"),
-            Line::from(format!("Press Esc on the main screen or {}.", cube_core::os::PAUSE_LONG)),
-            Line::from("Pausing cancels the current look, closes open requests and stops actions before the next step."),
-            Line::from(cube_core::os::ESC_PAUSES),
-            Line::from(""),
-            h("Shortcuts"),
-            Line::from("Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit."),
-            Line::from("PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it."),
-            Line::from("Drag over text to copy it. Ctrl+O copies the open activity entry in full."),
-            Line::from(cube_core::os::SELECT_TEXT),
+        // “# ” before a heading.
+        let pause = format!("Press Esc on the main screen or {}.", cube_core::os::PAUSE_LONG);
+        let commands: Vec<String> = COMMANDS.iter().map(|c| format!("{}: {}", c.usage(), c.about)).collect();
+        let before = [
+            "# Getting started",
+            "Choose an endpoint and model in Settings. Add a key if your provider requires one. Cube waits for your first message before looking at your screen.",
+            "# Messages",
+            "Enter sends a message. While Cube is in front, it can reply without a screenshot, run shell commands if they’re on, or switch back to your app to act.",
+            "Ctrl+R switches to the app above the message box and acts right away. Leave the box empty to use your last instruction. With the computer tool off, it only sends your message.",
+            "After a reply, the empty message box can suggest your next message. → puts it in the box, to change or send. Turn Suggest messages off in Settings to stop that.",
+            "Ctrl+V pastes an image from the clipboard into your message, or Alt+V if your terminal keeps Ctrl+V for itself. You can also drop an image file on the terminal, or paste its path.",
+            "Cube starts in a new session, saved once you send a message. Ctrl+S opens, renames or deletes older ones, and Ctrl+L starts another new one.",
+            "Cube works in the folder you start it in: shell commands run there, and it follows the AGENTS.md there. Before your first message, /cd chooses another: the list begins with the last five you worked in, then what is in the folder you are in. Type part of a folder’s name to find it, there or in your home folder, Tab to look inside, Enter to work there.",
+            "You can run several Cubes at once, also over SSH. Each has its own session. Open one that is in another Cube to move it here: that Cube stops what it is doing in it, saves it and goes on in a new session. If a shell command is running there, Cube asks first.",
+            "Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only.",
+            "# Commands",
         ];
-        let at = t.iter().position(|l| l.to_string() == "What the model sees").unwrap_or(t.len());
-        let commands = COMMANDS.iter().map(|c| Line::from(format!("{}: {}", c.usage(), c.about)));
-        let literal = Line::from("Type / in the message box to choose one. A message that starts with a command’s name needs a space before it.");
-        t.splice(at..at, [h("Commands")].into_iter().chain(commands).chain([literal, Line::from("")]));
+        let after = [
+            "Type / in the message box to choose one. A message that starts with a command’s name needs a space before it.",
+            "# What the model sees",
+            "Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). Each look sends the model a screenshot, screen text, available controls and recent context.",
+            "# Desktop actions",
+            "Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan.",
+            cube_core::os::INPUT_STOPS_ACTIONS,
+            "Cube doesn’t ask before it clicks or types. Shell requests can be approved one at a time or for the session.",
+            "# Background agents",
+            "With the agents tool on, Cube can hand tasks to agents that work on their own while it goes on with you. They run shell commands, and take turns on the computer if Capture scope isn’t Active window. Nobody acts while you do, and what Cube itself does on screen goes first.",
+            "They only talk to Cube, which tells you what comes of it. /agents shows what each did, and stops one. Quitting or opening another session stops them all.",
+            "# Pause and resume",
+            &pause,
+            "Pausing cancels the current look, closes open requests and stops actions before the next step.",
+            cube_core::os::ESC_PAUSES,
+            "# Shortcuts",
+            "Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit.",
+            "PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it.",
+            "Drag over text to copy it. Ctrl+O copies the open activity entry in full.",
+            cube_core::os::SELECT_TEXT,
+        ];
+        let mut t = vec![];
+        for text in before.into_iter().chain(commands.iter().map(String::as_str)).chain(after) {
+            match text.strip_prefix("# ") {
+                Some(heading) => t.extend([Line::default(), Line::from(Span::styled(heading, Style::new().bold()))]),
+                None => t.push(Line::from(text)),
+            }
+        }
         self.hit(area, Hit::Key(KeyCode::Esc, KeyModifiers::NONE));
-        let lines = t.iter().flat_map(|l| wrap_line(l, area.width.saturating_sub(4) as usize)).collect();
+        let lines = t.iter().skip(1).flat_map(|l| wrap_line(l, text_width(area))).collect();
         self.text_box(f, area, "Using Cube", &[], "", lines, &mut self.help.borrow_mut());
     }
 
@@ -4796,7 +4495,7 @@ impl App {
         let [question, under] = self.update_areas(area);
         if matches!(o.state, Install::Running(_)) {
             let says = format!("Updating Cube to {}. It will restart when that’s done.", r.tag);
-            self.boxed(f, question, "Update", wrap_rows(&says, question.width.saturating_sub(4) as usize).into_iter().map(Row::from).collect());
+            self.boxed(f, question, "Update", wrap_rows(&says, text_width(question)).into_iter().map(Row::from).collect());
         }
         // Each step of an install starts at the top of its text.
         let (step, title, text) = match &o.state {
@@ -4804,7 +4503,7 @@ impl App {
             Install::Asked => ("asked", "What’s new", r.notes.trim()),
             Install::Running(_) => ("running", "What’s new", r.notes.trim()),
         };
-        let width = area.width.saturating_sub(4) as usize;
+        let width = text_width(area);
         let mut pane = self.update_view.borrow_mut();
         pane.show(step);
         let lines = match &o.state {
@@ -4815,6 +4514,24 @@ impl App {
             self.text_box(f, under, title, &[], PAGE_KEYS, lines, &mut pane);
         }
     }
+}
+
+/// A list above the selected message or task. The preview gives up rows
+/// first so the notes explaining it stay visible.
+fn preview(area: Rect, text: &str, notes: Vec<Row>) -> (Rect, Rect, Vec<Row>) {
+    let width = text_width(area);
+    let most = (area.height as usize).saturating_sub(3 + 2 + notes.len()).min(INPUT_ROWS as usize);
+    let mut rows: Vec<Row> = text.lines().flat_map(|l| wrap_rows(l, width)).map(Row::from).collect();
+    if rows.len() > most {
+        rows.truncate(most);
+        if let Some(last) = rows.last_mut() {
+            let cut = format!("{} …", last.line);
+            *last = Line::from(ellipsize(&cut, width)).into();
+        }
+    }
+    rows.extend(notes);
+    let [list, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(rows.len() as u16 + 2)]).areas(area);
+    (list, about, rows)
 }
 
 /// Columns for the text of a box that asks for a decision.
@@ -4868,6 +4585,21 @@ const COPY_TIP: &str = "Ctrl+O to copy";
 /// The width of the labels in the Now panel.
 const NOW_LABEL: usize = 14;
 
+/// The label of a setting, with a mark on the selected one.
+fn row_label(on: bool, label: &str, pad: usize) -> String {
+    format!(" {} {label:<pad$}", if on { "▸" } else { " " })
+}
+
+/// A value that ←→ step through, if they do.
+fn arrows(steps: bool, value: String) -> String {
+    if steps { format!("‹ {value} ›") } else { value }
+}
+
+/// The spans of a value, in its color.
+fn cyan(value: Line<'static>) -> impl Iterator<Item = Span<'static>> {
+    value.spans.into_iter().map(|span| span.patch_style(CYAN))
+}
+
 /// The request options as drawn.
 struct OptsText {
     /// Each row with the option it belongs to.
@@ -4883,6 +4615,9 @@ struct OptsText {
 }
 
 impl OptsText {
+    fn one_line_each(rows: Vec<Line<'static>>, sel: usize, about: Vec<Row>, most: usize) -> Self {
+        Self { rows: rows.into_iter().enumerate().collect(), at: sel..sel + 1, most: most.max(about.len()), about }
+    }
     /// The box that shows it all.
     fn height(&self) -> u16 {
         (self.rows.len() + 1 + self.most + 2) as u16
@@ -4902,11 +4637,10 @@ struct Told {
 /// if it is longer still.
 fn told(s: &Shared, width: usize, most: usize) -> Told {
     let usual = most.min(TOLD_ROWS);
-    let dim = Style::new().dark_gray();
     let said: Vec<_> = s.said.iter().chain(&s.sent).collect();
     if said.is_empty() {
         let start = "Send an instruction or a question about what’s on screen.";
-        return Told { title: "Your messages".into(), rows: vec![Line::styled(start, dim).into()], opens: false };
+        return Told { title: "Your messages".into(), rows: vec![Line::styled(start, DIM).into()], opens: false };
     }
     // Newest first, whole messages, until the rows run out.
     let read = said.len().saturating_sub(s.unread + s.sent.len());
@@ -4933,7 +4667,7 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
         }
         // From another day it has a date, which the column has no room for.
         let clocks = std::iter::once(at.rsplit(' ').next().unwrap_or(at)).chain(std::iter::repeat(""));
-        rows.splice(0..0, clocks.zip(wrapped).map(|(c, l)| Row::from(l).style(style).after(Span::styled(format!("{c:<9}"), dim))));
+        rows.splice(0..0, clocks.zip(wrapped).map(|(c, l)| Row::from(l).style(style).after(Span::styled(format!("{c:<9}"), DIM))));
         shown += 1;
     }
     let earlier = said.len() - shown;
@@ -4960,9 +4694,8 @@ fn agent_entry(e: ambient::Entry, width: usize) -> Vec<Row> {
     let more = if long { None } else { e.more };
     // Its name is in the title.
     let e = ambient::Entry { agent: None, more, ..e };
-    let dim = Style::new().dark_gray();
     match e.kind {
-        Kind::Look | Kind::Thought => entry_rows(&e, true, dim, width).into_iter().map(|r| r.style(dim)).collect(),
+        Kind::Look | Kind::Thought => entry_rows(&e, true, DIM, width).into_iter().map(|r| r.style(DIM)).collect(),
         kind => entry_rows(&e, true, kind_style(kind), width),
     }
 }
@@ -5003,11 +4736,11 @@ fn tagged(e: &ambient::Entry, body: Vec<Row>, tag_style: Style) -> Vec<Row> {
         _ => e.kind.label(),
     };
     let text_style = match e.kind {
-        Kind::Idle | Kind::Info | Kind::Files | Kind::Thought => Style::new().dark_gray(),
+        Kind::Idle | Kind::Info | Kind::Files | Kind::Thought => DIM,
         Kind::User => Style::new().green(),
         _ => Style::new(),
     };
-    let head = [Span::styled(format!("{} ", e.clock), Style::new().dark_gray()), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
+    let head = [Span::styled(format!("{} ", e.clock), DIM), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
     body.into_iter()
         .enumerate()
         .map(|(n, row)| {
@@ -5034,7 +4767,7 @@ fn agent_style(doing: &Working) -> Style {
         Working::Approval => Style::new().light_yellow(),
         Working::Paused => Style::new().yellow(),
         Working::Ended(Status::Finished) => Style::new().green(),
-        Working::Ended(_) => Style::new().dark_gray(),
+        Working::Ended(_) => DIM,
     }
 }
 
@@ -5048,18 +4781,7 @@ fn ellipsize(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w + 1 > width {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out.push('…');
-    out
+    text.chars().take(room_for(text.chars(), width)).chain(['…']).collect()
 }
 
 /// The same, but cut at the start: a path's end says the most.
@@ -5067,15 +4789,19 @@ fn ellipsize_start(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
-    let (mut from, mut used) = (text.len(), 0);
-    for (i, c) in text.char_indices().rev() {
-        used += c.width().unwrap_or(0);
-        if used + 1 > width {
-            break;
-        }
-        from = i;
-    }
-    format!("…{}", &text[from..])
+    let cut = text.chars().count() - room_for(text.chars().rev(), width);
+    std::iter::once('…').chain(text.chars().skip(cut)).collect()
+}
+
+/// How many of `chars` fit in `width` columns beside a "…".
+fn room_for(chars: impl Iterator<Item = char>, width: usize) -> usize {
+    let mut used = 0;
+    chars.take_while(|c| { used += c.width().unwrap_or(0); used < width }).count()
+}
+
+/// Text in gray, wrapped.
+fn dim_rows(text: &str, width: usize) -> Vec<Row> {
+    wrap_rows(text, width).into_iter().map(|l| Row::from(l).style(DIM)).collect()
 }
 
 /// Word-wrap to `width` columns. A word longer than a line is split.
@@ -5254,21 +4980,13 @@ mod tests {
             a.ask(Doubt::Quit((0..60).map(|i| format!("python3 -m http.server {}", 8000 + i)).collect()));
             a
         };
-        let drawn = |a: &App| {
-            let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
-            t.draw(|f| a.draw(f)).unwrap();
-            t.backend().to_string()
-        };
         let mut a = quitting();
-        let shown = drawn(&a);
-        for part in ["Quit Cube?", "http.server 8000", "↑↓ scroll (lines 1–", "y  Stop them and quit", "l  Leave them running and quit", "n  Cancel"] {
-            assert!(shown.contains(part), "{part} in\n{shown}");
-        }
+        shows(&sized(&a, 100, 20), &["Quit Cube?", "http.server 8000", "↑↓ scroll (lines 1–", "y  Stop them and quit", "l  Leave them running and quit", "n  Cancel"], &[]);
         assert!(a.key(KeyEvent::from(KeyCode::Char('x'))) && a.confirm.is_some(), "any other key does nothing");
         press_keys(&mut a, [KeyCode::PageDown; 10]);
-        assert!(drawn(&a).contains("http.server 8059"), "every one can be seen");
+        assert!(sized(&a, 100, 20).contains("http.server 8059"), "every one can be seen");
         assert!(a.key(KeyEvent::from(KeyCode::Esc)) && a.confirm.is_none());
-        assert!(drawn(&a).contains("Which one?"));
+        assert!(sized(&a, 100, 20).contains("Which one?"));
         for key in [KeyEvent::from(KeyCode::Char('y')), KeyEvent::from(KeyCode::Char('l')), ctrl_c] {
             assert!(!quitting().key(key), "{key:?} quits");
         }
@@ -5321,7 +5039,7 @@ mod tests {
     /// The panel of `role`'s model, at `part`.
     fn open_part(a: &mut App, role: Role, part: Part) {
         a.screen = settings(Field::Model(role));
-        a.model_panel = Some(ModelPanel { role, sel: Part::all().iter().position(|p| *p == part).unwrap(), edit: None });
+        a.panel = Some(Panel { sel: Part::all().iter().position(|p| *p == part).unwrap(), ..Panel::new(PanelOf::Model(role)) });
     }
 
     fn at_part(role: Role, part: Part) -> App {
@@ -5336,7 +5054,7 @@ mod tests {
     }
 
     fn typing(a: &App) -> bool {
-        a.model_panel.as_ref().is_some_and(|p| p.edit.is_some())
+        a.panel.as_ref().is_some_and(|p| p.edit.is_some())
     }
 
     fn press_keys(a: &mut App, codes: impl IntoIterator<Item = KeyCode>) {
@@ -5345,6 +5063,13 @@ mod tests {
 
     fn render(a: &App) -> String {
         sized(a, 110, 30)
+    }
+
+    /// All of `parts` are drawn, and none of `not`.
+    #[track_caller]
+    fn shows(out: &str, parts: &[&str], not: &[&str]) {
+        parts.iter().for_each(|p| assert!(out.contains(p), "no {p:?} in\n{out}"));
+        not.iter().for_each(|p| assert!(!out.contains(p), "{p:?} in\n{out}"));
     }
 
     #[test]
@@ -5363,8 +5088,7 @@ mod tests {
         let a = app(Screen::Home);
         a.shared.lock().state = State::Thinking;
         a.shared.lock().background = Some("cargo test --workspace".into());
-        let out = render(&a);
-        assert!(out.contains("THINKING") && out.contains("cargo test --workspace"), "{out}");
+        shows(&render(&a), &["THINKING", "cargo test --workspace"], &[]);
         a.shared.lock().background = None;
         assert!(!render(&a).contains("cargo test"));
     }
@@ -5377,8 +5101,7 @@ mod tests {
         a.shared.lock().folder = Some("/srv/some/long/way/down/to/Cube".into());
         assert!(render(&a).contains("╭ /srv/some/long/way/down/to/Cube (Ctrl+R to execute immediately in Firefox) ─"));
         // The path gives way, start first; then all of it.
-        let narrow = sized(&a, 65, 30);
-        assert!(narrow.contains("╭ …/way/down/to/Cube (Ctrl+R to execute immediately in Firefox)"), "{narrow}");
+        shows(&sized(&a, 65, 30), &["╭ …/way/down/to/Cube (Ctrl+R to execute immediately in Firefox)"], &[]);
         assert!(sized(&a, 47, 30).contains("╭ Ctrl+R to execute immediately in Firefox"));
         // The shortcut is still where it's clicked.
         type_text(&mut a, "go");
@@ -5391,8 +5114,7 @@ mod tests {
     fn a_suggested_message_is_yours_to_take() {
         let (mut a, rx) = app_with(Screen::Home);
         a.shared.lock().suggestion = Some("Any gaps left?".into());
-        let out = render(&a);
-        assert!(out.contains("Any gaps left?") && out.contains("→ use suggestion"), "{out}");
+        shows(&render(&a), &["Any gaps left?", "→ use suggestion"], &[]);
         press(&mut a, KeyCode::Enter);
         assert!(rx.try_recv().is_err(), "nothing is sent that you didn't take");
         type_text(&mut a, "no");
@@ -5416,8 +5138,7 @@ mod tests {
         a.cfg.set_tool("computer", false);
         a.shared.lock().target = "Firefox".into();
         a.shared.lock().state = State::Ready("Cube’s terminal has focus".into());
-        let out = render(&a);
-        assert!(out.contains("READY") && !out.contains("ON HOLD") && out.contains("╭ Enter to send ─") && !out.contains("Ctrl+R"), "{out}");
+        shows(&render(&a), &["READY", "╭ Enter to send ─"], &["ON HOLD", "Ctrl+R"]);
         let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
         a.key(ctrl_r);
         assert!(rx.try_recv().is_err() && a.flash.is_some(), "nothing to send");
@@ -5456,8 +5177,7 @@ mod tests {
 
     #[test]
     fn screens_render() {
-        let home = render(&app(Screen::Home));
-        assert!(home.contains("WAITING FOR IDLE") && home.contains("kindest option") && home.contains("Stopped desktop actions"));
+        shows(&render(&app(Screen::Home)), &["WAITING FOR IDLE", "kindest option", "Stopped desktop actions"], &[]);
         let (mut a, rx) = app_with(settings(Field::Quiet));
         let quiet = render(&a);
         assert!(quiet.contains("‹ 1.5 s ›"));
@@ -5471,40 +5191,24 @@ mod tests {
         a.screen = Screen::Help;
         assert!(render(&a).contains("Getting started"));
         a.screen = Screen::Home;
-        a.shared.lock().pending = Some(Approval {
-            id: 7,
-            scope: ambient::ApprovalScope::ShellCommand,
-            question: "Run this shell command?\nls".into(),
-            agent: None,
-        });
-        let shown = render(&a);
-        assert!(shown.contains("Approval required") && shown.contains("Allow once"));
-        let settle = |a: &App| a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+        ask(&a, 7, "Run this shell command?\nls");
+        shows(&render(&a), &["Approval required", "Allow once"], &[]);
         settle(&a);
-        a.key(KeyEvent::from(KeyCode::Char('x')));
+        press(&mut a, KeyCode::Char('x'));
         assert!(rx.try_recv().is_err());
-        a.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'y');
         assert!(rx.try_recv().is_err(), "Ctrl+Y isn't a yes");
-        a.key(KeyEvent::from(KeyCode::Char('y')));
+        press(&mut a, KeyCode::Char('y'));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 'y'))));
         // A command longer than the screen scrolls; the answer keys stay.
         let long: String = (1..=80).map(|i| format!("echo line {i}\n")).collect();
-        a.shared.lock().pending = Some(Approval {
-            id: 7,
-            scope: ambient::ApprovalScope::ShellCommand,
-            question: format!("Run this shell command?\n{long}"),
-            agent: None,
-        });
-        let shown = render(&a);
-        assert!(shown.contains("lines 1–") && shown.contains("this session") && !shown.contains("line 80"), "{shown}");
-        a.key(KeyEvent::from(KeyCode::PageDown));
-        press_keys(&mut a, [KeyCode::PageDown; 20]);
-        let end = render(&a);
-        let narrow = sized(&a, 60, 24);
-        assert!(narrow.contains("Allow all this session") && narrow.contains("Decline"), "{narrow}");
-        assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
+        ask(&a, 7, &format!("Run this shell command?\n{long}"));
+        shows(&render(&a), &["lines 1–", "this session"], &["line 80"]);
+        press_keys(&mut a, [KeyCode::PageDown; 21]);
+        shows(&render(&a), &["echo line 80", "of 81", "this session"], &[]);
+        shows(&sized(&a, 60, 24), &["Allow all this session", "Decline"], &[]);
         settle(&a);
-        a.key(KeyEvent::from(KeyCode::Char('s')));
+        press(&mut a, KeyCode::Char('s'));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         let row = |join, text: &str| (join, text.to_string());
         assert_eq!(wrap_hard("abcdef\n\nxy", 4), [row(Join::Break, "abcd"), row(Join::Split, "ef"), row(Join::Break, ""), row(Join::Break, "xy")]);
@@ -5516,18 +5220,10 @@ mod tests {
             s.unread = 1;
         }
         a.input = Editor::new("pick the second one");
-        let say = render(&a);
-        assert!(say.contains("Ctrl+R to execute immediately") && say.contains("pick the second one") && say.contains("skip the tutorial (queued for the next look)"));
+        shows(&render(&a), &["Ctrl+R to execute immediately", "pick the second one", "skip the tutorial (queued for the next look)"], &[]);
         let empty = app(Screen::Home);
         empty.shared.lock().said.clear();
-        let empty = render(&empty);
-        assert!(empty.contains("Your messages") && empty.contains("Send an instruction or a question"));
-        if std::env::var("SHOW").is_ok() {
-            for s in [Screen::Home, Screen::Settings { sel: 7 }, Screen::Help] {
-                println!("{}", render(&app(s)));
-            }
-            println!("{say}\n{empty}");
-        }
+        shows(&render(&empty), &["Your messages", "Send an instruction or a question"], &[]);
     }
 
     /// The Windows console draws a box for what its font lacks. These are all
@@ -5537,33 +5233,33 @@ mod tests {
     #[test]
     fn screens_use_characters_the_console_has() {
         const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’•…–—";
-        let mut screens = vec![app(Screen::Home), app(Screen::Help)];
+        let with = |screen: Screen, change: &dyn Fn(&mut App)| {
+            let mut a = app(screen);
+            change(&mut a);
+            a
+        };
+        let mut screens = vec![
+            app(Screen::Home),
+            app(Screen::Help),
+            at_part(Role::Cube, Part::Endpoint),
+            at_part(Role::Agents, Part::Endpoint),
+            with(Screen::Settings { sel: 0 }, &|a| (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false)),
+            with(Screen::Settings { sel: 0 }, &|a| {
+                list(a, Role::Cube, &[&a.cfg.model()]);
+                a.picker = Some(Picker { filter: Editor::default(), sel: None, role: Role::Cube });
+            }),
+            with(Screen::Home, &|a| ask(a, 7, &"ls\n".repeat(60))),
+            with(Screen::Home, &|a| {
+                log(a, Kind::Tell, REPORT);
+                press(a, KeyCode::Up);
+            }),
+            with(Screen::Home, &|a| a.input = Editor::new("/")),
+            with(Screen::Home, &|a| {
+                with_points(a);
+                a.open_rewind();
+            }),
+        ];
         screens.extend((0..FIELDS.len()).map(|sel| app(Screen::Settings { sel })));
-        let mut a = app(Screen::Settings { sel: 0 });
-        (a.perms.ax, a.perms.screen, a.perms.input) = (true, false, false);
-        screens.push(a);
-        let a = app(Screen::Home);
-        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "ls\n".repeat(60), agent: None });
-        screens.push(a);
-        let mut a = app(Screen::Settings { sel: 0 });
-        a.model_panel = Some(ModelPanel { role: Role::Cube, sel: 0, edit: None });
-        screens.push(a);
-        screens.push(at_part(Role::Agents, Part::Endpoint));
-        let mut a = app(Screen::Settings { sel: 0 });
-        list(&a, Role::Cube, &[&a.cfg.model()]);
-        a.picker = Some(Picker { filter: Editor::default(), sel: None, role: Role::Cube });
-        screens.push(a);
-        let mut a = app(Screen::Home);
-        a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
-        press(&mut a, KeyCode::Up);
-        screens.push(a);
-        let mut a = app(Screen::Home);
-        a.input = Editor::new("/");
-        screens.push(a);
-        let mut a = app(Screen::Home);
-        with_points(&mut a);
-        a.open_rewind();
-        screens.push(a);
         for a in &screens {
             let mut t = Terminal::new(TestBackend::new(110, 60)).unwrap();
             t.draw(|f| a.draw(f)).unwrap();
@@ -5578,8 +5274,7 @@ mod tests {
         let (mut a, rx) = app_with(Screen::Help);
         a.shared.lock().state = State::Question("Which file?".into());
         assert!(render(&a).contains("Which file?"));
-        type_text(&mut a, "Notes 2");
-        a.key(KeyEvent::from(KeyCode::Enter));
+        enter(&mut a, "Notes 2");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "Notes 2"));
         for key in [KeyCode::Esc, KeyCode::Enter] {
             assert!(a.key(KeyEvent::from(key)));
@@ -5605,11 +5300,10 @@ mod tests {
     #[test]
     fn typing_goes_to_cube_and_a_new_session_needs_one_press() {
         let (mut a, rx) = app_with(Screen::Home);
-        let k = |c, m| KeyEvent::new(c, m);
         for c in "q s".chars() {
-            assert!(a.key(k(KeyCode::Char(c), KeyModifiers::NONE)), "letters are typed, not commands");
+            assert!(a.key(KeyEvent::from(KeyCode::Char(c))), "letters are typed, not commands");
         }
-        a.key(k(KeyCode::Enter, KeyModifiers::NONE));
+        press(&mut a, KeyCode::Enter);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "q s"));
         // In the log at once, before the engine reads it.
         let last = a.shared.lock().log().back().cloned().unwrap();
@@ -5619,20 +5313,19 @@ mod tests {
         a.shared.lock().target = "Safari".into();
         assert!(render(&a).contains("╭ Ctrl+R to execute immediately in Safari ─"), "the box says where a run goes");
         type_text(&mut a, "go");
-        a.key(k(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'r');
         assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "go"));
         assert_eq!(a.input.value(), "", "sent, as with Enter");
-        a.key(k(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut a, KeyCode::Esc);
         assert!(a.shared.lock().pause.is_on() && rx.try_recv().is_err(), "Esc flips the switch, no message");
-        a.key(k(KeyCode::Char('x'), KeyModifiers::NONE));
-        a.key(k(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        type_text(&mut a, "x");
+        ctrl(&mut a, 'l');
         assert!(matches!(rx.try_recv(), Ok(Cmd::New(_))));
-        a.key(k(KeyCode::Tab, KeyModifiers::NONE));
-        a.key(k(KeyCode::Tab, KeyModifiers::NONE));
+        press_keys(&mut a, [KeyCode::Tab; 2]);
         assert!(matches!(a.screen, Screen::Help));
-        a.key(k(KeyCode::Tab, KeyModifiers::NONE));
+        press(&mut a, KeyCode::Tab);
         assert!(matches!(a.screen, Screen::Settings { .. }), "help goes back to the settings");
-        a.key(k(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut a, KeyCode::Esc);
         assert!(matches!(a.screen, Screen::Home) && a.input.value() == "x");
     }
 
@@ -5640,38 +5333,22 @@ mod tests {
     fn replies_and_looks_expand() {
         let mut a = app(Screen::Home);
         let reply = "Here's what's been going on in the GATEWAY group while you were away:\n1. Someone shared a build link.\n2. The release moved to Friday, after the demo.";
-        {
-            let mut s = a.shared.lock();
-            s.push_log(ambient::Entry::new("14:19:22", Kind::Tell, reply));
-            s.push_log(ambient::Entry::new("14:19:43", Kind::Hold, "Cube’s terminal has focus"));
-            // Older entries fell off: numbers, not positions, pick the entry.
-            s.drop_oldest();
-        }
+        log(&a, Kind::Tell, reply);
+        log(&a, Kind::Hold, "Cube’s terminal has focus");
+        // Older entries fell off: numbers, not positions, pick the entry.
+        a.shared.lock().drop_oldest();
         let closed = render(&a);
-        assert!(closed.contains("…") && !closed.contains("after the demo"), "{closed}");
-        a.key(KeyEvent::from(KeyCode::Up));
-        let open = render(&a);
-        assert!(open.contains("1. Someone shared a build link.") && open.contains("after the demo.") && open.contains("Cube’s terminal has focus"), "{open}");
+        shows(&closed, &["…"], &["after the demo"]);
+        press(&mut a, KeyCode::Up);
+        shows(&render(&a), &["1. Someone shared a build link.", "after the demo.", "Cube’s terminal has focus"], &[]);
         // Up again: the entry before it that opens, skipping short lines
         // of the other kinds.
-        a.key(KeyEvent::from(KeyCode::Up));
-        assert_eq!(a.expanded, Some(1 + 8));
-        a.key(KeyEvent::from(KeyCode::Up));
-        assert_eq!(a.expanded, Some(1 + 7), "your message opens too");
-        a.key(KeyEvent::from(KeyCode::Up));
-        assert_eq!(a.expanded, Some(1 + 4), "the step's line is cut");
-        a.key(KeyEvent::from(KeyCode::Up));
-        assert_eq!(a.expanded, Some(1 + 2));
-        press_keys(&mut a, [KeyCode::Up, KeyCode::Up]);
-        assert_eq!(a.expanded, Some(1 + 1), "stays on the oldest");
-        if std::env::var("SHOW").is_ok() {
-            a.expanded = Some(10);
-            println!("{}", render(&a));
-            a.expanded = Some(2);
+        for (id, why) in [(8, "a short line is skipped"), (7, "your message opens too"), (4, "the step's line is cut"), (2, "a look"), (1, "the oldest"), (1, "stays on the oldest")] {
+            press(&mut a, KeyCode::Up);
+            assert_eq!(a.expanded, Some(1 + id), "{why}");
         }
         // A short panel keeps the open entry in view and counts what's below.
-        let short = sized(&a, 110, 22);
-        assert!(short.contains("A dialogue with three replies") && short.contains("newer below"), "{short}");
+        shows(&sized(&a, 110, 22), &["A dialogue with three replies", "newer below"], &[]);
         press_keys(&mut a, [KeyCode::Down; 6]);
         assert_eq!(a.expanded, None);
         assert_eq!(render(&a), closed);
@@ -5683,23 +5360,18 @@ mod tests {
     #[test]
     fn replies_and_questions_show_markdown() {
         let mut a = app(Screen::Home);
-        a.shared.lock().push_log(ambient::Entry::new("14:19:22", Kind::Tell, REPORT));
-        let closed = render(&a);
-        assert!(closed.contains("reply   Builds Two failed overnight: Branch Result Why main ok beta"), "{closed}");
+        log(&a, Kind::Tell, REPORT);
+        shows(&render(&a), &["reply   Builds Two failed overnight: Branch Result Why main ok beta"], &[]);
         press(&mut a, KeyCode::Up);
         let open = sized(&a, 110, 45);
         let rows = ["reply   Builds ", "  Two failed overnight:", "  Branch  Result  Why ", "  main      ok ", "  beta    failed  the disk", "  • Free some space", "    • target is the biggest", "  │ Ask first."];
         assert!(rows.iter().all(|r| open.contains(r)) && !open.contains("**"), "{open}");
-        if std::env::var("SHOW").is_ok() {
-            println!("{open}");
-        }
-        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'o');
         assert_eq!(a.copy.take().as_deref(), Some(REPORT), "copied as written");
-        a.shared.lock().push_log(ambient::Entry::new("14:20:00", Kind::User, "keep **this**"));
+        log(&a, Kind::User, "keep **this**");
         assert!(sized(&a, 110, 45).contains("keep **this**"));
         a.shared.lock().state = State::Question("Which?\n- **this**\n- that".into());
-        let asked = render(&a);
-        assert!(asked.contains("│ • this ") && asked.contains("│ • that "), "{asked}");
+        shows(&render(&a), &["│ • this ", "│ • that "], &[]);
     }
 
     /// A long message of yours shows where it is cut, and opens in full;
@@ -5708,13 +5380,10 @@ mod tests {
     fn your_long_message_opens() {
         let mut a = app(Screen::Home);
         let said = "open SN360-4458 and rewrite its description: set up an Ubuntu 24 machine with every NGFW component, upgrade it to 26 LTS, rebuild openssl and squid, then run the regression suite";
-        a.shared.lock().push_log(ambient::Entry::new("14:05:00", Kind::User, said));
-        let closed = render(&a);
-        assert!(closed.contains("you     open SN360-4458") && closed.contains("…") && !closed.contains("regression suite"), "{closed}");
-        assert!(closed.contains("actions click t5"), "{closed}");
-        a.key(KeyEvent::from(KeyCode::Up));
-        let open = render(&a);
-        assert!(open.contains("then run the regression suite"), "{open}");
+        log(&a, Kind::User, said);
+        shows(&render(&a), &["you     open SN360-4458", "…", "actions click t5"], &["regression suite"]);
+        press(&mut a, KeyCode::Up);
+        shows(&render(&a), &["then run the regression suite"], &[]);
     }
 
     /// A line of any kind opens where it is cut, by click or ↑, and not
@@ -5795,7 +5464,7 @@ mod tests {
         let (from, end) = (spot(&a, "First quite"), spot(&a, "Second line."));
         let to = (end.0 + 11, end.1);
         point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
-        a.shared.lock().push_log(ambient::Entry::new("15:00:01", Kind::Info, "newer"));
+        log(&a, Kind::Info, "newer");
         assert!(!render(&a).contains("newer"), "the screen stays");
         point(&mut a, MouseEventKind::Drag(MouseButton::Left), to);
         let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -5806,14 +5475,14 @@ mod tests {
         assert_eq!(a.expanded, open);
         assert!(render(&a).contains("newer"));
         // The whole entry, by key or its tip.
-        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'o');
         assert_eq!(a.copy.take(), Some(said.clone()));
         tap(&mut a, "Ctrl+O to copy");
         assert_eq!(a.copy.take(), Some(said));
         // A click still closes it, and copies nothing.
         tap(&mut a, "First quite");
         assert_eq!((a.expanded, a.copy.take()), (None, None));
-        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'o');
         assert!(a.copy.is_none() && a.flash.is_some());
     }
 
@@ -5848,7 +5517,7 @@ mod tests {
         let from = spot(&a, "The guard");
         point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
         let command = format!("Run: {}\nthen\tstop", "abcdefghij".repeat(12));
-        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: command.clone(), agent: None });
+        ask(&a, 7, &command);
         a.tend_select();
         assert!(render(&a).contains("Approval required"));
         point(&mut a, MouseEventKind::Up(MouseButton::Left), (from.0 + 5, from.1));
@@ -5856,7 +5525,7 @@ mod tests {
         // One that came up since the last frame, before the button went down.
         a.shared.lock().pending = None;
         render(&a);
-        a.shared.lock().pending = Some(Approval { id: 8, scope: ambient::ApprovalScope::ShellCommand, question: command.clone(), agent: None });
+        ask(&a, 8, &command);
         point(&mut a, MouseEventKind::Down(MouseButton::Left), from);
         assert!(render(&a).contains("Approval required"));
         point(&mut a, MouseEventKind::Up(MouseButton::Left), from);
@@ -5911,8 +5580,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Compact(Some(t))) if t == "keep the file names"));
         // Chosen in the list, it is ready for its text, and runs without.
-        type_text(&mut a, "/com");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "/com");
         assert_eq!(a.input.value(), "/compact ");
         press(&mut a, KeyCode::Enter);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Compact(None))) && a.input.value().is_empty());
@@ -5922,8 +5590,7 @@ mod tests {
     fn a_command_forgets_the_images_of_its_text() {
         let (mut a, _rx) = app_with(Screen::Home);
         a.pasted = vec![(1, Arc::from([1]))];
-        a.input = Editor::new("/help");
-        press(&mut a, KeyCode::Enter);
+        run(&mut a, "/help");
         assert!(a.pasted.is_empty());
     }
 
@@ -5976,11 +5643,9 @@ mod tests {
         let here = cube_core::tools::launched().unwrap();
         let src = folders::resolve("src", &here).unwrap();
         // Chosen among the commands, it lists folders.
-        type_text(&mut a, "/cd");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "/cd");
         assert_eq!(a.input.value(), "/cd ");
-        let out = render(&a);
-        assert!(out.contains("╭ Folders") && out.contains("Enter work there"), "{out}");
+        shows(&render(&a), &["╭ Folders", "Enter work there"], &[]);
         type_text(&mut a, "sr");
         assert_eq!(a.slash_list(&a.shared.lock()).0.len(), 1);
         press(&mut a, KeyCode::Tab);
@@ -5990,8 +5655,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::WorkIn(f)) if f == src) && a.input.value().is_empty());
         assert!(render(&a).contains("Working in"));
         // Nothing found: what you typed stays, with why.
-        a.input = Editor::new("/cd no such folder");
-        press(&mut a, KeyCode::Enter);
+        run(&mut a, "/cd no such folder");
         assert!(rx.try_recv().is_err() && a.input.value() == "/cd no such folder");
         assert!(render(&a).contains("There is no folder"));
     }
@@ -6018,8 +5682,7 @@ mod tests {
         }
         assert!(render(&a).contains("line 19"));
         type_text(&mut a, "/");
-        let at = spot(&a, "/help");
-        click(&mut a, at);
+        tap(&mut a, "/help");
         assert_eq!((a.input.value().as_str(), a.expanded), ("/help", None));
         assert!(rx.try_recv().is_err(), "filled in, not run");
         a.input = Editor::new("/");
@@ -6047,35 +5710,29 @@ mod tests {
     #[test]
     fn rewinding_shows_what_it_does_and_hands_back_the_message() {
         let (mut a, rx) = app_with(Screen::Home);
-        let run = |a: &mut App| {
-            a.input = Editor::new("/rewind");
-            press(a, KeyCode::Enter);
-        };
         a.shared.lock().said.clear();
-        run(&mut a);
+        run(&mut a, "/rewind");
         assert!(matches!(a.screen, Screen::Home) && render(&a).contains("hasn’t read a message yet"));
         with_points(&mut a);
-        run(&mut a);
-        let out = render(&a);
-        assert!(out.contains("14:02:30  tidy [Image 3] up · and hurry") && out.contains("Files, windows and anything sent stay as they are."), "{out}");
-        assert!(out.contains("under Ctrl+S") && !out.contains("shell command still running"), "{out}");
+        run(&mut a, "/rewind");
+        shows(&render(&a), &["14:02:30  tidy [Image 3] up · and hurry", "Files, windows and anything sent stay as they are.", "under Ctrl+S"], &["shell command still running"]);
         a.shared.lock().background = Some("make".into());
         assert!(render(&a).contains("shell command still running will be stopped"));
         press(&mut a, KeyCode::Esc);
         assert!(matches!(a.screen, Screen::Home) && a.input.value().is_empty() && rx.try_recv().is_err());
-        run(&mut a);
+        run(&mut a, "/rewind");
         press(&mut a, KeyCode::Enter);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Rewind { look: 2, .. })));
         assert!(matches!(a.screen, Screen::Home) && a.input.value() == "tidy [Image 3] up and hurry");
         // The older one, by mouse: a click chooses it, the next goes. Its
         // text was a message then, and still is.
-        run(&mut a);
+        run(&mut a, "/rewind");
         tap(&mut a, "14:01:50");
         assert!(rx.try_recv().is_err());
         tap(&mut a, "14:01:50");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Rewind { look: 1, .. })) && a.input.value() == " /clear");
         // Summarized while you chose.
-        run(&mut a);
+        run(&mut a, "/rewind");
         press(&mut a, KeyCode::Down);
         a.shared.lock().rewind_points.remove(0);
         press(&mut a, KeyCode::Enter);
@@ -6102,13 +5759,8 @@ mod tests {
         let (mut a, _rx) = app_with(Screen::Home);
         assert!(!render(&a).contains("Computer"));
         with_agents(&mut a);
-        let out = render(&a);
-        assert!(out.contains("Agents        mail-search  using the computer        since ") && out.contains("  $0.013  Find the invoices and list t…"), "{out}");
-        assert!(out.contains("price-check  waiting for the computer  since ") && !out.contains("log-reader"), "{out}");
-        assert!(out.contains("Computer      mail-search: reading the invoice list (waiting: price-check)"), "{out}");
-        assert!(out.contains("Session"), "{out}");
-        let short = sized(&a, 110, 18);
-        assert!(short.contains("Agents        mail-search (using the computer), price-check (waiting for the computer)") && short.contains("Session"), "{short}");
+        shows(&render(&a), &["Agents        mail-search  using the computer        since ", "  $0.013  Find the invoices and list t…", "price-check  waiting for the computer  since ", "Computer      mail-search: reading the invoice list (waiting: price-check)", "Session"], &["log-reader"]);
+        shows(&sized(&a, 110, 18), &["Agents        mail-search (using the computer), price-check (waiting for the computer)", "Session"], &[]);
         // Cube has it, and why it says nothing of the screen meanwhile.
         a.shared.lock().computer.as_mut().unwrap().agent = None;
         assert!(render(&a).contains("Computer      Cube: reading the invoice list (waiting: price-check)"));
@@ -6120,16 +5772,11 @@ mod tests {
     #[test]
     fn the_agent_list_opens_logs_and_stops_agents() {
         let (mut a, _rx) = app_with(Screen::Home);
-        let run = |a: &mut App| {
-            a.input = Editor::new("/agents");
-            press(a, KeyCode::Enter);
-        };
-        run(&mut a);
+        run(&mut a, "/agents");
         assert!(matches!(a.screen, Screen::Home) && render(&a).contains("Turn agents on in Settings › Tools"), "{}", render(&a));
         with_agents(&mut a);
-        run(&mut a);
-        let out = render(&a);
-        assert!(out.contains("Agents (2 at work, $0.0") && out.contains("▸ mail-search  using the computer") && out.contains("  log-reader   finished ") && out.contains("12k / 128k") && out.contains("and list them"), "{out}");
+        run(&mut a, "/agents");
+        shows(&render(&a), &["Agents (2 at work, $0.0", "▸ mail-search  using the computer", "  log-reader   finished ", "12k / 128k", "and list them"], &[]);
         press_keys(&mut a, [KeyCode::Down, KeyCode::Down, KeyCode::Down]);
         assert!(render(&a).contains("let it go on where it left off"));
         ctrl(&mut a, 'd');
@@ -6138,8 +5785,7 @@ mod tests {
         tap(&mut a, "price-check");
         assert!(render(&a).contains("Compare three prices"));
         tap(&mut a, "price-check");
-        let out = render(&a);
-        assert!(out.contains("price-check (waiting for the computer, context 12k / 128k)") && out.contains("Nothing yet."), "{out}");
+        shows(&render(&a), &["price-check (waiting for the computer, context 12k / 128k)", "Nothing yet."], &[]);
         // The core has none by that name here: it says so.
         ctrl(&mut a, 'd');
         assert!(render(&a).contains("no agent \"price-check\" is running"), "{}", render(&a));
@@ -6167,9 +5813,7 @@ mod tests {
         for (agent, kind, text) in [(None, Kind::Tell, "I handed it off"), (Some("mail"), Kind::Agent, "mail started"), (Some("mail"), Kind::Shell, "rg invoice"), (Some("mail"), Kind::Info, "has the computer"), (Some("mail"), Kind::Error, "disk full")] {
             a.shared.lock().push_log(ambient::Entry { agent: agent.map(str::to_string), more: Some("more".into()), ..ambient::Entry::new("15:00:00", kind, text) });
         }
-        let out = render(&a);
-        assert!(out.contains("I handed it off") && out.contains("mail started") && out.contains("mail: disk full"), "{out}");
-        assert!(!out.contains("rg invoice") && !out.contains("has the computer"), "{out}");
+        shows(&render(&a), &["I handed it off", "mail started", "mail: disk full"], &["rg invoice", "has the computer"]);
         for id in [4, 1, 0] {
             press(&mut a, KeyCode::Up);
             assert_eq!(a.expanded, Some(first + id));
@@ -6251,18 +5895,14 @@ mod tests {
     #[test]
     fn a_key_that_comes_too_early_answers_nothing() {
         let (mut a, rx) = app_with(Screen::Home);
-        let ask = |a: &App, id, agent: &str| {
-            a.shared.lock().pending = Some(Approval { id, scope: ambient::ApprovalScope::ShellCommand, question: format!("Agent {agent} wants to run ls."), agent: None });
-        };
-        let settle = |a: &App| a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
-        ask(&a, 1, "mail");
+        ask(&a, 1, "Agent mail wants to run ls.");
         press(&mut a, KeyCode::Char('y'));
         assert!(rx.try_recv().is_err(), "not even drawn yet");
         assert!(render(&a).contains("Agent mail wants to run ls."));
         settle(&a);
         press(&mut a, KeyCode::Char('y'));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(1, 'y'))));
-        ask(&a, 2, "price");
+        ask(&a, 2, "Agent price wants to run ls.");
         render(&a);
         press_keys(&mut a, [KeyCode::Char('y'), KeyCode::Esc]);
         assert!(rx.try_recv().is_err());
@@ -6279,8 +5919,7 @@ mod tests {
         let line = |a: &App| render(a).lines().find(|l| l.contains("Subagent model")).unwrap().to_string();
         assert!(line(&a).contains("▸ Subagent model") && line(&a).contains("Same as Cube’s"), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
-        let open = sized(&a, 110, 44);
-        assert!(open.contains("‹ Same as Cube’s (llama.cpp) ›") && open.contains("Same as Cube’s (anthropic/claude") && open.contains("Temperature"), "{open}");
+        shows(&sized(&a, 110, 44), &["‹ Same as Cube’s (llama.cpp) ›", "Same as Cube’s (anthropic/claude", "Temperature"], &[]);
         // Looking at the URL doesn't pin it.
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Enter]);
         assert!(!typing(&a) && a.cfg.agents_follow());
@@ -6288,8 +5927,7 @@ mod tests {
         press_keys(&mut a, [KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
         assert!(a.picker.as_ref().is_some_and(|p| p.role == Role::Agents));
         a.models.lock().unwrap().state = Models::Failed("no list here".into());
-        type_text(&mut a, "small-model");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "small-model");
         assert_eq!((a.cfg.model_of(Role::Agents).as_str(), a.cfg.model() == "small-model"), ("small-model", false));
         // Options of their own.
         press_keys(&mut a, [KeyCode::Down, KeyCode::Right]);
@@ -6302,8 +5940,8 @@ mod tests {
         press_keys(&mut a, [KeyCode::Right, KeyCode::Right]);
         assert_eq!((a.cfg.endpoint_of(Role::Agents).as_str(), a.cfg.endpoint().as_str()), ("http://gpu-box:9000/v1", PRESETS[0].url));
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
-        type_text(&mut a, "sk-agents");
-        press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
+        enter(&mut a, "sk-agents");
+        press_keys(&mut a, [KeyCode::Esc]);
         assert_eq!((a.cfg.key_of(Role::Agents).0.as_str(), a.cfg.api_key().0.as_str()), ("sk-agents", "k"));
         assert!(line(&a).contains("No model chosen for http://gpu-box:9000/v1"), "{}", line(&a));
         // Del goes back to all of Cube's.
@@ -6322,8 +5960,7 @@ mod tests {
         let (mut a, rx) = app_with(Screen::Home);
         a.cfg.save_sessions = false;
         with_points(&mut a);
-        a.input = Editor::new("/rewind");
-        press(&mut a, KeyCode::Enter);
+        run(&mut a, "/rewind");
         assert!(render(&a).contains("will be lost"));
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         assert!(render(&a).contains("Go back to before “/clear”?"), "{}", render(&a));
@@ -6343,8 +5980,7 @@ mod tests {
     fn a_question_takes_a_command_as_its_answer() {
         let (mut a, rx) = app_with(Screen::Home);
         a.shared.lock().state = State::Question("Type what?".into());
-        type_text(&mut a, "/clear");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "/clear");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "/clear") && rx.try_recv().is_err());
     }
 
@@ -6353,10 +5989,6 @@ mod tests {
     #[test]
     fn help_and_the_model_list_go_back_where_they_opened() {
         let (mut a, rx) = app_with(Screen::Home);
-        let run = |a: &mut App, text: &str| {
-            a.input = Editor::new(text);
-            press(a, KeyCode::Enter);
-        };
         run(&mut a, "/help");
         assert!(render(&a).contains("Using Cube"));
         press(&mut a, KeyCode::Esc);
@@ -6367,17 +5999,16 @@ mod tests {
         press(&mut a, KeyCode::Esc);
         assert!(matches!(a.screen, Screen::Home) && a.picker.is_none());
         run(&mut a, "/model");
-        type_text(&mut a, "two");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "two");
         assert!(matches!(a.screen, Screen::Home) && a.cfg.model() == "two");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(_))));
         run(&mut a, "/resume");
         assert!(matches!(a.screen, Screen::Sessions(_)));
         open_part(&mut a, Role::Cube, Part::Model);
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
-        assert!(a.model_panel.is_some() && a.picker.is_none());
+        assert!(a.panel.is_some() && a.picker.is_none());
         press(&mut a, KeyCode::Esc);
-        assert!(matches!(a.screen, Screen::Settings { .. }) && a.model_panel.is_none());
+        assert!(matches!(a.screen, Screen::Settings { .. }) && a.panel.is_none());
         press_keys(&mut a, [KeyCode::Tab, KeyCode::Esc]);
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if FIELDS[sel].0 == Field::Model(Role::Cube)));
     }
@@ -6388,8 +6019,7 @@ mod tests {
             let (mut a, _rx) = app_with(Screen::Home);
             a.cfg.save_sessions = on;
             a.shared.lock().said.clear();
-            a.input = Editor::new("/clear");
-            press(&mut a, KeyCode::Enter);
+            run(&mut a, "/clear");
             assert_eq!(a.flash.take().unwrap().0, "New session", "nothing was said in it");
         }
         let (mut a, rx) = app_with(Screen::Home);
@@ -6416,7 +6046,7 @@ mod tests {
 
     /// One of each confirmation, with what it says and its keys.
     fn confirmations() -> Vec<(App, mpsc::Receiver<Cmd>, &'static str, &'static str)> {
-        let listed = |files| sessions::Listed { id: "a".into(), title: "Tidy the desktop".into(), used: 1_766_664_000_000, bytes: 12_345, files, held: false };
+        let tidy = |files| listed("a", "Tidy the desktop", files);
         let mut all = vec![];
         let mut add = |screen: Screen, what: Doubt, says, keys| {
             let (mut a, rx) = app_with(screen);
@@ -6425,21 +6055,18 @@ mod tests {
             a.cfg.added_endpoints = vec!["http://gpu-box:9000/v1".into()];
             a.cfg.endpoint = "http://gpu-box:9000/v1".into();
             with_points(&mut a);
-            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks")), state: Install::Asked });
+            a.offer = offer("- Faster looks", Install::Asked);
             a.ask(what);
             all.push((a, rx, says, keys));
         };
-        let sessions = || {
-            let list = Arc::new(Mutex::new(Some(vec![listed(3)])));
-            Screen::Sessions(SessionPicker { filter: Editor::default(), sel: 0, doing: Doing::Choosing, list })
-        };
+        let sessions = || listing(vec![tidy(3)]);
         let point = RewindPoint { look: 1, clock: "14:01:50".into(), texts: vec!["tidy up".into()] };
         add(settings(Field::Security), Doubt::DeleteRule(0), "Delete the security rule “Notes”?", "yn");
         add(settings(Field::Model(Role::Cube)), Doubt::DeleteEndpoint(Role::Cube), "Delete the endpoint “http://gpu-box:9000/v1”?", "yn");
-        add(sessions(), Doubt::DeleteSession(listed(0)), "Delete the session “Tidy the desktop”?", "yn");
-        add(sessions(), Doubt::DeleteSession(listed(3)), "The 3 files its commands left", "ykn");
-        add(sessions(), Doubt::OpenSession { session: listed(0), runs: Some("make -j8 all".into()), loses: true }, "stops: make -j8 all", "yn");
-        add(sessions(), Doubt::OpenSession { session: listed(0), runs: None, loses: true }, "this conversation will be lost", "yn");
+        add(sessions(), Doubt::DeleteSession(tidy(0)), "Delete the session “Tidy the desktop”?", "yn");
+        add(sessions(), Doubt::DeleteSession(tidy(3)), "The 3 files its commands left", "ykn");
+        add(sessions(), Doubt::OpenSession { session: tidy(0), runs: Some("make -j8 all".into()), loses: true }, "stops: make -j8 all", "yn");
+        add(sessions(), Doubt::OpenSession { session: tidy(0), runs: None, loses: true }, "this conversation will be lost", "yn");
         add(Screen::Home, Doubt::Rewind(point), "Go back to before “tidy up”?", "yn");
         add(Screen::Home, Doubt::NewSession { typed: false }, "Start a new session?", "yn");
         add(Screen::Home, Doubt::Quit(vec!["python3 -m http.server".into()]), "Quit Cube?", "yln");
@@ -6461,9 +6088,6 @@ mod tests {
         for (mut a, rx, says, keys) in confirmations() {
             let shown = render(&a);
             assert!(shown.contains(says) && shown.contains(" y  ") && shown.contains(" n  "), "{says}:\n{shown}");
-            if std::env::var("SHOW").is_ok() {
-                println!("{shown}\n{}\n{}", sized(&a, 40, 24), sized(&a, 60, 12));
-            }
             let (cfg, before) = (a.cfg.clone(), a.input.value());
             let mut stray: Vec<KeyEvent> = "abcdefghijklmopqrstuvwxz12 ".chars().filter(|c| !keys.contains(*c)).map(|c| KeyEvent::from(KeyCode::Char(c))).collect();
             stray.extend([KeyCode::Enter, KeyCode::Tab, KeyCode::Delete, KeyCode::Backspace, KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right].map(KeyEvent::from));
@@ -6522,7 +6146,7 @@ mod tests {
             let (mut a, rx) = app_with(Screen::Home);
             // The one open: the engine is told to delete it.
             let id = a.cube.session().0;
-            a.ask(Doubt::DeleteSession(sessions::Listed { id: id.clone(), title: "Tidy".into(), used: 1_766_664_000_000, bytes: 1, files: 3, held: true }));
+            a.ask(Doubt::DeleteSession(sessions::Listed { held: true, ..listed(&id, "Tidy", 3) }));
             settle_confirm(&a);
             if answer == "click" { tap(&mut a, "Delete, keep its files") } else { press(&mut a, KeyCode::Char(answer.chars().next().unwrap())) }
             assert!(matches!(rx.try_recv(), Ok(Cmd::Delete { id: d, keep, .. }) if d == id && keep.is_some() == kept), "{answer}");
@@ -6581,19 +6205,15 @@ mod tests {
     /// for one never answers the other.
     #[test]
     fn what_comes_up_over_a_confirmation_goes_first() {
-        let ask = |a: &App, id| {
-            a.shared.lock().pending = Some(Approval { id, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into(), agent: None });
-        };
         for (mut a, rx, says, _) in confirmations() {
             render(&a);
-            ask(&a, 1);
+            ask(&a, 1, "Run this shell command?\nls");
             press(&mut a, KeyCode::Char('y'));
             assert!(a.confirm.is_some() && rx.try_recv().is_err(), "{says}: not even drawn yet");
-            let shown = render(&a);
-            assert!(shown.contains("Approval required") && !shown.contains(" n  Cancel") && !shown.contains(" n  Not now"), "{shown}");
+            shows(&render(&a), &["Approval required"], &[" n  Cancel", " n  Not now"]);
             press_keys(&mut a, [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Esc]);
             assert!(a.confirm.is_some() && rx.try_recv().is_err(), "{says}: meant for the confirmation");
-            a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+            settle(&a);
             press(&mut a, KeyCode::Char('y'));
             assert!(a.confirm.is_some() && matches!(rx.try_recv(), Ok(Cmd::Answer(1, 'y'))), "{says}");
             // Answered: the confirmation is back, and the same key once more isn't for it.
@@ -6616,32 +6236,26 @@ mod tests {
         }
         // Asked over an approval, quitting is on top of it; a newer one goes first again.
         let (mut a, rx) = app_with(Screen::Home);
-        ask(&a, 1);
+        ask(&a, 1, "Run this shell command?\nls");
         render(&a);
-        a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+        settle(&a);
         a.ask(Doubt::Quit(vec!["python3 -m http.server".into()]));
         assert!(render(&a).contains("Quit Cube?") && !render(&a).contains("Approval required"));
         press_keys(&mut a, [KeyCode::Char('n'), KeyCode::Char('n')]);
         assert!(a.confirm.is_none() && rx.try_recv().is_err(), "the second isn't a no to the approval");
         assert!(render(&a).contains("Approval required"));
         a.ask(Doubt::Quit(vec!["python3 -m http.server".into()]));
-        ask(&a, 2);
+        ask(&a, 2, "Run this shell command?\nls");
         assert!(render(&a).contains("Approval required") && !render(&a).contains("Quit Cube?"));
     }
 
     #[test]
     fn the_session_list_opens_renames_and_deletes() {
         let (mut a, rx) = app_with(Screen::Home);
-        let one = |id: &str, title: &str, files| sessions::Listed { id: id.into(), title: title.into(), used: 1_766_664_000_000, bytes: 12_345, files, held: id == "b" };
-        let all = vec![one("a", "Watch my mail", 0), one("b", "Tidy the desktop", 3), one("c", "", 0)];
-        let open = |a: &mut App| {
-            let list = Arc::new(Mutex::new(Some(all.clone())));
-            a.screen = Screen::Sessions(SessionPicker { filter: Editor::default(), sel: 0, doing: Doing::Choosing, list });
-        };
+        let all = [("a", "Watch my mail", 0), ("b", "Tidy the desktop", 3), ("c", "", 0)].map(|(id, title, files)| listed(id, title, files));
+        let open = |a: &mut App| a.screen = listing(all.to_vec());
         open(&mut a);
-        let out = render(&a);
-        assert!(out.contains("Sessions (3)") && out.contains("12 KB  Watch my mail") && out.contains("(untitled)"), "{out}");
-        assert!(out.contains("In another Cube  Tidy the desktop"), "{out}");
+        shows(&render(&a), &["Sessions (3)", "12 KB  Watch my mail", "(untitled)", "In another Cube  Tidy the desktop"], &[]);
         // The first click selects, the next opens.
         tap(&mut a, "Tidy the desktop");
         assert!(rx.try_recv().is_err());
@@ -6657,13 +6271,11 @@ mod tests {
         // Deleting asks, and offers to keep files only where there are some.
         open(&mut a);
         press_keys(&mut a, [KeyCode::Delete]);
-        let out = render(&a);
-        assert!(out.contains("Delete the session “Watch my mail”?") && !out.contains("keep its files"), "{out}");
+        shows(&render(&a), &["Delete the session “Watch my mail”?"], &["keep its files"]);
         press_keys(&mut a, [KeyCode::Char('k'), KeyCode::Delete, KeyCode::Esc, KeyCode::Down, KeyCode::Delete]);
-        let out = render(&a);
-        assert!(out.contains("The 3 files its commands left") && out.contains(" k  Delete, keep its files"), "{out}");
+        shows(&render(&a), &["The 3 files its commands left", " k  Delete, keep its files"], &[]);
         press_keys(&mut a, [KeyCode::Esc]);
-        a.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'r');
         type_text(&mut a, "!");
         assert!(render(&a).contains("New title") && render(&a).contains("Tidy the desktop!"));
         press_keys(&mut a, [KeyCode::Esc, KeyCode::Esc]);
@@ -6754,14 +6366,13 @@ mod tests {
         assert_eq!(a.cfg.quiet_secs, 2.0);
         while rx.try_recv().is_ok() {}
         // An approval takes clicks only on its buttons, after a moment.
-        a.shared.lock().pending =
-            Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into(), agent: None });
+        ask(&a, 7, "Run this shell command?\nls");
         let allow = spot(&a, " s  Allow all this");
         tap(&mut a, "Model");
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
         click(&mut a, allow);
         assert!(rx.try_recv().is_err(), "too soon after it appeared");
-        a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
+        settle(&a);
         click(&mut a, (allow.0 + 6, allow.1));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 's'))));
         tap(&mut a, "Decline");
@@ -6782,8 +6393,7 @@ mod tests {
         let last = cube_core::os::SELECT_TEXT.split_whitespace().last().unwrap();
         press(&mut a, KeyCode::Tab);
         let start = at(&a, 19);
-        assert!(start.contains("Getting started") && start.contains("lines 1–15 of ") && !start.contains("Click a message"), "{start}");
-        assert!(start.contains("↑↓ scroll") && start.contains("any other key back"), "{start}");
+        shows(&start, &["Getting started", "lines 1–15 of ", "↑↓ scroll", "any other key back"], &["Click a message"]);
         press(&mut a, KeyCode::Up);
         assert_eq!(at(&a, 19), start, "already at the top");
         press(&mut a, KeyCode::Down);
@@ -6850,18 +6460,15 @@ mod tests {
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup (lines 1–4 of ") && !end.contains("cube.log"), "{end}");
         press_keys(&mut a, [KeyCode::PageDown; 4]);
-        let out = sized(&a, w, h);
-        assert!(out.contains("Log: C:\\cube.log") && out.contains("▸ Save sessions"), "{out}");
+        shows(&sized(&a, w, h), &["Log: C:\\cube.log", "▸ Save sessions"], &[]);
         press_keys(&mut a, [KeyCode::PageUp; 4]);
         assert!(sized(&a, w, h).contains("Setup (lines 1–4 of "));
 
         // A text longer than its box comes first; another setting's starts at its top.
         a.screen = Screen::Settings { sel: 1 };
-        let long = sized(&a, 34, 23);
-        assert!(long.contains("About this setting (lines 1–3") && !long.contains("Cube’s."), "{long}");
+        shows(&sized(&a, 34, 23), &["About this setting (lines 1–3"], &["Cube’s."]);
         press_keys(&mut a, [KeyCode::PageDown; 2]);
-        let rest = sized(&a, 34, 23);
-        assert!(rest.contains("Cube’s.") && rest.contains("Setup (lines 1–4 of "), "{rest}");
+        shows(&sized(&a, 34, 23), &["Cube’s.", "Setup (lines 1–4 of "], &[]);
         press(&mut a, KeyCode::Up);
         assert!(sized(&a, 34, 23).contains("Choose where Cube"));
         // While a value is typed too, and the keys don't reach it.
@@ -6875,8 +6482,7 @@ mod tests {
         a.screen = Screen::Settings { sel: 1 };
 
         // With the room, nothing scrolls and all of it shows.
-        let tall = sized(&a, 80, 44);
-        assert!(!tall.contains("(lines") && tall.contains("goes back to Cube") && tall.contains("cube.log"), "{tall}");
+        shows(&sized(&a, 80, 44), &["goes back to Cube", "cube.log"], &["(lines"]);
     }
 
     /// In a wide window the settings are two columns of groups, and a click
@@ -6908,9 +6514,6 @@ mod tests {
         assert!(!sized(&a, 100, 40).contains("Safety"), "one list in a narrow window");
         a.perms.input = false;
         assert!(sized(&a, size.0, size.1).contains(cube_core::os::PERM_INPUT));
-        if std::env::var("SHOW").is_ok() {
-            println!("{out}\n{}", sized(&a, 142, 24));
-        }
     }
 
     /// The wheel moves what it is over, and a click lands on the row drawn.
@@ -6953,8 +6556,7 @@ mod tests {
         a.cfg.set_endpoint(Role::Cube, OPENROUTER);
         let list = sized(&a, 116, 23);
         press(&mut a, KeyCode::Enter);
-        let open = sized(&a, 116, 23);
-        assert!(open.contains("▸ Endpoint") && open.contains("Extra fields") && open.contains("Sends (chat/completions)"), "{open}");
+        shows(&sized(&a, 116, 23), &["▸ Endpoint", "Extra fields", "Sends (chat/completions)"], &[]);
         press(&mut a, KeyCode::Esc);
         assert_eq!(sized(&a, 116, 23), list, "the list comes back as it was");
         let mut cfg = a.cfg.clone();
@@ -6975,8 +6577,7 @@ mod tests {
         type_text(&mut a, &format!("{{\"note\":\"{}the end", "word ".repeat(60)));
         assert!(sized(&a, 60, 16).contains("the end"));
         press(&mut a, KeyCode::Home);
-        let start = sized(&a, 60, 16);
-        assert!(start.contains("{\"note\"") && !start.contains("the end"), "{start}");
+        shows(&sized(&a, 60, 16), &["{\"note\""], &["the end"]);
     }
 
     /// Its levels step, warn about what they undo, and only a real change is saved.
@@ -6985,25 +6586,22 @@ mod tests {
     fn shell_access_steps_levels_and_warns() {
         let (mut a, rx) = app_with(settings(Field::Access));
         assert!(render(&a).contains("Shell access") && render(&a).contains("All set to Ask"));
-        a.key(KeyEvent::from(KeyCode::Enter));
+        press(&mut a, KeyCode::Enter);
         assert!(render(&a).contains("Desktop and services"), "{}", render(&a));
         assert!(sized(&a, 60, 24).contains("Cube asks before a command can"));
-        a.access.as_mut().unwrap().sel = Privilege::Desktop as usize;
-        a.key(KeyEvent::from(KeyCode::Right));
+        a.panel.as_mut().unwrap().sel = Privilege::Desktop as usize;
+        press(&mut a, KeyCode::Right);
         assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Allow);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.shell_access.get(Privilege::Desktop) == Level::Allow));
         assert!(render(&a).contains("outside the sandbox"), "{}", render(&a));
-        a.key(KeyEvent::from(KeyCode::Delete));
+        press(&mut a, KeyCode::Delete);
         assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Ask);
-        a.access.as_mut().unwrap().sel = Privilege::ALL.len() + 2;
-        a.key(KeyEvent::from(KeyCode::Enter));
-        for c in "github.com, a.org".chars() {
-            a.key(KeyEvent::from(KeyCode::Char(c)));
-        }
-        a.key(KeyEvent::from(KeyCode::Enter));
+        a.panel.as_mut().unwrap().sel = Privilege::ALL.len() + 2;
+        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "github.com, a.org");
         assert_eq!(a.cfg.shell_also.hosts, ["github.com", "a.org"]);
-        a.key(KeyEvent::from(KeyCode::Esc));
-        assert!(a.access.is_none() && render(&a).contains("▸ Shell access"));
+        press(&mut a, KeyCode::Esc);
+        assert!(a.panel.is_none() && render(&a).contains("▸ Shell access"));
     }
 
     /// What can't be limited says so and has no choice: whether each command
@@ -7024,19 +6622,16 @@ mod tests {
         assert!(a.cfg.ask_commands && rx.try_recv().is_ok());
 
         let at = |row| access_rows().iter().position(|r| *r == row).unwrap();
-        a.access.as_mut().unwrap().sel = at(AccessRow::Level(Privilege::Network));
+        a.panel.as_mut().unwrap().sel = at(AccessRow::Level(Privilege::Network));
         press_keys(&mut a, [KeyCode::Right, KeyCode::Enter, KeyCode::Delete]);
         assert!(rx.try_recv().is_err() && sized(&a, 60, 24).contains("internet"), "there is nothing to choose");
-        a.access.as_mut().unwrap().sel = at(AccessRow::Level(Privilege::Read));
+        a.panel.as_mut().unwrap().sel = at(AccessRow::Level(Privilege::Read));
         press(&mut a, KeyCode::Right);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.shell_access.get(Privilege::Read) == Level::Allow));
         assert!(sized(&a, 60, 30).contains("delete any file"), "{}", sized(&a, 60, 30));
-        a.access.as_mut().unwrap().sel = at(AccessRow::List(0));
+        a.panel.as_mut().unwrap().sel = at(AccessRow::List(0));
         press(&mut a, KeyCode::Enter);
-        for c in "D:\\data, ~\\x".chars() {
-            press(&mut a, KeyCode::Char(c));
-        }
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "D:\\data, ~\\x");
         assert_eq!(a.cfg.shell_also.write, ["D:\\data", "~\\x"]);
         press(&mut a, KeyCode::Esc);
         assert!(render(&a).contains("Allow 1, ") || render(&a).contains("Ask 3, Allow 1"), "{}", render(&a));
@@ -7076,7 +6671,7 @@ mod tests {
         assert!(!a.cfg.security.contains_key(BUILTIN[1].id));
         assert_eq!(a.cfg.security[first.id], Action::Off);
         press(&mut a, KeyCode::Esc);
-        assert!(a.security.is_none() && render(&a).contains("▸ Security"));
+        assert!(a.panel.is_none() && render(&a).contains("▸ Security"));
     }
 
     #[test]
@@ -7087,8 +6682,7 @@ mod tests {
         assert!(sized(&a, 60, 16).contains("▸ + Add a rule"));
         assert!(render(&a).contains("Rust regular expression"));
         press(&mut a, KeyCode::Enter);
-        type_text(&mut a, "Notes");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "Notes");
         a.paste("(?i)begin  notes\n");
         press(&mut a, KeyCode::Enter);
         a.paste("end notes");
@@ -7097,15 +6691,13 @@ mod tests {
         let rule = Rule { name: "Notes".into(), pattern: "(?i)begin  notes".into(), until: "end notes".into(), action: Action::Redact };
         assert_eq!(a.cfg.security_rules, [rule]);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.security_rules == a.cfg.security_rules));
-        let shown = render(&a);
-        assert!(shown.contains("▸ Notes") && shown.contains("Pattern: (?i)begin  notes") && shown.contains("Until: end notes"));
+        shows(&render(&a), &["▸ Notes", "Pattern: (?i)begin  notes", "Until: end notes"], &[]);
         press(&mut a, KeyCode::Right);
         let saved = a.cfg.clone();
         press(&mut a, KeyCode::Enter);
-        type_text(&mut a, " draft");
-        press(&mut a, KeyCode::Enter);
-        type_text(&mut a, " draft");
-        press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
+        enter(&mut a, " draft");
+        enter(&mut a, " draft");
+        press_keys(&mut a, [KeyCode::Esc]);
         assert!(a.cfg == saved);
         tap(&mut a, "▸ Notes");
         type_text(&mut a, " revised");
@@ -7118,21 +6710,14 @@ mod tests {
     #[test]
     fn security_refuses_bad_patterns_and_accepts_an_empty_name_and_until() {
         let mut a = app(settings(Field::Security));
-        for key in [KeyCode::Enter, KeyCode::Up, KeyCode::Enter, KeyCode::Enter] {
-            press(&mut a, key);
-        }
-        type_text(&mut a, "(");
-        press(&mut a, KeyCode::Enter);
-        let error = render(&a);
-        assert!(error.contains("▸ Pattern") && error.contains("Unclosed group"));
-        type_text(&mut a, "notes)");
-        press(&mut a, KeyCode::Enter);
-        type_text(&mut a, "x*");
-        press(&mut a, KeyCode::Enter);
-        let error = render(&a);
-        assert!(error.contains("▸ Until") && error.contains("It matches empty text"));
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Up, KeyCode::Enter, KeyCode::Enter]);
+        enter(&mut a, "(");
+        shows(&render(&a), &["▸ Pattern", "Unclosed group"], &[]);
+        enter(&mut a, "notes)");
+        enter(&mut a, "x*");
+        shows(&render(&a), &["▸ Until", "It matches empty text"], &[]);
         assert!(a.cfg.security_rules.is_empty());
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'u');
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.security_rules, [Rule { name: "(notes)".into(), pattern: "(notes)".into(), ..Rule::default() }]);
     }
@@ -7165,20 +6750,16 @@ mod tests {
     #[test]
     fn tools_panel_turns_each_tool_on_and_off() {
         let (mut a, rx) = app_with(settings(Field::Tools));
-        let list = sized(&a, 116, 30);
-        assert!(list.contains("computer, ask, idle, tell, end") && !list.contains("Shell commands"), "{list}");
+        shows(&sized(&a, 116, 30), &["computer, ask, idle, tell, end"], &["Shell commands"]);
         press(&mut a, KeyCode::Enter);
-        let open = sized(&a, 116, 30);
-        assert!(open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
-        assert!(open.contains("See and control apps"), "{open}");
+        shows(&sized(&a, 116, 30), &["▸ computer   ‹ On ›", "shell      Off", "See and control apps"], &[]);
         // Agents, the last row, then shell above it: on.
         press(&mut a, KeyCode::Up);
         assert!(sized(&a, 116, 30).contains("▸ agents     ‹ Off ›"));
         press_keys(&mut a, [KeyCode::Up, KeyCode::Right]);
         assert!(a.cfg.tool_on(cube_core::tools::NAME));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::tools::NAME)));
-        let all = sized(&a, 116, 30);
-        assert!(all.contains("▸ shell      ‹ On ›") && !all.contains("All, "), "{all}");
+        shows(&sized(&a, 116, 30), &["▸ shell      ‹ On ›"], &["All, "]);
         // Idle by a click: select, then toggle.
         tap(&mut a, "idle   ");
         assert!(a.cfg.tool_on("idle"));
@@ -7186,16 +6767,16 @@ mod tests {
         assert!(!a.cfg.tool_on("idle"));
         // All off but one: that one stays.
         for name in ["computer", "ask", "tell", "end"] {
-            a.tool_sel = Some(cube_core::config::TOOLS.iter().position(|t| t.0 == name).unwrap());
+            a.panel = Some(Panel { sel: TOOLS.iter().position(|t| t.0 == name).unwrap(), ..Panel::new(PanelOf::Tools) });
             press(&mut a, KeyCode::Enter);
         }
         assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME]);
-        a.tool_sel = Some(cube_core::config::TOOLS.iter().position(|t| t.0 == cube_core::tools::NAME).unwrap());
+        a.panel.as_mut().unwrap().sel = TOOLS.iter().position(|t| t.0 == cube_core::tools::NAME).unwrap();
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.tools_on(), [cube_core::tools::NAME], "the last tool stays on");
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("at least one tool")));
         press(&mut a, KeyCode::Esc);
-        assert!(a.tool_sel.is_none() && sized(&a, 116, 30).contains("▸ Tools"));
+        assert!(a.panel.is_none() && sized(&a, 116, 30).contains("▸ Tools"));
         assert!(sized(&a, 116, 30).contains(" shell"), "the row lists what's on");
     }
 
@@ -7211,16 +6792,15 @@ mod tests {
         for i in 1..=9 {
             think(&a, &format!("\n\nIdea {i}."));
         }
-        let live = render(&a);
-        assert!(live.contains("thought Idea 6.") && live.contains("Idea 9.") && !live.contains("Idea 5."), "{live}");
+        shows(&render(&a), &["thought Idea 6.", "Idea 9."], &["Idea 5."]);
         // What comes meanwhile goes above it, and isn't opened in its place.
         press(&mut a, KeyCode::Up);
-        a.shared.lock().push_log(ambient::Entry::new("14:30:00", Kind::User, "hurry up"));
+        log(&a, Kind::User, "hurry up");
         let open = sized(&a, 110, 50);
         assert!(open.contains("First, the guard.") && open.contains("Idea 5."), "{open}");
         assert!(open.find("hurry up") < open.find("First, the guard."), "{open}");
         assert!(!a.tend_thought(), "it still comes");
-        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'o');
         let copied = a.copy.take().unwrap();
         assert!(copied.starts_with("First, the **guard**.") && copied.ends_with("Idea 9."));
         // The call ended.
@@ -7235,8 +6815,7 @@ mod tests {
         assert!(a.tend_thought() && !a.tend_thought());
         assert_eq!(a.expanded, Some(a.shared.lock().log_end() - 2));
         assert!(sized(&a, 110, 50).contains("Idea 5."));
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Down);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Down]);
         let closed = sized(&a, 110, 50);
         assert!(closed.contains("thought First, the guard. Idea 1.") && a.expanded.is_none(), "{closed}");
         // Scrolled up, it moves nothing.
@@ -7255,38 +6834,27 @@ mod tests {
         let size = (110, 20);
         let (w, h) = size;
         let mut a = app(Screen::Home);
-        let add = |a: &App, kind, text: &str| a.shared.lock().push_log(ambient::Entry::new("14:30:00", kind, text));
         let newest = sized(&a, w, h);
         assert!(newest.contains("The guard accepted") && !newest.contains("Resumed via Esc"), "{newest}");
-        for _ in 0..10 {
-            press(&mut a, KeyCode::PageUp);
-            sized(&a, w, h);
-        }
-        let oldest = sized(&a, w, h);
-        assert!(oldest.contains("Resumed via Esc") && oldest.contains("newer below") && !oldest.contains("The guard accepted"), "{oldest}");
-        add(&a, Kind::Info, "something new");
-        let still = sized(&a, w, h);
-        assert!(still.contains("Resumed via Esc") && !still.contains("something new"), "{still}");
+        go(&mut a, (w, h), &[KeyCode::PageUp; 10]);
+        shows(&sized(&a, w, h), &["Resumed via Esc", "newer below"], &["The guard accepted"]);
+        log(&a, Kind::Info, "something new");
+        shows(&sized(&a, w, h), &["Resumed via Esc"], &["something new"]);
         // Down to the end by the wheel, and it follows new entries again.
         for _ in 0..20 {
             wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollDown);
         }
         assert!(sized(&a, w, h).contains("something new"));
-        add(&a, Kind::Info, "newer still");
+        log(&a, Kind::Info, "newer still");
         assert!(sized(&a, w, h).contains("newer still"));
 
         // Opened, a long reply shows from its start, then the rest.
-        let reply = (1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
-        add(&a, Kind::Tell, &reply);
+        let reply = words(200);
+        log(&a, Kind::Tell, &reply);
         press(&mut a, KeyCode::Up);
-        let start = sized(&a, w, h);
-        assert!(start.contains("word1 ") && !start.contains("word200") && start.contains("PgDn for the rest"), "{start}");
-        for _ in 0..10 {
-            press(&mut a, KeyCode::PageDown);
-            sized(&a, w, h);
-        }
-        let end = sized(&a, w, h);
-        assert!(end.contains("word200") && !end.contains("word1 ") && !end.contains("for the rest"), "{end}");
+        shows(&sized(&a, w, h), &["word1 ", "PgDn for the rest"], &["word200"]);
+        go(&mut a, (w, h), &[KeyCode::PageDown; 10]);
+        shows(&sized(&a, w, h), &["word200"], &["word1 ", "for the rest"]);
         press(&mut a, KeyCode::Down);
         assert!(a.expanded.is_none() && sized(&a, w, h).contains("word1 "), "closed, it is one line at the end again");
 
@@ -7310,20 +6878,17 @@ mod tests {
     fn the_log_follows_with_an_entry_open() {
         let size = (110, 20);
         let (w, h) = size;
-        let reply = |n: usize| (1..=n).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
-        let add = |a: &App, kind, text: &str| a.shared.lock().push_log(ambient::Entry::new("14:30:00", kind, text));
         let follows = |a: &App| {
             for i in 0..30 {
-                add(a, Kind::Info, &format!("later {i}."));
-                let now = sized(a, w, h);
-                assert!(now.contains(&format!("later {i}.")), "{now}");
+                log(a, Kind::Info, &format!("later {i}."));
+                shows(&sized(a, w, h), &[&format!("later {i}.")], &[]);
             }
             assert!(a.expanded.is_some(), "it stays open");
         };
         // Opened at the end, by key or by click.
         for by_click in [false, true] {
             let mut a = app(Screen::Home);
-            add(&a, Kind::Tell, &reply(30));
+            log(&a, Kind::Tell, &words(30));
             let before = sized(&a, w, h);
             if by_click {
                 click(&mut a, (30, before.lines().position(|l| l.contains("word1 ")).unwrap() as u16));
@@ -7335,13 +6900,12 @@ mod tests {
         }
         // Too tall to fit, it stays at its start until you scroll to the end.
         let mut a = app(Screen::Home);
-        add(&a, Kind::Tell, &reply(200));
+        log(&a, Kind::Tell, &words(200));
         sized(&a, w, h);
         press(&mut a, KeyCode::Up);
         sized(&a, w, h);
-        add(&a, Kind::Info, "while you read");
-        let start = sized(&a, w, h);
-        assert!(start.contains("word1 ") && !start.contains("while you read"), "{start}");
+        log(&a, Kind::Info, "while you read");
+        shows(&sized(&a, w, h), &["word1 "], &["while you read"]);
         for _ in 0..20 {
             wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollDown);
         }
@@ -7354,12 +6918,10 @@ mod tests {
         let mut a = app(Screen::Home);
         let q = |n: usize| State::Question((1..=n).map(|i| format!("Line {i}.")).collect::<Vec<_>>().join("\n"));
         a.shared.lock().state = q(40);
-        let start = sized(&a, 80, 16);
-        assert!(start.contains("Cube asks (lines 1–") && start.contains("Line 1.") && !start.contains("Line 40."), "{start}");
+        shows(&sized(&a, 80, 16), &["Cube asks (lines 1–", "Line 1."], &["Line 40."]);
         press_keys(&mut a, [KeyCode::PageDown; 10]);
         type_text(&mut a, "yes");
-        let end = sized(&a, 80, 16);
-        assert!(end.contains("Line 40.") && end.contains("yes"), "{end}");
+        shows(&sized(&a, 80, 16), &["Line 40.", "yes"], &[]);
         wheel_over(&mut a, "Line 40.", (80, 16), MouseEventKind::ScrollUp);
         assert!(!sized(&a, 80, 16).contains("Line 40."));
         // The next question starts at its top.
@@ -7372,84 +6934,61 @@ mod tests {
     fn now_panel_keeps_every_row() {
         let a = app(Screen::Home);
         a.shared.lock().wake = Some(("14:30:00".into(), "see whether the download finished. ".repeat(6) + "That is all."));
-        let roomy = sized(&a, 80, 40);
-        assert!(roomy.contains("That is all.") && roomy.contains("Session"), "{roomy}");
+        shows(&sized(&a, 80, 40), &["That is all.", "Session"], &[]);
         let short = sized(&a, 60, 20);
         assert!(short.contains("Session") && short.contains("…") && short.contains("The guard accepted"), "{short}");
         // Too short even for one row each: the wheel over it scrolls, and
         // your message says it is cut. (The footer takes two rows here.)
         let size = (60, 16);
         let mut a = a;
-        let start = sized(&a, size.0, size.1);
-        assert!(start.contains("Now (lines 1–2 of 3)") && start.contains("appears, pi…") && start.contains("The guard accepted"), "{start}");
+        shows(&sized(&a, size.0, size.1), &["Now (lines 1–2 of 3)", "appears, pi…", "The guard accepted"], &[]);
         wheel_over(&mut a, "State", size, MouseEventKind::ScrollDown);
-        let end = sized(&a, size.0, size.1);
-        assert!(end.contains("Session") && end.contains("The guard accepted"), "{end}");
+        shows(&sized(&a, size.0, size.1), &["Session", "The guard accepted"], &[]);
     }
 
     /// Any size draws, and the selected row is on screen whenever its list is.
     #[test]
     fn every_size_draws() {
+        use KeyCode::{Down, Enter, PageDown, PageUp, Up};
         // A thread for each height: this is the slowest test here.
-        std::thread::scope(|s| {
-            for height in [1, 4, 7, 8, 10, 13, 16, 20, 23, 30] {
-                s.spawn(move || {
-                    for width in [1, 12, 30, 116] {
-                        for sel in [0, 6, FIELDS.len() - 1] {
-                            let mut a = app(Screen::Settings { sel });
-                            for code in [KeyCode::PageDown, KeyCode::Down, KeyCode::PageUp, KeyCode::Up] {
-                                let out = sized(&a, width, height);
-                                assert!(width < 30 || height < 8 || out.contains('▸'), "{width}×{height}:\n{out}");
-                                press(&mut a, code);
-                            }
-                            a.model_panel = Some(ModelPanel { role: Role::Cube, sel: sel.min(Part::all().len() - 1), edit: None });
-                            sized(&a, width, height);
-                            press(&mut a, KeyCode::PageDown);
-                            sized(&a, width, height);
-                        }
-                        let mut a = app(Screen::Home);
-                        for code in [KeyCode::PageUp, KeyCode::Up, KeyCode::PageUp, KeyCode::Up, KeyCode::PageDown, KeyCode::Down] {
-                            sized(&a, width, height);
-                            press(&mut a, code);
-                        }
-                        a.input = Editor::new("/");
-                        for _ in COMMANDS {
-                            sized(&a, width, height);
-                            press(&mut a, KeyCode::Down);
-                        }
-                        let said = std::mem::take(&mut a.shared.lock().said);
-                        a.input = Editor::new("/cd ");
-                        for _ in 0..3 {
-                            sized(&a, width, height);
-                            press(&mut a, KeyCode::Down);
-                        }
-                        a.shared.lock().said = said;
-                        with_points(&mut a);
-                        a.shared.lock().rewind_points[1].texts[0] = "a long message ".repeat(40);
-                        a.open_rewind();
-                        for code in [KeyCode::Down, KeyCode::Up] {
-                            sized(&a, width, height);
-                            press(&mut a, code);
-                        }
-                        with_agents(&mut a);
-                        a.shared.lock().agents[1].task = "a long task ".repeat(60);
-                        a.screen = Screen::Home;
-                        sized(&a, width, height);
-                        a.open_agents();
-                        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Enter, KeyCode::PageDown, KeyCode::Down] {
-                            sized(&a, width, height);
-                            press(&mut a, code);
-                        }
-                        sized(&a, width, height);
-                        a.shared.lock().state = State::Question("Which file? ".repeat(30));
-                        sized(&a, width, height);
-                        press(&mut a, KeyCode::PageDown);
-                        sized(&a, width, height);
-                        sized(&app(Screen::Help), width, height);
+        let draws = |height: u16| {
+            for width in [1, 12, 30, 116] {
+                let draw = |a: &App| sized(a, width, height);
+                let go = |a: &mut App, codes: &[KeyCode]| go(a, (width, height), codes);
+                for sel in [0, 6, FIELDS.len() - 1] {
+                    let mut a = app(Screen::Settings { sel });
+                    for code in [PageDown, Down, PageUp, Up] {
+                        let out = draw(&a);
+                        assert!(width < 30 || height < 8 || out.contains('▸'), "{width}×{height}:\n{out}");
+                        press(&mut a, code);
                     }
-                });
+                    a.panel = Some(Panel { sel: sel.min(Part::all().len() - 1), ..Panel::new(PanelOf::Model(Role::Cube)) });
+                    go(&mut a, &[PageDown]);
+                }
+                let mut a = app(Screen::Home);
+                go(&mut a, &[PageUp, Up, PageUp, Up, PageDown, Down]);
+                a.input = Editor::new("/");
+                go(&mut a, &[Down; COMMANDS.len()]);
+                let said = std::mem::take(&mut a.shared.lock().said);
+                a.input = Editor::new("/cd ");
+                go(&mut a, &[Down; 3]);
+                a.shared.lock().said = said;
+                with_points(&mut a);
+                a.shared.lock().rewind_points[1].texts[0] = "a long message ".repeat(40);
+                a.open_rewind();
+                go(&mut a, &[Down, Up]);
+                with_agents(&mut a);
+                a.shared.lock().agents[1].task = "a long task ".repeat(60);
+                a.screen = Screen::Home;
+                draw(&a);
+                a.open_agents();
+                go(&mut a, &[Down, Up, Enter, PageDown, Down]);
+                a.shared.lock().state = State::Question("Which file? ".repeat(30));
+                go(&mut a, &[PageDown]);
+                draw(&app(Screen::Help));
             }
-        });
+        };
+        std::thread::scope(|s| [1, 4, 7, 8, 10, 13, 16, 20, 23, 30].map(|height| s.spawn(move || draws(height))).map(|t| t.join().unwrap()));
     }
 
     #[test]
@@ -7501,18 +7040,13 @@ mod tests {
         let at = |a: &App, height| sized(a, 110, height);
         let short = at(&a, 30);
         type_text(&mut a, &format!("The brown fox jumps{}The end", " over the lazy dog".repeat(8)));
-        let out = at(&a, 30);
-        assert!(out.contains("The brown fox") && out.contains("The end") && out.contains("╭ Ctrl+R to execute immediately ─"), "{out}");
-        assert!(out.contains("Session") && out.contains("The guard accepted your offer."), "{out}");
-        a.input = Editor::new(&(1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
+        shows(&at(&a, 30), &["The brown fox", "The end", "╭ Ctrl+R to execute immediately ─", "Session", "The guard accepted your offer."], &[]);
+        a.input = Editor::new(&words(200));
         for height in [30, 24, 20] {
             a.input.at = a.input.text.len();
-            let end = at(&a, height);
-            assert!(end.contains("word200") && !end.contains("word1 ") && end.contains("immediately (lines "), "{end}");
-            assert!(end.contains("Session") && end.contains("kindest option") && end.contains("The guard accepted your offer."), "{end}");
+            shows(&at(&a, height), &["word200", "immediately (lines ", "Session", "kindest option", "The guard accepted your offer."], &["word1 "]);
             press(&mut a, KeyCode::Home);
-            let start = at(&a, height);
-            assert!(start.contains("word1 ") && !start.contains("word200") && start.contains("immediately (lines 1–"), "{start}");
+            shows(&at(&a, height), &["word1 ", "immediately (lines 1–"], &["word200"]);
         }
         // Once it's gone the box is one row again.
         a.input = Editor::default();
@@ -7523,8 +7057,7 @@ mod tests {
         a.reply = Editor::new(&"notes ".repeat(40));
         type_text(&mut a, "the end");
         for height in [30, 12] {
-            let out = at(&a, height);
-            assert!(out.contains("Which file?") && out.contains("Your answer") && out.contains("the end"), "{out}");
+            shows(&at(&a, height), &["Which file?", "Your answer", "the end"], &[]);
         }
     }
 
@@ -7558,23 +7091,20 @@ mod tests {
     fn long_settings_show_where_you_type() {
         let url = format!("https://llm.example.com/{}/v1", "team/".repeat(20));
         let mut a = at_part(Role::Cube, Part::Endpoint);
-        a.model_panel.as_mut().unwrap().edit = Some(Editor::new(&url));
-        let end = render(&a);
-        assert!(end.contains("team//v1 "), "{end}");
+        a.panel.as_mut().unwrap().edit = Some(Editor::new(&url));
+        shows(&render(&a), &["team//v1 "], &[]);
         // Not being edited: both arrows take clicks, wherever the value ends.
-        a.model_panel.as_mut().unwrap().edit = None;
+        a.panel.as_mut().unwrap().edit = None;
         a.cfg.set_endpoint(Role::Cube, &url);
         let (x, y) = spot(&a, "v1 ›");
         click(&mut a, (x + 3, y));
         assert_eq!(a.cfg.endpoint(), PRESETS[0].url);
-        let left = spot(&a, "‹ llama.cpp");
-        click(&mut a, left);
+        tap(&mut a, "‹ llama.cpp");
         assert_eq!(a.cfg.endpoint(), url);
         // A key stays hidden, and so does a filter's start once it's long.
         open_part(&mut a, Role::Cube, Part::ApiKey);
-        a.model_panel.as_mut().unwrap().edit = Some(Editor::new(&"secret".repeat(20)));
-        let key = render(&a);
-        assert!(key.contains("••••") && !key.contains("secret"), "{key}");
+        a.panel.as_mut().unwrap().edit = Some(Editor::new(&"secret".repeat(20)));
+        shows(&render(&a), &["••••"], &["secret"]);
         open_part(&mut a, Role::Cube, Part::Model);
         a.picker = Some(Picker { filter: Editor::new(&format!("{}the-end", "model-".repeat(20))), sel: None, role: Role::Cube });
         assert!(render(&a).contains("model-the-end "));
@@ -7584,7 +7114,7 @@ mod tests {
     #[test]
     fn a_long_sent_message_marks_its_cut() {
         let a = app(Screen::Home);
-        let long = (1..=200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let long = words(200);
         let drawn = |a: &App| {
             let Told { title, rows, .. } = told(&a.shared.lock(), 106, TOLD_ROWS);
             assert!(rows.len() <= 6 && rows.iter().all(|r| r.line.width() <= 106), "{rows:?}");
@@ -7611,7 +7141,7 @@ mod tests {
         let short = render(&a);
         tap(&mut a, "In my game, when");
         assert_eq!(render(&a), short, "one that fits has nothing to open");
-        let long = (1..=120).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let long = words(120);
         a.shared.lock().said.push(("14:03:00".into(), long));
         let closed = render(&a);
         assert!(closed.contains("…") && !closed.contains("word120"), "{closed}");
@@ -7624,32 +7154,29 @@ mod tests {
         // What you type keeps its rows; the open message gives way.
         a.input = Editor::new(&"typing ".repeat(80));
         for height in [30, 24, 20] {
-            let out = sized(&a, 110, height);
-            assert!(out.contains("word1 ") && out.contains("typing") && out.contains("The guard accepted your offer."), "{out}");
+            shows(&sized(&a, 110, height), &["word1 ", "typing", "The guard accepted your offer."], &[]);
         }
         a.input = Editor::default();
         // It stays open once read, and a newer message starts closed.
         a.shared.lock().unread = 1;
-        let out = render(&a);
-        assert!(out.contains("word120 (queued for the next"), "{out}");
+        shows(&render(&a), &["word120 (queued for the next"], &[]);
         let newer = "more ".repeat(150);
         a.shared.lock().sent.push(("14:04:00".into(), newer));
-        let out = render(&a);
-        assert!(out.contains("… (queued for the next look)") && !out.contains("word1 "), "{out}");
+        shows(&render(&a), &["… (queued for the next look)"], &["word1 "]);
     }
 
     #[test]
     fn editor_keys() {
         let mut e = Editor::new("pick the kind one");
-        let k = |c, m| KeyEvent::new(c, m);
-        e.key(k(KeyCode::Char('w'), KeyModifiers::CONTROL));
-        assert_eq!(e.value(), "pick the kind ");
-        e.key(k(KeyCode::Home, KeyModifiers::NONE));
-        e.key(k(KeyCode::Char('>'), KeyModifiers::NONE));
-        assert_eq!(e.value(), ">pick the kind ");
-        e.key(k(KeyCode::Char('e'), KeyModifiers::CONTROL));
-        e.key(k(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert_eq!(e.value(), "");
+        let mut key = |c, m| {
+            e.key(KeyEvent::new(c, m));
+            e.value()
+        };
+        assert_eq!(key(KeyCode::Char('w'), KeyModifiers::CONTROL), "pick the kind ");
+        key(KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(key(KeyCode::Char('>'), KeyModifiers::NONE), ">pick the kind ");
+        key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(key(KeyCode::Char('u'), KeyModifiers::CONTROL), "");
     }
 
     #[test]
@@ -7780,25 +7307,21 @@ mod tests {
     #[test]
     fn an_update_waits_to_be_asked_for() {
         let mut a = app(Screen::Home);
-        type_text(&mut a, "/update");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "/update");
         assert!(matches!(a.screen, Screen::Home) && a.flash.as_ref().is_some_and(|f| f.0.contains("cube update --check")), "none found");
         a.input = Editor::default();
-        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked });
+        a.offer = offer("- Faster looks\r", Install::Asked);
         assert!(!a.tend_offer() && matches!(a.screen, Screen::Home) && a.confirm.is_none());
         assert!(render(&a).contains("Type /update to install v9.0.0") && sized(&a, 40, 24).contains("/update"));
         type_text(&mut a, "yes, now");
         assert!(!a.tend_offer() && a.input.value() == "yes, now" && matches!(a.offer.as_ref().unwrap().state, Install::Asked), "it takes no key");
         a.input = Editor::default();
         let open = |a: &mut App| {
-            type_text(a, "/update");
-            press(a, KeyCode::Enter);
+            enter(a, "/update");
             assert!(matches!(a.screen, Screen::Update) && a.confirm.is_some() && a.input.value().is_empty());
         };
         open(&mut a);
-        let out = sized(&a, 100, 30);
-        assert!(out.contains("to v9.0.0?") && out.contains("Cube will restart.") && out.contains("• Faster looks"), "{out}");
-        assert!(out.contains(" y  Update and restart") && out.contains(" n  Not now"), "{out}");
+        shows(&sized(&a, 100, 30), &["to v9.0.0?", "Cube will restart.", "• Faster looks", " y  Update and restart", " n  Not now"], &[]);
         settle_confirm(&a);
         press(&mut a, KeyCode::Enter);
         assert!(a.confirm.is_some(), "Enter doesn't confirm");
@@ -7822,8 +7345,7 @@ mod tests {
         assert!(render(&a).contains("Updating Cube to v9.0.0"));
         press_keys(&mut a, [KeyCode::Char('y'), KeyCode::Esc, KeyCode::Enter]);
         assert!(matches!(a.screen, Screen::Update) && a.tend_offer());
-        let out = sized(&a, 100, 30);
-        assert!(out.contains("Update failed") && out.contains("permission denied") && out.contains(" y  Try again"), "{out}");
+        shows(&sized(&a, 100, 30), &["Update failed", "permission denied", " y  Try again"], &[]);
         // Quitting takes its place, and gives it back.
         a.ask(Doubt::Quit(vec!["python3 -m http.server".into()]));
         press(&mut a, KeyCode::Char('n'));
@@ -7835,18 +7357,12 @@ mod tests {
     fn update_choices_stay_over_long_notes() {
         let mut a = app(Screen::Home);
         let notes: String = (1..=60).map(|i| format!("- change {i}.\n")).collect();
-        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", &notes)), state: Install::Asked });
+        a.offer = offer(&notes, Install::Asked);
         assert!(a.open_update());
-        let out = sized(&a, 60, 20);
-        assert!(out.contains(" y  Update and restart") && out.contains("change 1.") && !out.contains("change 60."), "{out}");
-        for _ in 0..20 {
-            press(&mut a, KeyCode::PageDown);
-            sized(&a, 60, 20);
-        }
-        let out = sized(&a, 60, 20);
-        assert!(out.contains(" y  Update and restart") && out.contains(" n  Not now") && out.contains("change 60."), "{out}");
-        let out = sized(&a, 40, 12);
-        assert!(out.contains(" y  Update and restart") && out.contains(" n  Not now"), "{out}");
+        shows(&sized(&a, 60, 20), &[" y  Update and restart", "change 1."], &["change 60."]);
+        go(&mut a, (60, 20), &[KeyCode::PageDown; 20]);
+        shows(&sized(&a, 60, 20), &[" y  Update and restart", " n  Not now", "change 60."], &[]);
+        shows(&sized(&a, 40, 12), &[" y  Update and restart", " n  Not now"], &[]);
     }
 
     /// An update restarts Cube once nothing waits for your answer. What
@@ -7858,7 +7374,7 @@ mod tests {
             let mut a = app(Screen::Update);
             let (tx, rx) = mpsc::channel();
             tx.send(Ok(PathBuf::from("cube"))).unwrap();
-            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "")), state: Install::Running(rx) });
+            a.offer = offer("", Install::Running(rx));
             a
         };
         let mut a = updated();
@@ -7874,8 +7390,7 @@ mod tests {
             a
         };
         let mut a = asking();
-        let out = sized(&a, 100, 30);
-        assert!(out.contains("Restart Cube to finish updating?") && out.contains(" y  Stop them and restart") && out.contains(" n  Not now"), "{out}");
+        shows(&sized(&a, 100, 30), &["Restart Cube to finish updating?", " y  Stop them and restart", " n  Not now"], &[]);
         assert!(a.key(KeyEvent::from(KeyCode::Char('y'))) && a.confirm.is_some(), "it came up by itself");
         settle_confirm(&a);
         assert!(!a.key(KeyEvent::from(KeyCode::Char('y'))) && a.restart.is_some());
@@ -7885,6 +7400,57 @@ mod tests {
         assert!(render(&a).contains("Updated. Restart Cube to finish."));
         let mut a = asking();
         assert!(!a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)) && a.restart.is_none(), "Ctrl+C quits");
+    }
+
+    /// Press keys, drawing before each and at the end.
+    fn go(a: &mut App, (width, height): (u16, u16), codes: &[KeyCode]) {
+        for &code in codes {
+            sized(a, width, height);
+            press(a, code);
+        }
+        sized(a, width, height);
+    }
+
+    fn log(a: &App, kind: Kind, text: &str) {
+        a.shared.lock().push_log(ambient::Entry::new("14:30:00", kind, text));
+    }
+
+    fn words(n: usize) -> String {
+        (1..=n).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ")
+    }
+
+    fn offer(notes: &str, state: Install) -> Option<Offer> {
+        Some(Offer { release: Arc::new(Release::sample("v9.0.0", notes)), state })
+    }
+
+    fn listed(id: &str, title: &str, files: usize) -> sessions::Listed {
+        sessions::Listed { id: id.into(), title: title.into(), used: 1_766_664_000_000, bytes: 12_345, files, held: id == "b" }
+    }
+
+    fn listing(all: Vec<sessions::Listed>) -> Screen {
+        Screen::Sessions(SessionPicker { filter: Editor::default(), sel: 0, rename: None, list: Arc::new(Mutex::new(Some(all))) })
+    }
+
+    /// Type it and press Enter.
+    fn enter(a: &mut App, text: &str) {
+        type_text(a, text);
+        press(a, KeyCode::Enter);
+    }
+
+    /// The same with an empty message box, all at once.
+    fn run(a: &mut App, text: &str) {
+        a.input = Editor::new(text);
+        press(a, KeyCode::Enter);
+    }
+
+    /// A request for your approval comes up.
+    fn ask(a: &App, id: u64, question: &str) {
+        a.shared.lock().pending = Some(Approval { id, scope: ambient::ApprovalScope::ShellCommand, question: question.into(), agent: None });
+    }
+
+    /// As if it had been in view for long enough.
+    fn settle(a: &App) {
+        a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
     }
 
     fn type_text(a: &mut App, text: &str) {
@@ -7923,9 +7489,8 @@ mod tests {
         a.cfg.endpoint = PRESETS[0].url.into();
         assert!(render(&a).contains("‹ llama.cpp (http://localhost:8080/v1) ›"));
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Char('u')]);
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        type_text(&mut a, "http://gpu-box:9000/v1/");
-        press(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 'u');
+        enter(&mut a, "http://gpu-box:9000/v1/");
         assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
         if std::env::var_os("CUBE_MODEL").is_none() {
             assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")), "no usual model");
@@ -7944,9 +7509,8 @@ mod tests {
         assert_eq!((a.cfg.endpoint.as_str(), a.cfg.added_endpoints.len()), (PRESETS[PRESETS.len() - 1].url, 1));
         // Del deletes only the selected URL you added.
         press(&mut a, KeyCode::Enter);
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        type_text(&mut a, "http://other:8000/v1");
-        press(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 'u');
+        enter(&mut a, "http://other:8000/v1");
         assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/", "http://other:8000/v1"]);
         // It asks, and only y does it.
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Char('r'), KeyCode::Delete]);
@@ -7957,9 +7521,8 @@ mod tests {
         assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
         // A provider that isn't offered has its usual model once typed.
         press(&mut a, KeyCode::Enter);
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        type_text(&mut a, KNOWN[0].url);
-        press(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 'u');
+        enter(&mut a, KNOWN[0].url);
         assert_eq!(a.cfg.endpoint, KNOWN[0].url);
         if std::env::var_os("CUBE_MODEL").is_none() {
             assert_eq!(a.cfg.model(), KNOWN[0].model);
@@ -7971,8 +7534,7 @@ mod tests {
         let mut a = at_part(Role::Cube, Part::ApiKey);
         press(&mut a, KeyCode::Enter);
         type_text(&mut a, "sk-secret-1234");
-        let typing = render(&a);
-        assert!(!typing.contains("secret") && typing.contains("••••••••••••••"), "{typing}");
+        shows(&render(&a), &["••••••••••••••"], &["secret"]);
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.api_key().0, "sk-secret-1234");
         // This machine's capture grant must not decide what fits on screen
@@ -7988,8 +7550,7 @@ mod tests {
         let mut a = at_part(Role::Cube, Part::Model);
         list(&a, Role::Cube, &["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5", "google/gemini-3-flash", "openai/gpt-5.2"]);
         press(&mut a, KeyCode::Enter);
-        let open = render(&a);
-        assert!(open.contains("Models (4) ") && open.contains(&format!("{} anthropic/claude-haiku-5.5", cube_core::os::YES)) && open.contains("Esc cancel"), "{open}");
+        shows(&render(&a), &["Models (4) ", &format!("{} anthropic/claude-haiku-5.5", cube_core::os::YES), "Esc cancel"], &[]);
         type_text(&mut a, "son 5.5");
         assert!(render(&a).contains("Models (1 of 4)"));
         press(&mut a, KeyCode::Enter);
@@ -8005,8 +7566,7 @@ mod tests {
         assert_eq!(a.cfg.model(), "my/finetune");
         // A click on a model chooses it.
         press(&mut a, KeyCode::Enter);
-        let at = spot(&a, "google/gemini-3-flash");
-        click(&mut a, at);
+        tap(&mut a, "google/gemini-3-flash");
         assert_eq!(a.cfg.model(), "google/gemini-3-flash");
         // A list that couldn't be fetched says why.
         a.models.lock().unwrap().state = Models::Failed("http://x/v1/models answered HTTP 404".into());
@@ -8028,26 +7588,21 @@ mod tests {
         assert!(tall(&a).contains(r#"Sends (chat/completions): {"temperature":0.0}"#), "{}", tall(&a));
         // Typed values, and a bad one is said and kept for fixing.
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
-        type_text(&mut a, "x");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "x");
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("isn’t a number")) && typing(&a));
         press(&mut a, KeyCode::Backspace);
-        type_text(&mut a, "0.9");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "0.9");
         assert_eq!(a.cfg.options().top_p, Some(0.9));
         assert!(open.contains("Soft context limit"), "{open}");
-        press_keys(&mut a, [KeyCode::Down, KeyCode::Down]);
-        press(&mut a, KeyCode::Right);
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Down, KeyCode::Right]);
         assert!(a.cfg.options().context.is_some());
         press(&mut a, KeyCode::Left);
         assert_eq!(a.cfg.options().context, None);
         press(&mut a, KeyCode::Enter);
-        type_text(&mut a, "1");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "1");
         assert!(a.flash.is_some() && typing(&a), "too small");
         press(&mut a, KeyCode::Backspace);
-        type_text(&mut a, "40k");
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, "40k");
         assert_eq!(a.cfg.options().context, Some(40_000));
         // Tool choice: Enter steps too.
         assert!(open.lines().any(|line| line.contains("Tool choice") && line.contains("Provider default")), "{open}");
@@ -8065,17 +7620,14 @@ mod tests {
         assert!(!a.cfg.options().drop_reasoning);
         // Extra fields: a JSON object, and never the conversation's own.
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
-        type_text(&mut a, r#"{"model":"x"}"#);
-        press(&mut a, KeyCode::Enter);
+        enter(&mut a, r#"{"model":"x"}"#);
         assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("“model”")));
         press_keys(&mut a, [KeyCode::Esc, KeyCode::Enter]);
-        type_text(&mut a, r#"{"parallel_tool_calls":false}"#);
-        press(&mut a, KeyCode::Enter);
-        let shown = tall(&a);
-        assert!(shown.contains(r#"{"tool_choice":"required","temperature":0.0,"top_p":0.9,"parallel_tool_calls":false}"#), "{shown}");
+        enter(&mut a, r#"{"parallel_tool_calls":false}"#);
+        shows(&tall(&a), &[r#"{"tool_choice":"required","temperature":0.0,"top_p":0.9,"parallel_tool_calls":false}"#], &[]);
         // Del takes it back out; the row sums up what you set.
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Esc]);
-        assert!(a.model_panel.is_none());
+        assert!(a.panel.is_none());
         assert!(model_line(&a.cfg, Role::Cube).contains(" at https://openrouter.ai/api/v1 (temperature 0, Top P 0.9, tool choice required, "));
         // Another model has its own.
         let mut cfg = a.cfg.clone();
@@ -8111,7 +7663,6 @@ mod tests {
     fn unknown_cost_is_said() {
         let a = app(Screen::Home);
         a.shared.lock().cost_unknown = true;
-        let home = render(&a);
-        assert!(home.contains("spend unknown"), "{home}");
+        shows(&render(&a), &["spend unknown"], &[]);
     }
 }

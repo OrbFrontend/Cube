@@ -74,7 +74,7 @@ fn fail(op: &'static str) -> impl Fn(String) -> Error {
 
 pub use cube_frame::Rect;
 pub use cube_frame::ax::{ClickTargets, Control, ControlState, Controls, Focused, INTERACTIVE_ACTIONS, INTERACTIVE_ROLES, Node, PRESS_ROLES, Snapshot, TEXT_INPUT_ROLES, WalkOptions};
-use cube_frame::ax::{Want, climb, is_chrome, shortcut_bits};
+use cube_frame::ax::{Want, climb, is_chrome, number, shortcut_bits, truncate};
 
 // ---- the accessibility bus --------------------------------------------------
 
@@ -181,8 +181,7 @@ impl Element {
     }
 
     fn parent(&self) -> Option<Element> {
-        let v: OwnedVariant = self.call("org.freedesktop.DBus.Properties", "Get", &(ACC, "Parent")).ok()?;
-        <(String, OwnedObjectPath)>::try_from(v).ok().and_then(Element::from_ref)
+        self.prop(ACC, "Parent").ok().and_then(Element::from_ref)
     }
 
     fn role_name(&self) -> String {
@@ -194,7 +193,7 @@ impl Element {
     }
 
     fn states(&self) -> u64 {
-        self.call::<_, Vec<u32>>(ACC, "GetState", &()).map(|s| s.first().copied().unwrap_or(0) as u64 | (s.get(1).copied().unwrap_or(0) as u64) << 32).unwrap_or(0)
+        state_bits(self.call(ACC, "GetState", &()))
     }
 
     /// Action names, one call per action. Never `GetActions`: Firefox hands
@@ -205,6 +204,11 @@ impl Element {
         let n: i32 = self.prop(ACTION, "NActions").unwrap_or(0);
         (0..n.clamp(0, 16)).map(|i| self.call::<_, String>(ACTION, "GetName", &(i,)).unwrap_or_default()).collect()
     }
+}
+
+/// `GetState`'s reply, two words, as one.
+fn state_bits(words: Result<Vec<u32>, String>) -> u64 {
+    words.unwrap_or_default().iter().take(2).rev().fold(0, |bits, w| bits << 32 | u64::from(*w))
 }
 
 // AtspiStateType bits.
@@ -310,12 +314,12 @@ async fn read(c: &zbus::Connection, el: &Element, with_value: bool) -> Result<In
         }
     };
     let ((role, states), (ifaces, names)) = zip(
-        zip(acall::<_, String>(c, el, ACC, "GetRoleName", &()), acall::<_, Vec<u32>>(c, el, ACC, "GetState", &())),
+        zip(acall::<_, String>(c, el, ACC, "GetRoleName", &()), acall(c, el, ACC, "GetState", &())),
         zip(acall::<_, Vec<String>>(c, el, ACC, "GetInterfaces", &()), names),
     )
     .await;
     let role = role?;
-    let states = states.map(|s| s.first().copied().unwrap_or(0) as u64 | (s.get(1).copied().unwrap_or(0) as u64) << 32).unwrap_or(0);
+    let states = state_bits(states);
     let ifaces = ifaces.unwrap_or_default();
     let (name, description, id) = match names {
         Some(n) => n,
@@ -340,17 +344,14 @@ async fn read(c: &zbus::Connection, el: &Element, with_value: bool) -> Result<In
     let chars = async { if with_value && textish { aprop::<i32>(c, el, TEXT, "CharacterCount").await.unwrap_or(0) } else { 0 } };
     let value = async {
         if with_value && !textish && info.has(VALUE) {
-            aprop::<f64>(c, el, VALUE, "CurrentValue").await.ok().map(|v| if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") })
+            aprop::<f64>(c, el, VALUE, "CurrentValue").await.ok().map(number)
         } else {
             None
         }
     };
     let ((extents, count), (chars, value)) = zip(zip(extents, count), zip(chars, value)).await;
 
-    // Action names one call each. Never `GetActions`: Firefox hands atk-bridge
-    // each action's name, description and key binding in one shared static
-    // buffer, so GetActions appends a dangling pointer, libdbus finds invalid
-    // UTF-8 and aborts Firefox (lab 16). A reply with one string is safe.
+    // One call each, never `GetActions`: see `Element::actions`.
     let actions = join_all((0..count.clamp(0, 16)).map(|i| async move { acall::<_, String>(c, el, ACTION, "GetName", &(i,)).await.unwrap_or_default() }).collect());
     let text = async { if chars > 0 { acall::<_, String>(c, el, TEXT, "GetText", &(0i32, chars.min(160))).await.ok().filter(|t| !t.is_empty()) } else { None } };
     let (actions, text) = zip(actions, text).await;
@@ -489,10 +490,6 @@ fn to_node(info: &Info, path: String, origin: Option<(f64, f64)>, parent_role: &
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() > max { s.chars().take(max).collect::<String>() + "…" } else { s.to_string() }
-}
-
 // ---- apps and windows -------------------------------------------------------
 
 static PIDS: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
@@ -585,11 +582,6 @@ fn app_of(pid: i32) -> Result<Element, Error> {
 /// The global point of a top-level accessible's (frame/dialog) window
 /// coordinate (0, 0), from the one of `pid`'s windows it is (only where the
 /// route knows positions).
-fn origin_of(pid: i32, info: &Info) -> Option<(f64, f64)> {
-    origin_in(&screen::desk().ok()?.windows, pid, info)
-}
-
-/// `origin_of` against a window list read earlier.
 fn origin_in(windows: &[Win], pid: i32, info: &Info) -> Option<(f64, f64)> {
     window_in(windows, pid, info).map(|w| w.origin(info.extents))
 }
@@ -722,7 +714,7 @@ async fn nudge() {
 
 /// An element that couldn't be read.
 fn unread(path: String) -> Node {
-    Node { path, role: "?".into(), subrole: None, title: None, description: None, value: None, identifier: None, frame: None, enabled: None, state: None, actions: vec![], children: vec![] }
+    Node { path, role: "?".into(), ..Node::default() }
 }
 
 impl Walk<'_> {
@@ -887,7 +879,8 @@ fn origin_for(pid: i32, el: &Element) -> Option<(f64, f64)> {
     for _ in 0..64 {
         let parent = cur.parent()?;
         if parent.path == ROOT_PATH {
-            return origin_of(pid, &read_info(&cur).ok()?);
+            let info = read_info(&cur).ok()?;
+            return origin_in(&screen::desk().ok()?.windows, pid, &info);
         }
         cur = parent;
     }
@@ -1050,7 +1043,7 @@ fn element_at(pid: i32, x: f64, y: f64) -> Option<(Element, (f64, f64))> {
     let d = screen::desk().ok()?;
     // Like macOS's per-app hit test: the app's own front-most window at the
     // point, even if another app's window covers it.
-    let win = d.windows.iter().filter(|w| w.pid == pid && w.exact).find(|w| w.contains(x, y))?;
+    let win = d.windows.iter().filter(|w| w.pid == pid && w.exact).find(|w| w.rect().contains(x, y))?;
     let app = app_of(pid).ok()?;
     let (top, origin) = app.children().into_iter().find_map(|t| {
         let info = read_info(&t).ok()?;
@@ -1124,7 +1117,7 @@ impl ChromeMap {
     }
 
     pub fn at(&mut self, x: f64, y: f64) -> Option<bool> {
-        let win = self.windows.iter().find(|w| w.contains(x, y))?;
+        let win = self.windows.iter().find(|w| w.rect().contains(x, y))?;
         let (_, origin, top) = self.tops.iter().find(|(key, _, _)| *key == win.key)?;
         let el = hit_test(top.clone(), x - origin.0, y - origin.1);
         self.classify(el, 24)
@@ -1449,13 +1442,7 @@ pub fn open_app(name: &str) -> Result<(), String> {
             (by_id || desktop_name(id).is_some_and(|n| n.to_lowercase() == want)).then(|| id.to_string())
         })
         .ok_or_else(|| format!("no installed app named {name:?}"))?;
-    let ok = std::process::Command::new("gtk-launch")
-        .arg(&id)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok { Ok(()) } else { Err(format!("couldn't launch {id}")) }
+    if crate::quietly(std::process::Command::new("gtk-launch").arg(&id)) { Ok(()) } else { Err(format!("couldn't launch {id}")) }
 }
 
 #[cfg(test)]
@@ -1507,16 +1494,5 @@ mod tests {
         assert_eq!(parse_binding("F5"), Some(("f5".into(), 8)), "no Ctrl");
         assert_eq!(parse_binding("Ctrl++"), Some(("+".into(), 0)));
         assert_eq!(parse_binding(""), None);
-    }
-
-    #[test]
-    fn menu_shortcuts_match() {
-        let el = Element { bus: String::new(), path: String::new() };
-        let item = MenuItem { path: "File > Save As…".into(), enabled: true, cmd_char: Some("s".into()), cmd_mods: 1, el };
-        assert!(item.has_shortcut("s", true, false, false));
-        assert!(!item.has_shortcut("s", false, false, false));
-        let items = vec![item];
-        assert!(find_menu(&items, "file > save as").is_some());
-        assert!(find_menu(&items, "Save As...").is_some());
     }
 }

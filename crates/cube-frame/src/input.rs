@@ -37,6 +37,65 @@ pub enum Route {
     Global,
 }
 
+/// Linux and Windows treat Cmd as the primary modifier (Ctrl).
+pub const CTRL: u8 = 1;
+pub const SHIFT: u8 = 2;
+pub const ALT: u8 = 4;
+pub const SUPER: u8 = 8;
+
+pub fn parse_combo<K>(combo: &str, lookup: impl Fn(&str) -> Option<K>) -> Result<(u8, K), String> {
+    let mut flags = 0;
+    let mut key = None;
+    for part in combo.to_lowercase().split('+').map(str::trim) {
+        match part {
+            "cmd" | "command" | "ctrl" | "control" => flags |= CTRL,
+            "shift" => flags |= SHIFT,
+            "opt" | "option" | "alt" => flags |= ALT,
+            "meta" | "super" | "win" | "logo" => flags |= SUPER,
+            "windows" if cfg!(windows) => flags |= SUPER,
+            k => key = Some(lookup(k).ok_or_else(|| format!("unknown key {k:?}"))?),
+        }
+    }
+    Ok((flags, key.ok_or("combo has no key")?))
+}
+
+/// The character a key name types: itself when one character long, else a punctuation name.
+pub fn key_char(k: &str) -> Option<char> {
+    let mut chars = k.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Some(c);
+    }
+    Some(match k {
+        "comma" => ',',
+        "period" => '.',
+        "slash" => '/',
+        "minus" => '-',
+        "equal" | "plus" => '=',
+        _ => return None,
+    })
+}
+
+/// Exact names only. Windows also accepts higher numbers and leading zeroes.
+pub fn function_key<K: Copy>(name: &str, codes: [K; 12]) -> Option<K> {
+    let names = ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"];
+    names.iter().position(|&k| k == name).map(|i| codes[i])
+}
+
+/// Between press and release. The caller must release even on error.
+pub fn drag_path(from: (f64, f64), to: (f64, f64), mut step: impl FnMut((f64, f64), (f64, f64)) -> Result<(), String>) -> Result<(), String> {
+    sleep(Duration::from_millis(80));
+    let mut at = from;
+    for i in 1..=16 {
+        let t = i as f64 / 16.0;
+        let next = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+        step(at, next)?;
+        at = next;
+        sleep(Duration::from_millis(16));
+    }
+    sleep(Duration::from_millis(60));
+    Ok(())
+}
+
 /// Up to six steps, at least one whole unit each (a pixel or a wheel notch).
 /// Only the last step carries a partial unit.
 pub fn scroll_steps(total: i64, unit: i64) -> Vec<i32> {

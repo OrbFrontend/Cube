@@ -42,8 +42,7 @@ fn icon_res(ico: &[u8]) -> Option<Vec<u8>> {
     let mut res = Vec::new();
     // A .res starts with an empty entry that marks it as 32-bit.
     entry(&mut res, 0, 0, 0, &[]);
-    let mut group = Vec::new();
-    group.extend_from_slice(&ico[..6]);
+    let mut group = ico[..6].to_vec();
     for i in 0..count {
         let dir = 6 + 16 * usize::from(i);
         let size = u32_at(dir + 8)?;
