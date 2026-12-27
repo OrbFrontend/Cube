@@ -757,17 +757,12 @@ enum Screen {
     Update,
 }
 
-/// A newer release, offered once on the update screen.
+/// A newer release. The main screen says there is one and nothing opens by
+/// itself, as you may be typing: `/update` opens its screen.
 struct Offer {
     release: Arc<Release>,
     state: Install,
-    /// The update screen opened for it.
-    shown: bool,
 }
-
-/// The update offer opens by itself: a key meant for what was there before
-/// chooses nothing until it has been up this long.
-const OFFER_GRACE: Duration = Duration::from_secs(1);
 
 /// What is confirmed before it is done: only what loses or stops something.
 /// What can be undone or resumed just happens, and the message says how.
@@ -798,7 +793,7 @@ struct Confirm {
     /// What waited for your answer when it opened. Anything newer goes first.
     over: Asks,
     /// It came up by itself, or from under something else: its keys count only
-    /// once it has been in view for `Doubt::grace`, as clicks always do.
+    /// once it has been in view for `CLICK_GUARD`, as clicks always do.
     waits: Cell<bool>,
     /// Since when it is in view.
     since: Cell<Option<Instant>>,
@@ -808,13 +803,7 @@ struct Confirm {
 impl Confirm {
     /// Whether it has been in view long enough for a key or click to be meant for it.
     fn settled(&self) -> bool {
-        self.since.get().is_some_and(|at| at.elapsed() >= self.what.grace())
-    }
-}
-
-impl Doubt {
-    fn grace(&self) -> Duration {
-        if matches!(self, Doubt::Update) { OFFER_GRACE } else { CLICK_GUARD }
+        self.since.get().is_some_and(|at| at.elapsed() >= CLICK_GUARD)
     }
 }
 
@@ -1662,7 +1651,8 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             input = true;
         }
         if let Ok(r) = offered.try_recv() {
-            app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked, shown: false });
+            app.offer = Some(Offer { release: Arc::new(r), state: Install::Asked });
+            input = true;
         }
         input |= app.tend_offer();
         if app.restart.is_some() && app.confirm.is_none() {
@@ -2622,14 +2612,13 @@ impl App {
         match (what, key) {
             (Doubt::Quit(_), 'n') if self.restart.take().is_some() => {
                 self.screen = Screen::Home;
+                self.offer = None;
                 self.flash = Some(("Updated. Restart Cube to finish.".into(), Color::Yellow));
             }
             // It took the place of the question on that screen.
             (Doubt::Quit(_), 'n') if matches!(self.screen, Screen::Update) && self.offer.as_ref().is_some_and(|o| !matches!(o.state, Install::Running(_))) => self.ask_unasked(Doubt::Update),
-            (Doubt::Update, 'n') => {
-                self.screen = Screen::Home;
-                self.flash = Some(("To update later, run: cube update".into(), Color::Yellow));
-            }
+            // The main screen still says how to update.
+            (Doubt::Update, 'n') => self.screen = Screen::Home,
             (_, 'n') => {}
             (Doubt::Quit(_), key) => {
                 if key == 'l' {
@@ -2683,17 +2672,26 @@ impl App {
         }
     }
 
-    /// Open the update screen for a release offered, once, from the main
-    /// screen while you aren't writing and nothing waits for your answer;
-    /// and once it is installed, restart (`restart`), asking first about what
-    /// commands left running, as quitting does.
+    /// `/update`: open the screen of the release found at start. False if there is none.
+    fn open_update(&mut self) -> bool {
+        if self.offer.is_none() {
+            self.flash = Some(("No update to install. To check again, run: cube update --check".into(), Color::Yellow));
+            return false;
+        }
+        self.screen = Screen::Update;
+        self.ask(Doubt::Update);
+        true
+    }
+
+    /// Once the update you asked for is installed, and nothing waits for your
+    /// answer, restart (`restart`), asking first about what commands left
+    /// running, as quitting does; if it failed, say why.
     /// True when there is something new to draw.
     fn tend_offer(&mut self) -> bool {
         let Some(o) = &mut self.offer else { return false };
-        let idle = || !asking(&self.shared.lock());
         if let Install::Running(rx) = &o.state
             && self.confirm.is_none()
-            && idle()
+            && !asking(&self.shared.lock())
             && let Ok(done) = rx.try_recv()
         {
             match done {
@@ -2709,17 +2707,6 @@ impl App {
                     self.ask_unasked(Doubt::Update);
                 }
             }
-            return true;
-        }
-        // It would open behind the frame a selection holds still.
-        if self.select.is_some() {
-            return false;
-        }
-        let writing = !self.input.text.is_empty() || self.reply_for.is_some() || self.confirm.is_some();
-        if !o.shown && self.cfg.check_updates && matches!(self.screen, Screen::Home) && !writing && idle() {
-            o.shown = true;
-            self.screen = Screen::Update;
-            self.ask_unasked(Doubt::Update);
             return true;
         }
         false
@@ -3005,6 +2992,7 @@ impl App {
                 self.picker_only = true;
                 true
             }
+            Command::Update => self.open_update(),
             Command::Help => {
                 self.open_help(None);
                 true
@@ -4105,6 +4093,9 @@ impl App {
         let context = s.context.map_or("0".into(), context_shown);
         let session = vec![format!("Looks {}", s.looks), format!("Commands {}", s.commands), format!("Times acted {}", s.action_batches), format!("Context {context}")];
         items.push(("Session", session, Style::new()));
+        if let Some(o) = &self.offer {
+            items.push(("Update", vec![format!("Type /update to install {} or see what’s new", o.release.tag)], Style::new()));
+        }
         items
     }
 
@@ -6434,7 +6425,7 @@ mod tests {
             a.cfg.added_endpoints = vec!["http://gpu-box:9000/v1".into()];
             a.cfg.endpoint = "http://gpu-box:9000/v1".into();
             with_points(&mut a);
-            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks")), state: Install::Asked, shown: true });
+            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks")), state: Install::Asked });
             a.ask(what);
             all.push((a, rx, says, keys));
         };
@@ -6460,7 +6451,7 @@ mod tests {
     fn settle_confirm(a: &App) {
         render(a);
         let c = a.confirm.as_ref().unwrap();
-        c.since.set(c.since.get().map(|at| at - OFFER_GRACE));
+        c.since.set(c.since.get().map(|at| at - CLICK_GUARD));
     }
 
     /// Whatever it is about, only its own keys, alone, do anything, and
@@ -7784,23 +7775,27 @@ mod tests {
         a.key(KeyEvent::from(code));
     }
 
-    /// A newer release opens its screen once, from the main screen only, and
-    /// No leaves it uninstalled until the next start.
+    /// A newer release never takes the screen or the keys from you: the main
+    /// screen mentions it, and `/update` opens it.
     #[test]
-    fn offers_an_update_once() {
-        let mut a = app(Screen::Settings { sel: 0 });
-        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked, shown: false });
-        assert!(!a.tend_offer() && matches!(a.screen, Screen::Settings { .. }), "not over the settings");
-        press(&mut a, KeyCode::Esc);
-        type_text(&mut a, "hi");
-        assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "not while you write");
+    fn an_update_waits_to_be_asked_for() {
+        let mut a = app(Screen::Home);
+        type_text(&mut a, "/update");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.screen, Screen::Home) && a.flash.as_ref().is_some_and(|f| f.0.contains("cube update --check")), "none found");
         a.input = Editor::default();
-        assert!(a.tend_offer() && matches!(a.screen, Screen::Update));
-        for key in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('n')] {
-            press(&mut a, key);
-            assert!(matches!(a.screen, Screen::Update) && matches!(a.offer.as_ref().unwrap().state, Install::Asked), "a key at once chooses nothing");
-            render(&a);
-        }
+        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "- Faster looks\r")), state: Install::Asked });
+        assert!(!a.tend_offer() && matches!(a.screen, Screen::Home) && a.confirm.is_none());
+        assert!(render(&a).contains("Type /update to install v9.0.0") && sized(&a, 40, 24).contains("/update"));
+        type_text(&mut a, "yes, now");
+        assert!(!a.tend_offer() && a.input.value() == "yes, now" && matches!(a.offer.as_ref().unwrap().state, Install::Asked), "it takes no key");
+        a.input = Editor::default();
+        let open = |a: &mut App| {
+            type_text(a, "/update");
+            press(a, KeyCode::Enter);
+            assert!(matches!(a.screen, Screen::Update) && a.confirm.is_some() && a.input.value().is_empty());
+        };
+        open(&mut a);
         let out = sized(&a, 100, 30);
         assert!(out.contains("to v9.0.0?") && out.contains("Cube will restart.") && out.contains("• Faster looks"), "{out}");
         assert!(out.contains(" y  Update and restart") && out.contains(" n  Not now"), "{out}");
@@ -7809,24 +7804,19 @@ mod tests {
         assert!(a.confirm.is_some(), "Enter doesn't confirm");
         press(&mut a, KeyCode::Char('n'));
         assert!(matches!(a.screen, Screen::Home) && matches!(a.offer.as_ref().unwrap().state, Install::Asked));
-        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("cube update")));
-        assert!(!a.tend_offer() && matches!(a.screen, Screen::Home), "only once");
+        assert!(!a.tend_offer() && render(&a).contains("Type /update to install"), "it can still be installed");
         // Esc at once, and a click on its button, are no too.
-        let offered = |a: &mut App| {
-            a.offer.as_mut().unwrap().shown = false;
-            assert!(a.tend_offer());
-        };
-        offered(&mut a);
+        open(&mut a);
         press(&mut a, KeyCode::Esc);
         assert!(matches!(a.screen, Screen::Home));
-        offered(&mut a);
+        open(&mut a);
         settle_confirm(&a);
         tap(&mut a, "Not now");
         assert!(matches!(a.screen, Screen::Home));
         // An install that failed says why and can be tried again.
         let (tx, rx) = mpsc::channel();
         tx.send(Err("permission denied".into())).unwrap();
-        offered(&mut a);
+        open(&mut a);
         a.confirm = None;
         a.offer.as_mut().unwrap().state = Install::Running(rx);
         assert!(render(&a).contains("Updating Cube to v9.0.0"));
@@ -7845,8 +7835,8 @@ mod tests {
     fn update_choices_stay_over_long_notes() {
         let mut a = app(Screen::Home);
         let notes: String = (1..=60).map(|i| format!("- change {i}.\n")).collect();
-        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", &notes)), state: Install::Asked, shown: false });
-        assert!(a.tend_offer());
+        a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", &notes)), state: Install::Asked });
+        assert!(a.open_update());
         let out = sized(&a, 60, 20);
         assert!(out.contains(" y  Update and restart") && out.contains("change 1.") && !out.contains("change 60."), "{out}");
         for _ in 0..20 {
@@ -7868,7 +7858,7 @@ mod tests {
             let mut a = app(Screen::Update);
             let (tx, rx) = mpsc::channel();
             tx.send(Ok(PathBuf::from("cube"))).unwrap();
-            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "")), state: Install::Running(rx), shown: true });
+            a.offer = Some(Offer { release: Arc::new(Release::sample("v9.0.0", "")), state: Install::Running(rx) });
             a
         };
         let mut a = updated();

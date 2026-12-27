@@ -1,6 +1,6 @@
 //! Updates from GitHub releases: `cube update`, and a check when the TUI or
-//! `cube ambient` starts (Settings › Updates), after which the TUI offers the
-//! new release on a screen of its own.
+//! `cube ambient` starts (Settings › Updates), after which the TUI says so
+//! on its main screen and `/update` there opens the new release's own screen.
 //!
 //! The release workflow (.github/workflows/release.yml) attaches one archive
 //! per desktop and their SHA256SUMS. Cube downloads its own archive, checks it

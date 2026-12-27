@@ -60,6 +60,6 @@ For an ordinary message, press **Enter**. Cube can answer without looking at you
 
 ## Update Cube
 
-By default, Cube checks for a new release at startup and lets you decide when to install it: press **y** to update and restart, or **n** for not now. Turn off **Settings › Check for updates** to skip the startup check.
+By default, Cube checks for a new release at startup, in the background. If there is one, the main screen shows an **Update** line and you can keep working. When you’re ready, type `/update` to see what’s new, then press **y** to update and restart, or **n** for not now. Turn off **Settings › Check for updates** to skip the startup check.
 
 Run `cube update --check` to check manually and `cube update` to install the latest release. Restart Cube after updating. You can also rerun the installer to repair an installation.

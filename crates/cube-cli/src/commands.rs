@@ -12,6 +12,7 @@ pub enum Command {
     Agents,
     Resume,
     Model,
+    Update,
     Help,
 }
 
@@ -34,6 +35,7 @@ pub const COMMANDS: &[Entry] = &[
     Entry { command: Command::Agents, name: "agents", takes: None, about: "See what background agents do, or stop one" },
     Entry { command: Command::Resume, name: "resume", takes: None, about: "Open, rename or delete an older session" },
     Entry { command: Command::Model, name: "model", takes: None, about: "Choose the model" },
+    Entry { command: Command::Update, name: "update", takes: None, about: "Install a newer version, if there is one" },
     Entry { command: Command::Help, name: "help", takes: None, about: "Commands and keys" },
 ];
 
