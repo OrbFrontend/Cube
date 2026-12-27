@@ -15,9 +15,6 @@ ___
 
 [User guide](docs/README.md) · [Releases](https://github.com/OrbFrontend/Cube/releases)
 
-**Cube can click and type without asking first.** Stay nearby and press **Esc** on Cube’s main screen to pause. For sensitive work, use a separate account or virtual machine. [Choose what Cube can see and do](docs/privacy.md).
-
-
 ## Getting started
 
 Run the command for your system. You can also [download a release](https://github.com/OrbFrontend/Cube/releases), extract the archive and keep the files together.
