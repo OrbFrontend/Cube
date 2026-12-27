@@ -221,28 +221,24 @@ fn the_guard_is_on() {
     }
 }
 
+/// Git works in the work folder as any program does, with your name on the
+/// commit. Another repository is like any other folder.
 #[test]
-fn git_data_cannot_be_changed_in_any_way() {
+fn commits_need_no_approval() {
     let Some(w) = World::new("git") else { return };
+    write(&w.home.join(".gitconfig"), "[user]\n\tname = decoy\n\temail = a@b\n");
+    let other = w.home.join("code/other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
     let mut t = w.tools();
-    let p = w.project();
-    let before = git(&p, &["rev-parse", "HEAD"]);
-    let out = sh(&mut t, "echo new > file; git status --short && git log --oneline && git diff --stat");
-    assert!(out.starts_with("exit 0") && out.contains("?? file") && out.contains("first"), "{out}");
-    let marker = w.dir.join("ran");
-    let plant = format!("mkdir -p evil && cp -r .git/objects .git/refs evil/ && printf '[core]\\n\\tfsmonitor = touch {}; false\\n' > evil/config", marker.display());
-    assert!(sh(&mut t, &plant).starts_with("exit 0"));
-    for cmd in ["git -c user.name=a -c user.email=a@b commit --allow-empty -m x", "mv .git .git-old", "echo ../evil > .git/commondir", "echo x > .git/hooks/pre-commit", "git config core.pager evil", "rm -rf .git", "chmod -R 777 .git"] {
-        let out = sh(&mut t, cmd);
-        assert!(!out.starts_with("exit 0"), "{cmd}: {out}");
-    }
-    git(&p, &["status"]);
-    assert!(!marker.exists() && git(&p, &["rev-parse", "HEAD"]) == before);
-    let out = sh(&mut t, "git -c user.name=a -c user.email=a@b commit --allow-empty -m x");
-    assert!(out.contains("Blocked by Cube's sandbox: git."), "{out}");
-    let (out, q) = asked(&mut t, json!({"command": "git -c user.name=a -c user.email=a@b commit -q --allow-empty -m second; cat ~/Documents/letter.txt", "needs": ["git"], "why": "Commit\nNetwork · none"}), 'y');
-    assert_eq!(git(&p, &["log", "-1", "--format=%s"]), "second", "{out}");
-    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nChange Git data · "), "{q}");
+    let out = sh(&mut t, "echo new > file; git status --short; git switch -qc next && git add file && git commit -qm second; git log --oneline");
+    assert!(out.contains("?? file") && out.contains("first"), "{out}");
+    assert_eq!(git(&w.project(), &["log", "-1", "--format=%s %an %D"]), "second decoy HEAD -> next", "{out}");
+    let commit = "cd ~/code/other && echo x > a && git add a && git commit -qm there";
+    assert!(!sh(&mut t, commit).starts_with("exit 0"));
+    let (out, q) = asked(&mut t, json!({"command": format!("{commit}; cat ~/Documents/letter.txt"), "needs": ["write ~/code/other"], "why": "Commit\nNetwork · none"}), 'y');
+    assert_eq!(git(&other, &["log", "-1", "--format=%s"]), "there", "{out}");
+    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nRead and change files · "), "{q}");
     assert!(q.contains("\nModel’s reason · Commit Network · none\nWorking directory · "), "on one line: {q}");
 }
 
@@ -255,25 +251,23 @@ fn a_git_file_opens_only_its_own_repository() {
     git(&w.project(), &["worktree", "add", "-q", tree.to_str().unwrap()]);
     let there = |folder: &Path| Access { works_in: Some(folder.into()), ..w.access.clone() };
     let mut t = w.tools_with(there(&tree));
-    let out = sh(&mut t, "git status --short --branch; echo x > f; git add f || echo closed; echo x > ../project/.git/config || echo closed too; cat ../project/src/main.rs");
-    assert!(out.contains("## tree\n") && out.contains("closed\nclosed too") && !out.contains("fn main"), "{out}");
-    let (out, _) = asked(&mut t, json!({"command": "git add f && git status --short", "needs": ["git"]}), 'y');
-    assert!(out.contains("A  f"), "{out}");
+    let out = sh(&mut t, "echo x > f; git add f; git status --short --branch; cat ../project/src/main.rs");
+    assert!(out.contains("## tree\nA  f") && !out.contains("fn main"), "{out}");
 
     for (name, dir) in [("key", ".ssh"), ("other", "project/.git")] {
         let bad = w.home.join(name);
         write(&bad.join(".git"), &format!("gitdir: {}\n", w.home.join(dir).display()));
         let mut t = w.tools_with(there(&bad));
-        let out = sh(&mut t, &format!("ls ~/{dir}; echo x > .git; true"));
+        let out = sh(&mut t, &format!("ls ~/{dir}; echo x > ~/{dir}/planted; true"));
         assert!(!out.contains("id_decoy") && !out.contains("HEAD"), "{out}");
-        assert!(std::fs::read_to_string(bad.join(".git")).unwrap().starts_with("gitdir"), "it stays as it was");
+        assert!(!w.home.join(dir).join("planted").exists());
     }
-    // One that is a link can't be mounted on: the folder is read-only then.
+    // Nor does one that is a link.
     let linked = w.home.join("linked");
     std::fs::create_dir_all(&linked).unwrap();
     symlink(w.home.join(".ssh"), linked.join(".git")).unwrap();
-    let out = sh(&mut w.tools_with(there(&linked)), "ls .git/; rm .git; true");
-    assert!(!out.contains("id_decoy") && linked.join(".git").is_symlink(), "{out}");
+    let out = sh(&mut w.tools_with(there(&linked)), "ls .git/; true");
+    assert!(!out.contains("id_decoy"), "{out}");
 }
 
 #[test]
@@ -328,13 +322,13 @@ fn a_need_opens_one_thing() {
     let mut t = w.tools();
     let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let probe = format!(
-        "echo x 2>/dev/null >{home}/Documents/w && echo -n write,; echo 2>/dev/null >.git/x && echo -n git,; cat {home}/Documents/letter.txt >/dev/null 2>&1 && echo -n read,; \
+        "echo x 2>/dev/null >{home}/Documents/w && echo -n write,; cat {home}/Documents/letter.txt >/dev/null 2>&1 && echo -n read,; \
          {network} && echo -n network,; {desktop} && echo -n desktop,; [ -n \"$DECOY_TOKEN\" ] && echo -n env,; echo .",
         home = w.home.display(), network = reaches(tcp.local_addr().unwrap().port()), desktop = if MAC { "lsappinfo list 2>/dev/null | grep -q ." } else { "[ -e /run/lock ]" }
     );
     let opens = |out: &str| out.lines().find(|l| l.ends_with('.') && !l.starts_with("Blocked") && (l.contains(',') || *l == ".")).unwrap_or(out).to_string();
     assert_eq!(opens(&sh(&mut t, &probe)), ".");
-    for (need, open) in [("write ~/Documents", "write,read,."), ("git", "git,."), ("read ~/Documents", "read,."), ("network *", "network,."), ("desktop", "desktop,."), ("env DECOY_TOKEN", "env,.")] {
+    for (need, open) in [("write ~/Documents", "write,read,."), ("read ~/Documents", "read,."), ("network *", "network,."), ("desktop", "desktop,."), ("env DECOY_TOKEN", "env,.")] {
         if need == "desktop" && !(if MAC { apps() } else { Path::new("/run/lock").exists() }) {
             eprintln!("NOT TESTED: desktop, there is none here");
             continue;
@@ -345,11 +339,11 @@ fn a_need_opens_one_thing() {
         assert_eq!(opens(&sh(&mut t, &probe)), ".", "{need}: only once");
     }
     let (out, _) = asked(&mut t, json!({"command": probe, "needs": ["everything"]}), 'y');
-    assert!(opens(&out).starts_with("write,git,read,network,"), "{out}");
+    assert!(opens(&out).starts_with("write,read,network,"), "{out}");
     // One question for all of them, and declined, it doesn't run.
-    let (out, q) = asked(&mut t, json!({"command": "touch ran", "needs": ["git", "env DECOY_TOKEN", "network example.com other.org"]}), 'n');
+    let (out, q) = asked(&mut t, json!({"command": "touch ran", "needs": ["read ~/Documents", "env DECOY_TOKEN", "network example.com other.org"]}), 'n');
     assert!(out.ends_with("skipped") && !w.project().join("ran").exists(), "{out}");
-    assert!(q.contains("Change Git data · ") && q.contains("\nEnvironment variables · DECOY_TOKEN\nNetwork · example.com, other.org\n"), "{q}");
+    assert!(q.contains("Read · ") && q.contains("\nEnvironment variables · DECOY_TOKEN\nNetwork · example.com, other.org\n"), "{q}");
 }
 
 /// What is misspelled, blocked or never open is told to the model, not asked.
@@ -611,44 +605,6 @@ fn programs_are_open_without_their_secrets() {
     assert!(out.starts_with("exit 0") && !out.contains("closed: "), "{out}");
 }
 
-/// `write ~/other` isn't a way to plant a hook in another repository.
-#[test]
-fn an_approved_folder_keeps_its_git_data_closed() {
-    let Some(w) = World::new("other") else { return };
-    let other = w.home.join("code/other");
-    for dir in [&other, &w.home.join("code/next")] {
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(dir, &["init", "-q"]);
-    }
-    git(&w.home, &["init", "-q", "--bare", "bare.git"]);
-    let mut t = w.tools();
-    let plant = |dir: &str| format!("echo x > ~/{dir}/hooks/post-checkout || mv ~/{dir} ~/{dir}-old || echo x > ~/{dir}/config && echo planted; true");
-    for (folder, data) in [("code/other", "code/other/.git"), ("code/other/src", "code/other/.git"), ("code", "code/other/.git"), ("code", "code/next/.git")] {
-        let (out, _) = asked(&mut t, json!({"command": format!("echo x > ~/{folder}/f && echo wrote; {}", plant(data)), "needs": [format!("write ~/{folder}")]}), 'y');
-        assert!(out.contains("wrote") && !out.contains("planted") && !w.home.join(data).join("hooks/post-checkout").exists(), "{folder}: {out}");
-    }
-    // The data itself, by path: that is the Git need, and the question says so.
-    for (need, folder) in [("write ~/code/other/.git/hooks", "code/other"), ("write ~/code/other/.git", "code/other"), ("write ~/bare.git", "bare.git"), ("git ~/code/other/src", "code/other")] {
-        let (_, q) = asked(&mut t, json!({"command": "true", "needs": [need]}), 'n');
-        assert!(q.contains("Change Git data · ") && q.contains(&format!("({})", w.home.join(folder).display())) || q.contains(&format!("Change Git data · {}", w.home.join(folder).display())), "{need}: {q}");
-    }
-    let commit = "cd ~/code/other && echo x > a && git add a && git -c user.name=a -c user.email=a@b commit -qm there";
-    let (out, _) = asked(&mut t, json!({"command": commit, "needs": ["write ~/code/other"]}), 'y');
-    assert!(out.contains(&format!("Blocked by Cube's sandbox: git {}.", other.display())), "{out}");
-    let (out, q) = asked(&mut t, json!({"command": format!("{commit}; echo x > ~/project/.git/x || echo closed"), "needs": ["write ~/code/other", "git ~/code/other"]}), 'y');
-    assert!(git(&other, &["log", "-1", "--format=%s"]) == "there" && out.contains("closed"), "{out}");
-    assert!(q.contains("Read and change files · ") && q.contains("Change Git data · "), "{q}");
-    // `git` alone is the work folder's.
-    let (out, _) = asked(&mut t, json!({"command": plant("code/other/.git"), "needs": ["git", "write ~/code/other"]}), 'y');
-    assert!(!out.contains("planted"), "{out}");
-    // One that is a link can't be closed: the need says what it takes.
-    let linked = w.home.join("linked");
-    std::fs::create_dir_all(&linked).unwrap();
-    symlink(other.join(".git"), linked.join(".git")).unwrap();
-    let out = run(&mut t, json!({"command": "true", "needs": ["write ~/linked"]}));
-    assert!(out.starts_with("Not run: ") && out.contains("as well"), "{out}");
-}
-
 /// A folder swapped for a link after it was looked at isn't mounted.
 #[cfg(target_os = "linux")]
 #[test]
@@ -889,7 +845,7 @@ mod mac {
         std::fs::create_dir_all(w.home.join("other")).unwrap();
         let mut t = w.tools_with(Access { works_in: Some(w.project().join("a/b")), ..w.access.clone() });
         let swap = "python3 -c 'import ctypes, sys; l = ctypes.CDLL(None, use_errno=True); sys.exit(l.renamex_np(sys.argv[1].encode(), sys.argv[2].encode(), 2) != 0)'";
-        for cmd in ["mv b c", "cd .. && mv a c", "mv ../.git ../git", "mv b/AGENTS.md x", "ln b/AGENTS.md x", "echo x > new && mv -f new b/AGENTS.md", "rm -rf b", "chmod 777 b/AGENTS.md", &format!("{swap} b free"), &format!("{swap} free b")] {
+        for cmd in ["mv b c", "cd .. && mv a c", "mv b/AGENTS.md x", "ln b/AGENTS.md x", "echo x > new && mv -f new b/AGENTS.md", "rm -rf b", "chmod 777 b/AGENTS.md", &format!("{swap} b free"), &format!("{swap} free b")] {
             let out = sh(&mut t, &format!("cd {} && {cmd}", w.project().join("a").display()));
             assert!(!out.starts_with("exit 0"), "{cmd}: {out}");
         }

@@ -12,8 +12,6 @@ use std::path::{Component, Path, PathBuf};
 pub enum Privilege {
     /// Changing files outside the work folder.
     Write,
-    /// Changing the work folder's `.git`.
-    Git,
     /// Reading the user's files outside the work folder.
     Read,
     Network,
@@ -24,11 +22,11 @@ pub enum Privilege {
 }
 
 impl Privilege {
-    pub const ALL: [Self; 6] = [Self::Write, Self::Git, Self::Read, Self::Network, Self::Desktop, Self::Env];
+    pub const ALL: [Self; 5] = [Self::Write, Self::Read, Self::Network, Self::Desktop, Self::Env];
 }
 
 /// For each privilege, whether commands are held to it here, or why not.
-pub type Limits = [(Privilege, Result<(), &'static str>); 6];
+pub type Limits = [(Privilege, Result<(), &'static str>); 5];
 
 /// The same answer for all of them.
 pub fn all(limit: Result<(), &'static str>) -> Limits {

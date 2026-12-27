@@ -54,8 +54,8 @@ Task options
   --approve effects|all|none Ask before changes (default), always ask, or skip prompts.
                              With none, Cube denies shell permissions set to Ask.
   --code                     Enable shell commands
-  --allow LIST               Grant shell permissions for this task, e.g. --allow git,network
-                             Choose from write, git, read, network, desktop and env.
+  --allow LIST               Grant shell permissions for this task, e.g. --allow read,network
+                             Choose from write, read, network, desktop and env.
   --workdir DIR              Start shell commands in DIR, not the current directory
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots

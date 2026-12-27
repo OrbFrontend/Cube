@@ -722,8 +722,6 @@ impl Ready {
                 own.push(p.display().to_string());
             } else if !access::is_yours(p, write) {
                 // Your OK would change nothing.
-            } else if let Some(git) = access.git_of(p).filter(|_| write) {
-                add(Privilege::Git, access.git_need(&git));
             } else if write {
                 add(Privilege::Write, format!("write {}", p.display()));
             } else {

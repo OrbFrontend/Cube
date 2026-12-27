@@ -457,7 +457,7 @@ const FIELDS: [(Field, &str, &str); 17] = [
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Approval, "Approval", ""),
-    (Field::Access, "Shell access", "Choose when shell commands need permission to access files, Git, the network, apps and environment variables. Enable the shell in Tools."),
+    (Field::Access, "Shell access", "Choose when shell commands need permission to access files, the network, apps and environment variables. Enable the shell in Tools."),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),

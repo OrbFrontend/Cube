@@ -45,9 +45,9 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 
 ## Shell access
 
-On macOS and Linux, Cube runs commands in a sandbox by default. Commands can edit files in the folder where you started Cube, or the entire repository if you started inside one. Starting in your home folder gives commands no automatic access to your personal files. Use `/cd` before your first message to choose a work folder.
+On macOS and Linux, Cube runs commands in a sandbox by default. Commands can edit files in the folder where you started Cube, or the entire repository if you started inside one, commits included. Starting in your home folder gives commands no automatic access to your personal files. Use `/cd` before your first message to choose a work folder.
 
-In **Settings › Shell access**, choose **Block**, **Ask** or **Allow** for each permission. By default, Cube asks before a command reads or changes other personal files, changes Git data, connects to the network, uses apps and services or reads extra environment variables.
+In **Settings › Shell access**, choose **Block**, **Ask** or **Allow** for each permission. By default, Cube asks before a command reads or changes other personal files, connects to the network, uses apps and services or reads extra environment variables.
 
 - **Allow once** grants the access shown for this request.
 - **Allow all shell requests this session** grants every permission set to **Ask** for Cube and its background agents. If nothing is set to **Block**, subsequent commands run outside the sandbox.

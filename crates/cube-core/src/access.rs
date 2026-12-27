@@ -1,4 +1,4 @@
-//! What shell commands may do: six privileges, each on Block, Ask or Allow
+//! What shell commands may do: five privileges, each on Block, Ask or Allow
 //! (SANDBOX.md, lab 80). This decides; `platform::sandbox` carries it out, and
 //! `tools` asks. Cube's own reads for the model go by the same `Plan`.
 //!
@@ -36,7 +36,6 @@ const MAC: bool = cfg!(target_os = "macos");
 pub fn name(p: Privilege) -> &'static str {
     match p {
         Privilege::Write => "write",
-        Privilege::Git => "git",
         Privilege::Read => "read",
         Privilege::Network => "network",
         Privilege::Desktop => "desktop",
@@ -48,7 +47,6 @@ pub fn name(p: Privilege) -> &'static str {
 pub fn label(p: Privilege) -> &'static str {
     match p {
         Privilege::Write => "Change files",
-        Privilege::Git => "Change Git data",
         Privilege::Read => "Read personal files",
         Privilege::Network => "Network",
         Privilege::Desktop => "Desktop and services",
@@ -60,7 +58,6 @@ pub fn label(p: Privilege) -> &'static str {
 pub fn help(p: Privilege) -> &'static str {
     match p {
         Privilege::Write => "create, edit or delete files outside the work folder. The work folder and the session’s temporary files are writable by default.",
-        Privilege::Git => "change Git data by committing, switching branches or fetching updates. Commands can already check status, history and diffs.",
         Privilege::Read => "read personal files outside the work folder, including files on other drives. System files and installed programs are available by default.",
         Privilege::Network => "connect to the internet, your local network or services on this computer.",
         Privilege::Desktop if MAC => "use your apps and services, including AppleScript, the clipboard, Keychain, Spotlight, the SSH agent and Docker.",
@@ -103,7 +100,7 @@ impl Level {
 /// `shell_access` in the settings: a level for each privilege.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Levels {
-    by: [Level; 6],
+    by: [Level; 5],
     /// What couldn't be read, and so counts as Block. For the log.
     pub notes: Vec<String>,
 }
@@ -134,7 +131,6 @@ impl Levels {
             Privilege::Desktop if MAC => Some("A command could use another app or Docker to run code outside the sandbox."),
             Privilege::Desktop => Some("A command could use systemd or Docker to run code outside the sandbox."),
             Privilege::Write => Some("A command could change your startup files to run code outside the sandbox when you log in or open a terminal."),
-            Privilege::Git => Some("A command could add a Git hook that runs code outside the sandbox the next time you use Git in this repository."),
             Privilege::Read | Privilege::Network if self.get(Privilege::Read) == Level::Allow && self.get(Privilege::Network) == Level::Allow => {
                 Some("With both file reading and network access allowed, commands can upload your personal files.")
             }
@@ -155,7 +151,7 @@ impl<'de> Deserialize<'de> for Levels {
         let v = Value::deserialize(d)?;
         let mut l = Self::default();
         let Some(all) = v.as_object() else {
-            l.by = [Level::Block; 6];
+            l.by = [Level::Block; 5];
             l.notes.push("Invalid shell_access settings. Cube set all shell permissions to Block.".into());
             return Ok(l);
         };
@@ -210,8 +206,6 @@ pub enum Need {
     /// This file or folder, and whether Cube is to make the folder first.
     Write(PathBuf, bool),
     Read(PathBuf),
-    /// The Git data of the repository in this folder.
-    Git(PathBuf),
     /// This host; None: the network as it is.
     Network(Option<String>),
     Desktop,
@@ -540,16 +534,6 @@ impl Access {
                 }
             }
         }
-        // Nothing can be mounted on a link, so with the folder it would be open too.
-        for n in &needs {
-            if let Need::Write(p, _) = n
-                && let Some(r) = Repository::around(p).filter(|r| r.link && r.entry.starts_with(p))
-                && !self.open(Privilege::Git)
-                && !needs.contains(&Need::Git(r.folder.clone()))
-            {
-                return Err(format!("{} is a link, so `write {}` takes `git {}` as well", r.entry.display(), p.display(), r.folder.display()));
-            }
-        }
         if needs.contains(&Need::Everything) {
             needs = vec![Need::Everything];
         } else if needs.contains(&Need::Network(None)) {
@@ -570,14 +554,6 @@ impl Access {
             }
         }
         match kind {
-            "git" if rest.is_empty() => match self.repository() {
-                Some(r) => Ok(vec![Need::Git(r.folder)]),
-                None => Err("there is no Git repository where Cube works. `git PATH` names another one".into()),
-            },
-            "git" => {
-                let p = self.checked(self.named(rest, folder))?;
-                Ok(vec![Need::Git(Repository::around(&p).ok_or_else(|| format!("there is no Git repository at {}", p.display()))?.folder)])
-            }
             "desktop" => alone(Need::Desktop),
             "everything" => alone(Need::Everything),
             "write" | "read" | "network" | "env" if rest.is_empty() => Err(format!("`{kind}` needs something after it, as in {}", FORMS.iter().find(|f| f.0 == kind).map_or("", |f| f.1))),
@@ -661,12 +637,6 @@ impl Access {
 
     /// `need`, unless it is open already. Err: it is closed to every command.
     fn left(&self, need: Need, now: &Plan) -> Result<Option<Need>, String> {
-        let mut need = need;
-        if let Need::Write(p, _) = &need
-            && let Some(git) = self.git_of(p)
-        {
-            need = Need::Git(git.folder);
-        }
         let place = |p: &Path| match now.find(p, true).1 {
             // One of your own files behind a private folder's path isn't it.
             Place::Open { at, write } if at == p => Some(write),
@@ -682,7 +652,6 @@ impl Access {
                 there == Some(true)
             }
             Need::Read(p) => place(p).is_some(),
-            Need::Git(p) => self.open(Privilege::Git) && Repository::around(p).is_some_and(|r| place(&r.entry) == Some(true)),
             Need::Network(Some(h)) => self.open(Privilege::Network) || crate::proxy::listed(&self.also.hosts, h),
             Need::Network(None) => self.open(Privilege::Network),
             Need::Desktop => self.open(Privilege::Desktop),
@@ -694,7 +663,6 @@ impl Access {
         }
         match takes.iter().find(|p| self.level(**p) == Level::Block) {
             Some(p) => Err(format!("The user set “{}” to Block. Cube denied the request for {}.", label(*p), said(&need))),
-            // On Allow, there is still a part of it that isn't open: git's own.
             None => Ok(Some(need)),
         }
     }
@@ -704,9 +672,6 @@ impl Access {
         match n {
             Need::Write(..) => vec![Privilege::Read, Privilege::Write],
             Need::Read(_) => vec![Privilege::Read],
-            Need::Git(p) if self.repository().is_some_and(|r| r.folder == *p) => vec![Privilege::Git],
-            // Outside the work folder, too.
-            Need::Git(_) => vec![Privilege::Git, Privilege::Read, Privilege::Write],
             Need::Network(_) => vec![Privilege::Network],
             Need::Desktop => vec![Privilege::Desktop],
             Need::Env(_) => vec![Privilege::Env],
@@ -782,7 +747,7 @@ impl Access {
         let home = self.places.home.as_deref();
         let write = self.open(Privilege::Write);
         let project = self.work_folder();
-        let repository = self.repository();
+        let git_data = project.as_deref().and_then(git_data);
         let mut opened: Vec<(PathBuf, bool)> = vec![];
         for (list, write) in [(&self.also.read, false), (&self.also.write, true)] {
             for p in list {
@@ -809,8 +774,6 @@ impl Access {
             }
         }
         let desktop = self.open(Privilege::Desktop) || needs.contains(&Need::Desktop);
-        let git = self.open(Privilege::Git);
-        let git_in = |r: &Repository| git || needs.contains(&Need::Git(r.folder.clone()));
         let all = self.open(Privilege::Read) || opened.iter().any(|(p, _)| p == Path::new("/"));
 
         let mut d = Draft { home, plan: Plan { desktop, net: self.net(needs), frames: self.places.frames.clone(), ..Plan::default() } };
@@ -871,11 +834,10 @@ impl Access {
                 for p in kits.into_iter().chain(CACHES.map(|p| home.join(p))) {
                     program(&p, false);
                 }
-                if git || needs.iter().any(|n| matches!(n, Need::Git(_))) {
-                    for p in [".gitconfig", ".config/git"].map(|p| home.join(p)) {
-                        if let Ok(at) = p.canonicalize() {
-                            d.open(&p, real_at(at, write));
-                        }
+                // No commit has an author without these.
+                for p in [".gitconfig", ".config/git"].map(|p| home.join(p)) {
+                    if let Ok(at) = p.canonicalize() {
+                        d.open(&p, real_at(at, write));
                     }
                 }
             }
@@ -889,9 +851,8 @@ impl Access {
                 d.uncover(p, *write);
             }
         }
-        if let Some(p) = &project {
-            // A `.git` that is a link can't be kept from being replaced.
-            d.uncover(p, repository.as_ref().is_none_or(|r| !r.link || git_in(r)));
+        for p in project.iter().chain(&git_data) {
+            d.uncover(p, true);
         }
 
         // What is never open, wherever it lies.
@@ -917,30 +878,6 @@ impl Access {
             d.open(&at, real(&at, false));
         }
 
-        // Read-only, in what is open for changes.
-        let own = repository.as_ref().map(|r| r.folder.clone());
-        let mut repositories: Vec<Repository> = repository.into_iter().collect();
-        for n in needs {
-            if let Need::Git(p) = n {
-                repositories.extend(Repository::around(p).filter(|r| r.folder == *p));
-            }
-        }
-        for (p, _) in opened.iter().filter(|(p, write)| *write && p != Path::new("/")) {
-            repositories.extend(Repository::around(p));
-            repositories.extend(Repository::inside(p));
-        }
-        // What you agreed to comes last: two worktrees share their data.
-        repositories.sort_by_key(|r| (git_in(r), r.folder.clone()));
-        repositories.dedup();
-        for r in &repositories {
-            let open = git_in(r) && (needs.contains(&Need::Git(r.folder.clone())) || own.as_ref() == Some(&r.folder) || write_reaches(&d.plan, &r.entry));
-            for p in r.dirs.iter().chain([&r.entry]).filter(|p| !p.is_symlink()) {
-                // The data of another repository isn't opened by closing it.
-                if open || own.as_ref() == Some(&r.folder) || write_reaches(&d.plan, p) {
-                    d.open(p, real(p, open));
-                }
-            }
-        }
         let asked = |p: &Path| needs.iter().any(|n| matches!(n, Need::Write(w, _) if w == p));
         if !write && let Some(folder) = self.works_in.as_ref().and_then(|f| settled(f).pop()) {
             for p in crate::project::files(&folder) {
@@ -975,9 +912,8 @@ impl Access {
             d.plan.no_sockets.clone_from(&self.places.closed);
         }
         let mut plan = d.plan;
-        let places: Vec<&PathBuf> = opened.iter().map(|o| &o.0).chain(&project).collect();
+        let places: Vec<&PathBuf> = opened.iter().map(|o| &o.0).chain(&project).chain(&git_data).collect();
         plan.held = plan.points.keys().filter(|p| places.iter().any(|o| p.starts_with(o))).cloned().collect();
-        plan.held.extend(repositories.iter().flat_map(|r| r.dirs.iter().chain([&r.entry]).cloned()));
         plan.env = self.environment(needs, &plan, own_cache.then_some(&cache));
         Ok(Some(plan))
     }
@@ -1151,24 +1087,6 @@ impl Access {
         env.into_iter().collect()
     }
 
-    // ---- git ------------------------------------------------------------------
-
-    /// The repository whose Git data `p` is or is in.
-    pub fn git_of(&self, p: &Path) -> Option<Repository> {
-        let has = |r: &Repository| r.dirs.iter().any(|d| p.starts_with(d)) || p == r.entry;
-        self.repository().filter(has).or_else(|| Repository::around(p).filter(has))
-    }
-
-    /// How a command asks for that.
-    pub fn git_need(&self, r: &Repository) -> String {
-        if self.repository().is_some_and(|own| own.folder == r.folder) { "git".into() } else { format!("git {}", r.folder.display()) }
-    }
-
-    /// The Git data of the work folder, if it is a repository.
-    pub fn repository(&self) -> Option<Repository> {
-        Repository::of(&self.work_folder()?)
-    }
-
     // ---- what the model is told -----------------------------------------------
 
     /// What commands can do, for the tool's description. Settings only: what
@@ -1179,10 +1097,6 @@ impl Access {
             return "Can read and write user files anywhere and access the network.".into();
         }
         let mut own: Vec<String> = self.work_folder().map(|p| p.display().to_string()).into_iter().collect();
-        let no_git = !allow(Privilege::Git) && self.repository().is_some();
-        if no_git && let Some(first) = own.first_mut() {
-            first.push_str(" (not its .git)");
-        }
         own.push(work.display().to_string());
         own.extend(self.also.write.iter().cloned());
         // What you are told of a file there has to say where you find it.
@@ -1230,7 +1144,6 @@ impl Access {
         let offered = FORMS.iter().filter(|(kind, ..)| match *kind {
             "write" => ask(Privilege::Write) && self.levels.get(Privilege::Read) != Level::Block,
             "read" => ask(Privilege::Read),
-            "git" => ask(Privilege::Git) && self.repository().is_some(),
             "network" => ask(Privilege::Network),
             "desktop" => ask(Privilege::Desktop),
             "env" => ask(Privilege::Env),
@@ -1242,10 +1155,9 @@ impl Access {
 }
 
 /// The needs: their first word, how they are written, and what for.
-const FORMS: [(&str, &str, &str); 7] = [
+const FORMS: [(&str, &str, &str); 6] = [
     ("write", "`write PATH`", "edit a file or create, rename or replace files in a folder"),
     ("read", "`read PATH`", "a file or folder"),
-    ("git", "`git`", "commit, switch branches or fetch in the work folder. Use `git PATH` for another repository"),
     ("network", "`network HOST`", "`network *` for programs that ignore proxy variables, such as ssh, and for this computer's own services"),
     ("desktop", "`desktop`", if MAC { "AppleScript, opening apps, clipboard, Keychain, Spotlight, SSH agent, Docker" } else { "D-Bus, display, audio, SSH and GPG agents, Docker" }),
     ("env", "`env NAME`", "a variable"),
@@ -1257,7 +1169,6 @@ fn said(n: &Need) -> String {
     match n {
         Need::Write(p, _) => format!("write {}", p.display()),
         Need::Read(p) => format!("read {}", p.display()),
-        Need::Git(p) => format!("git {}", p.display()),
         Need::Network(h) => format!("network {}", h.as_deref().unwrap_or("*")),
         Need::Desktop => "desktop".into(),
         Need::Env(n) => format!("env {n}"),
@@ -1280,7 +1191,6 @@ pub fn shown(needs: &[Need]) -> String {
         let (what, item) = match n {
             Need::Write(p, new) => ("Read and change files", if *new { format!("{} (new folder)", path(p)) } else { path(p) }),
             Need::Read(p) => ("Read", path(p)),
-            Need::Git(p) => (label(Privilege::Git), path(p)),
             Need::Network(None) => (label(Privilege::Network), "Any address, including your local network and services on this computer".into()),
             Need::Network(Some(h)) => (label(Privilege::Network), h.clone()),
             Need::Desktop => (label(Privilege::Desktop), if MAC { "Apps, clipboard, Keychain, SSH agent and Docker. Apps can run code outside the sandbox." } else { "Apps, D-Bus, display, audio, SSH and GPG agents, Docker and systemd. Services can run code outside the sandbox." }.into()),
@@ -1482,9 +1392,9 @@ pub(crate) fn for_git(plan: &Plan, root: &Path) -> Plan {
     for (p, point) in &plan.points {
         match point {
             Point::Link(_) if p.parent() == Some(Path::new("/")) => d.put(p.clone(), point.clone()),
-            Point::Real { at, .. } if ["/usr", "/nix", "/gnu"].iter().any(|s| p == Path::new(s)) || p == root || plan.held.contains(p) && p.starts_with(root.join(".git")) => d.open(p, real(at, false)),
+            Point::Real { at, .. } if ["/usr", "/nix", "/gnu"].iter().any(|s| p == Path::new(s)) || p == root => d.open(p, real(at, false)),
             // A worktree's data is somewhere else.
-            Point::Real { at, write: false } if plan.held.contains(p) && !p.starts_with(root) && at.join("objects").is_dir() => d.open(p, real(at, false)),
+            Point::Real { at, .. } if plan.held.contains(p) && !p.starts_with(root) && at.join("objects").is_dir() => d.open(p, real(at, false)),
             _ => {}
         }
     }
@@ -1648,81 +1558,36 @@ fn hidden(name: impl AsRef<OsStr>) -> bool {
     name.as_ref().as_encoded_bytes().starts_with(b".")
 }
 
-/// A repository's Git data: all of it is closed to changes. Only its config
-/// and hooks weren't enough: `.git` could be renamed away with them, and a new
-/// `commondir` file in it names another config.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Repository {
-    /// The folder it is in, or a bare one itself.
-    pub folder: PathBuf,
-    /// `.git` in the work folder: a folder, or a file that names one.
-    pub entry: PathBuf,
-    /// The folders with the data.
-    pub dirs: Vec<PathBuf>,
-    /// `.git` is a link.
-    pub link: bool,
-}
-
-impl Repository {
-    fn of(folder: &Path) -> Option<Self> {
-        let entry = folder.join(".git");
-        let kind = std::fs::symlink_metadata(&entry).ok()?;
-        let dirs = if kind.is_dir() {
-            vec![entry.clone()]
-        } else if kind.is_file() {
-            Self::elsewhere(folder, &entry).unwrap_or_default()
-        } else {
-            vec![]
-        };
-        Some(Self { folder: folder.into(), entry, dirs, link: kind.is_symlink() })
+/// Where a worktree or a submodule in `folder` has its Git data. Its `.git`
+/// file came with the project and could name any folder: that one has to name
+/// it back.
+fn git_data(folder: &Path) -> Option<PathBuf> {
+    let entry = folder.join(".git");
+    // A command can put anything there: a pipe would never end.
+    let line = |p: &Path| {
+        let mut text = String::new();
+        open_file(p).ok()?.take(8192).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    if !std::fs::symlink_metadata(&entry).ok()?.is_file() {
+        return None;
     }
-
-    /// The one that `p`, a path without links, is in.
-    pub fn around(p: &Path) -> Option<Self> {
-        p.ancestors().find_map(|d| Self::of(d).or_else(|| Self::bare(d)))
+    let dir = folder.join(line(&entry)?.strip_prefix("gitdir:")?.trim()).canonicalize().ok()?;
+    if !dir.join("HEAD").is_file() {
+        return None;
     }
-
-    /// Those directly in the folder `p`. Deeper ones aren't looked for.
-    fn inside(p: &Path) -> Vec<Self> {
-        let all = std::fs::read_dir(p).into_iter().flatten().flatten().take(NAMES);
-        let dirs = all.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name() != ".git").map(|e| e.path());
-        dirs.filter_map(|d| Self::of(&d).or_else(|| Self::bare(&d))).collect()
-    }
-
-    /// `d` as a repository without a work tree.
-    fn bare(d: &Path) -> Option<Self> {
-        let is = !d.ends_with(".git") && d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir();
-        is.then(|| Self { folder: d.into(), entry: d.into(), dirs: vec![d.into()], link: false })
-    }
-
-    /// The Git folders of a worktree or a submodule. Its `.git` file came with
-    /// the project and could name any folder: that one has to name it back.
-    fn elsewhere(folder: &Path, entry: &Path) -> Option<Vec<PathBuf>> {
-        // A command can put anything there: a pipe would never end.
-        let line = |p: &Path| {
-            let mut text = String::new();
-            open_file(p).ok()?.take(8192).read_to_string(&mut text).ok()?;
-            Some(text)
-        };
-        let dir = folder.join(line(entry)?.strip_prefix("gitdir:")?.trim()).canonicalize().ok()?;
-        if !dir.join("HEAD").is_file() {
+    if let Some(back) = line(&dir.join("gitdir")) {
+        if dir.join(back.trim()).canonicalize().ok()? != entry {
             return None;
         }
-        if let Some(back) = line(&dir.join("gitdir")) {
-            if dir.join(back.trim()).canonicalize().ok()? != entry.canonicalize().ok()? {
-                return None;
-            }
-            let common = dir.join(line(&dir.join("commondir"))?.trim()).canonicalize().ok()?;
-            // Where Git puts a worktree's: .git/worktrees/NAME.
-            if dir.parent()? != common.join("worktrees") || !common.join("objects").is_dir() || !common.join("HEAD").is_file() {
-                return None;
-            }
-            return Some(vec![common]);
-        }
-        let config = line(&dir.join("config"))?;
-        let tree = config.lines().find_map(|l| l.trim().strip_prefix("worktree")?.trim_start().strip_prefix('='))?;
-        (dir.join(tree.trim()).canonicalize().ok()? == folder).then(|| vec![dir])
+        let common = dir.join(line(&dir.join("commondir"))?.trim()).canonicalize().ok()?;
+        // Where Git puts a worktree's: .git/worktrees/NAME.
+        let is = dir.parent()? == common.join("worktrees") && common.join("objects").is_dir() && common.join("HEAD").is_file();
+        return is.then_some(common);
     }
+    let config = line(&dir.join("config"))?;
+    let tree = config.lines().find_map(|l| l.trim().strip_prefix("worktree")?.trim_start().strip_prefix('='))?;
+    (dir.join(tree.trim()).canonicalize().ok()? == folder).then_some(dir)
 }
 
 /// What the user knows a private file by: `/tmp/x` where commands have that of
@@ -1799,9 +1664,9 @@ mod tests {
     #[test]
     fn levels_that_cannot_be_read_count_as_block() {
         let parse = |s: &str| crate::config::Config::parse(s.as_bytes()).unwrap();
-        let c = parse(r#"{"notify": false, "shell_access": {"write": "allow", "git": "alow", "read": 3, "netwrok": "allow"}, "shell_also": {"read": ["~/data", " "], "hosts": "github.com", "env": [1]}}"#);
+        let c = parse(r#"{"notify": false, "shell_access": {"write": "allow", "env": "alow", "read": 3, "netwrok": "allow"}, "shell_also": {"read": ["~/data", " "], "hosts": "github.com", "env": [1]}}"#);
         let levels = Privilege::ALL.map(|p| c.shell_access.get(p));
-        assert_eq!(levels, [Level::Allow, Level::Block, Level::Block, Level::Ask, Level::Ask, Level::Ask]);
+        assert_eq!(levels, [Level::Allow, Level::Block, Level::Ask, Level::Ask, Level::Block]);
         assert_eq!((c.shell_access.notes.len(), c.shell_also.notes.len()), (3, 2));
         assert!(!c.notify, "the other settings stay");
         assert_eq!((c.shell_also.read, c.shell_also.hosts), (vec!["~/data".to_string()], vec![]));
@@ -1810,9 +1675,9 @@ mod tests {
         }
         assert!(parse("{}").shell_access.all(Level::Ask) && parse("{}").unlimited_before);
         let mut l = Levels::default();
-        l.set(Privilege::Git, Level::Allow);
+        l.set(Privilege::Network, Level::Allow);
         let json = serde_json::to_value(&l).unwrap();
-        assert_eq!(json, serde_json::json!({"write": "ask", "git": "allow", "read": "ask", "network": "ask", "desktop": "ask", "env": "ask"}));
+        assert_eq!(json, serde_json::json!({"write": "ask", "read": "ask", "network": "allow", "desktop": "ask", "env": "ask"}));
         assert_eq!(serde_json::from_value::<Levels>(json).unwrap(), l);
     }
 
@@ -1836,7 +1701,7 @@ mod tests {
         assert!(l.undoes(Privilege::Read).is_none());
         l.set(Privilege::Network, Level::Allow);
         assert!(l.undoes(Privilege::Read).is_some() && l.undoes(Privilege::Network).is_some());
-        for p in [Privilege::Write, Privilege::Git, Privilege::Desktop] {
+        for p in [Privilege::Write, Privilege::Desktop] {
             l.set(p, Level::Allow);
             assert!(l.undoes(p).is_some());
         }

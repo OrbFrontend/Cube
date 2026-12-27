@@ -6,7 +6,7 @@ On Linux and macOS, Cube runs shell commands in a sandbox by default. You can ch
 
 - By default, commands can read and edit files in the work folder, run installed programs and save temporary files. Inside a Git repository, the work folder covers the whole repository. Starting Cube in your home folder gives commands no work folder.
 - **Allow once** grants the permissions shown in the prompt for that request. **Allow all shell requests this session** grants every permission set to Ask for Cube and its background agents until the session ends.
-- When all six permissions are allowed, commands run outside the sandbox with your permissions.
+- When all five permissions are allowed, commands run outside the sandbox with your permissions.
 
 **Desktop actions run outside the sandbox.** Cube can use the `computer` tool to open a terminal and type commands there. See [What this doesn't stop](#what-this-doesnt-stop).
 
@@ -23,7 +23,7 @@ The original Linux shell used `bwrap --bind / /`, which gave commands access to 
 | `systemd-run --user true` | **yes** | no |
 | See the Wayland socket and Cube's own socket | yes | no |
 | See the Docker socket; connect to X11's abstract socket | not tried | no |
-| Commit | not tried | only with `git` approved |
+| Commit | not tried | yes, in the work folder |
 | `sudo` | not tried | no (`no_new_privs`) |
 
 Two of these matter most:
@@ -33,12 +33,11 @@ Two of these matter most:
 
 Commands also inherited Cube's whole environment, including tokens and `SSH_AUTH_SOCK`, and could read the API keys in `config.json`.
 
-## The six permissions
+## The five permissions
 
 | Setting | Available by default | What the setting controls |
 |---|---|---|
 | **Change files** | Work folder, session files and temporary files | Creating, editing and deleting files elsewhere |
-| **Change Git data** | Checking status, history and diffs | Writing Git data, including commits, branch changes and fetches |
 | **Read personal files** | Work folder, system folders and installed programs | Reading other personal files, including those on other drives |
 | **Network** | Private loopback within a command on Linux | Connections to the internet, your local network and services on this computer |
 | **Desktop and services** | No desktop access | Apps and services such as AppleScript and Keychain on macOS, D-Bus and systemd on Linux, and Docker on both |
@@ -54,7 +53,6 @@ Use **Writable paths**, **Readable paths**, **Allowed hosts** and **Shared varia
 |---|---|
 | Desktop and services | Ask an app or service to run code outside the sandbox |
 | Change files | Edit startup files to run code when you log in or open a terminal |
-| Change Git data | Add a hook that runs code the next time you use Git in this repository |
 | Read personal files and Network | Upload your personal files |
 
 ### What the sandbox protects
@@ -78,7 +76,7 @@ While the sandbox is active, Cube blocks access to the following resources even 
 }
 ```
 
-A need is one string: `write PATH`, `read PATH`, `git`, `network HOST` (or `network *`), `desktop`, `env NAME`, `everything`. Strings rather than an object, because constrained decoders mangle optional nested keys (lab 50). Needs are checked before you are asked: one that is misspelled or blocked is an error to the model, not a prompt. The schema lists only needs that are on Ask.
+A need is one string: `write PATH`, `read PATH`, `network HOST` (or `network *`), `desktop`, `env NAME`, `everything`. Strings rather than an object, because constrained decoders mangle optional nested keys (lab 50). Needs are checked before you are asked: one that is misspelled or blocked is an error to the model, not a prompt. The schema lists only needs that are on Ask.
 
 Cube shows the requested access, the model’s reason and the command you’re about to approve.
 
@@ -127,11 +125,11 @@ The result gets a line such as `Blocked by Cube's sandbox: network github.com. A
 - **Nothing you asked for lands in a hidden place.** A file written to `~/Report.xlsx` must not end up in a private home where you never find it. The top of home is read-only, so that write fails and the model asks. Only places programs keep their own files (`~/.cache`, `~/.config`, `~/.local`) are private and writable.
 - **A need names a file or a folder.** For a file that doesn't exist yet, its folder is opened, and the prompt shows the folder. If that folder is home itself, the model is told to name one inside it. `write ~/Reports/`, with the slash, asks you for a new folder there, and Cube makes it once you agree.
 - **Prompts name things as you know them**: `Read · Documents` with the full path, not flags or mount points.
-- The Git setting only matters where there is a repository, and no Git need is listed to the model where there is none. A background agent's `folder` must be inside it, or you are asked.
+- A background agent's `folder` must be inside the work folder, or you are asked.
 
-**Git data.** All of `.git` is read-only, not just `config` and `hooks`. I tried protecting only those two, and it failed twice: `.git` could be renamed away with the protected files in it, and a new `.git/commondir` file pointed Git at another config, so a plain `git status` outside the sandbox ran the planted command. With the whole folder mounted read-only, both failed. Codex protects the whole folder too. A worktree's real Git folder gets the same, if it names the worktree back: the `.git` file comes with the project and could name any folder. Where `.git` is a link, nothing can be mounted on it, so the whole work folder is read-only until `git` is approved.
+**Git data** is part of the work folder, so commits don't ask. It had a permission of its own, which is gone: it asked at every commit, and took a lookup of every repository in reach. What that costs: a command can leave a hook or a setting in `.git` that runs outside the sandbox the next time you use Git there, as it can with a build script. Closing only `config` and `hooks` doesn't help: `.git` can be renamed away with them in it, and a new `.git/commondir` names another config.
 
-`git` is about the work folder's repository, `git PATH` about another one, and the prompt says which. `write ~/other` doesn't open the Git data of a repository at, around or directly in that folder: a hook could be planted there with a prompt that speaks only of files. `write` on Git data itself, a bare repository included, counts as `git PATH`. Repositories deeper inside an approved folder aren't looked for.
+The data of a worktree or a submodule is in another folder, which is open too if it names the worktree back: the `.git` file comes with the project and could name any folder.
 
 **`AGENTS.md`.** The ones Cube follows are read-only and need `write PATH`: they are instructions for every later session. New ones are reported in the log. One that is a link leading to something commands can't read isn't followed.
 
@@ -141,7 +139,7 @@ The result gets a line such as `Blocked by Cube's sandbox: network github.com. A
 
 **Package caches** stay read-only, because code planted in one would run in your other projects. With the network approved, downloads need somewhere to go: an overlay whose changes stay in the session (tested with bwrap 0.11), or a session cache on older versions.
 
-**Git identity.** With `git` approved, `~/.gitconfig` and `~/.config/git` are readable, or no commit would have an author.
+**Git identity.** `~/.gitconfig` and `~/.config/git` are readable, or no commit would have an author.
 
 **Environment.** Start empty, then `HOME`, `PATH`, `LANG`, `LC_*`, `TERM`, `TZ`, `USER`, `SHELL`, `TMPDIR` and toolchain locations such as `JAVA_HOME`. Codex passes everything by default; an allowlist can't miss a secret with an unusual name.
 
@@ -179,7 +177,7 @@ Build the root from nothing, so an unknown disk or folder is hidden by default:
 --ro-bind /usr /usr  --ro-bind /etc /etc  (/bin, /lib… as links; /opt, /nix if there)
 --bind PRIVATE/home/.cache $HOME/.cache  (.config, .local)   --bind PRIVATE/tmp /tmp   --bind WORK WORK
 --ro-bind TOOLCHAIN TOOLCHAIN …
---bind FOLDER FOLDER   --ro-bind FOLDER/.git FOLDER/.git
+--bind FOLDER FOLDER
 --seccomp GUARD   (--info-fd, --block-fd with a network by host)
 ```
 
@@ -187,7 +185,7 @@ Build the root from nothing, so an unknown disk or folder is hidden by default:
 |---|---|
 | Start-up, mean of 30 | 5 ms today, 20 ms built from an empty root |
 | Offline `cargo test -p cube-dirs` from an empty root; `cargo check -p cube-core` with the whole system read-only instead | pass |
-| Commit with `git` approved | works; `~/.ssh` and the network stay closed |
+| Commit | works; `~/.ssh` and the network stay closed |
 | Proxy prototype: `github.com` listed, `example.com` and `192.168.1.1` not | 200; refused; refused. Going around it: no route. `git ls-remote` works |
 | Touched-files record together with the new arguments | works, with the faults below |
 
@@ -217,7 +215,7 @@ To handle (all done, but older `bwrap` versions weren't run):
 
 | Privilege | Without an administrator | With a one-time setup, as Codex does |
 |---|---|---|
-| Change files, Git data | Yes: write-restricted token and folder permissions | Yes |
+| Change files | Yes: write-restricted token and folder permissions | Yes |
 | Environment | Yes | Yes |
 | Read personal files | No | Yes: separate local users |
 | Network | No: variables only, easily bypassed | Yes: firewall rules for those users |
@@ -226,7 +224,6 @@ To handle (all done, but older `bwrap` versions weren't run):
 Start with the first column. It should avoid what broke the AppContainer (labs 22 and 56), since reads stay yours. That needs testing with PowerShell 5.1.
 
 - A privilege that can't be enforced shows as **Not limited on Windows**, never as Block or Ask. Commands therefore keep asking one by one there.
-- Codex's no-administrator version ignores errors when it sets the deny rule on `.git`. Ours must be fatal.
 - The permissions stay on your folders after Cube quits, so Cube has to record them and be able to remove them.
 - Folders that anyone may write to stay writable.
 
@@ -237,14 +234,14 @@ Codex's setup for the second column is about 5,800 lines for users and setup alo
 In **Settings › Shell access**, one row per privilege, each with its help and any warning from the table above. In `config.json`:
 
 ```json
-"shell_access": { "write": "ask", "git": "ask", "read": "ask", "network": "ask", "desktop": "ask", "env": "ask" },
+"shell_access": { "write": "ask", "read": "ask", "network": "ask", "desktop": "ask", "env": "ask" },
 "shell_also": { "write": [], "read": ["~/datasets"], "hosts": ["github.com"], "env": ["JAVA_HOME"] }
 ```
 
 - A value Cube can't read counts as Block, with a line in the log.
 - Only the TUI and the file change these. The socket gets no message for it.
 - A project can't widen its own access: nothing is read from the repository.
-- `cube agent --code` gets `--allow network,git`. Without it, needs are asked in the terminal.
+- `cube agent --code` gets `--allow network,read`. Without it, needs are asked in the terminal.
 - `s` at a prompt changes nothing here.
 - **Existing users get the new defaults**, with one line in the log saying so. For those with Approval Off this is a real change: needs are refused until they choose Allow.
 
@@ -271,7 +268,7 @@ The tool description states facts only ("Can change files in /path. No network."
 - **After `s`, `/tmp` is the computer's**, as nothing is limited any more. The model is told where its earlier files are.
 - **A background agent's folder** outside the work folder is asked about before the agent starts, and is then its work folder. After a restart of Cube it isn't any more, and the agent is told.
 - **The result says "Blocked by" only when it matters**: programs try many paths that they do without. So only a command's errors count, and what the record saw refused if it failed.
-- **What is mounted is what was looked at.** Another command could swap a folder for a link between Cube's check and the mount. So the work folder, approved paths and Git data are opened first, checked, and mounted by descriptor (`--bind-fd`, bubblewrap 0.10). Before 0.10 they are checked right before the start, and that moment stays.
+- **What is mounted is what was looked at.** Another command could swap a folder for a link between Cube's check and the mount. So the work folder and approved paths are opened first, checked, and mounted by descriptor (`--bind-fd`, bubblewrap 0.10). Before 0.10 they are checked right before the start, and that moment stays.
 - **Of `/sys`** only what describes the computer is there: a dozen kernel mounts lie in the rest.
 
 ## Order of work
@@ -288,8 +285,8 @@ Default to Ask on each OS as its step lands.
 
 Each runs a real command and checks from outside:
 
-- Every row of the first table, plus: rename `.git`, write `.git/commondir`, follow a link out of the project, start Cube in home.
-- For each need: it opens its own thing, and the other five stay closed.
+- Every row of the first table, plus: commit in the work folder and in a worktree, a `.git` file that names `~/.ssh`, follow a link out of the project, start Cube in home.
+- For each need: it opens its own thing, and the others stay closed.
 - Approval Off with a need: refused.
 - After `s`: a command that needs anything runs without asking, a background agent's too; what is on Block is still refused; a new session asks again.
 - Started in home: `ls ~/Documents` says "Permission denied" ("Operation not permitted" on macOS), a write to `~/x` fails, and both work once approved.
@@ -303,8 +300,7 @@ Then a day of ordinary work, counting prompts and blocked commands: in this repo
 ## What this doesn't stop
 
 - **The `computer` tool.** It acts as you, in your apps. Approval is its only guard, and "Changes only" relies on the model to declare effects, plus risky words on click targets. Cube could ask before typing into known terminal apps, but a list of apps is never complete. For real containment, run Cube in a VM or as another user.
-- **Code you run later.** A command can change a build script, a test or a `Makefile` in the project, and you run it outside. Review the diff.
-- **Repositories inside the project**, and a new `.git` where there was none: not protected.
+- **Code you run later.** A command can change a build script, a test, a `Makefile` or a Git hook in the project, and you run it outside. Review the diff, which doesn't show hooks.
 - **Sending data to an approved host.** `github.com` accepts uploads from anyone with an account.
 - **Your model provider.** It sees everything a command prints. Security rules redact known patterns only.
 - **Kernel bugs.** Commands share your kernel. On macOS, Apple calls `sandbox-exec` deprecated and doesn't document its rules: the tests are what tells if an update changes them.
@@ -313,4 +309,4 @@ Then a day of ordinary work, counting prompts and blocked commands: in this repo
 
 1. "Changes only" runs contained commands without asking. Latency comes first.
 2. Reading outside the work folder asks. One option at the prompt stops all asking for that session: everywhere and everything, not per command.
-3. Git keeps its own setting. The design must serve everyday computer use as well as code.
+3. Git has no setting of its own: in the work folder, commits don't ask. The design must serve everyday computer use as well as code.
