@@ -97,6 +97,10 @@ pub fn topmost_at(x: f64, y: f64) -> Option<WindowInfo> {
 /// Pick a window of `pid`: by id or title substring when given, else the
 /// one matching the accessibility main window's frame, else the front-most.
 pub fn pick_window(pid: i32, want: Option<&str>, main_frame: Option<Rect>) -> Option<WindowInfo> {
+    // A File Explorer window behind the taskbar is not the one in front.
+    if want.is_none() && win::shell_in_front(pid) {
+        return None;
+    }
     let mine = windows().into_iter().filter(|w| w.pid == pid).collect();
     cube_frame::pick_window(mine, want, main_frame)
 }

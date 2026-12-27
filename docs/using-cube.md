@@ -13,6 +13,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | To… | Do this |
 | --- | --- |
 | Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. |
+| Ask about a window, such as “sort these files” | With **Active window**, the default [capture scope](privacy.md#choose-what-to-share), send the message, then switch to the window. Cube looks at it right away. |
 | Attach an image | Press **Ctrl+V** or **Alt+V**, drop an image file on the terminal, or paste its path. Check the image for private details before sending. |
 | Include a key or password | Paste it. Cube hides it from the model and asks you before a command uses it. See [Paste keys and passwords](privacy.md#paste-keys-and-passwords). |
 | Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
@@ -29,7 +30,7 @@ If you want Cube to switch between apps on its own, choose **Settings › Captur
 
 ## Know when Cube looks and acts
 
-Cube only looks at your screen during a desktop task or while it watches something for you. **State** on the main screen says what it is waiting for, with a countdown if there is a set time. These settings control the timing.
+Cube only looks at your screen during a desktop task or while it watches something for you. With **Active window**, it also looks once, right away, at [the first window you go to after each message](privacy.md#the-window-you-go-to-after-a-message). **State** on the main screen says what it is waiting for, with a countdown if there is a set time. These settings control the timing.
 
 | Setting | Default | What it does |
 | --- | --- | --- |

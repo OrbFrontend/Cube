@@ -167,6 +167,13 @@ pub(crate) fn app_foreground() -> Option<HWND> {
     foreground().filter(|&h| !matches!(class_of(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"))
 }
 
+/// Whether the shell itself is in front: the desktop, the taskbar or the
+/// Alt+Tab switcher. They are `explorer.exe`, as File Explorer's windows are.
+pub(crate) fn shell_in_front(pid: i32) -> bool {
+    const SHELL: [&str; 7] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"];
+    foreground().is_some_and(|h| window_pid(h) == pid && SHELL.contains(&class_of(h).as_str()))
+}
+
 /// During activation the old window, the taskbar or no window may briefly
 /// be in front. Stop if a different app takes over.
 pub(crate) fn wait_foreground(previous: Option<HWND>, target: impl Fn(HWND) -> bool) -> bool {

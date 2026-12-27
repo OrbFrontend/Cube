@@ -18,17 +18,25 @@ Pausing closes open requests and stops desktop actions before the next step. It 
 
 ## Choose what to share
 
-In always-on mode, a new conversation starts without a screenshot or window title. Cube can start looking when the model requests the **computer** tool or you run a desktop action with **Ctrl+R**. A single [`cube agent` task](command-line.md#run-one-task) starts with a screenshot.
+In always-on mode, a new conversation starts without a screenshot or window title. Cube can start looking when the model requests the **computer** tool or you run a desktop action with **Ctrl+R**. With **Active window**, Cube also looks once at [the first window you go to after each message](#the-window-you-go-to-after-a-message). A single [`cube agent` task](command-line.md#run-one-task) starts with a screenshot.
 
 When Cube looks, your chosen model receives a screenshot, text read from it, available controls and recent context. Choose **Settings › Capture scope** before you start.
 
 | Scope | What the model can see |
 | --- | --- |
-| **Active window** (default) | One app window at a time. Background agents have no screen access. |
+| **Active window** (default) | One app window at a time, including the first one you go to after each message. Background agents have no screen access. |
 | **Auto window** | One window at a time and the titles of all open windows while using the screen. Cube can switch windows. Switching windows yourself stops automatic switching until you write again. |
 | **Displays** | A full display at a time, starting with the active window’s display. Other apps and notifications on that display can appear too. |
 
 On some Linux Wayland desktops, sharing a window supplies the whole display. Check the sharing prompt. On GNOME, Auto window behaves like Active window for switching apps.
+
+### The window you go to after a message
+
+With **Active window**, you can write “sort these files” and then switch to your file manager. Cube sends that window to the model as soon as you switch, so it knows which files you mean.
+
+This happens once for each message or answer you send, **even if the message has nothing to do with the screen**. If an app is already in front when you write, for example when you speak to Cube, that app’s window is sent. Other windows you go to afterwards aren’t.
+
+Before you switch to a private window, pause Cube with **Esc**, and leave that window before you resume: the look comes then. To prevent these looks, choose another scope or turn off **computer** in **Tools**. On GNOME, **Auto window** makes them too. If the text on screen matches a **Hold** rule, Cube skips this look and tells the model why.
 
 For chat without desktop control, press **Tab**, open **Tools** and turn off **computer**. Leave **shell** off too if you don't want commands accessing files or apps. For file work, see [Work with files only](shell-access.md#work-with-files-only).
 

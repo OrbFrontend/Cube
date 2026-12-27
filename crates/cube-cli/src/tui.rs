@@ -4532,7 +4532,7 @@ impl App {
         let after = [
             "Type / in the message box to choose one. A message that starts with a command’s name needs a space before it.",
             "# What the model sees",
-            "Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). Each look sends the model a screenshot, screen text, available controls and recent context.",
+            "Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). With Active window, it also looks once at the first window you go to after each message, so you can write “sort these files” and switch to them. Each look sends the model a screenshot, screen text, available controls and recent context.",
             "# Desktop actions",
             "Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan.",
             cube_core::os::INPUT_STOPS_ACTIONS,

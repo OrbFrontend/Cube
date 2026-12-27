@@ -22,6 +22,14 @@ With `computer` off Cube looked just the same. In Auto window, a chat also liste
 - **App names, no titles**, in the list of windows for a model without the screen, agents too.
 - **`computer` off: never a screen.** Watching without acting went with it; it could be a setting of its own.
 
+## Since then: the window you go to after writing
+
+2026-12-28. "Sort these files", then a switch to the file manager: the model answered the message in Cube's terminal, before the switch, and had to guess which files. It never heard of the switch.
+
+In Active window the first window after each message (or answer to a question) is now sent at once, without waiting for a quiet moment, and with a note why it comes (`Sight::Shown`). The model goes on with `computer`, or the screen goes back. If an app is in front when the message comes (voice, a pet), the message is read with its window. The chat before it is told that the window is coming.
+
+The price is what this change had removed: one look for each message, also for shell work. Other windows still aren't captured. Auto window and Displays are as they were. Not tried with a real model yet.
+
 ## Latency
 
 Tools and system prompt stay the same whether Cube has the screen or not, so the prompt cache holds.

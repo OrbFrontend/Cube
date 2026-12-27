@@ -5,7 +5,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 ## Architecture
 
 - `cube-core`: the task loop (`agent`), always-on mode (`ambient`), settings, per-OS wording (`os.rs`). Frontends talk to it only through `ambient::Handle`.
-- Always-on Cube has no screen until the model calls `computer` or the user runs something (`Sight` in `ambient.rs`, lab 83). Without it nothing is captured and no window title is sent: keep it so in whatever the model reads.
+- Always-on Cube has no screen until the model calls `computer` or the user runs something (`Sight` in `ambient.rs`, lab 83). The exception is Active window: the first window the user goes to after writing is shown once, at once (`Engine::went_to`), as the message may be about it. Without the screen nothing is captured and no window title is sent: keep it so in whatever the model reads.
 - `cube-core/src/sessions.rs`: the conversation on disk, one folder per session. `context.jsonl` is what the model needs, `history.jsonl` what the user saw. `Transcript` queues its own changes; `Engine::save` writes them, before a call runs and after it. Tests give `Start::root` a temporary folder, never the settings folder. A change that an older Cube would misread raises `VERSION` there.
 - `cube-core/src/subagent.rs`: background agents, each on a thread of its own, with its own conversation on disk. The main agent starts them (the `agents` tool). Locks: the roster, then an agent's `Book`, then `Shared`, never the other way round, so call the hub before you lock `Shared`.
 - `cube-core/src/desk.rs`: who has the computer. A turn covers many batches; `Acting` is the lock for one batch, shared with other Cubes. `holds.rs`: when a provider that refuses is tried again, for every agent on it.
