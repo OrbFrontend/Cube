@@ -48,6 +48,7 @@ use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
 use cube_core::subagent::Doing as Working;
+use cube_core::access::{self, Level, Privilege};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, RESERVED, ToolChoice};
 use cube_llm::route::{PRESETS, Protocol};
@@ -433,6 +434,8 @@ enum Field {
     Cursor,
     Tools,
     Approval,
+    /// Opens the panel with what shell commands may do.
+    Access,
     Quiet,
     MinLook,
     BusyLook,
@@ -447,13 +450,14 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 16] = [
+const FIELDS: [(Field, &str, &str); 17] = [
     (Field::Model(Role::Cube), "Model", "Choose where Cube’s requests go: the endpoint, API key, model and request options."),
     (Field::Model(Role::Agents), "Subagent model", "Background agents use this once the agents tool is on. It is the same as Cube’s until you give them an endpoint, model or request options of their own. Del goes back to Cube’s."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Approval, "Approval", ""),
+    (Field::Access, "Shell access", "Choose what shell commands can do beyond their work folder: files, Git, the network, your apps. They run once the shell tool is on."),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
@@ -468,7 +472,7 @@ const FIELDS: [(Field, &str, &str); 16] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 4)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups. The second
 /// ones start side by side.
 const COLUMN_ROWS: u16 = 12;
@@ -485,7 +489,7 @@ const SAME_MODEL: &str = "Same as Cube’s";
 impl Field {
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self) -> bool {
-        !matches!(self, Field::Model(_) | Field::Tools | Field::Security)
+        !matches!(self, Field::Model(_) | Field::Tools | Field::Security | Field::Access)
     }
     /// What the setting does, or what the choice it is on does.
     fn help(self, c: &Config) -> &'static str {
@@ -511,6 +515,7 @@ impl Field {
                 if on.is_empty() { "None".into() } else { on.join(", ") }
             }
             Field::Approval => c.approval_policy.label().into(),
+            Field::Access => access_line(c),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
             Field::BusyLook => if c.busy_look_secs <= 0.0 { "Off".into() } else { format!("{:.0} s", c.busy_look_secs) },
@@ -553,10 +558,54 @@ impl Field {
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
             Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
-            Field::Model(_) | Field::Tools | Field::Security => {}
+            Field::Model(_) | Field::Tools | Field::Security | Field::Access => {}
         }
     }
 }
+
+/// One line on what commands may do.
+fn access_line(c: &Config) -> String {
+    if let Err(why) = access::limited() {
+        return why.into();
+    }
+    let count = |l| (l, Privilege::ALL.iter().filter(|p| c.shell_access.get(**p) == l).count());
+    let counts: Vec<_> = Level::ALL.map(count).into_iter().filter(|(_, n)| *n > 0).collect();
+    match counts[..] {
+        [(l, _)] => format!("All {}", l.label()),
+        _ => counts.iter().map(|(l, n)| format!("{} {n}", l.label())).collect::<Vec<_>>().join(" · "),
+    }
+}
+
+/// What a row of Shell access is about, and what its choice does.
+fn access_help(c: &Config, sel: usize) -> String {
+    let Some(&p) = Privilege::ALL.get(sel) else { return ALSO[sel - Privilege::ALL.len()].1.into() };
+    if let Err(why) = access::limited() {
+        return format!("{} {why}: a command can do whatever you can, and each one asks first unless Approval is Off.", access::help(p));
+    }
+    let level = c.shell_access.get(p);
+    let does = match level {
+        Level::Block => "Block: refused, and Cube doesn’t offer it to the model.",
+        Level::Ask if c.approval_policy == ApprovalPolicy::Never => "Ask: refused, because Approval is Off.",
+        Level::Ask => "Ask: a command says what it needs and you decide.",
+        Level::Allow => "Allow: open to every command.",
+    };
+    let mut all = c.shell_access.clone();
+    all.notes.clear();
+    let undoes = if all.all(Level::Allow) { Some("With everything on Allow, commands run without a sandbox, as you do.") } else { all.undoes(p) };
+    // First what you may not expect.
+    [undoes, Some(does), Some(access::help(p))].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
+type AlsoList = fn(&mut access::Also) -> &mut Vec<String>;
+
+/// What is open to commands besides: each list of `shell_also`, after the
+/// privileges in the panel.
+const ALSO: [(&str, &str, AlsoList); 4] = [
+    ("Also change", "Files and folders commands can always change. Separate them with commas, for example ~/Reports, /data/out.", |a| &mut a.write),
+    ("Also read", "Files and folders commands can always read. Separate them with commas, for example ~/datasets.", |a| &mut a.read),
+    ("Also reach", "Hosts commands can always reach, on ports 80 and 443. Separate them with commas, for example github.com, *.crates.io.", |a| &mut a.hosts),
+    ("Also pass", "Variables commands always get. Separate them with commas, for example EDITOR.", |a| &mut a.env),
+];
 
 /// An endpoint by its provider's name, else by its URL.
 fn endpoint_name(url: &str) -> &str {
@@ -824,6 +873,7 @@ struct App {
     /// The tools panel, open at this row of `config::TOOLS`.
     tool_sel: Option<usize>,
     security: Option<SecurityPanel>,
+    access: Option<AccessPanel>,
     /// A newer release (`update::check`), and the screen that offers it.
     offer: Option<Offer>,
     update_view: RefCell<Pane>,
@@ -1065,6 +1115,14 @@ fn title_shown(title: &str) -> &str {
 /// The panel of a model: a row of `Part::all` selected, maybe one being typed.
 struct ModelPanel {
     role: Role,
+    sel: usize,
+    edit: Option<Editor>,
+}
+
+/// The panel of Shell access: a row of `Privilege::ALL` or `ALSO` selected,
+/// maybe a list being typed.
+#[derive(Default)]
+struct AccessPanel {
     sel: usize,
     edit: Option<Editor>,
 }
@@ -1344,6 +1402,8 @@ enum Hit {
     Part(usize),
     /// A tool: select it; once selected, turn it on or off.
     Tool(usize),
+    /// A row of Shell access.
+    Access(usize),
     /// A security rule: select it, then change its action or edit it.
     Rule(usize),
 }
@@ -1736,7 +1796,7 @@ fn input_box(title: &str, ed: &Editor, width: u16, rows: u16) -> (u16, String, V
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), model_panel: None, tool_sel: None, security: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, delete_armed: false, quitting: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), model_panel: None, tool_sel: None, security: None, access: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -1914,6 +1974,50 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn access_key(&mut self, k: KeyEvent) {
+        let Some(p) = &mut self.access else { return };
+        let (sel, all) = (p.sel, Privilege::ALL.len() + ALSO.len());
+        let list = sel.checked_sub(Privilege::ALL.len()).map(|i| ALSO[i].2);
+        let mut cfg = self.cfg.clone();
+        if let (Some(ed), Some(list)) = (&mut p.edit, list) {
+            match k.code {
+                KeyCode::Esc => p.edit = None,
+                KeyCode::Enter => {
+                    *list(&mut cfg.shell_also) = ed.value().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    cfg.shell_also.notes.clear();
+                    p.edit = None;
+                    self.commit(cfg);
+                }
+                _ => ed.key(k),
+            }
+            return;
+        }
+        let way = match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return self.access = None,
+            KeyCode::Up | KeyCode::Char('k') => return p.sel = (sel + all - 1) % all,
+            KeyCode::Down | KeyCode::Char('j') => return p.sel = (sel + 1) % all,
+            KeyCode::Left | KeyCode::Char('h') => -1,
+            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => 1,
+            KeyCode::Delete | KeyCode::Backspace => 0,
+            _ => return,
+        };
+        if let Err(why) = access::limited() {
+            return self.flash = Some((format!("{why}: each command asks instead"), Color::Yellow));
+        }
+        if let Some(list) = list {
+            if way != 0 {
+                return p.edit = Some(Editor::new(&list(&mut cfg.shell_also).join(", ")));
+            }
+            list(&mut cfg.shell_also).clear();
+        } else {
+            let p = Privilege::ALL[sel];
+            let level = if way == 0 { Level::default() } else { step(&Level::ALL, &cfg.shell_access.get(p), way) };
+            cfg.shell_access.set(p, level);
+            cfg.shell_access.notes.clear();
+        }
+        self.commit(cfg);
     }
 
     fn security_key(&mut self, k: KeyEvent, delete_armed: bool) {
@@ -2177,6 +2281,7 @@ impl App {
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
             Screen::Settings { .. } if self.model_panel.is_some() => self.panel_key(k, delete_armed),
             Screen::Settings { .. } if self.tool_sel.is_some() => self.tools_key(k),
+            Screen::Settings { .. } if self.access.is_some() => self.access_key(k),
             Screen::Settings { .. } if self.security.is_some() => self.security_key(k, delete_armed),
             Screen::Settings { .. } => self.settings_key(k),
             Screen::Help => {
@@ -2300,6 +2405,7 @@ impl App {
                 p.sel = Some(0);
             }
             Screen::Settings { .. } if let Some(ModelPanel { edit: Some(ed), .. }) = &mut self.model_panel => ed.paste(text),
+            Screen::Settings { .. } if let Some(AccessPanel { edit: Some(ed), .. }) = &mut self.access => ed.paste(text),
             Screen::Settings { .. } if let Some(SecurityPanel { edit: Some(edit), .. }) = &mut self.security => edit.ed.paste(text),
             Screen::Home => self.input.paste(text),
             Screen::Sessions(SessionPicker { doing: Doing::Renaming(ed), .. }) => ed.paste(text),
@@ -2842,6 +2948,7 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Tools => return self.tool_sel = Some(0),
             KeyCode::Enter | KeyCode::Char(' ') if field == Field::Security => return self.security = Some(SecurityPanel::default()),
+            KeyCode::Enter | KeyCode::Char(' ') if field == Field::Access => return self.access = Some(AccessPanel::default()),
             KeyCode::Enter | KeyCode::Char(' ') => 0,
             KeyCode::Left | KeyCode::Char('h') => -1,
             KeyCode::Right | KeyCode::Char('l') => 1,
@@ -2941,6 +3048,7 @@ impl App {
                     return;
                 }
                 let (sel, all, list) = match (&self.model_panel, self.tool_sel, &self.security) {
+                    _ if let Some(p) = &self.access => (p.sel, Privilege::ALL.len() + ALSO.len(), self.opt_list.get_mut()),
                     (Some(p), _, _) => (p.sel, Part::all().len(), self.opt_list.get_mut()),
                     (_, Some(t), _) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
                     (_, _, Some(p)) => (p.sel, BUILTIN.len() + self.cfg.security_rules.len() + 1, self.opt_list.get_mut()),
@@ -3037,6 +3145,15 @@ impl App {
                     return;
                 }
                 self.tools_key(KeyEvent::from(KeyCode::Enter));
+            }
+            Hit::Access(i) => {
+                let Some(p) = &mut self.access else { return };
+                if p.edit.is_some() || p.sel != i {
+                    self.flash = None;
+                    (p.edit, p.sel) = (None, i);
+                    return;
+                }
+                self.key(KeyEvent::from(KeyCode::Enter));
             }
             Hit::Rule(i) => {
                 let Some(p) = &mut self.security else { return };
@@ -3204,6 +3321,11 @@ impl App {
                 _ => &[CHOOSE, CHANGE, RESET, BACK],
             },
             Screen::Settings { .. } if self.tool_sel.is_some() => &[CHOOSE, ("←→ Enter", "on/off", None), BACK],
+            Screen::Settings { .. } if let Some(p) = &self.access => match (&p.edit, p.sel < Privilege::ALL.len()) {
+                (Some(_), _) => &[SAVE, CANCEL],
+                (_, true) => &[CHOOSE, CHANGE, RESET, BACK],
+                _ => &[CHOOSE, ("Enter", "edit", Some((KeyCode::Enter, NONE))), ("Del", "clear", Some((KeyCode::Delete, NONE))), BACK],
+            },
             Screen::Settings { .. } if let Some(p) = &self.security => match &p.edit {
                 Some(edit) => &[("Enter", if edit.field == RuleField::Until { "save" } else { "next" }, Some((KeyCode::Enter, NONE))), CANCEL],
                 None if p.sel < BUILTIN.len() => &[CHOOSE, CHANGE, RESET, BACK],
@@ -3649,6 +3771,10 @@ impl App {
         } else if let Some(i) = self.tool_sel {
             about.show(tool_help(cube_core::config::TOOLS[i].0));
             Some((self.tools_text(i, width), "Tools{}".into(), Hit::Tool))
+        } else if let Some(p) = &self.access {
+            let t = self.access_text(p, width);
+            about.show(&access_help(&self.cfg, p.sel));
+            Some((t, "Shell access{}".into(), Hit::Access))
         } else if let Some(p) = &self.security {
             Some((self.security_text(p, width, &mut about), "Security rules{}".into(), Hit::Rule))
         } else {
@@ -3861,6 +3987,46 @@ impl App {
         let about = wrap_rows(tool_help(cube_core::config::TOOLS[sel].0), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
         let most = tallest(cube_core::config::TOOLS.iter().map(|t| tool_help(t.0)), width);
         OptsText { rows, at: sel..sel + 1, about, most }
+    }
+
+    /// What commands may do: a level for each privilege, then what is open besides.
+    fn access_text(&self, p: &AccessPanel, width: usize) -> OptsText {
+        let limited = access::limited();
+        let labels = Privilege::ALL.into_iter().map(access::label).chain(ALSO.map(|a| a.0));
+        let pad = labels.clone().map(str::len).max().unwrap_or(0) + 2;
+        let mut also = self.cfg.shell_also.clone();
+        let mut rows = vec![];
+        for (i, label) in labels.enumerate() {
+            let on = i == p.sel;
+            let label = format!(" {} {label:<pad$}", if on { "▸" } else { " " });
+            let room = width.saturating_sub(label.width());
+            let (value, style) = match Privilege::ALL.get(i) {
+                _ if let Err(why) = limited => (ellipsize(why, room), Style::new().dark_gray()),
+                Some(privilege) => {
+                    let level = self.cfg.shell_access.get(*privilege).label();
+                    let undoes = self.cfg.shell_access.undoes(*privilege).is_some();
+                    let mark = if undoes { "  !" } else { "" };
+                    (if on { format!("‹ {level} ›{mark}") } else { format!("{level}{mark}") }, if undoes { Style::new().yellow() } else { Style::new().cyan() })
+                }
+                None => {
+                    let list = ALSO[i - Privilege::ALL.len()].2(&mut also).join(", ");
+                    (if list.is_empty() { "Nothing".into() } else { ellipsize(&list, room) }, Style::new().cyan())
+                }
+            };
+            let mut spans = vec![Span::raw(label)];
+            match &p.edit {
+                Some(ed) if on => spans.extend(ed.scrolled(room).spans.into_iter().map(|s| s.patch_style(Style::new().cyan()))),
+                _ => spans.push(Span::styled(value, style)),
+            }
+            rows.push((i, Line::from(spans)));
+        }
+        let dim = Style::new().dark_gray();
+        let about: Vec<Row> = wrap_rows(&access_help(&self.cfg, p.sel), width).into_iter().map(|l| Row::from(l).style(dim)).collect();
+        // The longest there can be: a warning on top of the help.
+        let mut open = self.cfg.clone();
+        Privilege::ALL.into_iter().skip(1).for_each(|p| open.shell_access.set(p, Level::Allow));
+        let most = (0..Privilege::ALL.len() + ALSO.len()).map(|i| wrap(&access_help(&open, i), width).len()).max().unwrap_or(0) + 1;
+        OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
     }
 
     /// Cube's rules, yours, then the row for adding one.
@@ -4799,7 +4965,7 @@ mod tests {
         press_keys(&mut a, [KeyCode::PageDown; 20]);
         let end = render(&a);
         let narrow = sized(&a, 60, 24);
-        assert!(narrow.contains("Allow shell for this session") && narrow.contains("Decline"), "{narrow}");
+        assert!(narrow.contains("Don’t ask again this session") && narrow.contains("Decline"), "{narrow}");
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
         settle(&a);
         a.key(KeyEvent::from(KeyCode::Char('s')));
@@ -5726,7 +5892,7 @@ mod tests {
         // An approval takes clicks only on its buttons, after a moment.
         a.shared.lock().pending =
             Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into(), agent: None });
-        let allow = spot(&a, " s  Allow shell");
+        let allow = spot(&a, " s  Don’t ask again");
         tap(&mut a, "Model");
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
         click(&mut a, allow);
@@ -5802,7 +5968,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 16") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 17") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -5812,10 +5978,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 10–16 of 16") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
+        assert!(end.contains("lines 11–17 of 17") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 10–16 of 16"));
+        assert!(sized(&a, w, h).contains("lines 11–17 of 17"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
@@ -5946,6 +6112,32 @@ mod tests {
         press(&mut a, KeyCode::Home);
         let start = sized(&a, 60, 16);
         assert!(start.contains("{\"note\"") && !start.contains("the end"), "{start}");
+    }
+
+    /// Its levels step, warn about what they undo, and only a real change is saved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_access_steps_levels_and_warns() {
+        let (mut a, rx) = app_with(settings(Field::Access));
+        assert!(render(&a).contains("Shell access") && render(&a).contains("All Ask"));
+        a.key(KeyEvent::from(KeyCode::Enter));
+        assert!(render(&a).contains("Desktop and services"), "{}", render(&a));
+        a.access.as_mut().unwrap().sel = Privilege::Desktop as usize;
+        a.key(KeyEvent::from(KeyCode::Right));
+        assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Allow);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.shell_access.get(Privilege::Desktop) == Level::Allow));
+        assert!(render(&a).contains("undoes every other setting"), "{}", render(&a));
+        a.key(KeyEvent::from(KeyCode::Delete));
+        assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Ask);
+        a.access.as_mut().unwrap().sel = Privilege::ALL.len() + 2;
+        a.key(KeyEvent::from(KeyCode::Enter));
+        for c in "github.com, a.org".chars() {
+            a.key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(a.cfg.shell_also.hosts, ["github.com", "a.org"]);
+        a.key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.access.is_none() && render(&a).contains("▸ Shell access"));
     }
 
     #[test]

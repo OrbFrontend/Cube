@@ -11,6 +11,7 @@ pub mod input;
 pub mod ocr;
 pub mod output;
 pub mod picture;
+pub mod sandbox;
 pub mod watch;
 
 use serde::Serialize;

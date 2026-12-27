@@ -204,6 +204,14 @@ fn contract() {
     // elsewhere nothing fills this in.
     let _: Option<crate::files::Touched> = None;
 
+    // ---- sandbox: what a shell command may reach ----------------------------
+    // For each privilege, whether commands are held to it here, or why not.
+    let _: fn() -> crate::sandbox::Limits = crate::sandbox::limits;
+    // A program and its arguments, held to a plan, in a folder. Err: it can't
+    // be held to it as asked, so nothing runs. Without a plan: to nothing.
+    let _: fn(Option<&crate::sandbox::Plan>, &[std::ffi::OsString], &std::path::Path) -> Result<crate::sandbox::Boxed, String> = crate::sandbox::command;
+    let _: fn(crate::sandbox::Boxed) -> std::process::Command = |b| b.command;
+
     let _ = (wins, Duration::ZERO);
 
     // ---- extras used on one OS only ----------------------------------------
@@ -233,8 +241,15 @@ fn contract() {
         let _: fn() -> Vec<(bool, String, String)> = session::setup;
         let _: fn() -> Result<String, String> = session::grant_capture;
         let _: fn() -> bool = screen::kwin_capture_allowed;
-        let _: fn(&mut std::process::Command) -> crate::files::Trace = crate::files::Trace::on;
+        let _: fn(&mut std::process::Command, Option<std::sync::Arc<crate::sandbox::Plan>>) -> crate::files::Trace = crate::files::Trace::on;
         let _: fn(crate::files::Trace) -> crate::files::Watch = crate::files::Trace::start;
         let _: fn(crate::files::Watch) -> Result<crate::files::Touched, String> = crate::files::Watch::finish;
+        // Whether a folder can keep a command's changes elsewhere.
+        let _: fn() -> bool = crate::sandbox::layers;
+        // The services that listen on a path under these folders.
+        let _: fn(&[&std::path::Path]) -> Vec<std::path::PathBuf> = crate::sandbox::sockets;
+        let _: fn(&str) -> Option<std::path::PathBuf> = crate::sandbox::program;
+        // The command's way to the network, which Cube answers.
+        let _: fn(crate::sandbox::Door) -> Result<Option<std::net::TcpListener>, String> = crate::sandbox::Door::open;
     }
 }

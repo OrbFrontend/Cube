@@ -15,6 +15,7 @@ pub mod input;
 pub mod ocr;
 pub use cube_frame::{files, output};
 pub mod overlay;
+pub mod sandbox;
 pub mod screen;
 pub mod session;
 pub mod shell;

@@ -5,7 +5,9 @@
 //! it goes on in the kernel as if nothing had happened. So a file is seen as
 //! it was before it is written.
 //!
-//! This is a record, not a guard: it refuses nothing and can be got around.
+//! This is a record, not a guard: it refuses nothing and can be got around
+//! (`sandbox` has the guard). The paths a command names are those of its
+//! sandbox: the `Plan` says which files they are, and which attempts fail.
 //! Not seen: what another process does for the command (systemd, Docker),
 //! chmod and chown, 32-bit programs. io_uring opens files past any filter, so
 //! it is answered "not supported" and programs use ordinary calls.
@@ -23,13 +25,17 @@ use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
 pub use cube_frame::files::Touched;
+use cube_frame::sandbox::{Place, Plan};
 
 /// Files followed for one command: this many read, and as many again changed.
 const MOST: usize = 10_000;
+/// Attempts that failed, kept for one command.
+const REFUSED: usize = 200;
 /// The largest file whose lines are compared, and all of one command's.
 const TEXT: u64 = 1 << 20;
 const TEXTS: u64 = 16 << 20;
@@ -43,32 +49,33 @@ const SYSTEM: [&str; 13] = ["/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin",
 const KERNEL: [&str; 3] = ["/proc", "/sys", "/dev"];
 
 /// A filter on a command that hasn't started, or why there is none.
-pub struct Trace(Result<UnixDatagram, String>);
+pub struct Trace(Result<UnixDatagram, String>, Option<Arc<Plan>>);
 
 impl Trace {
     /// Follow `bwrap` and what it runs. Where that isn't possible the command
-    /// starts as it would have.
-    pub fn on(bwrap: &mut Command) -> Self {
+    /// starts as it would have. `plan`: its sandbox, if it has one.
+    pub fn on(bwrap: &mut Command, plan: Option<Arc<Plan>>) -> Self {
         // The filter needs no_new_privs, which takes a setuid program's away.
         if std::fs::metadata(bwrap.get_program()).is_ok_and(|m| m.mode() & libc::S_ISUID != 0) {
-            return Self(Err("bwrap is setuid here".into()));
+            return Self(Err("bwrap is setuid here".into()), None);
         }
-        let Some(filter) = filter() else { return Self(Err("not on this processor".into())) };
+        let Some(filter) = filter() else { return Self(Err("not on this processor".into()), None) };
         let (ours, its) = match UnixDatagram::pair() {
             Ok(p) => p,
-            Err(e) => return Self(Err(e.to_string())),
+            Err(e) => return Self(Err(e.to_string()), None),
         };
         // SAFETY: only system calls run between fork and exec, on memory that
         // was there before.
         unsafe { bwrap.pre_exec(move || install(&filter, its.as_raw_fd())) };
-        Self(Ok(ours))
+        Self(Ok(ours), plan)
     }
 
     /// Once the command has started. It waits at its first file until then.
     pub fn start(self) -> Watch {
-        Watch(self.0.and_then(|s| listener(&s)).map(|listener| {
+        let Self(filter, plan) = self;
+        Watch(filter.and_then(|s| listener(&s)).map(|listener| {
             let (tx, rx) = sync_channel(1);
-            std::thread::spawn(move || tx.send(follow(&listener).touched()));
+            std::thread::spawn(move || drop(tx.send(follow(&listener, plan).touched())));
             rx
         }))
     }
@@ -225,11 +232,11 @@ fn listener(from: &UnixDatagram) -> Result<OwnedFd, String> {
 /// Look at every call the filter holds, until the last process that has the
 /// filter is gone. Nothing here may panic: with the listener gone, the
 /// command's calls would fail.
-fn follow(listener: &OwnedFd) -> Log {
+fn follow(listener: &OwnedFd, plan: Option<Arc<Plan>>) -> Log {
     let fd = listener.as_raw_fd();
     // Wake the caller on this CPU: faster for one process, from Linux 6.6.
     unsafe { libc::ioctl(fd, SET_FLAGS as _, 1u64) };
-    let mut log = Log::default();
+    let mut log = Log { plan, ..Log::default() };
     let mut ours: HashMap<u32, bool> = HashMap::new();
     loop {
         let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -382,6 +389,9 @@ struct Seen {
 
 #[derive(Default)]
 struct Log {
+    /// The command's sandbox, if it has one.
+    plan: Option<Arc<Plan>>,
+    refused: BTreeMap<PathBuf, bool>,
     seen: BTreeMap<PathBuf, Seen>,
     /// Bytes of old text held.
     held: u64,
@@ -391,11 +401,28 @@ struct Log {
 impl Log {
     fn note(&mut self, path: &Path, how: Use, follow: bool) {
         let within = |p: &Path, dirs: &[&str]| dirs.iter().any(|d| p.starts_with(d));
-        let path = clean(path);
-        if within(&path, &KERNEL) || how == Use::Read && within(&path, &SYSTEM) {
+        if how == Use::Read && self.plan.is_some() && within(path, &SYSTEM) && !path.components().any(|c| c == Component::ParentDir) {
             return;
         }
-        let path = real(&path, follow);
+        let path = match &self.plan {
+            Some(plan) => match plan.find(path, follow) {
+                (_, Place::Open { at, write }) if write || how == Use::Read => at,
+                (path, Place::Open { .. } | Place::Shut) => {
+                    if self.refused.len() < REFUSED {
+                        *self.refused.entry(path).or_default() |= how != Use::Read;
+                    }
+                    return;
+                }
+                (_, Place::Own) => return,
+            },
+            None => {
+                let path = clean(path);
+                if within(&path, &KERNEL) || how == Use::Read && within(&path, &SYSTEM) {
+                    return;
+                }
+                real(&path, follow)
+            }
+        };
         let stamp = Stamp::of(&path);
         let there = stamp.as_ref().is_some_and(|s| !s.dir);
         if how == Use::Read && !(there && readable(&path)) {
@@ -425,7 +452,7 @@ impl Log {
 
     /// Compare the files with what they were. Once the command has ended.
     fn touched(self) -> Touched {
-        let mut t = Touched { missed: self.missed, ..Touched::default() };
+        let mut t = Touched { missed: self.missed, refused: self.refused.into_iter().collect(), ..Touched::default() };
         let folder = |p: PathBuf, s: &Option<Stamp>| if s.as_ref().is_some_and(|s| s.dir) { p.join("") } else { p };
         for (path, seen) in self.seen {
             let Some(before) = seen.written else {

@@ -16,6 +16,7 @@ mod update;
 mod voice;
 
 use cube_core::config::Role;
+use cube_core::access::{self, Privilege};
 use cube_core::{agent, ambient, clock, config, sessions, tools};
 #[cfg(not(target_os = "macos"))]
 use cube_core::os;
@@ -51,8 +52,9 @@ Task options
   --allow-cursor             Let Cube borrow your pointer
   --model ID                 Set the model ID
   --approve effects|all|none Approve flagged batches (default), every batch, or run automatically.
-                             none also allows enabled shell commands.
+                             With none, a command that needs what is on Ask is refused.
   --code                     Enable shell commands
+  --allow LIST               Let them do more without asking: write, git, read, network, desktop, env.
   --workdir DIR              Start shell commands in DIR, not the current directory
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
@@ -486,6 +488,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         Some(other) => return Err(format!("--approve {other}: expected effects, all or none")),
     };
     let code_on = a.flag("--code");
+    let allow = a.opt("--allow")?;
     let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from);
     let model = a.opt("--model")?;
     let max_turns = a.num("--steps")?.unwrap_or(15);
@@ -502,13 +505,32 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     if let Some(e) = cfg.not_ready() {
         return Err(e);
     }
+    let mut levels = cfg.shell_access.clone();
+    if let Some(list) = &allow {
+        if !code_on {
+            return Err("--allow is for shell commands: it takes --code".into());
+        }
+        for name in list.split(',').map(str::trim) {
+            let Some(p) = Privilege::ALL.into_iter().find(|p| access::name(*p) == name) else {
+                return Err(format!("--allow {name}: expected {}", Privilege::ALL.map(access::name).join(", ")));
+            };
+            levels.set(p, access::Level::Allow);
+        }
+    }
+    for note in levels.notes.iter().chain(&cfg.shell_also.notes).filter(|_| code_on) {
+        eprintln!("Shell access · {note}");
+    }
+    let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
     let code = if code_on {
         let start = match workdir {
             Some(d) => Some(std::fs::create_dir_all(&d).and_then(|()| std::path::absolute(&d)).map_err(|e| format!("--workdir {}: {e}", d.display()))?),
             None => tools::launched(),
         };
         let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
-        Some(tools::Tools::new(scratch, approval_policy == agent::ApprovalPolicy::Never)?.starting_in(start))
+        let asks = console.clone();
+        let ask_host: access::AskHost = std::sync::Arc::new(move |q, over| asks.choose_until(q, ambient::ApprovalScope::Network.choices(), over));
+        let access = access::Access { levels, policy: approval_policy, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(std::sync::Arc::default()) };
+        Some(tools::Tools::new(scratch, false)?.with(access).starting_in(start))
     } else {
         None
     };
@@ -517,7 +539,6 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         eprintln!("Security rule not in use · {e}");
     }
     let opts = agent::Options { allow_cursor, approval_policy, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
-    let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {

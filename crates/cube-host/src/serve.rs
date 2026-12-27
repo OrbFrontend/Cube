@@ -130,6 +130,8 @@ fn status(s: &Shared) -> Value {
         let scope = match a.scope {
             ambient::ApprovalScope::ActionBatch => "actions",
             ambient::ApprovalScope::ShellCommand => "shell",
+            ambient::ApprovalScope::Access => "access",
+            ambient::ApprovalScope::Network => "network",
         };
         let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
         json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices, "agent": a.agent})
@@ -629,7 +631,7 @@ mod tests {
         assert_eq!((v["state"].as_str(), v["protocol"].as_u64()), (Some("approval"), Some(PROTOCOL as u64)));
         assert_eq!(v["approval"]["id"], 9);
         assert_eq!(v["approval"]["scope"], "shell");
-        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow shell for this session"}));
+        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Don’t ask again this session"}));
     }
 
     /// Apps see the background agents, who has the computer, and which agent

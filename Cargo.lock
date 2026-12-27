@@ -391,6 +391,7 @@ name = "cube-core"
 version = "0.0.0"
 dependencies = [
  "cube-dirs",
+ "cube-http",
  "cube-llm",
  "cube-platform",
  "libc",

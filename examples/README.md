@@ -90,7 +90,7 @@ Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` 
 
 `character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 
-`scope` is `actions` or `shell` (a command, or an image file to show the model). Shell approvals also offer `s`: allow shell for this session. No answer in two minutes means no.
+`scope` is `actions`, `shell` (a command, or an image file to show the model), `access` (the same, when it needs more than commands may do; the question starts with what) or `network` (a running command waits to connect to a host). All but `actions` also offer `s`: don't ask again this session, which opens everything that commands would ask for. No answer in two minutes means no.
 
 **`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
 

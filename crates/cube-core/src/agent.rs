@@ -195,12 +195,13 @@ pub(crate) fn tools(screen: bool) -> Value {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalPolicy {
-    /// Only batches with a lasting effect (send, delete, pay…).
+    /// Only batches with a lasting effect (send, delete, pay…), and commands
+    /// that need more than is open to them.
     #[default]
     Effects,
     /// Every batch.
     Every,
-    /// Nothing: full auto. Code tools run without asking too.
+    /// Nothing: full auto. A command that needs what is on Ask is refused.
     Never,
 }
 
@@ -217,9 +218,9 @@ impl ApprovalPolicy {
 
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Effects => "Cube asks before actions like sending a message.",
-            Self::Every => "Cube asks before all desktop actions.",
-            Self::Never => "Cube skips all prompts, even for enabled shell commands.",
+            Self::Effects => crate::os::EFFECTS_HELP,
+            Self::Every => "Cube asks before all desktop actions and shell commands.",
+            Self::Never => crate::os::NEVER_HELP,
         }
     }
 
@@ -285,20 +286,59 @@ pub const MAX_SIDE: usize = 1440;
 pub(crate) const NO_ANSWER: &str = "the user can't answer questions in this mode; decide yourself";
 
 #[cfg(windows)]
-fn terminal_line(question: &str) -> std::io::Result<String> {
+fn terminal_line(question: &str, _over: &dyn Fn() -> bool) -> std::io::Result<String> {
     platform::session::console_line(&format!("\n{question} "))
 }
 
+/// Ask on the terminal, and read a line. Err also once it is `over`: nobody
+/// waits for the answer, and the next question's isn't to be taken for it.
 #[cfg(unix)]
-fn terminal_line(question: &str) -> std::io::Result<String> {
-    use std::io::{BufRead, Write};
+fn terminal_line(question: &str, over: &dyn Fn() -> bool) -> std::io::Result<String> {
+    use std::io::Write;
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let mut out = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
     write!(out, "\n{question} ")?;
     out.flush()?;
-    let mut line = String::new();
-    std::io::BufReader::new(tty).read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    let line = line_until(tty, over);
+    if line.is_err() && over() {
+        writeln!(out, "\nNo longer needed: the command is over.")?;
+    }
+    line
+}
+
+/// A line from `from`, looking every 100 ms whether it is `over`.
+#[cfg(unix)]
+fn line_until(mut from: impl std::io::Read + std::os::fd::AsRawFd, over: &dyn Fn() -> bool) -> std::io::Result<String> {
+    let mut line = vec![];
+    while !line.ends_with(b"\n") {
+        if over() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let mut fd = libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one descriptor, open for as long as the call.
+        if unsafe { libc::poll(&mut fd, 1, 100) } <= 0 {
+            continue;
+        }
+        let mut some = [0; 1024];
+        match from.read(&mut some)? {
+            0 => break,
+            n => line.extend_from_slice(&some[..n]),
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).trim().to_string())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_question_ends_with_what_it_was_for() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let (mut you, tty) = UnixStream::pair().unwrap();
+    let start = std::time::Instant::now();
+    assert!(line_until(tty.try_clone().unwrap(), &|| start.elapsed() > Duration::from_millis(250)).is_err());
+    // What you type then is the next question's.
+    you.write_all(b" y \n").unwrap();
+    assert_eq!(line_until(tty, &|| false).unwrap(), "y");
 }
 
 /// Where a task reports its progress and asks you things. `cube agent`
@@ -325,15 +365,25 @@ pub struct Terminal {
     pub home: Option<i32>,
 }
 
+impl Terminal {
+    /// `choose`, but None once it is `over`.
+    pub fn choose_until(&self, question: &str, choices: &[(char, &str)], over: &dyn Fn() -> bool) -> Option<char> {
+        let keys: Vec<String> = choices.iter().map(|(k, label)| format!("[{k}] {label}")).collect();
+        let typed = terminal_line(&format!("{question}\n{}", keys.join("  ")), over).ok().and_then(|s| s.chars().next());
+        if over() {
+            return None;
+        }
+        Some(typed.map(|c| c.to_ascii_lowercase()).filter(|c| choices.iter().any(|(k, _)| k == c)).unwrap_or('n'))
+    }
+}
+
 impl Console for Terminal {
     fn line(&self, text: &str) {
         eprintln!("{text}");
     }
 
     fn choose(&self, question: &str, choices: &[(char, &str)]) -> char {
-        let keys: Vec<String> = choices.iter().map(|(k, label)| format!("[{k}] {label}")).collect();
-        let typed = terminal_line(&format!("{question}\n{}", keys.join("  "))).ok().and_then(|s| s.chars().next());
-        typed.map(|c| c.to_ascii_lowercase()).filter(|c| choices.iter().any(|(k, _)| k == c)).unwrap_or('n')
+        self.choose_until(question, choices, &|| false).unwrap_or('n')
     }
 
     /// A cooked terminal won't return a line on Esc. Keep polling the global
@@ -345,7 +395,7 @@ impl Console for Terminal {
         }
         let prompt = format!("{question} (empty answer stops Cube)\n>");
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(terminal_line(&prompt)); });
+        std::thread::spawn(move || { let _ = tx.send(terminal_line(&prompt, &|| false)); });
         while !platform::watch::cancelled() {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(line)) => return Some(line),
@@ -2028,9 +2078,9 @@ impl Ctx {
         }
     }
 
-    /// Hand back the cursor if the shell will ask for approval.
+    /// Hand back the cursor if the shell may ask for approval.
     pub(crate) fn prepare_shell(&mut self) -> &mut crate::tools::Tools {
-        if !self.opts.code.as_ref().expect("checked").session_approved {
+        if self.opts.code.as_ref().expect("checked").may_ask() {
             self.release_cursor();
         }
         self.opts.code.as_mut().expect("checked")
@@ -2489,7 +2539,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let mut head = format!("Goal: {goal}");
     if let Some(t) = &ctx.opts.code {
-        let read = crate::project::read(t.folder(), &ctx.opts.guard);
+        let read = crate::project::read(t.folder(), &ctx.opts.guard, &|p| t.access.may_read(p, &t.workdir));
         read.notes.iter().for_each(|n| ctx.console.line(n));
         if !read.text.is_empty() {
             head = format!("{}\n\n{head}", read.text);
@@ -2513,7 +2563,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let (system, mut tools) = (system(ctx.opts.scope == Scope::Displays), tools(ctx.opts.scope == Scope::Displays));
     if let Some(t) = &ctx.opts.code {
-        tools.as_array_mut().expect("a list of tools").extend([crate::tools::schema(t.folder(), &t.workdir), crate::tools::view_schema()]);
+        tools.as_array_mut().expect("a list of tools").extend([crate::tools::schema(t.folder(), &t.workdir, &t.access), crate::tools::view_schema()]);
     }
     let frame = ctx.capture()?;
     let mut t = Task {
@@ -2787,8 +2837,8 @@ impl Task<'_> {
                 // Answering is your own input, not a takeover; what you do once
                 // the command runs still is.
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let ask = |q: &str| {
-                    let choice = console.choose(q, crate::ambient::ApprovalScope::ShellCommand.choices());
+                let ask = |scope: crate::ambient::ApprovalScope, q: &str| {
+                    let choice = console.choose(q, scope.choices());
                     quiet.set(platform::watch::now());
                     choice
                 };
@@ -2822,8 +2872,8 @@ impl Task<'_> {
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let viewed = self.ctx.prepare_shell().view(&call.args, &|q: &str| {
-                    let choice = console.choose(q, crate::ambient::ApprovalScope::ShellCommand.choices());
+                let viewed = self.ctx.prepare_shell().view(&call.args, &|scope: crate::ambient::ApprovalScope, q: &str| {
+                    let choice = console.choose(q, scope.choices());
                     quiet.set(platform::watch::now());
                     choice
                 });

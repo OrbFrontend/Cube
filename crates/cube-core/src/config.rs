@@ -84,6 +84,13 @@ pub struct Config {
     /// Approval policy for action batches and shell commands.
     #[serde(rename = "ask_before")]
     pub approval_policy: crate::agent::ApprovalPolicy,
+    /// What shell commands may do: a level for each privilege (`access`).
+    pub shell_access: crate::access::Levels,
+    /// What is open to them besides.
+    pub shell_also: crate::access::Also,
+    /// Saved by a Cube that didn't limit commands: you are told once.
+    #[serde(skip)]
+    pub unlimited_before: bool,
     /// Older configs: `true` meant ask before every action.
     #[serde(rename = "ask_every_action", skip_serializing)]
     pub legacy_ask_every: Option<bool>,
@@ -146,6 +153,9 @@ impl Default for Config {
             tools: BTreeMap::new(),
             legacy_shell: None,
             approval_policy: Default::default(),
+            shell_access: Default::default(),
+            shell_also: Default::default(),
+            unlimited_before: false,
             legacy_ask_every: None,
             legacy_brief: None,
             quiet_secs: 1.5,
@@ -431,6 +441,26 @@ impl Config {
         c
     }
 
+    /// What shell commands may do with these settings. `granted`: what you
+    /// allowed for the session.
+    pub fn access(&self, granted: std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::access::Access {
+        let in_use = [Role::Cube, Role::Agents].map(|r| self.key_of(r).0);
+        crate::access::Access {
+            levels: self.shell_access.clone(),
+            also: self.shell_also.clone(),
+            policy: self.approval_policy,
+            granted,
+            works_in: crate::tools::launched(),
+            keys: self.api_keys.values().cloned().chain(in_use).chain([self.speech_key.clone()]).filter(|k| !k.trim().is_empty()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Whether commands may do the same with `other`.
+    pub fn same_access(&self, other: &Self) -> bool {
+        self.approval_policy == other.approval_policy && self.shell_access == other.shell_access && self.shell_also == other.shell_also
+    }
+
     /// What a provider can refuse: the endpoint, the key and the model.
     pub(crate) fn line(&self, role: Role) -> (String, String, String) {
         (self.endpoint_of(role), self.key_of(role).0, self.model_of(role))
@@ -503,8 +533,10 @@ impl Config {
         std::fs::read(path()).ok().and_then(|b| Self::parse(&b)).unwrap_or_default()
     }
 
-    fn parse(json: &[u8]) -> Option<Self> {
-        let mut c: Self = serde_json::from_slice(json).ok()?;
+    pub(crate) fn parse(json: &[u8]) -> Option<Self> {
+        let all: Value = serde_json::from_slice(json).ok()?;
+        let unlimited_before = all.as_object()?.get("shell_access").is_none();
+        let mut c = Self { unlimited_before, ..serde_json::from_value(all).ok()? };
         if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
             let e = c.endpoint();
             c.api_keys.entry(e).or_insert(k);
@@ -1007,7 +1039,7 @@ mod tests {
         // Older configs: the shell switch, unless tools already say.
         assert!(Config::parse(br#"{"code_tools": true}"#).unwrap().tool_on(crate::tools::NAME));
         assert!(!Config::parse(br#"{"code_tools": true, "tools": {"shell": false}}"#).unwrap().tool_on(crate::tools::NAME));
-        assert_eq!(Config::parse(br#"{"code_tools": false}"#).unwrap(), Config::default());
+        assert_eq!(Config::parse(br#"{"code_tools": false}"#).unwrap(), Config { unlimited_before: true, ..Config::default() });
     }
 
     #[test]

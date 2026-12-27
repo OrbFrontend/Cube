@@ -3,6 +3,7 @@
 //! marker, `[Image 2]`, so it stays plain text wherever it is kept; the look
 //! that reads it brings the images (`sessions::Store` keeps them).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,15 +99,22 @@ fn from_url(url: &str) -> Option<String> {
 
 /// Read an image file, fit for the model.
 pub fn read(path: &Path) -> Result<Arc<[u8]>, String> {
-    let file = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    read_open(crate::access::open_file(path).map_err(|e| e.to_string())?)
+}
+
+/// The same, once it is open.
+pub fn read_open(file: std::fs::File) -> Result<Arc<[u8]>, String> {
+    let known = file.metadata().map_err(|e| e.to_string())?;
     // Reading a pipe or a device may never end.
-    if !file.is_file() {
+    if !known.is_file() {
         return Err("it isn't a file".into());
     }
-    if file.len() > FILE {
+    if known.len() > FILE {
         return Err(format!("the file is over {} MB", FILE >> 20));
     }
-    encode(&platform::clipboard::decode(&std::fs::read(path).map_err(|e| e.to_string())?)?)
+    let mut bytes = vec![];
+    file.take(FILE).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    encode(&platform::clipboard::decode(&bytes)?)
 }
 
 #[cfg(test)]

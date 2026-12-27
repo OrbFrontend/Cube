@@ -20,6 +20,7 @@ pub use cube_frame::output;
 pub mod overlay;
 mod portal;
 mod pw;
+pub mod sandbox;
 pub mod screen;
 pub mod session;
 pub mod shortcuts;
