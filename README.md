@@ -1,6 +1,7 @@
 # Cube
 
-Cube lets an AI model use your desktop apps on macOS, Linux and Windows. It can read a window, click, type and scroll. Give it one task or keep it open in a terminal and talk to it while you work.
+Cube lets an AI model use your desktop apps on macOS, Linux and Windows. It can read a window, click, type and scroll. It can also double as a minimal coding harness if 
+you want to use it that way.
 
 <div align="center">
   <p><strong>Desktop Pet Demo</strong></p>
@@ -10,8 +11,6 @@ Cube lets an AI model use your desktop apps on macOS, Linux and Windows. It can 
 <div align="center">
   <img src="cube.png" alt="Cube's terminal UI after a task" width="800">
 </div>
-
-___
 
 ## Getting started
 
