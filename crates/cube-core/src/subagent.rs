@@ -169,6 +169,26 @@ pub struct Computer {
     pub waiting: Vec<String>,
 }
 
+/// What an agent did, for a frontend that keeps what it had (`Handle::agent_log`).
+#[derive(Clone, Debug, Default)]
+pub struct AgentLog {
+    /// Which log this is: an agent of the same name in another session has
+    /// another. 0: there is no such agent.
+    pub of: u64,
+    /// The number of the oldest entry there still is.
+    pub start: u64,
+    /// The entries you didn't have, oldest first.
+    pub new: Vec<Entry>,
+    /// See `Shared::thinking`.
+    pub thinking: Option<Entry>,
+}
+
+/// A number for `AgentLog::of`.
+fn next_log() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 pub(crate) struct Agent {
     n: usize,
     pub(crate) name: String,
@@ -182,6 +202,8 @@ pub(crate) struct Agent {
 
 /// What is known of an agent, its conversation aside while it runs.
 struct Book {
+    /// See `AgentLog::of`.
+    log_id: u64,
     meta: AgentMeta,
     state: AgentState,
     store: AgentStore,
@@ -192,6 +214,8 @@ struct Book {
     /// Why it is to stop, and whether whoever stops it tells the main agent.
     stop: Option<(String, bool)>,
     log: VecDeque<Entry>,
+    /// How many fell off its front, as `Shared::log_dropped`.
+    log_dropped: u64,
     /// See `Shared::thinking`.
     thinking: Thinking,
     doing: Doing,
@@ -234,6 +258,7 @@ impl Agent {
         b.log.push_back(e);
         while b.log.len() > LOG_KEPT {
             b.log.pop_front();
+            b.log_dropped += 1;
         }
     }
 }
@@ -710,11 +735,12 @@ impl Hub {
         Ok(())
     }
 
-    /// The newest activity of an agent, oldest first.
-    pub(crate) fn log_of(&self, name: &str) -> Vec<Entry> {
-        let Some(a) = self.find(name) else { return vec![] };
+    /// See `Handle::agent_log`.
+    pub(crate) fn log_of(&self, name: &str, (of, next): (u64, u64)) -> AgentLog {
+        let Some(a) = self.find(name) else { return AgentLog::default() };
         let b = a.book();
-        b.log.iter().chain(b.thinking.entry()).cloned().collect()
+        let had = if of == b.log_id { next.saturating_sub(b.log_dropped) as usize } else { 0 };
+        AgentLog { of: b.log_id, start: b.log_dropped, new: b.log.iter().skip(had).cloned().collect(), thinking: b.thinking.entry().cloned() }
     }
 
     /// Carry out one of the main agent's calls (`ours`). `folder`: where its
@@ -765,7 +791,7 @@ impl Hub {
             };
             let mut transcript = Transcript::new("", Ttl::Short);
             transcript.keep_changes();
-            let book = Book { meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), thinking: Thinking::default(), doing: Doing::Thinking };
+            let book = Book { log_id: next_log(), log_dropped: 0, meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), thinking: Thinking::default(), doing: Doing::Thinking };
             let agent = Arc::new(Agent { n, name: name.into(), lent, stopping: AtomicBool::new(false), book: Mutex::new(book) });
             r.agents.push(agent.clone());
             agent
@@ -928,7 +954,7 @@ fn revive(l: LoadedAgent) -> Arc<Agent> {
     transcript.load_images(|_| None);
     let name = meta.name.clone();
     let context = (state.turns > 0).then(|| (transcript.tokens(), transcript.context()));
-    let mut book = Book { doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into(), thinking: Thinking::default() };
+    let mut book = Book { log_id: next_log(), log_dropped: 0, doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into(), thinking: Thinking::default() };
     let during = transcript.unfinished().map(str::to_string);
     if during.is_some() {
         transcript.note(STOPPED_DURING);
@@ -2372,7 +2398,7 @@ mod tests {
         // You see it, by name.
         let log = h.shared.lock().log().iter().map(|e| (e.agent.clone(), e.text.clone())).collect::<Vec<_>>();
         assert!(log.iter().any(|(a, t)| a.as_deref() == Some("greeter") && t.contains("echo hello")), "{log:?}");
-        assert!(h.agent_log("greeter").iter().any(|e| e.kind == Kind::Look), "its turns are only in its own");
+        assert!(h.agent_log("greeter", (0, 0)).new.iter().any(|e| e.kind == Kind::Look), "its turns are only in its own");
         assert!(h.shared.lock().agents[0].context.is_some_and(|(used, most)| 0 < used && used < most));
         assert_eq!(h.shared.lock().agents[0].doing, Doing::Ended(Status::Finished));
         over(dir, h, link);
@@ -2717,7 +2743,12 @@ mod tests {
         start(&link, "a");
         result(&link, "a", Status::Failed);
         let thoughts = |log: &[Entry]| log.iter().filter(|e| e.kind == Kind::Thought).count();
-        assert_eq!(thoughts(&h.agent_log("a")), 2, "one for each try, none still coming");
+        let log = h.agent_log("a", (0, 0));
+        assert_eq!(thoughts(&log.new), 2, "one for each try");
+        assert!(log.thinking.is_none(), "none still coming");
+        let end = log.start + log.new.len() as u64;
+        let since = |of, next| h.agent_log("a", (of, next)).new.len();
+        assert_eq!((since(log.of, end), since(log.of, end - 1), since(log.of + 1, end)), (0, 1, log.new.len()), "only what is new, or all of another log");
         let s = h.shared.lock();
         assert!(s.log().iter().all(|e| e.kind != Kind::Thought) && s.thinking.entry().is_none());
         drop(s);

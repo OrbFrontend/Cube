@@ -13,6 +13,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -32,6 +33,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoint, Shared, State};
@@ -47,7 +49,7 @@ use crate::commands::{self, COMMANDS, Command, Parsed};
 use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
-use cube_core::subagent::{Doing as Working, Status};
+use cube_core::subagent::{AgentLog, Doing as Working, Status};
 use cube_core::access::{self, Level, Privilege};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, RESERVED, ToolChoice};
@@ -1140,6 +1142,45 @@ struct AgentList {
     /// The one whose log is open, and which part of that shows.
     open: Option<String>,
     log: RefCell<Pane>,
+    rows: RefCell<LogRows>,
+}
+
+/// An agent's log in rows, kept between frames: wrapping all of a long one
+/// for each would make scrolling lag.
+#[derive(Default)]
+struct LogRows {
+    /// See `AgentLog::of`.
+    of: u64,
+    width: usize,
+    /// The number of the first entry.
+    start: u64,
+    entries: VecDeque<Vec<Row>>,
+    /// What its model thinks now, which grows.
+    thinking: Vec<Row>,
+}
+
+impl LogRows {
+    /// What `Handle::agent_log` can leave out at this width.
+    fn had(&self, width: usize) -> (u64, u64) {
+        if width == self.width { (self.of, self.start + self.entries.len() as u64) } else { (0, 0) }
+    }
+    /// `log` has what came after `had(width)`.
+    fn update(&mut self, log: AgentLog, width: usize) {
+        if (log.of, width) != (self.of, self.width) {
+            *self = Self { of: log.of, width, start: log.start, ..Self::default() };
+        }
+        let gone = (log.start.saturating_sub(self.start) as usize).min(self.entries.len());
+        self.entries.drain(..gone);
+        self.start = log.start;
+        self.entries.extend(log.new.into_iter().map(|e| agent_entry(e, width)));
+        self.thinking = log.thinking.map(|e| agent_entry(e, width)).unwrap_or_default();
+    }
+    fn len(&self) -> usize {
+        self.entries.iter().map(Vec::len).sum::<usize>() + self.thinking.len()
+    }
+    fn iter(&self) -> impl Iterator<Item = &Row> {
+        self.entries.iter().flatten().chain(&self.thinking)
+    }
 }
 
 /// The saved sessions: open, rename or delete one.
@@ -1545,6 +1586,11 @@ const LIVE_ROWS: usize = 4;
 /// the tag in seven columns, and a space.
 const ENTRY_INDENT: usize = 17;
 
+/// Columns for text in a box: less its border and padding.
+fn text_width(area: Rect) -> usize {
+    area.width.saturating_sub(4) as usize
+}
+
 /// Columns for an entry's text in a log this wide.
 fn entry_room(width: usize) -> usize {
     width.saturating_sub(ENTRY_INDENT).max(1)
@@ -1596,6 +1642,12 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     let mut copying: Option<mpsc::Receiver<(String, Result<(), String>)>> = None;
     #[cfg(windows)]
     let mut reader = crate::paste::Reader::default();
+    #[cfg(not(windows))]
+    let read = next_event;
+    #[cfg(windows)]
+    let mut read = |wait| reader.next(wait, next_event, platform::clipboard::text);
+    // Read after the wheel, and for after the next frame.
+    let mut held = None;
     let r = loop {
         if GONE.load(Ordering::SeqCst) {
             break Ok(app.quit());
@@ -1625,11 +1677,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             break Err(e.to_string());
         }
         input = false;
-        let wait = Duration::from_millis(120);
-        #[cfg(not(windows))]
-        let next = next_event(wait);
-        #[cfg(windows)]
-        let next = reader.next(wait, next_event, platform::clipboard::text);
+        let next = held.take().map_or_else(|| read(Duration::from_millis(120)), |ev| Ok(Some(ev)));
         let ev = match next {
             Ok(Some(ev)) => ev,
             Ok(None) => continue,
@@ -1644,6 +1692,13 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             Event::Paste(text) if text.is_empty() && app.takes_images() => app.paste_image(clipboard_image(), false),
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if !app.key(k) {
+                    break Ok(app.quit());
+                }
+            }
+            Event::Mouse(m) if is_wheel(&m) => {
+                let (turns, after) = wheel_turns(m, || read(Duration::ZERO));
+                held = after;
+                if !turns.into_iter().all(|m| app.mouse(m)) {
                     break Ok(app.quit());
                 }
             }
@@ -1743,6 +1798,27 @@ fn next_event(wait: Duration) -> std::io::Result<Option<Event>> {
         return Ok(None);
     }
     if event::poll(wait)? { event::read().map(Some) } else { Ok(None) }
+}
+
+fn is_wheel(m: &MouseEvent) -> bool {
+    matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+}
+
+/// The turns of the wheel that wait to be read after `first`, for one frame
+/// to show: with a frame for each, a fast wheel gets ahead of the screen. Also
+/// the first event that is no turn, for once that frame is drawn, as a click
+/// means what is on screen by then. An error comes again at the next read.
+fn wheel_turns(first: MouseEvent, mut read: impl FnMut() -> std::io::Result<Option<Event>>) -> (Vec<MouseEvent>, Option<Event>) {
+    let mut turns = vec![first];
+    loop {
+        match read() {
+            Ok(Some(Event::Mouse(m))) if is_wheel(&m) => turns.push(m),
+            // The pointer trembles as the wheel turns.
+            Ok(Some(Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, .. }))) => {}
+            Ok(after) => return (turns, after),
+            Err(_) => return (turns, None),
+        }
+    }
 }
 
 /// Redraw the second half of every double-width character that has gone since
@@ -3539,10 +3615,16 @@ impl App {
     /// scrolls: the title then says which lines show, and `keys`.
     #[allow(clippy::too_many_arguments)]
     fn text_box(&self, f: &mut Frame, area: Rect, title: &str, facts: &[String], keys: &str, rows: Vec<Row>, pane: &mut Pane) {
-        pane.fit(area, area.height.saturating_sub(2) as usize, rows.len());
+        self.rows_box(f, area, title, facts, keys, rows.len(), rows.iter(), pane);
+    }
+
+    /// The same, for rows that are kept: only those that show are copied.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_box<'a>(&self, f: &mut Frame, area: Rect, title: &str, facts: &[String], keys: &str, all: usize, rows: impl Iterator<Item = &'a Row>, pane: &mut Pane) {
+        pane.fit(area, area.height.saturating_sub(2) as usize, all);
         let scrolls = if pane.max() > 0 { vec![pane.range(), keys.to_string()] } else { vec![] };
         let title = with_facts(title, facts.iter().cloned().chain(scrolls));
-        self.boxed(f, area, &title, rows.into_iter().skip(pane.top).take(pane.rows).collect());
+        self.boxed(f, area, &title, rows.skip(pane.top).take(pane.rows).cloned().collect());
     }
 
     /// Move the expanded entry to the next older (or newer) entry that
@@ -3709,10 +3791,11 @@ impl App {
 
     fn draw_screen(&self, f: &mut Frame) {
         // Before `Shared` is locked: an agent locks it while it holds its own log.
-        let agent_log = match &self.screen {
-            Screen::Agents(AgentList { open: Some(name), .. }) => self.cube.agent_log(name),
-            _ => vec![],
-        };
+        if let Screen::Agents(AgentList { open: Some(name), rows, .. }) = &self.screen {
+            let (mut rows, width) = (rows.borrow_mut(), text_width(f.area()));
+            let log = self.cube.agent_log(name, rows.had(width));
+            rows.update(log, width);
+        }
         let s = self.shared.lock();
         *self.last_asks.borrow_mut() = asks(&s);
         self.hits.borrow_mut().clear();
@@ -3767,7 +3850,7 @@ impl App {
             Screen::Settings { sel } => self.draw_settings(f, body, *sel),
             Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
             Screen::Rewind(p) => self.draw_rewind(f, body, p, &s),
-            Screen::Agents(p) => self.draw_agents(f, body, p, agent_log, &s),
+            Screen::Agents(p) => self.draw_agents(f, body, p, &s),
             Screen::Help => self.draw_help(f, body),
             Screen::Update => self.draw_update(f, body),
         }
@@ -4566,18 +4649,17 @@ impl App {
 
     /// The background agents, and under them what the selected one is for and
     /// does; or the `log` of the open one.
-    fn draw_agents(&self, f: &mut Frame, area: Rect, p: &AgentList, log: Vec<ambient::Entry>, s: &Shared) {
-        let width = area.width.saturating_sub(4) as usize;
+    fn draw_agents(&self, f: &mut Frame, area: Rect, p: &AgentList, s: &Shared) {
+        let width = text_width(area);
         if let Some(name) = &p.open {
             let facts = s.agents.iter().find(|a| a.name == *name).into_iter().flat_map(|a| {
                 let context = a.context.map(|c| format!("context {}", context_shown(c)));
                 std::iter::once(a.doing.label()).chain(context)
             });
             let facts: Vec<String> = facts.collect();
-            let mut rows: Vec<Row> = log.into_iter().flat_map(|e| agent_entry(e, width)).collect();
-            if rows.is_empty() {
-                rows.push(Line::styled("Nothing yet.", Style::new().dark_gray()).into());
-            }
+            let rows = p.rows.borrow();
+            let nothing = Row::from(Line::styled("Nothing yet.", Style::new().dark_gray()));
+            let none = (rows.len() == 0).then_some(&nothing);
             let mut pane = p.log.borrow_mut();
             // At the end it stays there as more comes.
             let end = pane.top >= pane.max();
@@ -4585,7 +4667,7 @@ impl App {
             if end {
                 pane.top = usize::MAX;
             }
-            return self.text_box(f, area, name, &facts, "", rows, &mut pane);
+            return self.rows_box(f, area, name, &facts, "", rows.len().max(1), rows.iter().chain(none), &mut pane);
         }
         let at = p.sel.min(s.agents.len().saturating_sub(1));
         let Some(chosen) = s.agents.get(at) else {
@@ -4875,11 +4957,18 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     entry_rows(e, open, tag, width)
 }
 
-/// An entry in the log of a background agent, where all are in full: no tag
-/// stands out as the open one, and its model calls and reasoning stay in the background.
+/// Files listed under an entry in an agent's log. Of more, only the line that
+/// counts them shows: a build touches thousands.
+const FILES_SHOWN: usize = 20;
+
+/// An entry in the log of a background agent, where all are in full but long
+/// lists of files: no tag stands out as the open one, and its model calls and
+/// reasoning stay in the background.
 fn agent_entry(e: ambient::Entry, width: usize) -> Vec<Row> {
+    let long = e.kind == Kind::Files && e.more.as_ref().is_some_and(|m| m.lines().nth(FILES_SHOWN).is_some());
+    let more = if long { None } else { e.more };
     // Its name is in the title.
-    let e = ambient::Entry { agent: None, ..e };
+    let e = ambient::Entry { agent: None, more, ..e };
     let dim = Style::new().dark_gray();
     match e.kind {
         Kind::Look | Kind::Thought => entry_rows(&e, true, dim, width).into_iter().map(|r| r.style(dim)).collect(),
@@ -5006,27 +5095,39 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// The same, with how each row goes on from the one before.
 fn wrap_rows(text: &str, width: usize) -> Vec<(Join, String)> {
     let width = width.max(1);
-    let mut out = vec![(Join::Break, String::new())];
+    let mut out = vec![];
+    // The row being filled, and its columns: measuring it again for each
+    // word or character takes most of the time in a long log.
+    let (mut join, mut line, mut len) = (Join::Break, String::new(), 0);
     for word in text.split_whitespace() {
-        let (_, line) = out.last_mut().expect("never empty");
-        let len = line.width();
-        if len > 0 && len + 1 + word.width() <= width {
+        let wide = word.width();
+        if len > 0 && len + 1 + wide <= width {
             line.push(' ');
             line.push_str(word);
+            len += 1 + wide;
             continue;
         }
         if len > 0 {
-            out.push((Join::Space, String::new()));
+            out.push((std::mem::replace(&mut join, Join::Space), std::mem::take(&mut line)));
+            len = 0;
         }
-        // Fill lines a character at a time until the word fits.
-        for c in word.chars() {
-            let (_, line) = out.last_mut().expect("never empty");
-            if line.width() + c.width().unwrap_or(0) > width && !line.is_empty() {
-                out.push((Join::Split, String::new()));
+        if len + wide <= width {
+            line.push_str(word);
+            len += wide;
+            continue;
+        }
+        // Too long for a row: it fills them a character at a time.
+        for g in word.graphemes(true) {
+            let wide = g.width();
+            if len + wide > width && !line.is_empty() {
+                out.push((std::mem::replace(&mut join, Join::Split), std::mem::take(&mut line)));
+                len = 0;
             }
-            out.last_mut().expect("never empty").1.push(c);
+            line.push_str(g);
+            len += wide;
         }
     }
+    out.push((join, line));
     out
 }
 
@@ -6095,6 +6196,63 @@ mod tests {
             let marked = |s: &Span| s.style.add_modifier.contains(Modifier::REVERSED);
             assert!(!rows[0].line.spans.iter().any(marked) && !rows[0].line.to_string().contains("mail"));
         }
+    }
+
+    /// Of what a command touched, a long list is only counted there.
+    #[test]
+    fn an_agents_log_lists_few_files() {
+        let rows = |kind, n: usize| {
+            let list = (0..n).map(|i| format!("created target/{i}.o")).collect::<Vec<_>>().join("\n");
+            agent_entry(ambient::Entry { more: Some(list), ..ambient::Entry::new("14:00:00", kind, format!("created {n} in target/")) }, 80).len()
+        };
+        assert_eq!((rows(Kind::Files, FILES_SHOWN), rows(Kind::Files, FILES_SHOWN + 1)), (FILES_SHOWN + 1, 1));
+        assert_eq!(rows(Kind::Edit, 50), 51, "what it changed in the project always is");
+    }
+
+    /// The rows kept between frames are those of the log as it is now.
+    #[test]
+    fn an_agents_log_keeps_its_rows() {
+        let entry = |n: u64| ambient::Entry::new("14:00:00", Kind::Shell, format!("echo {n} and some more words"));
+        let log = |of, start, new: Range<u64>| AgentLog { of, start, new: new.map(entry).collect(), thinking: None };
+        let shown = |r: &LogRows| r.iter().map(|r| r.line.to_string()).collect::<Vec<_>>();
+        let whole = |of, entries: Range<u64>, width| {
+            let mut r = LogRows::default();
+            r.update(log(of, entries.start, entries), width);
+            assert_eq!(r.len(), shown(&r).len());
+            shown(&r)
+        };
+        let mut r = LogRows::default();
+        assert_eq!(r.had(80), (0, 0));
+        r.update(log(7, 0, 0..3), 80);
+        assert_eq!((r.had(80), r.had(30)), ((7, 3), (0, 0)), "another width wraps it all again");
+        r.update(AgentLog { thinking: Some(ambient::Entry::new("14:00:01", Kind::Thought, "Hmm")), ..log(7, 0, 3..3) }, 80);
+        assert_eq!((r.len(), r.had(80)), (4, (7, 3)), "what it thinks now has no number yet");
+        // Two came, and two fell off the front.
+        r.update(log(7, 2, 3..5), 80);
+        assert_eq!((shown(&r), r.had(80)), (whole(7, 2..5, 80), (7, 5)));
+        // More fell off than were here.
+        r.update(log(7, 9, 9..11), 80);
+        assert_eq!((shown(&r), r.had(80)), (whole(7, 9..11, 80), (7, 11)));
+        r.update(log(7, 9, 9..11), 30);
+        assert_eq!(shown(&r), whole(7, 9..11, 30));
+        r.update(log(8, 0, 0..1), 30);
+        assert_eq!((shown(&r), r.had(30)), (whole(8, 0..1, 30), (8, 1)), "another agent");
+    }
+
+    /// The turns of the wheel that wait are one frame's, and a click after
+    /// them comes after that frame.
+    #[test]
+    fn a_fast_wheel_draws_once() {
+        let mouse = |kind| MouseEvent { kind, column: 5, row: 5, modifiers: KeyModifiers::NONE };
+        let (up, down, moved) = (mouse(MouseEventKind::ScrollUp), mouse(MouseEventKind::ScrollDown), mouse(MouseEventKind::Moved));
+        let click = Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left)));
+        let read = |events: Vec<Event>| {
+            let mut events = events.into_iter();
+            wheel_turns(down, move || Ok(events.next()))
+        };
+        assert_eq!(read(vec![]), (vec![down], None));
+        assert_eq!(read(vec![Event::Mouse(down), Event::Mouse(moved), Event::Mouse(up), click.clone(), Event::Mouse(down)]), (vec![down, down, up], Some(click)));
+        assert_eq!(wheel_turns(up, || Err(std::io::Error::other("gone"))), (vec![up], None));
     }
 
     /// Requests of several agents follow each other: a key meant for the one
@@ -7308,6 +7466,8 @@ mod tests {
         assert_eq!(wrap("pick the kindest option", 10), ["pick the", "kindest", "option"]);
         assert_eq!(wrap("a abcdefghijkl b", 5), ["a", "abcde", "fghij", "kl b"]);
         assert_eq!(wrap("ab 😅😆😅", 4), ["ab", "😅😆", "😅"]);
+        assert_eq!(wrap("a 👩‍👩‍👧👩‍👩‍👧 b", 2), ["a", "👩‍👩‍👧", "👩‍👩‍👧", "b"], "one emoji is never split");
+        assert_eq!(wrap("日本", 1), ["日", "本"], "wider than a row");
         assert_eq!(wrap("", 5), [""]);
     }
 

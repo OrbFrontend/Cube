@@ -110,7 +110,7 @@ use crate::desk::{Acting, Who};
 use crate::holds::Holds;
 use crate::images::{self, Pasted};
 use crate::repeats::{Circles, Repeats};
-use crate::subagent::{self, Hub};
+use crate::subagent::{self, AgentLog, Hub};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -981,9 +981,11 @@ impl Handle {
         self.agents.stop_for_user(name)
     }
 
-    /// What a background agent did, oldest first: the newest `LOG_KEPT` entries.
-    pub fn agent_log(&self, name: &str) -> Vec<Entry> {
-        self.agents.log_of(name)
+    /// What a background agent did: the newest `LOG_KEPT` entries, less those
+    /// you had. `had`: which log that was (`AgentLog::of`) and the number of the
+    /// next entry in it; (0, 0) for all.
+    pub fn agent_log(&self, name: &str, had: (u64, u64)) -> AgentLog {
+        self.agents.log_of(name, had)
     }
 
     /// Summarize the conversation now, not once it is too long; with `focus`,
