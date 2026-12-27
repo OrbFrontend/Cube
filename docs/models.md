@@ -27,7 +27,7 @@ Open **Settings › Subagent model** to choose an endpoint, model or request opt
 
 - **Hourly model budget** starts at $0.50. In always-on mode, Cube waits when costs reported over the past 60 minutes reach the limit. Use **←** or **→** to adjust it. Zero removes the limit.
 - **Suggest messages** makes an extra short request after a reply. Switch it off to skip those requests.
-- Increase **Minimum time between looks** to space out screenshots. Cube can still check the screen immediately after an action. Increase **Look interval while active** for less frequent checks while you work.
+- Increase **Minimum time between looks** to space out screenshots. Once you’re idle, Cube can still look right after a step that changed the screen. Increase **Look interval while you’re busy** for less frequent looks while you type or use the mouse. See [when Cube looks](using-cube.md#know-when-cube-looks-and-acts).
 - Each background agent makes its own requests. Agents together can use up to 80% of the hourly budget.
 
 **Only reported costs count.** If Cube shows “spend unknown”, check usage with your provider. For a single `cube agent` task, use [`--steps`](command-line.md#run-one-task) to limit model turns.

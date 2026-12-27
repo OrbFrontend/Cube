@@ -36,7 +36,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoint, Shared, State};
+use cube_core::ambient::{self, Approval, Board, Handle, Hearing, IfBusy, Kind, RewindPoint, Shared, State};
 #[cfg(test)]
 use cube_core::ambient::Cmd;
 use cube_core::agent::{Scope, over_ssh};
@@ -449,9 +449,9 @@ const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
-    (Field::Quiet, "Idle time before desktop actions", "How long Cube waits after you stop typing or moving the mouse."),
-    (Field::MinLook, "Minimum time between looks", "Space out looks to reduce costs. Cube can still look right after it changes the screen."),
-    (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work, when you asked it to watch."),
+    (Field::Quiet, "Idle time before desktop actions", "How long you have to stop typing or using the mouse before Cube acts. It waits as long before it looks, unless the interval below comes first."),
+    (Field::MinLook, "Minimum time between looks", "Space out looks to reduce costs. Once you’re idle, Cube can still look right after it changes the screen. Your messages don’t wait for this."),
+    (Field::BusyLook, "Look interval while you’re busy", "How often Cube can look while you type or use the mouse, both when it watches and during a task. It’s never shorter than the minimum time between looks."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Read replies and questions aloud."),
     (Field::Sessions, "Save sessions", "Keep conversations on this computer to continue them later. They include messages, pasted images, replies, window titles and command output, but no screenshots."),
@@ -502,8 +502,8 @@ impl Field {
             Field::Access => access_line(c),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
-            Field::BusyLook if c.busy_look_secs <= 0.0 => "Off".into(),
-            Field::BusyLook => format!("{:.0} s", c.busy_look_secs),
+            // What counts, where the minimum is longer.
+            Field::BusyLook => c.busy_look().map_or("When you pause".into(), |s| format!("{s:.0} s")),
             Field::Budget if c.budget_per_hour <= 0.0 => "No limit".into(),
             Field::Budget => format!("${:.2}", c.budget_per_hour),
             Field::Security => {
@@ -531,7 +531,17 @@ impl Field {
             Field::Updates => c.check_updates = !c.check_updates,
             Field::Quiet => c.quiet_secs = (c.quiet_secs + 0.5 * d).clamp(0.5, 10.0),
             Field::MinLook => c.min_look_secs = (c.min_look_secs + d).clamp(1.0, 60.0),
-            Field::BusyLook => c.busy_look_secs = (c.busy_look_secs + 10.0 * d).clamp(0.0, 300.0),
+            Field::BusyLook => {
+                // Tens, but none below the minimum: it would change nothing.
+                let (now, min) = (c.busy_look().unwrap_or(0.0), c.min_look_secs);
+                c.busy_look_secs = if way > 0 {
+                    ((now / 10.0).floor() * 10.0 + 10.0).min(300.0).max(min)
+                } else if now <= min.max(10.0) {
+                    0.0
+                } else {
+                    ((now / 10.0).ceil() * 10.0 - 10.0).max(min)
+                };
+            }
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
             Field::Model(_) | Field::Tools | Field::Security | Field::Access => {}
         }
@@ -869,8 +879,8 @@ struct App {
     shared: Arc<Board>,
     /// Everything sent to Cube goes through here.
     cube: Handle,
-    /// The board version last drawn.
-    drawn: Cell<u64>,
+    /// The board version last drawn, and the seconds left in its countdown.
+    drawn: Cell<(u64, Option<u64>)>,
     voice: Voice,
     cfg: Config,
     /// The session whose draft was looked for.
@@ -1776,6 +1786,11 @@ fn command_line(cmd: &str) -> String {
     ellipsize(&lines.join(" · "), COMMAND_SHOWN)
 }
 
+/// The seconds left until `at`, as a countdown shows them: never 0.
+fn secs_to(at: Instant) -> u64 {
+    at.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000).max(1) as u64
+}
+
 /// A state's badge, its colour, and what it means.
 fn state_shown(st: &State) -> (&'static str, Color, String) {
     match st {
@@ -1795,7 +1810,13 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         State::Pausing => ("PAUSING", Color::Yellow, "Pausing.".into()),
         State::Resuming => ("RESUMING", Color::Green, "Resuming.".into()),
         State::Watching => ("WATCHING", Color::Green, "Cube sees the screen, and looks when it changes.".into()),
-        State::Yielding => ("WAITING FOR IDLE", Color::Cyan, "Waiting for you to finish typing or using the mouse.".into()),
+        State::Spacing(at) => ("WATCHING", Color::Green, format!("Cube sees the screen. It can look again in {} s.", secs_to(*at))),
+        State::Yielding(then) => ("WAITING FOR IDLE", Color::Cyan, match then {
+            IfBusy::Waits => "Cube looks once you stop typing or using the mouse.".into(),
+            IfBusy::ChecksAt(at) => format!("Cube looks once you stop typing or using the mouse, or checks for changes in {} s.", secs_to(*at)),
+            IfBusy::LooksOnChange => "Cube looks once the screen changes.".into(),
+            IfBusy::DropsSteps => "Cube acts once you stop typing or using the mouse.".into(),
+        }),
         State::Looking(view) => ("LOOKING", Color::Magenta, format!("Looking at {view}.")),
         State::Thinking => ("THINKING", Color::Magenta, "Thinking.".into()),
         State::Question(_) => ("WAITING FOR ANSWER", Color::LightYellow, "Waiting for your answer.".into()),
@@ -1956,7 +1977,7 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::new(0), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2187,10 +2208,15 @@ impl App {
         self.commit(cfg);
     }
 
-    /// Whether what Cube shows changed since the last draw.
+    /// Whether what Cube shows changed since the last draw: a countdown does
+    /// by itself.
     fn needs_draw(&self) -> bool {
-        let version = self.shared.version();
-        self.drawn.replace(version) != version
+        let left = match self.shared.lock().state {
+            State::Spacing(at) | State::Yielding(IfBusy::ChecksAt(at)) => Some(secs_to(at)),
+            _ => None,
+        };
+        let now = (self.shared.version(), left);
+        self.drawn.replace(now) != now
     }
 
     /// An endpoint stepped to: shown and saved, sent to the engine by `settle`.
@@ -4993,7 +5019,7 @@ mod tests {
         let shared = cube.shared.clone();
         {
             let mut s = shared.lock();
-            s.state = State::Yielding;
+            s.state = State::Yielding(IfBusy::Waits);
             s.model = "anthropic/claude-haiku-5.5".into();
             s.front = "Google Chrome (Dialogue test)".into();
             s.note = "A dialogue with three replies is open.".into();
@@ -5156,6 +5182,38 @@ mod tests {
         assert!(!a.needs_draw());
         a.shared.touch();
         assert!(a.needs_draw());
+        // A countdown draws when its number changes, not before.
+        let left = |a: &App, ms| a.shared.lock().state = State::Yielding(IfBusy::ChecksAt(Instant::now() + Duration::from_millis(ms)));
+        left(&a, 60_900);
+        assert!(a.needs_draw() && !a.needs_draw());
+        assert!(render(&a).contains("in 61 s"));
+        left(&a, 2_050);
+        assert!(a.needs_draw());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(a.needs_draw() && render(&a).contains("in 2 s"));
+    }
+
+    /// The interval shown is the one that counts, and no step is without effect.
+    #[test]
+    fn the_busy_interval_is_never_below_the_minimum() {
+        let mut c = Config { min_look_secs: 15.0, busy_look_secs: 10.0, ..Config::default() };
+        assert_eq!(Field::BusyLook.value(&c), "15 s");
+        let steps = |c: &mut Config, dir, n| (0..n).map(|_| { Field::BusyLook.adjust(c, dir); Field::BusyLook.value(c) }).collect::<Vec<_>>();
+        assert_eq!(steps(&mut c, 1, 2), ["20 s", "30 s"]);
+        assert_eq!(steps(&mut c, -1, 4), ["20 s", "15 s", "When you pause", "When you pause"]);
+        assert_eq!(steps(&mut c, 1, 2), ["15 s", "20 s"]);
+        c.min_look_secs = 3.0;
+        assert_eq!(steps(&mut c, -1, 2), ["10 s", "When you pause"]);
+        assert_eq!(steps(&mut c, 1, 1), ["10 s"]);
+        c.busy_look_secs = 300.0;
+        assert_eq!(steps(&mut c, 1, 1), ["300 s"]);
+        // Only a settings file can ask for this.
+        c.min_look_secs = 600.0;
+        assert_eq!(steps(&mut c, 1, 1), ["600 s"]);
+        assert_eq!(steps(&mut c, -1, 1), ["When you pause"]);
+        let mut a = app(settings(Field::BusyLook));
+        a.cfg.busy_look_secs = 0.0;
+        assert!(sized(&a, 120, 50).contains("‹ When you pause ›"));
     }
 
     #[test]
@@ -6531,10 +6589,10 @@ mod tests {
         let out = sized(&a, w, h);
         assert!(out.contains("Setup (lines 2–") && sel(&a) == FIELDS.len() - 1, "{out}");
         // The first click chooses, the list stays put, the second changes.
-        let row = out.lines().position(|l| l.contains("Look interval while active")).unwrap() as u16;
+        let row = out.lines().position(|l| l.contains("Look interval while you’re busy")).unwrap() as u16;
         click(&mut a, (5, row));
         assert!(FIELDS[sel(&a)].0 == Field::BusyLook);
-        assert!(sized(&a, w, h).lines().nth(row as usize).unwrap().contains("▸ Look interval while active"));
+        assert!(sized(&a, w, h).lines().nth(row as usize).unwrap().contains("▸ Look interval while you’re busy"));
         let before = Field::BusyLook.value(&a.cfg);
         click(&mut a, (5, row));
         assert_ne!(Field::BusyLook.value(&a.cfg), before);

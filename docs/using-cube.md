@@ -26,6 +26,18 @@ While it works, Cube can comment and carry on. Once a reply comes without a next
 
 If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window**. Check [what each scope shares](privacy.md#choose-what-to-share) first.
 
+## Know when Cube looks and acts
+
+Cube only looks at your screen during a desktop task or while it watches something for you. **State** on the main screen says what it is waiting for, with a countdown if there is a set time. These settings control the timing.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Idle time before desktop actions** | 1.5 s | How long you have to stop typing or using the mouse before Cube acts. If you don’t within 10 seconds, it drops the steps it had planned. It normally waits as long before it looks, too. |
+| **Look interval while you’re busy** | 30 s | If you don’t stop, Cube can still look this often. It still waits for you to stop before it acts. Press **←** until it says **When you pause** to turn these looks off. |
+| **Minimum time between looks** | 3 s | The shortest time between two looks. If this is longer than the interval above, it counts for both, and Settings shows it for both. |
+
+Between looks, Cube checks for changes on your computer, without sending anything to the model. If nothing changed, there is usually no look. Once you’re idle, Cube looks right after a step that changed the screen, without waiting for the minimum time. Cube reads your messages right away, whatever these settings say, unless it is paused or on hold. If a request to the model fails, the next try waits for the minimum time.
+
 ## Follow the model’s reasoning
 
 While the model works on its next step, the newest lines of its reasoning appear at the end of **Activity**, marked **thought**. When it finishes, they shrink to one line. Click that line or select it with **↑** to read all of it, and press **Ctrl+O** to copy it.

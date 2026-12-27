@@ -593,6 +593,12 @@ impl Config {
         TOOLS.iter().map(|t| t.0).filter(|t| self.tool_on(t)).collect()
     }
 
+    /// While you keep using the computer, Cube can look this often: never more
+    /// often than `min_look_secs`. None: only in quiet moments.
+    pub fn busy_look(&self) -> Option<f64> {
+        (self.busy_look_secs > 0.0).then(|| self.busy_look_secs.max(self.min_look_secs))
+    }
+
     /// Every security rule, Cube's then yours, with the action in use.
     pub fn rules(&self) -> Vec<crate::security::Rule> {
         let ours = crate::security::BUILTIN.iter().map(|b| crate::security::Rule {

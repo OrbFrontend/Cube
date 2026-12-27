@@ -253,8 +253,10 @@ pub enum State {
     Ended(String),
     /// Nothing new on screen, or waiting for the next look.
     Watching,
+    /// Watching, but the next look can't come before this (`min_look_secs`).
+    Spacing(Instant),
     /// You're using the computer: Cube waits for a quiet moment.
-    Yielding,
+    Yielding(IfBusy),
     /// A look: one model call with a screenshot of the view, as opposed to
     /// the small local captures that only check for changes.
     Looking(&'static str),
@@ -268,6 +270,19 @@ pub enum State {
     Acting,
     /// Running this shell command.
     Running(String),
+}
+
+/// What Cube does if the quiet moment it waits for doesn't come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IfBusy {
+    /// It goes on waiting to look.
+    Waits,
+    /// It checks the screen at this time.
+    ChecksAt(Instant),
+    /// It looks as soon as the screen changes.
+    LooksOnChange,
+    /// It has steps to do, and drops them after a while.
+    DropsSteps,
 }
 
 /// What Cube shows: the engine writes it, and the TUI, `cube ambient`'s
@@ -1929,6 +1944,23 @@ fn may_look(wanted: bool, since: f64, min: f64, follow_up: bool) -> bool {
     wanted && (since >= min || follow_up)
 }
 
+/// What Cube does while you stay busy: the last look was at `last`, and the next
+/// may come `every` so many seconds (None: not until you pause).
+fn if_busy(last: Option<Instant>, every: Option<f64>, now: Instant) -> IfBusy {
+    let Some(every) = every else { return IfBusy::Waits };
+    let Some(last) = last else { return IfBusy::LooksOnChange };
+    match secs_after(last, every) {
+        Some(at) if at > now => IfBusy::ChecksAt(at),
+        Some(_) => IfBusy::LooksOnChange,
+        None => IfBusy::Waits,
+    }
+}
+
+/// None: further off than a clock can tell, as a settings file may ask for.
+fn secs_after(t: Instant, secs: f64) -> Option<Instant> {
+    t.checked_add(Duration::try_from_secs_f64(secs).ok()?)
+}
+
 /// Window mode's one view in `Engine::watches`.
 const WINDOW: u32 = 0;
 
@@ -2686,11 +2718,11 @@ impl Engine<'_> {
         self.next_check = Instant::now();
     }
 
-    /// A command's result waits to be read, and is read at once: it takes one
-    /// model call now or later, so waiting saves nothing (lab 69). After a
-    /// failed call it waits as a look does.
-    fn result_due(&self) -> bool {
-        self.unread_result && self.failed_looks == 0
+    /// What you wrote or a command's result waits to be read, and is read at
+    /// once: it takes one model call now or later, so waiting saves nothing
+    /// (lab 69). After a failed call it waits as a look does.
+    fn unread_due(&self) -> bool {
+        (self.unread_result || !self.inbox.is_empty()) && self.failed_looks == 0
     }
 
     /// The model's call can't run: it hears `why` at once, in a new look, sooner
@@ -3701,7 +3733,7 @@ impl Engine<'_> {
                 self.wake_due();
             }
             let asked = !self.inbox.is_empty() || self.unread_result || self.woke.is_some();
-            let due = may_look(asked, self.since_look(), self.cfg.min_look_secs, self.result_due() || self.follow_up) && self.failed_looks <= FAILED_LOOK_RETRIES;
+            let due = may_look(asked, self.since_look(), self.cfg.min_look_secs, self.unread_due() || self.follow_up) && self.failed_looks <= FAILED_LOOK_RETRIES;
             if own && due && self.run.is_none() && !self.tools_on().is_empty() {
                 let chatted = self.chat(&e);
                 self.compact();
@@ -3727,7 +3759,7 @@ impl Engine<'_> {
         let idle = input::user_idle_secs();
         let quiet = idle >= self.cfg.quiet_secs;
         let since = self.since_look();
-        let busy_ok = self.cfg.busy_look_secs > 0.0 && since >= self.cfg.busy_look_secs;
+        let busy_ok = self.cfg.busy_look().is_some_and(|every| since >= every);
         // The model's wake came due: look again, changed or not.
         if self.wake_due() {
             self.relook();
@@ -3738,9 +3770,9 @@ impl Engine<'_> {
             self.relook_view(key);
         }
         // A message, a wake, a run or a command's result waiting makes a look
-        // due even while you're busy; the last two don't wait for the time
+        // due even while you're busy; all but a wake don't wait for the time
         // between looks either.
-        let at_once = self.run.is_some() || self.result_due();
+        let at_once = self.run.is_some() || self.unread_due();
         let asked = !self.inbox.is_empty() || self.woke.is_some() || at_once;
         // You're busy, and only a command's result makes a look due: it is
         // read without a picture of what you're doing (unless nothing changed
@@ -3750,7 +3782,11 @@ impl Engine<'_> {
         // capture could lead to a look, so don't capture.
         if !may_look(quiet || busy_ok || asked, since, self.cfg.min_look_secs, self.follow_up || at_once) {
             self.held_up(if quiet || busy_ok || asked { "too soon after the last look" } else { "you were busy" });
-            self.link.set_state(if quiet { State::Watching } else { State::Yielding });
+            let min = self.cfg.min_look_secs;
+            self.link.set_state(match self.last_look {
+                Some(t) if quiet => secs_after(t, min).map_or(State::Watching, State::Spacing),
+                last => State::Yielding(if_busy(last, if asked { Some(min) } else { self.cfg.busy_look() }, Instant::now())),
+            });
             return Ok(());
         }
         // Your input probably changed something: check at the fast pace again.
@@ -3827,7 +3863,7 @@ impl Engine<'_> {
         let cost = t.elapsed();
         self.every = if moved { CHECK_MIN } else { (self.every * 3 / 2).min(CHECK_MAX) };
         self.next_check = Instant::now() + self.every.max(cost * COST_SHARE);
-        self.link.set_state(if quiet { State::Watching } else { State::Yielding });
+        self.link.set_state(if quiet { State::Watching } else { State::Yielding(if_busy(self.last_look, self.cfg.busy_look(), Instant::now())) });
         if let Some((key, frame)) = found {
             self.settle = None;
             self.ran_at = None;
@@ -4367,7 +4403,7 @@ impl Engine<'_> {
 
     /// Output doesn't change the screen: without a turn of its own, the model
     /// might never read it. That is a look if the view changed, else
-    /// `same_look` (or a chat, in Cube's window), at once (`result_due`).
+    /// `same_look` (or a chat, in Cube's window), at once (`unread_due`).
     fn read_result(&mut self, shot: Option<Shot>, view: u32) {
         self.unread_result = true;
         match shot {
@@ -4878,7 +4914,7 @@ impl Engine<'_> {
             if t.elapsed() > patience {
                 return Err(Some(if back { "timed out waiting for idle input" } else { "timed out waiting for the target app" }));
             }
-            self.link.set_state(if back { State::Yielding } else { State::WaitingForApp(app.clone()) });
+            self.link.set_state(if back { State::Yielding(IfBusy::DropsSteps) } else { State::WaitingForApp(app.clone()) });
             overlay::pump(0.1);
         }
     }
@@ -6864,6 +6900,25 @@ mod tests {
         assert!(!may_look(false, 60.0, 3.0, false));
     }
 
+    /// What Cube says it waits for is when `may_look` lets it look.
+    #[test]
+    fn says_when_it_looks_while_you_are_busy() {
+        let last = Instant::now();
+        let after = |secs| last + Duration::from_secs(secs);
+        let mut cfg = Config { busy_look_secs: 30.0, min_look_secs: 3.0, ..Config::default() };
+        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(10)), IfBusy::ChecksAt(after(30)));
+        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(30)), IfBusy::LooksOnChange);
+        assert_eq!(if_busy(None, cfg.busy_look(), last), IfBusy::LooksOnChange, "no look yet");
+        cfg.min_look_secs = 60.0;
+        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(30)), IfBusy::ChecksAt(after(60)), "the longer one counts");
+        cfg.busy_look_secs = 0.0;
+        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(90)), IfBusy::Waits);
+        for endless in [1e19, 1e300] {
+            cfg.busy_look_secs = endless;
+            assert_eq!(if_busy(Some(last), cfg.busy_look(), after(90)), IfBusy::Waits);
+        }
+    }
+
     #[test]
     fn settle_only_after_a_stretch_of_change() {
         let recent = Some(Instant::now() - Duration::from_secs(6));
@@ -7097,6 +7152,36 @@ mod tests {
             assert!(e.wake.is_none() && h.shared.lock().wake.is_none() && e.sight == Sight::Off);
             assert!(request(&e).contains(told), "{}", request(&e));
         }
+    }
+
+    /// `min_look_secs` spaces out looks, not what you write. A call that
+    /// failed is still not tried again at once.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn messages_dont_wait_for_the_time_between_looks() {
+        cube!(root, h, link, e, "message-wait", Last);
+        let up = Arc::new(AtomicBool::new(true));
+        let serves = up.clone();
+        let fake = Fake::new(move |_| if serves.load(Ordering::SeqCst) { Answer::Words("Hi.") } else { Answer::Refused(400) });
+        e.apply(Config { min_look_secs: 60.0, ..fake.config("m") });
+        for n in 1..=2 {
+            takes(&mut e, h.say("hello"));
+            e.tick().unwrap();
+            assert_eq!((fake.asked().len(), e.inbox.len()), (n, 0), "answered at once");
+        }
+        e.tick().unwrap();
+        assert_eq!(fake.asked().len(), 2, "nothing new to read");
+        // Sent together, they are read together.
+        takes(&mut e, h.say("one"));
+        takes(&mut e, h.say("two"));
+        e.tick().unwrap();
+        assert_eq!((fake.asked().len(), e.inbox.len()), (3, 0));
+        up.store(false, Ordering::SeqCst);
+        takes(&mut e, h.say("still there?"));
+        assert!(e.tick().is_err());
+        let tried = fake.asked().len();
+        e.tick().unwrap();
+        assert_eq!((fake.asked().len(), e.inbox.len()), (tried, 1), "the next try waits");
     }
 
     #[test]
