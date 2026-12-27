@@ -13,8 +13,6 @@ Cube lets an AI model use your desktop apps on macOS, Linux and Windows. It can 
 
 ___
 
-[User guide](docs/README.md) · [Releases](https://github.com/OrbFrontend/Cube/releases)
-
 ## Getting started
 
 Run the command for your system. You can also [download a release](https://github.com/OrbFrontend/Cube/releases), extract the archive and keep the files together.
@@ -42,11 +40,7 @@ Open a new terminal and run `cube --version`. If the command is missing, check t
 
 Run `cube` to start a conversation. Press **Tab** for Settings or type `/help` for commands and shortcuts.
 
-- [Work with apps, use voice and resume a conversation](docs/using-cube.md)
-- [Choose a model and manage costs](docs/models.md)
-- [Run shell commands and review permissions](docs/shell-access.md)
-- [Run a single task from the command line](docs/command-line.md)
-- [Try the desktop pet](examples/pet/README.md) or [connect another app](examples/README.md)
+[User guide](docs/README.md)
 
 ## License
 
