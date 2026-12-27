@@ -56,7 +56,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ambient::{Entry, Kind, LOG_KEPT};
 use crate::clock;
-use crate::config::{Said, create_private, lock_file};
+use crate::config::{Locked, Said, create_private, lock_file};
 use crate::images::{Pasted, marker};
 use crate::subagent::Status;
 
@@ -270,7 +270,13 @@ const NEWER: &str = "a newer version of Cube saved it. Update Cube to open it";
 
 /// Whether a Cube has the session open.
 fn held(dir: &Path) -> bool {
-    File::open(dir.join(LOCK)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
+    File::open(dir.join(LOCK)).is_ok_and(|f| match f.try_lock_shared() {
+        Ok(()) => {
+            drop(Locked(f));
+            false
+        }
+        Err(e) => matches!(e, TryLockError::WouldBlock),
+    })
 }
 
 /// The shell command a Cube runs in the session now. One that was killed may
@@ -281,7 +287,7 @@ pub(crate) fn runs(root: &Path, id: &str) -> Option<String> {
 }
 
 /// Hold the session: Err while another Cube does.
-fn hold(dir: &Path) -> Result<File, String> {
+fn hold(dir: &Path) -> Result<Locked, String> {
     let f = lock_file(&dir.join(LOCK)).map_err(|e| e.to_string())?;
     let mut locked = f.try_lock();
     // `held` has the lock for a moment to find out: that is no Cube with it open.
@@ -293,19 +299,21 @@ fn hold(dir: &Path) -> Result<File, String> {
         locked = f.try_lock();
     }
     match locked {
-        // Deleted between opening the file and locking it.
-        Ok(()) if !dir.join(LOCK).exists() => Err("it was just deleted".into()),
-        Ok(()) => Ok(f),
+        Ok(()) => {
+            let lock = Locked(f);
+            // Deleted between opening the file and locking it.
+            if dir.join(LOCK).exists() { Ok(lock) } else { Err("it was just deleted".into()) }
+        }
         Err(TryLockError::WouldBlock) => Err(HELD.into()),
         // A disk without locks: better unguarded than not saved.
-        Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(f),
+        Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(Locked(f)),
         Err(TryLockError::Error(e)) => Err(e.to_string()),
     }
 }
 
 /// Hold the session, asking the Cube that has it to let it go. `wait` takes a
 /// moment, and is false once this Cube no longer wants it.
-fn take_over(dir: &Path, mut wait: impl FnMut() -> bool) -> Result<File, String> {
+fn take_over(dir: &Path, mut wait: impl FnMut() -> bool) -> Result<Locked, String> {
     match hold(dir) {
         Err(e) if e == HELD => {}
         done => return done,
@@ -423,7 +431,7 @@ pub struct Store {
     /// Saving failed: the rest stays in memory.
     failed: bool,
     trouble: Option<String>,
-    lock: Option<File>,
+    lock: Option<Locked>,
     files: Files,
     /// What you sent that the engine hasn't taken in.
     sent: Vec<(u64, String)>,
@@ -542,7 +550,7 @@ impl Store {
         Self::open_with(root, id, on, |dir| take_over(dir, wait))
     }
 
-    fn open_with(root: &Path, id: &str, on: bool, hold: impl FnOnce(&Path) -> Result<File, String>) -> Result<(Self, Loaded), String> {
+    fn open_with(root: &Path, id: &str, on: bool, hold: impl FnOnce(&Path) -> Result<Locked, String>) -> Result<(Self, Loaded), String> {
         let dir = folder(root, id)?;
         // Before the lock too: a newer Cube's session isn't touched.
         if read_meta(&dir).v > VERSION {

@@ -703,20 +703,31 @@ pub(crate) fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File
     private().read(true).create(true).append(true).open(path)
 }
 
+/// A file this Cube has locked, until it is dropped. Closing it isn't enough:
+/// a process that another thread is starting has it open too until it runs its
+/// program, and the lock would stay with it that long.
+pub(crate) struct Locked(pub(crate) std::fs::File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Keep other Cubes from changing the files beside `path` until it is dropped.
 /// None on a disk without locks: better unguarded than not at all.
-fn alone(path: &std::path::Path) -> Option<std::fs::File> {
+fn alone(path: &std::path::Path) -> Option<Locked> {
     let f = lock_file(&path.with_file_name("lock")).ok()?;
     f.lock().ok()?;
-    Some(f)
+    Some(Locked(f))
 }
 
 /// Take the mouse and keyboard, which all Cubes with this settings folder
 /// share: Err while another has them, None on a disk without locks.
-pub(crate) fn take_desk(dir: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+pub(crate) fn take_desk(dir: &std::path::Path) -> Result<Option<Locked>, ()> {
     let Ok(f) = lock_file(&dir.join("acting")) else { return Ok(None) };
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Locked(f))),
         Err(std::fs::TryLockError::WouldBlock) => Err(()),
         Err(_) => Ok(None),
     }
@@ -1090,6 +1101,18 @@ mod tests {
         drop(one);
         assert!(other.try_lock().is_ok());
         drop(other);
+    }
+
+    /// A process being started has every file of ours open for a moment, as
+    /// the copy here does: a lock let go is free all the same.
+    #[test]
+    fn a_lock_let_go_is_free_while_a_process_starts() {
+        let dir = Temp::made("cube-let-go");
+        let one = take_desk(&dir).unwrap().unwrap();
+        let _starting = one.0.try_clone().unwrap();
+        assert!(take_desk(&dir).is_err());
+        drop(one);
+        assert!(matches!(take_desk(&dir), Ok(Some(_))));
     }
 
     #[test]

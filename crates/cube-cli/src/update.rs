@@ -150,7 +150,7 @@ fn installed_exe() -> Result<PathBuf, String> {
 /// the data folder, open to this user only). What an update that was stopped
 /// left there goes when the next one starts, and this one's when it ends.
 struct Lock {
-    _file: std::fs::File,
+    file: std::fs::File,
     scratch: PathBuf,
 }
 
@@ -162,18 +162,22 @@ impl Lock {
         let path = base.join("update.lock");
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| io(&path, e))?;
         file.try_lock().map_err(|_| "another Cube is updating right now".to_string())?;
-        let scratch = base.join("update");
+        let lock = Self { file, scratch: base.join("update") };
+        let Self { scratch, .. } = &lock;
         if scratch.exists() {
-            std::fs::remove_dir_all(&scratch).map_err(|e| io(&scratch, e))?;
+            std::fs::remove_dir_all(scratch).map_err(|e| io(scratch, e))?;
         }
-        cube_dirs::make_private(&scratch).map_err(|e| io(&scratch, e))?;
-        Ok(Self { _file: file, scratch })
+        cube_dirs::make_private(scratch).map_err(|e| io(scratch, e))?;
+        Ok(lock)
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.scratch);
+        // Closing isn't enough while a process is being started: it has the
+        // file open too until it runs its program.
+        let _ = self.file.unlock();
     }
 }
 

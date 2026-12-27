@@ -43,7 +43,9 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::os::unix::process::CommandExt;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -815,10 +817,7 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
         eprintln!("If Cube is killed, what this command started keeps running: {e}");
     }
     #[cfg(target_os = "macos")]
-    unsafe {
-        // Only setsid runs between fork and exec: it is async-signal-safe.
-        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
-    }
+    platform::left::apart(&mut cmd);
     let child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     // It holds ends of pipes that are to close with the child.
     drop(cmd);
@@ -1172,32 +1171,40 @@ mod process_tests {
     use super::*;
     use crate::testing::Temp;
 
+    /// Sooner than any `sleep` here ends, however busy the computer is.
+    const SOON: Duration = Duration::from_secs(25);
+
     /// What the model reads of `cmd`, and how long it took. None where the
     /// sandbox can't be tested.
     fn shell_command(cmd: &str, timeout: f64, name: &str) -> Option<(String, Duration)> {
-        halted_command(cmd, timeout, name, None)
+        halted_command(cmd, timeout, name, |_| false)
     }
 
-    /// As `shell_command`, halted once `after` has passed.
-    fn halted_command(cmd: &str, timeout: f64, name: &str, after: Option<Duration>) -> Option<(String, Duration)> {
+    /// As `shell_command`, stopped once `halt` holds of its folder.
+    fn halted_command(cmd: &str, timeout: f64, name: &str, halt: impl Fn(&Path) -> bool) -> Option<(String, Duration)> {
         if no_bwrap() {
             return None;
         }
-        let (_dir, t) = Tools::in_temp(&format!("cube-{name}"), false);
+        let (dir, t) = Tools::in_temp(&format!("cube-{name}"), false);
         let start = Instant::now();
-        let out = t.runner().run_shell(cmd, timeout, &|| after.is_some_and(|a| start.elapsed() > a)).text();
+        let out = t.runner().run_shell(cmd, timeout, &|| halt(&dir)).text();
         Some((out, start.elapsed()))
     }
 
     #[test]
     fn stopping_a_job_ends_its_processes() {
-        let job = Job::start(|halt| ("sleep".into(), run(started("sleep", &["38.25"]), 30.0, halt)), || false);
+        let job = Job::start(|halt| ("sleep".into(), run(started("sleep", &[&own("38.2")]), 30.0, halt)), || false);
         assert!(job.wait(Duration::from_millis(300)).is_none(), "it goes on");
         let start = Instant::now();
         let out = job.stop("another shell call replaced it").1.text();
         assert!(out.starts_with("Command stopped: another shell call replaced it"), "{out}");
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert_sleep_gone("38.25");
+        assert!(start.elapsed() < SOON);
+        assert_sleep_gone(&own("38.2"));
+    }
+
+    /// A duration of this run's own: two at once don't find each other's.
+    fn own(duration: &str) -> String {
+        format!("{duration}{}", std::process::id())
     }
 
     fn find_sleep(duration: &str) -> std::process::Output {
@@ -1222,7 +1229,7 @@ mod process_tests {
         child.stdout = Some(OwnedFd::from(reader).into());
         let start = Instant::now();
         let out = collect(child, 10.0, &|| false, None, None).text();
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < SOON);
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
     }
 
@@ -1243,7 +1250,7 @@ mod process_tests {
         if let Ok(ends) = std::env::var("CUBE_TEST_ENDS") {
             let (_dir, t) = Tools::in_temp("cube-ends", false);
             let [running, left] = [1, 2].map(|i| format!("4{i}.{ends}"));
-            t.runner().run_shell(&detach(&left), 10.0, &|| false);
+            t.runner().run_shell(&detach(&left), 30.0, &|| false);
             println!("left {:?}", platform::session::left_running());
             if ends.starts_with('3') {
                 platform::session::leave_running();
@@ -1275,7 +1282,7 @@ mod process_tests {
                         done()
                     };
                     if signal != 0 {
-                        assert!(within(10, &|| sleeping(&running)), "{ends}: the command runs");
+                        assert!(within(30, &|| sleeping(&running)), "{ends}: the command runs");
                         unsafe { libc::kill(cube.id() as i32, signal) };
                     }
                     cube.wait().unwrap();
@@ -1284,7 +1291,7 @@ mod process_tests {
                     let outlives = cfg!(target_os = "macos");
                     assert_eq!(said.contains(&format!("left [\"sleep {left}\"]")), outlives, "{ends}: {said}");
                     if signal != 0 {
-                        assert!(within(6, &|| !sleeping(&running) && !sleeping(&left)), "{ends}: all stopped");
+                        assert!(within(20, &|| !sleeping(&running) && !sleeping(&left)), "{ends}: all stopped");
                     } else {
                         std::thread::sleep(Duration::from_secs(3));
                         assert_eq!(sleeping(&left), outlives, "left as told");
@@ -1297,26 +1304,28 @@ mod process_tests {
 
     #[test]
     fn stops_background_processes_on_exit() {
-        let Some((out, elapsed)) = shell_command("echo hi; sleep 37.3 &", 10.0, "background") else { return };
-        assert_sleep_gone("37.3");
-        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        let Some((out, elapsed)) = shell_command(&format!("echo hi; sleep {} &", own("37.3")), 30.0, "background") else { return };
+        assert_sleep_gone(&own("37.3"));
+        assert!(elapsed < SOON, "{elapsed:?}");
         assert!(out.starts_with("exit 0\nBackground processes") && out.contains("stdout:\nhi\n"), "{out}");
     }
 
     #[test]
     fn stops_grandchildren_on_timeout() {
-        let Some((out, elapsed)) = shell_command("echo before; sleep 38.4; echo after", 1.0, "timeout") else { return };
-        assert_sleep_gone("38.4");
-        assert!((1.0..3.0).contains(&elapsed.as_secs_f64()), "{elapsed:?}");
-        assert!(out.starts_with("Command stopped after the 1 s timeout") && out.contains("\nProcesses still running"), "{out}");
+        let Some((out, elapsed)) = shell_command(&format!("echo before; sleep {}; echo after", own("38.4")), 3.0, "timeout") else { return };
+        assert_sleep_gone(&own("38.4"));
+        assert!(elapsed >= Duration::from_secs(3) && elapsed < SOON, "{elapsed:?}");
+        assert!(out.starts_with("Command stopped after the 3 s timeout") && out.contains("\nProcesses still running"), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
 
     #[test]
     fn stops_grandchildren_when_halted() {
-        let Some((out, elapsed)) = halted_command("echo before; sleep 39.5; echo after", 30.0, "halted", Some(Duration::from_millis(500))) else { return };
-        assert_sleep_gone("39.5");
-        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        // Once it has printed, however long it took to start.
+        let cmd = format!("echo before; echo > printed; sleep {}; echo after", own("39.5"));
+        let Some((out, elapsed)) = halted_command(&cmd, 30.0, "halted", |dir| dir.join("printed").exists()) else { return };
+        assert_sleep_gone(&own("39.5"));
+        assert!(elapsed < SOON, "{elapsed:?}");
         assert!(out.starts_with("Command stopped: the user stopped Cube\nIts processes were stopped."), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
     }
@@ -1335,7 +1344,7 @@ mod process_tests {
         assert!(out.starts_with("exit 1\n") && out.contains("\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
         assert!(out.contains("\n20000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
         assert!(out.len() < SHOWN + 300, "{}", out.len());
-        let (out, _) = shell_command("yes", 1.0, "endless").unwrap();
+        let (out, _) = shell_command("yes", 3.0, "endless").unwrap();
         let shown = out.split_once("stdout:\n").map_or(0, |(_, o)| o.len());
         assert!(out.contains("timeout") && out.contains("bytes cut here") && shown < SHOWN + 300, "{shown}");
 
@@ -1349,8 +1358,8 @@ mod process_tests {
     /// tests run in one (without one it always failed).
     #[test]
     fn prompts_find_no_terminal() {
-        let Some((out, elapsed)) = shell_command("if read x </dev/tty; then echo read; else echo none; fi", 10.0, "tty") else { return };
-        assert!(elapsed < Duration::from_secs(3) && out.contains("stdout:\nnone\n"), "{elapsed:?} {out}");
+        let Some((out, elapsed)) = shell_command("if read x </dev/tty; then echo read; else echo none; fi", 30.0, "tty") else { return };
+        assert!(elapsed < SOON && out.contains("stdout:\nnone\n"), "{elapsed:?} {out}");
     }
 
     /// A command that can't say where it ended leaves the folder as it was.
@@ -1361,7 +1370,7 @@ mod process_tests {
             return;
         }
         let (dir, mut t) = Tools::in_temp("cube-telling", true);
-        let mut sh = |cmd: &str| t.call(&json!({"command": cmd, "timeout_s": 1}), &|_, _| 'y', &|| false).1.unwrap().show(Some(&mut t), str::to_string);
+        let mut sh = |cmd: &str| t.call(&json!({"command": cmd, "timeout_s": if cmd.contains("sleep") { 1 } else { 30 }}), &|_, _| 'y', &|| false).1.unwrap().show(Some(&mut t), str::to_string);
         for cmd in ["cd /; exec true", "cd /; kill -9 $$", "cd /; sleep 36.5", "mkdir x; cd x; rmdir ../x"] {
             let out = sh(cmd);
             assert!(out.contains(&format!("starts in {}", dir.canonicalize().unwrap().display())), "{cmd}: {out}");

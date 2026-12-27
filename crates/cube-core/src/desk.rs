@@ -217,7 +217,7 @@ impl Desk {
 /// one at a time. Beside the lock lies who has it and why, for the others.
 pub(crate) struct Acting {
     /// None if this machine can't lock files: Cube acts all the same.
-    lock: Option<std::fs::File>,
+    lock: Option<crate::config::Locked>,
 }
 
 impl Acting {

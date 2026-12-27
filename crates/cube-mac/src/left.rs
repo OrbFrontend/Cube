@@ -20,7 +20,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libc::{SIGKILL, SIGTERM, getpgid, kill, proc_listallpids, proc_pidinfo, setsid};
+use libc::{F_GETFD, F_SETFD, FD_CLOEXEC, PROC_PIDLISTFDS, SIGKILL, SIGTERM, fcntl, getdtablesize, getpgid, getpid, kill, proc_fdinfo, proc_listallpids, proc_pidinfo, setsid};
 
 unsafe extern "C" {
     fn sandbox_check(pid: c_int, operation: *const c_char, filter: c_int, ...) -> c_int;
@@ -73,6 +73,38 @@ fn parent(pid: i32) -> Option<i32> {
     (unsafe { proc_pidinfo(pid, SHORT, 0, info.as_mut_ptr().cast(), size) } == size).then_some(info[1] as i32)
 }
 
+/// Start `c` in a session of its own, with none of Cube's files open but the
+/// three it is given. macOS makes a pipe and marks it to close in children in
+/// two steps, so a child that another thread starts in between keeps it open
+/// for as long as it runs, and whoever waits for that pipe to end waits as
+/// long: for the watcher's, until Cube ends.
+pub fn apart(c: &mut Command) {
+    // SAFETY: between fork and exec only plain system calls run, on memory of
+    // the child's own.
+    unsafe { c.pre_exec(|| if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { close_rest(); Ok(()) }) };
+}
+
+/// Mark all but stdin, stdout and stderr to close when the program starts. Not
+/// closed at once: the standard library reports through one if it can't start.
+fn close_rest() {
+    const ROOM: usize = 1024;
+    let mark = |fd: c_int| unsafe {
+        let flags = fcntl(fd, F_GETFD);
+        if fd > 2 && flags >= 0 && flags & FD_CLOEXEC == 0 {
+            fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+        }
+    };
+    let mut open = [proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; ROOM];
+    let n = unsafe { proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, open.as_mut_ptr().cast(), size_of_val(&open) as c_int) };
+    let n = n.max(0) as usize / size_of::<proc_fdinfo>();
+    if (1..ROOM).contains(&n) {
+        open.iter().take(n).for_each(|f| mark(f.proc_fd));
+    } else {
+        // Not told, or more than there is room for: all there can be.
+        (3..unsafe { getdtablesize() }).for_each(mark);
+    }
+}
+
 /// Cube's end of the pipe its watcher reads: gone with Cube.
 static WATCHER: Mutex<Option<ChildStdin>> = Mutex::new(None);
 
@@ -88,9 +120,8 @@ pub fn guard() -> Result<(), String> {
     // A line means they stay; the end of the pipe, that Cube is gone.
     c.args(["-c", r#"trap "" HUP INT QUIT TERM; read -r leave || exec "$0" "$@""#]).arg(cube).args([STOP, token()]);
     c.current_dir("/").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    // Out of the terminal's session, which may end with Cube. Only setsid runs
-    // between fork and exec: it is async-signal-safe.
-    unsafe { c.pre_exec(|| if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    // Out of the terminal's session, which may end with Cube.
+    apart(&mut c);
     *watcher = c.spawn().map_err(|e| e.to_string())?.stdin;
     Ok(())
 }
@@ -137,5 +168,36 @@ pub fn stop(token: &str) {
             }
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+
+    /// A pipe another thread has made but not yet marked, as `pipe` leaves it.
+    #[test]
+    fn a_child_keeps_no_pipe_of_another_thread() {
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let [mut from, to] = ends.map(|fd| unsafe { std::fs::File::from_raw_fd(fd) });
+        let mut c = Command::new("/bin/sleep");
+        c.arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        apart(&mut c);
+        let mut child = c.spawn().unwrap();
+        drop(to);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(from.read(&mut [0]).unwrap()));
+        let read = rx.recv_timeout(Duration::from_secs(20));
+        let runs = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(runs && read == Ok(0), "{runs} {read:?}");
+        // One that can't start still says so.
+        let mut none = Command::new("/nonexistent");
+        apart(&mut none);
+        assert_eq!(none.spawn().unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }
