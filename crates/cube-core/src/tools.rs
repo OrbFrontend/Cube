@@ -288,6 +288,12 @@ pub(crate) fn visible(cmd: &str) -> String {
     s
 }
 
+/// A path in an approval: on one line, whatever its name has in it, so it
+/// can't pass for a line of Cube's.
+pub(crate) fn visible_path(p: &Path) -> String {
+    visible(&p.to_string_lossy()).replace('\n', "\\n")
+}
+
 impl Tools {
     pub fn new(workdir: PathBuf, session_approved: bool) -> Result<Self, String> {
         let mut t = Self::later(workdir, session_approved);
@@ -386,13 +392,13 @@ impl Tools {
         }
         let mut note = unknown_args(args);
         let about = {
-            let limit = if timeout > TIMEOUT { format!("\nTime limit · {timeout:.0} s") } else { String::new() };
-            format!("Working directory · {}{limit}\n\n{}", self.folder.display(), visible(cmd))
+            let limit = if timeout > TIMEOUT { format!("\nTime limit: {timeout:.0} s") } else { String::new() };
+            format!("Working directory: {}{limit}\n\n{}", visible_path(&self.folder), visible(cmd))
         };
         let extra = self.access.to_ask(needs.clone(), base.as_ref());
         let question = if !extra.is_empty() {
             // What it needs comes first: that is the decision.
-            Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{}\nModel’s reason · {}\n{about}", access::shown(&extra), why(args))))
+            Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{}\nModel’s reason: {}\n{about}", access::shown(&extra), why(args))))
         } else if self.access.asks_always() {
             Some((ApprovalScope::ShellCommand, format!("Run this shell command?\n{about}")))
         } else {
@@ -462,7 +468,7 @@ impl Tools {
             }
             let extra = self.access.to_ask(needs, Some(&plan));
             if !extra.is_empty() {
-                let q = format!("Show this image to the model?\n{}\n\n{}", access::shown(&extra), visible(&at.to_string_lossy()));
+                let q = format!("Show this image to the model?\n{}\n\n{}", access::shown(&extra), visible_path(&at));
                 match ask(ApprovalScope::Access, &q) {
                     'y' => {}
                     's' => self.access.grant(),
@@ -470,7 +476,7 @@ impl Tools {
                 }
             }
         } else if self.access.asks_always() {
-            match ask(ApprovalScope::ShellCommand, &format!("Show this image to the model?\n\n{shown}")) {
+            match ask(ApprovalScope::ShellCommand, &format!("Show this image to the model?\n\n{}", shown.replace('\n', "\\n"))) {
                 'y' => {}
                 's' => self.access.grant(),
                 _ => return Err(NotShown::Declined(shown)),
@@ -488,7 +494,7 @@ impl Tools {
             return Err(NotShown::Failed(format!("Not shown: there is no file {shown}")));
         }
         if self.access.asks_always() {
-            match ask(ApprovalScope::ShellCommand, &format!("Show this image to the model?\n\n{shown}")) {
+            match ask(ApprovalScope::ShellCommand, &format!("Show this image to the model?\n\n{}", shown.replace('\n', "\\n"))) {
                 'y' => {}
                 's' => self.access.grant(),
                 _ => return Err(NotShown::Declined(shown)),
@@ -1791,10 +1797,10 @@ mod tests {
 
         let (out, asked_in) = sh(&mut t, if cfg!(windows) { "mkdir 'a b' | Out-Null; cd 'a b'" } else { "mkdir 'a b'; cd 'a b'" });
         assert!(out.starts_with("exit 0") && out.contains(&moved(&sub)), "{out}");
-        assert!(asked_in.contains(&format!("Working directory · {}\n", work.display())), "{asked_in}");
+        assert!(asked_in.contains(&format!("Working directory: {}\n", work.display())), "{asked_in}");
         let (out, asked_in) = sh(&mut t, "echo hi > here.txt");
         assert!(sub.join("here.txt").exists() && !out.contains("next command"), "stays, and says nothing: {out}");
-        assert!(asked_in.contains(&format!("Working directory · {}\n", sub.display())), "{asked_in}");
+        assert!(asked_in.contains(&format!("Working directory: {}\n", sub.display())), "{asked_in}");
         // A failed command moves too, and its exit code is its own.
         let (out, _) = sh(&mut t, "cd ..; ls nowhere");
         assert!(!out.starts_with("exit 0") && out.contains(&moved(&work)), "{out}");
@@ -1884,7 +1890,15 @@ mod tests {
         let ask = |_: ApprovalScope, q: &str| { *asked.borrow_mut() = q.into(); 'n' };
         t.call(&json!({"command": "rm -rf x\r\u{1b}[2Kecho \u{202e}safe\n\tls é", "timeout_s": 300}), &ask, &|| false);
         let q = asked.borrow();
-        assert!(q.ends_with("Time limit · 300 s\n\nrm -rf x\\u{d}\\u{1b}[2Kecho \\u{202e}safe\n\tls é"), "{q}");
+        assert!(q.ends_with("Time limit: 300 s\n\nrm -rf x\\u{d}\\u{1b}[2Kecho \\u{202e}safe\n\tls é"), "{q}");
+        assert_eq!(visible_path(Path::new("/srv/a\nTime limit: 1 s\r\u{202e}")), "/srv/a\\nTime limit: 1 s\\u{d}\\u{202e}");
+        // Windows has no such names.
+        #[cfg(unix)]
+        {
+            let odd = dir.join("a\nNetwork: none");
+            let mut t = Tools::new(odd, false).unwrap();
+            t.call(&json!({"command": "ls"}), &|_, q| { assert!(q.contains("/a\\nNetwork: none\n\nls") && !q.contains("\nNetwork"), "{q}"); 'n' }, &|| false);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

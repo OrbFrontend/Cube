@@ -58,7 +58,7 @@ pub fn resolve(typed: &str, base: &Path) -> Result<PathBuf, String> {
     let path = expand(typed, base);
     let real = path.canonicalize().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("There is no folder {}", shown(&path)),
-        _ => format!("Can’t open {}: {e}", shown(&path)),
+        _ => format!("Couldn’t open {}: {e}", shown(&path)),
     })?;
     #[cfg(windows)]
     let real = platform::shell::plain_path(&real);
@@ -66,7 +66,7 @@ pub fn resolve(typed: &str, base: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} isn’t a folder", shown(&real)));
     }
     if !crate::tools::can_enter(&real) {
-        return Err(format!("Can’t open {}: permission denied", shown(&real)));
+        return Err(format!("Couldn’t open {}: permission denied", shown(&real)));
     }
     Ok(real)
 }

@@ -248,7 +248,7 @@ impl Voice {
             Err(NotHeard::Failed(e)) => return Err(e),
         };
         if !heard.complete {
-            self.log(Kind::Info, "Voice: what you said was cut off, longer than Whisper's budget: only the start is sent".into());
+            self.log(Kind::Info, "Voice: what you said was cut off, longer than Whisper’s budget. Only the start is sent.".into());
         }
         Ok(heard.text)
     }

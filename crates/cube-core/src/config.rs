@@ -282,10 +282,10 @@ impl Config {
     pub fn delete_endpoint(&mut self, role: Role) -> Result<(), &'static str> {
         let e = self.chosen(role).trim().to_string();
         let Some(i) = self.added_endpoints.iter().position(|x| *x == e) else {
-            return Err("Providers can’t be deleted: Del forgets a URL you added");
+            return Err("Providers can’t be deleted, only URLs you added");
         };
         if role == Role::Agents && self.endpoint() == e {
-            return Err("Cube uses this endpoint too: forget it under Model");
+            return Err("Cube uses this endpoint too. Delete it under Model.");
         }
         self.added_endpoints.remove(i);
         self.api_keys.remove(&e);

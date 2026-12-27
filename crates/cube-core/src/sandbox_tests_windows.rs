@@ -224,13 +224,13 @@ fn commits_need_no_approval() {
     let commit = r"$ErrorActionPreference = 'Stop'; Set-Location '<H>\code\other'; Set-Content a x; git add a; git commit -qm there";
     assert!(!w.sh(&mut t, commit).starts_with("exit 0"));
     let mut call = w.call(&format!(r"{commit}; Get-Content '<H>\Documents\letter.txt'"), &[r"write ~\code\other"]);
-    call["why"] = "Commit\nNetwork · none".into();
+    call["why"] = "Commit\nNetwork: none".into();
     let q = RefCell::new(String::new());
     let out = t.call(&call, &|_, said| { q.replace(said.into()); 'y' }, &|| false).1.unwrap().show(Some(&mut t), str::to_string);
     let q = q.into_inner();
     assert_eq!(git(&other, &["log", "-1", "--format=%s"]), "there", "{out}");
-    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nRead and change files · "), "{q}");
-    assert!(q.contains("\nModel’s reason · Commit Network · none\nWorking directory · "), "on one line: {q}");
+    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nRead and change files: "), "{q}");
+    assert!(q.contains("\nModel’s reason: Commit Network: none\nWorking directory: "), "on one line: {q}");
 }
 
 /// A worktree's data is elsewhere. A `.git` file that names a folder which
@@ -397,7 +397,7 @@ fn an_image_is_like_any_file() {
         }
     };
     assert!(matches!(see(&mut t, r"~\Documents\a.png", &answer('n')), Err(NotShown::Declined(_))));
-    assert!(q.borrow().contains("Read · "), "{q:?}");
+    assert!(q.borrow().contains("Read: "), "{q:?}");
     assert!(see(&mut t, r"~\Documents\a.png", &answer('y')).is_ok());
     junction(&w.project().join("docs"), &w.home.join("Documents"));
     assert!(matches!(see(&mut t, r"docs\a.png", &answer('n')), Err(NotShown::Declined(_))), "a link leads where it leads");

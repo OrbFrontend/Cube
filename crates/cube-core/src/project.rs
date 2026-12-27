@@ -42,7 +42,7 @@ pub(crate) fn read(folder: &Path, guard: &Guard, may_read: &dyn Fn(&Path) -> boo
                 text.push_str(&format!("\n--- {shown}\n{}\n", guard.scrub(&t).0));
                 notes.push(format!("Following {shown}"));
             }
-            Err(e) => notes.push(format!("Could not read {shown}: {e}")),
+            Err(e) => notes.push(format!("Couldn’t read {shown}: {e}")),
         }
     }
     if !text.is_empty() {

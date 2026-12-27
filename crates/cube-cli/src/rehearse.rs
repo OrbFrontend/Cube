@@ -177,7 +177,7 @@ impl Rehearsal {
             let mut s = self.cube.shared.lock();
             s.agents = vec![agent("mail-search", "Find the invoices in Mail", Doing::Acting), agent("price-check", "Compare three prices", Doing::Waiting("the computer".into()))];
             s.computer = Some(Computer { agent: Some("mail-search".into()), why: "reading the invoice list".into(), since: ambient::clock(), waiting: vec!["price-check".into()] });
-            s.push_log(Entry { agent: Some("mail-search".into()), ..Entry::new(ambient::clock(), Kind::Info, "has the computer · reading the invoice list") });
+            s.push_log(Entry { agent: Some("mail-search".into()), ..Entry::new(ambient::clock(), Kind::Info, "has the computer: reading the invoice list") });
         }
         // Clicks go through the app while an agent acts too.
         self.play(State::Acting, "two background agents, one on the computer", 3);

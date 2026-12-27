@@ -1415,9 +1415,9 @@ fn said(n: &Need) -> String {
 pub fn shown(needs: &[Need]) -> String {
     let path = |p: &Path| {
         let short = crate::files::shown(p);
-        let whole = crate::tools::visible(&p.to_string_lossy()).replace('\n', "\\n");
+        let whole = crate::tools::visible_path(p);
         match p.file_name() {
-            Some(name) if short != whole => format!("{} ({whole})", crate::tools::visible(&name.to_string_lossy()).replace('\n', "\\n")),
+            Some(name) if short != whole => format!("{} ({whole})", crate::tools::visible_path(Path::new(name))),
             _ => whole,
         }
     };
@@ -1437,7 +1437,7 @@ pub fn shown(needs: &[Need]) -> String {
             None => lines.push((what, vec![item])),
         }
     }
-    lines.into_iter().map(|(what, items)| format!("{what} · {}", items.join(", "))).collect::<Vec<_>>().join("\n")
+    lines.into_iter().map(|(what, items)| format!("{what}: {}", items.join(", "))).collect::<Vec<_>>().join("\n")
 }
 
 /// A host as a need names it: `index.crates.io`, or None for `*`.

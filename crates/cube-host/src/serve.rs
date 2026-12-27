@@ -376,7 +376,7 @@ type Clients = Arc<Mutex<Vec<Client>>>;
 fn start(path: &Path, reach: Reach) -> Result<Serving, String> {
     let (listener, bound) = sock::bind(path).map_err(|e| match e {
         BindError::Taken => format!("Another Cube has the app socket {}: apps connect to it", path.display()),
-        BindError::Io(e) => format!("Apps can't connect: {} · {e}", path.display()),
+        BindError::Io(e) => format!("Apps can’t connect at {}: {e}", path.display()),
     })?;
     let (clients, stop): (Clients, Arc<AtomicBool>) = Default::default();
     {
@@ -403,7 +403,7 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
             Err(e) => {
                 if e.to_string() != failing {
                     failing = e.to_string();
-                    let text = format!("An app couldn't connect: {e}");
+                    let text = format!("An app couldn’t connect: {e}");
                     reach.cube.shared.lock().push_log(Entry::new(ambient::clock(), Kind::Error, text));
                 }
                 std::thread::sleep(Duration::from_millis(100));

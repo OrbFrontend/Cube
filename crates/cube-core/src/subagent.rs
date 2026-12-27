@@ -482,7 +482,7 @@ impl Hub {
             (done, had, has, shown)
         };
         let said = match (&had, &has) {
-            (_, Some((n, why))) if had.as_ref() != Some(n) => Some((n.clone(), format!("has the computer{}", if why.is_empty() { String::new() } else { format!(" · {why}") }))),
+            (_, Some((n, why))) if had.as_ref() != Some(n) => Some((n.clone(), format!("has the computer{}", if why.is_empty() { String::new() } else { format!(": {why}") }))),
             (Some(n), None) => Some((n.clone(), "no longer has the computer".to_string())),
             _ => None,
         };
@@ -770,7 +770,7 @@ impl Hub {
             r.agents.push(agent.clone());
             agent
         };
-        self.log(&agent, Entry::new(clock::time(now), Kind::Agent, format!("{name} started · {task}")));
+        self.log(&agent, Entry::new(clock::time(now), Kind::Agent, format!("{name} started: {task}")));
         self.launch(&agent);
         Ok(format!("Started agent {name}. Its result comes in a later turn, by itself: go on with something else, or idle."))
     }
@@ -861,7 +861,7 @@ impl Hub {
             store.save_state(state);
         }
         let who = if from.is_empty() { "main" } else { from };
-        self.log(to, Entry::new(clock::time(at), Kind::Agent, format!("{who} → {} · {text}", to.name)));
+        self.log(to, Entry::new(clock::time(at), Kind::Agent, format!("{who} → {}: {text}", to.name)));
     }
 
     /// Something for the main agent, which wakes it.
@@ -873,7 +873,7 @@ impl Hub {
             let Book { meta, store, .. } = &mut *b;
             store.write_meta(meta);
         }
-        self.log(from, Entry::new(at, Kind::Agent, format!("{} → main · {text}", from.name)));
+        self.log(from, Entry::new(at, Kind::Agent, format!("{} → main: {text}", from.name)));
     }
 
     fn stop_for_main(&self, name: &str, why: &str) -> Result<String, String> {
@@ -1247,13 +1247,13 @@ impl Worker {
         let (status, shown, report) = match end {
             End::Finished(summary, evidence) => {
                 let cited = evidence.iter().map(|(look, shows)| format!("\nLook {look}: {shows}")).collect::<String>();
-                (Status::Finished, format!("finished · {summary}"), Some(format!("finished {at}:\n{summary}{cited}")))
+                (Status::Finished, format!("finished: {summary}"), Some(format!("finished {at}:\n{summary}{cited}")))
             }
-            End::GaveUp(summary) => (Status::Failed, format!("couldn't do it · {summary}"), Some(format!("couldn't do it {at}:\n{summary}\nIts conversation is kept: `{MESSAGE}` it to go on."))),
-            End::Failed(why) => (Status::Failed, format!("failed · {why}"), Some(format!("failed: {why}. {}", kept(turns)))),
+            End::GaveUp(summary) => (Status::Failed, format!("couldn’t do it: {summary}"), Some(format!("couldn't do it {at}:\n{summary}\nIts conversation is kept: `{MESSAGE}` it to go on."))),
+            End::Failed(why) => (Status::Failed, format!("failed: {why}"), Some(format!("failed: {why}. {}", kept(turns)))),
             End::Stopped => {
                 let (why, told) = stop.unwrap_or_else(|| ("Cube quit".into(), false));
-                (Status::Stopped, format!("stopped · {why}"), (!told).then(|| format!("was stopped: {why}. {}", kept(turns))))
+                (Status::Stopped, format!("stopped: {why}"), (!told).then(|| format!("was stopped: {why}. {}", kept(turns))))
             }
         };
         self.hub.log(&self.agent, Entry::new(clock::time(clock::now_ms()), Kind::Agent, format!("{} {shown}", self.agent.name)));
@@ -1282,7 +1282,7 @@ impl Worker {
         let trouble = store.trouble();
         drop(b);
         if let Some(e) = trouble {
-            self.log(Kind::Error, format!("Could not save agent {}: {e}. It goes on in memory.", self.agent.name));
+            self.log(Kind::Error, format!("Couldn’t save agent {}: {e}. It goes on in memory.", self.agent.name));
         }
     }
 
@@ -1564,11 +1564,11 @@ impl Worker {
                 return None;
             }
             Gate::Stop(why) => {
-                self.log(Kind::Error, format!("{why} · pausing"));
+                self.log(Kind::Error, format!("{why}. Pausing."));
                 if self.cfg.notify {
                     session::notify("Cube paused", &why);
                 }
-                self.hub.pause.set(true, &format!("{SECURITY_PAUSE}: {}", why.rsplit(" · ").next().unwrap_or(&why)));
+                self.hub.pause.set(true, &format!("{SECURITY_PAUSE}: {}", agent::stopped_by(&why)));
                 return None;
             }
         };
@@ -1710,7 +1710,7 @@ impl Worker {
                     self.warned_cost = true;
                     self.log(Kind::Error, format!("{} doesn’t report what calls cost: what agents spend there isn’t counted, and the hourly budget can’t hold them", self.client.endpoint));
                 }
-                self.note(Kind::Look, format!("{} · {} ms, {}", call.name, t0.elapsed().as_millis(), call.usage_note()));
+                self.note(Kind::Look, format!("{}  ({} ms, {})", call.name, t0.elapsed().as_millis(), call.usage_note()));
                 Ok(Some(call))
             }
             // Paused or stopped, or on hold: `clear_to_go` waits.
@@ -1884,7 +1884,7 @@ impl Worker {
             let mut b = self.agent.book();
             (b.state.acted, b.state.acted_on_screen) = (number, number);
         }
-        self.log(Kind::Act, format!("{steps} · act after {} ms", started.elapsed().as_millis()));
+        self.log(Kind::Act, format!("{steps}  (acted after {} ms)", started.elapsed().as_millis()));
         let mut quiet_since = watch::now();
         self.screen.place = Some(Place { window: (self.ctx.pid, window), seen: quiet_since, acted: quiet_since });
         let seen_then = agent::Seen { frame: planned.clone(), sample: Some((planned, fresh.before)), focus: seen.focus.clone() };
@@ -1916,7 +1916,7 @@ impl Worker {
             Ok(BatchEnd::Interrupted(why)) => {
                 // Some steps may have run: their effect can still be drawing.
                 self.screen.changed = true;
-                self.log(Kind::Yield, format!("Stopped desktop actions · {why}"));
+                self.log(Kind::Yield, format!("Stopped desktop actions: {why}"));
                 agent::audit(audit(&self.agent, json!({"turn": number, "interrupted": why.to_string()})));
                 if why == Interruption::Escape {
                     self.hub.pause.set(true, "Esc during desktop actions");
@@ -2635,7 +2635,7 @@ mod tests {
         result(&link, "a", Status::Failed);
         until("b has it", || hub.on_screen().is_some_and(|(name, _)| name == "b"));
         let log: Vec<String> = h.shared.lock().log().iter().map(|e| format!("{}: {}", e.agent.as_deref().unwrap_or(""), e.text)).collect();
-        assert!(log.contains(&"a: has the computer · reading a list".to_string()) && log.contains(&"b: has the computer · prices".to_string()), "{log:?}");
+        assert!(log.contains(&"a: has the computer: reading a list".to_string()) && log.contains(&"b: has the computer: prices".to_string()), "{log:?}");
         // The main agent takes it, and gives it back.
         hub.main_acts("you asked for a song");
         assert_eq!((hub.on_screen(), h.shared.lock().computer.clone().unwrap().agent), (None, None));

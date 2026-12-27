@@ -180,7 +180,7 @@ impl Options {
         if !self.extra.is_empty() {
             parts.push(format!("extra {}", self.extra.keys().cloned().collect::<Vec<_>>().join(", ")));
         }
-        if parts.is_empty() { "Defaults".into() } else { parts.join(" · ") }
+        if parts.is_empty() { "Defaults".into() } else { parts.join(", ") }
     }
 }
 

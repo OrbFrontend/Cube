@@ -82,7 +82,9 @@ const TAKE_WITHIN: Duration = Duration::from_secs(15);
 /// a new checkpoint replaces them.
 const CHANGES: u64 = 1 << 20;
 /// After the title of a session that goes on from before a message in another.
-const REWOUND: &str = " · rewound";
+const REWOUND: &str = " (rewound)";
+/// The same, as titles saved by an older Cube have it.
+const REWOUND_BEFORE: &str = " · rewound";
 /// The longest title, in characters.
 const TITLE: usize = 80;
 /// Files counted in a session's folder at most.
@@ -358,7 +360,7 @@ fn title_of(text: &str) -> String {
 
 /// The title of a session that goes on from an earlier point of `title`'s.
 fn rewound(title: &str) -> String {
-    let title = title.strip_suffix(REWOUND).unwrap_or(title);
+    let title = title.strip_suffix(REWOUND).or(title.strip_suffix(REWOUND_BEFORE)).unwrap_or(title);
     let room = TITLE - REWOUND.chars().count();
     let title = if title.chars().count() <= room { title.into() } else { title.chars().take(room - 1).chain(['…']).collect::<String>() };
     title + REWOUND
@@ -1301,7 +1303,7 @@ pub(crate) fn delete(root: &Path, id: &str, keep: Option<&Path>) -> Result<(), S
         let keep = keep.expect("just checked");
         let to = if name.is_empty() { keep.to_path_buf() } else { keep.join(name) };
         cube_dirs::make_private(to.parent().unwrap_or(&to)).map_err(|e| e.to_string())?;
-        fs::rename(&work, &to).map_err(|e| format!("its files couldn't be moved to {}: {e}", to.display()))?;
+        fs::rename(&work, &to).map_err(|e| format!("its files couldn’t be moved to {}: {e}", to.display()))?;
     }
     // On a Mac they are somewhere else.
     for d in numbered(&dir.join(AGENTS)).into_iter().map(|(_, d)| d).chain([dir.clone()]) {
@@ -1391,10 +1393,11 @@ mod tests {
 
     #[test]
     fn a_rewound_title_says_so_once_and_fits() {
-        assert_eq!(rewound("Mail"), "Mail · rewound");
-        assert_eq!(rewound(&rewound("Mail")), "Mail · rewound");
+        assert_eq!(rewound("Mail"), "Mail (rewound)");
+        assert_eq!(rewound(&rewound("Mail")), "Mail (rewound)");
+        assert_eq!(rewound("Mail · rewound"), "Mail (rewound)", "from a title an older Cube saved");
         let long = rewound(&title_of(&"x".repeat(200)));
-        assert_eq!((long.chars().count(), long.ends_with("… · rewound"), rewound(&long)), (TITLE, true, long.clone()));
+        assert_eq!((long.chars().count(), long.ends_with("… (rewound)"), rewound(&long)), (TITLE, true, long.clone()));
     }
 
     /// At the message, wherever else it says the same; else at the look.

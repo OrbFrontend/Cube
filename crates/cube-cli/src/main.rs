@@ -461,7 +461,7 @@ impl Echo {
     fn news(&mut self, s: &ambient::Shared) -> String {
         let mut out = String::new();
         for (_, e) in s.entries_from(self.seen).filter(|(_, e)| !e.restored && e.kind != ambient::Kind::Thought) {
-            let agent = e.agent.as_ref().filter(|_| e.kind != ambient::Kind::Agent).map(|a| format!("{a} · ")).unwrap_or_default();
+            let agent = e.agent.as_ref().filter(|_| e.kind != ambient::Kind::Agent).map(|a| format!("{a}: ")).unwrap_or_default();
             out += &format!("{} {:<7} {agent}{}\n", e.clock, e.kind.label(), e.text);
         }
         self.seen = s.log_end();
@@ -785,7 +785,7 @@ fn setup() -> Result<(), String> {
             Some(e) => println!("{} {}\n    {e}", os::NO, role.label()),
         }
     }
-    println!("Settings and logs · {}", config::dir().display());
+    println!("Settings and logs: {}", config::dir().display());
     let ready = key && !model.is_empty();
     if all && ready {
         println!("Next: run cube and tell it what to do.");

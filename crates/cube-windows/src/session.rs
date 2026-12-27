@@ -167,12 +167,12 @@ pub fn setup() -> Vec<(bool, String, String)> {
     let shell = crate::shell::check(false);
     let sandbox = crate::shell::check(true);
     let mut out = vec![
-        check(ua, "UI Automation · read and operate app controls".into(), "UI Automation didn't start: COM is unavailable to this process."),
-        check(cap, format!("Screen capture · {} display{}", ds.len(), if ds.len() == 1 { "" } else { "s" }), "Screen capture failed: is the session remote and minimized?"),
-        check(hooks, "Input hooks · detect takeover, Esc and the pause gesture".into(), "Windows refused the low-level input hooks."),
-        check(ocr, "Text recognition · Windows OCR".into(), "Add a language with OCR support in Settings › Time & language › Language & region."),
-        (shell.is_ok(), "Shell commands · Windows PowerShell".into(), shell.err().unwrap_or_default()),
-        (sandbox.is_ok(), "Shell sandbox · limit which files commands change".into(), sandbox.err().unwrap_or_default()),
+        check(ua, "UI Automation: read and operate app controls".into(), "UI Automation didn't start: COM is unavailable to this process."),
+        check(cap, format!("Screen capture: {} display{}", ds.len(), if ds.len() == 1 { "" } else { "s" }), "Screen capture failed: is the session remote and minimized?"),
+        check(hooks, "Input hooks: detect takeover, Esc and the pause gesture".into(), "Windows refused the low-level input hooks."),
+        check(ocr, "Text recognition: Windows OCR".into(), "Add a language with OCR support in Settings › Time & language › Language & region."),
+        (shell.is_ok(), "Shell commands: Windows PowerShell".into(), shell.err().unwrap_or_default()),
+        (sandbox.is_ok(), "Shell sandbox: limit which files commands change".into(), sandbox.err().unwrap_or_default()),
     ];
     if screen_unavailable().is_some() {
         out.push((false, "Desktop in front".into(), "Unlock the screen, then run cube setup again.".into()));

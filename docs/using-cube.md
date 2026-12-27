@@ -15,12 +15,12 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. |
 | Attach an image | Press **Ctrl+V** or **Alt+V**, drop an image file on the terminal, or paste its path. Check the image for private details before sending. |
 | Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
-| Answer a question | Type the answer and press **Enter**. Press **Esc** to dismiss the question. |
+| Answer a question | Type the answer and press **Enter**. Press **Esc** to cancel the question. |
 | See more of a message | Click the entry to expand it. **Ctrl+O** copies the open entry. **PgUp** and **PgDn** scroll the activity log. |
 | Open settings or help | Press **Tab** for Settings or type `/help` for commands and keys. **Esc** goes back. |
 | Follow the model’s reasoning | Watch the end of **Activity** while Cube is thinking. See [Follow the model’s reasoning](#follow-the-models-reasoning). |
 | Pause or resume | Press **Esc** on the main screen or use the [desktop shortcut](privacy.md#pause-or-take-over). |
-| Quit | Press **Ctrl+C**. If Cube asks about running commands, review the list before leaving any running. |
+| Quit | Press **Ctrl+C**. If Cube asks about commands left running, review the list: **y** stops them, **l** leaves them running and **n** cancels. |
 
 If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window**. Check [what each scope shares](privacy.md#choose-what-to-share) first.
 
@@ -47,8 +47,8 @@ Turn on **Settings › Speak replies** to hear replies and questions aloud. To t
 Each time you start `cube`, you get a new conversation. By default Cube saves it on this computer once you send a message.
 
 - **Continue a conversation.** Type `/resume` or press **Ctrl+S**. Type to search, use **↑** and **↓** to choose a session, then press **Enter**. Opening a session in use by another Cube moves it here.
-- **Rename or delete a session.** In that list, press **Ctrl+R** to rename or **Del** to delete. If the session has files, choose **k** to keep them or **d** to delete them with the session.
-- **Start over.** Type `/clear` or press **Ctrl+L**. Previously saved sessions remain available.
+- **Rename or delete a session.** In that list, press **Ctrl+R** to rename or **Del** to delete. Cube asks first: press **y** to delete the session with its files, or **k**, offered if it has any, to keep them. **n** or **Esc** cancels.
+- **Start over.** Type `/clear` or press **Ctrl+L**. Previously saved sessions remain available. With **Settings › Save sessions** off, the conversation would be lost, so Cube asks before you clear it, rewind it or open another.
 - **Try a different instruction.** Type `/rewind`, choose one of your messages and press **Enter**. Cube starts a new conversation just before that message and puts it back in the box for editing. **Rewinding leaves changes to apps and files in place.**
 - **Make room in a long conversation.** Type `/compact` and optionally say what to keep, for example `/compact keep the filenames and decisions`. You can only rewind to messages that haven't already been summarized.
 

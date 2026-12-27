@@ -13,9 +13,9 @@ On **Endpoint**, press **←** or **→** to select a preset. To use a different
 | Hosted provider | Select OpenRouter, Anthropic, OpenAI or Google AI Studio. Enter the provider’s key under **API key**. |
 | On this computer | Start your server and load a model. Pick Ollama, LM Studio or llama.cpp. Check that the address and port match your server. Leave the key blank if the server accepts requests without one. |
 
-Check the endpoint before entering a key. Cube saves one key per endpoint and uses it for all models there. To forget a saved key, open **API key** and submit an empty value.
+Check the endpoint before entering a key. Cube saves one key per endpoint and uses it for all models there. To delete a saved key, open **API key** and submit an empty value.
 
-Open **Model** in this panel and type to filter the list. Select a model and press **Enter**. If there’s no match, enter the exact model ID your server accepts. For desktop work, choose a model that understands screenshots and can call tools. Use `/model` in chat to switch models at the current endpoint.
+Open **Model** in this panel and type to search the list. Select a model and press **Enter**. If there’s no match, enter the exact model ID your server accepts. For desktop work, choose a model that understands screenshots and can call tools. Use `/model` in chat to switch models at the current endpoint.
 
 **If a model rejects a request**, check that it accepts images and tools. If you changed request options such as **Reasoning effort** or **Max output tokens**, select each changed option and press **Del** to reset it. Cube remembers options for each model at each endpoint.
 

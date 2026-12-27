@@ -31,7 +31,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 ```json
 {"type": "status", "protocol": 1,
  "state": "watching", "detail": null,
- "front": "Safari · Inbox", "target": "Safari", "note": "",
+ "front": "Safari (Inbox)", "target": "Safari", "note": "",
  "model": "anthropic/claude-haiku-5.5",
  "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false,
  "looks": 14, "commands": 3, "action_batches": 2,

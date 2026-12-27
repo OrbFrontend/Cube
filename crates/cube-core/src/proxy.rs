@@ -250,7 +250,7 @@ impl Gate {
 }
 
 fn question(host: &str) -> String {
-    format!("Allow this command to connect?\nNetwork · {host}\nThe command is waiting for your approval.")
+    format!("Allow this command to connect?\nNetwork: {host}\nThe command is waiting for your approval.")
 }
 
 /// Whether `host` is one of `hosts`, or under a `*.` one.

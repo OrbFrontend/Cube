@@ -65,7 +65,7 @@ pub enum Parsed {
 }
 
 /// How to send text that looks like a command.
-const LITERALLY: &str = "start with a space to send it as a message";
+const LITERALLY: &str = "Start with a space to send it as a message.";
 
 /// Read `input` as typed, not trimmed: a space before the slash makes it a
 /// message. So does more text after a word that is no command, and a path
@@ -77,8 +77,8 @@ pub fn parse(input: &str) -> Parsed {
     match COMMANDS.iter().find(|c| c.name == name) {
         Some(c) if text.is_empty() => Parsed::Command(c.command, None),
         Some(c) if c.takes.is_some() => Parsed::Command(c.command, Some(text.into())),
-        Some(_) => Parsed::Wrong(format!("/{name} takes no text · {LITERALLY}")),
-        None if text.is_empty() && !name.contains('/') => Parsed::Wrong(format!("There is no command /{name} · {LITERALLY}")),
+        Some(_) => Parsed::Wrong(format!("/{name} takes no text. {LITERALLY}")),
+        None if text.is_empty() && !name.contains('/') => Parsed::Wrong(format!("There is no command /{name}. {LITERALLY}")),
         None => Parsed::Message,
     }
 }
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(parse("/compact  keep the file names "), Parsed::Command(Command::Compact, Some("keep the file names".into())));
         for wrong in ["/clear the table", "/claer", "/Clear", "/", "/ "] {
             let Parsed::Wrong(why) = parse(wrong) else { panic!("{wrong:?}: {:?}", parse(wrong)) };
-            assert!(why.contains("start with a space"), "{why}");
+            assert!(why.contains("Start with a space"), "{why}");
         }
         for message in ["/home/z/notes.txt summarize this", "/home/z/notes.txt", "/etc is full", " /clear", "", "hello", "and /clear"] {
             assert_eq!(parse(message), Parsed::Message, "{message:?}");

@@ -588,7 +588,7 @@ const STARTUP: &str = "startup";
 /// And when you open an older session.
 const OPENED: &str = "session opened";
 /// Why nothing happens after going back, until you write.
-const REWOUND: &str = "Rewound · write to go on";
+const REWOUND: &str = "Rewound. Write to go on.";
 /// How a pause by a security rule's Stop is marked.
 pub const SECURITY_PAUSE: &str = "a security rule";
 
@@ -718,7 +718,7 @@ pub fn choice_key(choice: char) -> Option<char> {
 }
 
 /// Why Cube stays in its folder (`Handle::work_in`).
-pub const NOT_NEW: &str = "The folder can only change in a new session · /clear starts one";
+pub const NOT_NEW: &str = "The folder can only change in a new session. Type /clear to start one.";
 
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -1265,7 +1265,7 @@ impl Link {
         *self.parked.lock().unwrap() = Some(parked);
         match failed {
             Some(e) if !named && e == sessions::HELD => self.log_status(Kind::Info, "New session: another Cube has your last one open. To go on with that one here, open it from the list of sessions."),
-            Some(e) => self.log(Kind::Error, format!("Could not open the session: {e}. This is a new one.")),
+            Some(e) => self.log(Kind::Error, format!("Couldn’t open the session: {e}. This is a new one.")),
             None => {}
         }
     }
@@ -1278,7 +1278,7 @@ impl Link {
         let title = store.title().to_string();
         self.show(store, log, from, close);
         if last > 0 {
-            self.log_status(Kind::Info, format!("Session “{title}” · last used {}", clock::stamp(last)));
+            self.log_status(Kind::Info, format!("Session “{title}”, last used {}", clock::stamp(last)));
         }
         if let Some(why) = damaged {
             self.log(Kind::Error, format!("Only part of the session could be read: {why}. The damaged file is kept in its folder."));
@@ -1385,7 +1385,7 @@ impl Link {
         let imported = if older.said.is_empty() { Ok(()) } else { sessions::import(root, &older.said, older.ended, older.at).map(drop) };
         match imported {
             Ok(()) => crate::config::remove_older(dir),
-            Err(e) => self.log(Kind::Error, format!("Could not make a session of your earlier messages: {e}. They stay in said.json.")),
+            Err(e) => self.log(Kind::Error, format!("Couldn’t make a session of your earlier messages: {e}. They stay in said.json.")),
         }
     }
 
@@ -2174,7 +2174,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     link.shared.lock().model = client.model.clone();
     let mut e = Engine::new(cfg, link, client, home);
     if let Some(cmd) = session::capture_fix() {
-        link.log_status(Kind::Error, format!("KWin desktop entry for direct window capture · {cmd}"));
+        link.log_status(Kind::Error, format!("To let Cube capture windows directly, run: {cmd}"));
     }
     e.install(parked);
     // With nothing said yet there's nothing to pause: Cube holds until you speak.
@@ -2195,7 +2195,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     } else if !said && !link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
         link.log_status(Kind::Info, "Send a message to start watching");
     } else {
-        link.log_status(Kind::Info, format!("watching · model {}", e.client.model));
+        link.log_status(Kind::Info, format!("watching with model {}", e.client.model));
     }
     e.main_loop();
     link.shared.lock().folder = None;
@@ -2399,7 +2399,7 @@ impl Engine<'_> {
                     if root.join(&id).exists()
                         && let Err(e) = sessions::delete(&root, &id, keep.as_deref())
                     {
-                        self.link.log(Kind::Error, format!("Could not delete the session: {e}"));
+                        self.link.log(Kind::Error, format!("Couldn’t delete the session: {e}"));
                     }
                 }
             }
@@ -2448,7 +2448,7 @@ impl Engine<'_> {
             // Looks that failed on the old endpoint or key say nothing about this one.
             self.failed_looks = 0;
             self.link.shared.lock().model = self.client.model.clone();
-            self.link.log(Kind::Info, format!("endpoint {} · model {}", self.client.endpoint, self.client.model));
+            self.link.log(Kind::Info, format!("endpoint: {}, model: {}", self.client.endpoint, self.client.model));
         } else if cfg.model() != self.client.model {
             self.failed_looks = 0;
             self.sent = None;
@@ -2742,7 +2742,7 @@ impl Engine<'_> {
         };
         let (store, loaded) = match opened {
             Ok(o) => o,
-            Err(e) => return self.stay(format!("Could not open the session: {e}")),
+            Err(e) => return self.stay(format!("Couldn’t open the session: {e}")),
         };
         let (whole, state) = self.leave_as_is();
         let from = self.link.shared.lock().sent_since(asked);
@@ -2793,7 +2793,7 @@ impl Engine<'_> {
         // Until the new one is there, nothing happens to this one.
         let (store, parked, log, clock) = match self.fork(look, asked) {
             Ok(f) => f,
-            Err(e) => return self.stay(format!("Could not go back: {e}")),
+            Err(e) => return self.stay(format!("Couldn’t go back: {e}")),
         };
         let (whole, state) = self.leave_as_is();
         let from = self.link.shared.lock().sent_since(asked);
@@ -2803,7 +2803,7 @@ impl Engine<'_> {
         // Saved after the one it came from: the next start opens it.
         let (whole, state) = (self.transcript.checkpoint(), self.state());
         self.link.store(|s| s.checkpoint(&whole, state));
-        self.link.log(Kind::Info, format!("Went back to before your message of {clock} · files, windows and anything sent are as they were"));
+        self.link.log(Kind::Info, format!("Went back to before your message of {clock}. Files, windows and anything sent are as they were."));
     }
 
     /// The session for `rewind`, its conversation and its log, and when the
@@ -2939,7 +2939,7 @@ impl Engine<'_> {
     /// Saving failed: said once, and Cube goes on in memory.
     fn report_trouble(&self) {
         if let Some(e) = self.link.store(|s| s.trouble()) {
-            self.link.log(Kind::Error, format!("Could not save the session: {e}. It goes on in memory."));
+            self.link.log(Kind::Error, format!("Couldn’t save the session: {e}. It goes on in memory."));
         }
     }
 
@@ -3079,12 +3079,12 @@ impl Engine<'_> {
         match done {
             Ok(done) => {
                 self.retired(&done.looks);
-                self.link.log(Kind::Info, format!("Compacted the conversation · {} → {} tokens", thousands(before), thousands(self.transcript.tokens())));
+                self.link.log(Kind::Info, format!("Compacted the conversation from {} to {} tokens", thousands(before), thousands(self.transcript.tokens())));
             }
-            Err(_) if self.link.pause.flips.load(Ordering::SeqCst) != flips => self.link.log(Kind::Pause, "Cancelled compacting · the conversation is as it was"),
+            Err(_) if self.link.pause.flips.load(Ordering::SeqCst) != flips => self.link.log(Kind::Pause, "Cancelled compacting. The conversation is as it was."),
             // Cube is quitting.
             Err(_) if self.client.is_stopped() => {}
-            Err(e) => self.link.log(Kind::Error, format!("Could not compact the conversation: {e}")),
+            Err(e) => self.link.log(Kind::Error, format!("Couldn’t compact the conversation: {e}")),
         }
         // A hold goes on, and is only shown when it changes.
         self.link.set_state(shown);
@@ -3155,7 +3155,7 @@ impl Engine<'_> {
         let check = wake["check"].as_str().unwrap_or("").trim().to_string();
         let wake = Wake { due: now_ms() + (minutes * 60_000.0) as u64, check, late: false };
         let (at, check) = (wake.at(), &wake.check);
-        self.link.log(Kind::Info, if check.is_empty() { format!("wake at {at}") } else { format!("wake at {at} · {check}") });
+        self.link.log(Kind::Info, if check.is_empty() { format!("wake at {at}") } else { format!("wake at {at} ({check})") });
         self.transcript.note(format!("Wake set for {at}: {check}"));
         self.wake = Some(wake);
         self.publish_wake();
@@ -3361,11 +3361,11 @@ impl Engine<'_> {
     /// A security rule stops: pause, and tell you.
     fn secure_stop(&mut self, why: String) {
         self.secured = None;
-        self.link.log(Kind::Error, format!("{why} · pausing"));
+        self.link.log(Kind::Error, format!("{why}. Pausing."));
         if self.cfg.notify && !self.cube_in_front() {
             session::notify("Cube paused", &why);
         }
-        self.link.pause.set(true, &format!("{SECURITY_PAUSE}: {}", why.rsplit(" · ").next().unwrap_or(&why)));
+        self.link.pause.set(true, &format!("{SECURITY_PAUSE}: {}", agent::stopped_by(&why)));
         self.sync_pause();
     }
 
@@ -3417,16 +3417,16 @@ impl Engine<'_> {
     /// in, unless the run came too long ago (`by`). Ok: its name; Err: why not.
     fn switch_back(&mut self, by: Instant) -> Result<String, String> {
         let Some((pid, _)) = self.target.clone() else {
-            return Err("No app to act in yet · switch to it, and Cube looks there".into());
+            return Err("No app to act in yet. Switch to it, and Cube looks there.".into());
         };
         let Some(app) = ax::app_name(pid) else {
             self.target = None;
             self.target_win = None;
             self.link.shared.lock().target.clear();
-            return Err("The app to act in has quit · switch to the one you want, and Cube looks there".into());
+            return Err("The app to act in has quit. Switch to the one you want, and Cube looks there.".into());
         };
         if Instant::now() > by {
-            return Err(format!("Not switching to {app}: you asked over {} s ago · switch to it, and Cube looks there", SWITCH_WITHIN.as_secs()));
+            return Err(format!("Not switching to {app}: you asked over {} s ago. Switch to it, and Cube looks there.", SWITCH_WITHIN.as_secs()));
         }
         self.link.set_state(State::Switching(app.clone()));
         // Raised first so activation surfaces it, and again if the app
@@ -3436,7 +3436,7 @@ impl Engine<'_> {
             let _ = ax::raise_window(w);
         }
         if !ax::bring_to_front(pid) {
-            return Err(format!("Couldn’t bring {app} forward · switch to it, and Cube looks there"));
+            return Err(format!("Couldn’t bring {app} forward. Switch to it, and Cube looks there."));
         }
         if let Some(w) = &win
             && screen::front_window(pid).is_some_and(|f| f.id != w.id)
@@ -3457,28 +3457,28 @@ impl Engine<'_> {
         }
         if let Some((what, n)) = self.refused.as_ref().filter(|r| r.1 >= REFUSALS) {
             let (until, why) = match what.as_str() {
-                MALFORMED => ("Waiting for your message.".into(), format!("The model's desktop actions were malformed {n} times in a row · write to go on")),
-                MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row · write to go on")),
-                LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished · check the screen, then write to go on".into()),
-                CIRCLING => ("Waiting for your message.".into(), "Cube made the same calls over and over, with the same results · write to go on".into()),
+                MALFORMED => ("Waiting for your message.".into(), format!("The model’s desktop actions were malformed {n} times in a row. Write to go on.")),
+                MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row. Write to go on.")),
+                LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished. Check the screen, then write to go on.".into()),
+                CIRCLING => ("Waiting for your message.".into(), "Cube made the same calls over and over, with the same results. Write to go on.".into()),
                 RAMBLING => (
                     "Waiting for your message or another model in Settings › Model.".into(),
-                    "The model repeated the same passage over and over, twice in a row · write to go on, or pick another model in Settings › Model".into(),
+                    "The model repeated the same passage over and over, twice in a row. Write to go on, or choose another model in Settings › Model.".into(),
                 ),
                 CUT_OFF => (
                     "Waiting for your message or a higher Max output tokens in Settings › Model.".into(),
-                    format!("The model's reply was cut off at its output limit {n} times in a row · raise Max output tokens in Settings › Model or write to go on"),
+                    format!("The model’s reply was cut off at its output limit {n} times in a row. Raise Max output tokens in Settings › Model or write to go on."),
                 ),
                 name => (
                     format!("Waiting for your message or {name} turned on in Settings › Tools."),
-                    format!("The model called the {name} tool, which is off, {n} times in a row · turn it on in Settings › Tools or write to go on"),
+                    format!("The model called the {name} tool, which is off, {n} times in a row. Turn it on in Settings › Tools or write to go on."),
                 ),
             };
             self.until = Some(until);
             return Err(why);
         }
         if self.tools_on().is_empty() {
-            return Err("No tools are on · turn one on in Settings › Tools".into());
+            return Err("No tools are on. Turn one on in Settings › Tools.".into());
         }
         let blocked = session::screen_unavailable().or_else(|| session::secure_input().then_some("Secure keyboard input is active"));
         // Over SSH that is another keyboard and screen than yours.
@@ -3592,9 +3592,9 @@ impl Engine<'_> {
         self.watches.remove(&key);
         self.dead.clear();
         let title = self.ctx.win.title.clone().unwrap_or_default();
-        let front = if title.is_empty() { app.to_string() } else { format!("{app} · {title}") };
-        self.link.shared.lock().front = front.clone();
-        self.link.log(Kind::Info, format!("Target · {front}"));
+        let front = if title.is_empty() { app.to_string() } else { format!("{app} ({title})") };
+        self.link.log(Kind::Info, format!("Target: {front}"));
+        self.link.shared.lock().front = front;
     }
 
     /// Screen mode: find the display you're on.
@@ -3602,8 +3602,8 @@ impl Engine<'_> {
         let here = self.ctx.front_display()?;
         if self.here.as_ref().map(|d| d.id) != Some(here.id) {
             let n = screen::displays().len();
-            let others = if n > 1 { format!(" · {} other display{}", n - 1, if n == 2 { "" } else { "s" }) } else { String::new() };
-            self.link.log(Kind::Info, format!("Primary capture display · {}{others}", here.describe()));
+            let others = if n > 1 { format!(" ({} other display{})", n - 1, if n == 2 { "" } else { "s" }) } else { String::new() };
+            self.link.log(Kind::Info, format!("Primary capture display: {}{others}", here.describe()));
         }
         self.here = Some(here);
         if self.ctx.zoomed() && self.ctx.display != self.here {
@@ -4168,7 +4168,7 @@ impl Engine<'_> {
         let line = || format!("{note}  ({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
         // Its arguments are missing or half there: nothing of it runs.
         if call.cut_off {
-            self.link.log(Kind::Error, format!("the model's {} call was cut off at its output limit · not run", call.name));
+            self.link.log(Kind::Error, format!("The model’s {} call was cut off at its output limit. It was not run.", call.name));
             // In Cube's own window no look comes: another chat.
             self.unread_result = shot.is_none();
             self.refuse(CUT_OFF, &agent::cut_off(&call), view);
@@ -4188,7 +4188,7 @@ impl Engine<'_> {
             } else {
                 format!("unknown tool {}", call.name)
             };
-            self.link.log(Kind::Error, format!("model called {} · {why}", call.name));
+            self.link.log(Kind::Error, format!("model called {}: {why}", call.name));
             self.refuse(&call.name, &why, view);
             return Ok(());
         }
@@ -4435,7 +4435,7 @@ impl Engine<'_> {
         }
         {
             let mut s = self.link.shared.lock();
-            s.push_log(Entry { more: whole, ..Entry::new(clock(), Kind::Info, format!("Still running while Cube reads what you wrote · {name:?}")) });
+            s.push_log(Entry { more: whole, ..Entry::new(clock(), Kind::Info, format!("Still running while Cube reads what you wrote: {name:?}")) });
             s.background = Some(shown);
         }
         self.transcript.note("Still running: the user wrote meanwhile, so read that first. Its result comes in a later turn, by itself. Another shell call stops it; to let it finish, use the other tools.");
@@ -4525,7 +4525,7 @@ impl Engine<'_> {
             let win = match self.ctx.open_window(step["text"].as_str().unwrap_or("")) {
                 Ok(w) => w,
                 Err(why) => {
-                    self.link.log(Kind::Error, format!("model's steps were malformed · {why}"));
+                    self.link.log(Kind::Error, format!("model’s steps were malformed: {why}"));
                     // No look comes here: another chat, to choose again.
                     self.unread_result = true;
                     return self.refuse(MALFORMED, &format!("ERROR {why}"), view);
@@ -4552,7 +4552,7 @@ impl Engine<'_> {
         if away {
             self.left = true;
             let _ = self.skip(
-                "Held back the model’s computer call: you’re in another window · go to the one it works in, or write",
+                "Held back the model’s computer call: you’re in another window. Go to the one it works in, or write.",
                 "Not run: the user is in another window. You see yours once they go to it.",
             );
             return self.relook();
@@ -4564,7 +4564,7 @@ impl Engine<'_> {
                 self.set_target(win.pid, &ax::app_name(win.pid).unwrap_or_else(|| name.clone()));
                 self.target_win = Some(win.id);
                 self.work_in((win.pid, win.id), watch::now());
-                self.link.log(Kind::Info, format!("The model takes the screen · switching to {name}"));
+                self.link.log(Kind::Info, format!("The model takes the screen, switching to {name}"));
                 self.run = Some(Run::Switch(by));
                 if front.is_some() {
                     self.run = Some(Run::Look);
@@ -4581,7 +4581,7 @@ impl Engine<'_> {
             }
             (None, Some((_, app))) if quiet => {
                 self.run = Some(if front.is_some() { Run::Look } else { Run::Switch(by) });
-                self.link.log(Kind::Info, format!("The model takes the screen · {} {app}", if front.is_some() { "looking at" } else { "switching to" }));
+                self.link.log(Kind::Info, format!("The model takes the screen, {} {app}", if front.is_some() { "looking at" } else { "switching to" }));
                 self.transcript.note(format!("Not run: there was no screenshot. You see {app} in your next look."));
             }
             _ if front.is_some() => {
@@ -4683,14 +4683,14 @@ impl Engine<'_> {
     /// Rules that can't be used are said, not left out silently.
     fn report_rules(&self) {
         for e in &self.ctx.opts.guard.errors {
-            self.link.log_status(Kind::Error, format!("Security rule not in use · {e}"));
+            self.link.log_status(Kind::Error, format!("Security rule not in use: {e}"));
         }
     }
 
     /// Settings of the shell's that couldn't be read.
     fn report_access(&mut self) {
         for note in self.cfg.shell_access.notes.iter().chain(&self.cfg.shell_also.notes) {
-            self.link.log_status(Kind::Error, format!("Shell access · {note}"));
+            self.link.log_status(Kind::Error, format!("Shell access: {note}"));
         }
     }
 
@@ -4717,7 +4717,7 @@ impl Engine<'_> {
         let steps = plan.summary.join(" → ");
         if let Some(why) = &plan.invalid {
             audit(json!({"turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
-            self.link.log(Kind::Error, format!("model's steps were malformed · {why}"));
+            self.link.log(Kind::Error, format!("model’s steps were malformed: {why}"));
             self.refuse(MALFORMED, why, view);
             return Ok(());
         }
@@ -4784,7 +4784,7 @@ impl Engine<'_> {
         self.link.shared.lock().action_batches += 1;
         let mut acted = false;
         let mut acting = || {
-            self.link.log(Kind::Act, format!("{steps} · act after {} ms", started.elapsed().as_millis()));
+            self.link.log(Kind::Act, format!("{steps}  (acted after {} ms)", started.elapsed().as_millis()));
             acted = true;
         };
         let mut quiet_since = watch::now();
@@ -4831,7 +4831,7 @@ impl Engine<'_> {
         self.relook_view(view_key(self.ctx.display.as_ref()));
         match end? {
             BatchEnd::Interrupted(why) => {
-                self.link.log(Kind::Yield, format!("Stopped desktop actions · {why}"));
+                self.link.log(Kind::Yield, format!("Stopped desktop actions: {why}"));
                 audit(json!({"turn": turn, "interrupted": why.to_string()}));
                 // What you wrote is read at once, not after the time between looks.
                 self.follow_up = why == agent::Interruption::Message;
@@ -5306,13 +5306,13 @@ mod tests {
         let you = std::thread::spawn(move || {
             fake::until("it is asked", || answers.shared.lock().pending.is_some());
             let a = answers.shared.lock().pending.clone().unwrap();
-            assert!(a.scope == ApprovalScope::Network && a.agent.is_none() && a.question == "Network · a.org");
+            assert!(a.scope == ApprovalScope::Network && a.agent.is_none() && a.question == "Network: a.org");
             answers.answer(a.id, 's').unwrap();
         });
-        assert_eq!(ask("Network · a.org", &|| false), Some('s'));
+        assert_eq!(ask("Network: a.org", &|| false), Some('s'));
         you.join().unwrap();
         // Nobody waits for it any more.
-        assert_eq!(ask("Network · b.org", &|| true), None);
+        assert_eq!(ask("Network: b.org", &|| true), None);
         assert!(h.shared.lock().pending.is_none());
         // Shell approval lasts for one session.
         let before = hub.granted();
@@ -5815,7 +5815,7 @@ mod tests {
         {
             let s = h.shared.lock();
             let news: Vec<_> = s.entries_from(from).filter(|(_, e)| !e.restored).map(|(_, e)| e.text.clone()).collect();
-            assert!(news.len() == 1 && news[0].contains("“first” · last used"), "{news:?}");
+            assert!(news.len() == 1 && news[0].contains("“first”, last used"), "{news:?}");
             assert!(s.log().iter().any(|e| e.restored && e.kind == Kind::Tell));
         }
         assert_eq!(h.sessions().len(), 2);
@@ -5939,7 +5939,7 @@ mod tests {
         e.handle_cmds();
         let (b, title) = h.session();
         assert!(b != a && e.client.session != route);
-        assert_eq!(title, "like [Image 1] · rewound");
+        assert_eq!(title, "like [Image 1] (rewound)");
         assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "how is it going now?"]);
         assert!(e.ended.is_none() && e.wake.is_none() && e.unread().len() == 1 && !link.pause.is_on());
         let log = texts(&h);
@@ -6082,7 +6082,7 @@ mod tests {
         h.say("still here").unwrap();
         e.handle_cmds();
         assert_eq!((h.session().0.as_str(), link.leaving()), (id.as_str(), false));
-        assert!(texts(&h).iter().any(|t| t.contains("Could not go back") && t.contains("summary")));
+        assert!(texts(&h).iter().any(|t| t.contains("Couldn’t go back") && t.contains("summary")));
         assert_eq!(e.transcript.checkpoint(), before.0);
         assert_eq!(said_texts(&e).last().unwrap(), "still here");
         assert_eq!(h.sessions().len(), 1);
@@ -6100,7 +6100,7 @@ mod tests {
         h.rewind(last).unwrap();
         e.handle_cmds();
         assert!(e.transcript.looks().count() == 0 && request(&e).contains("The log is quiet."));
-        assert_eq!((said_texts(&e), h.session().1), (vec!["watch the log".to_string(), "how is it going?".into()], "watch the log · rewound".into()));
+        assert_eq!((said_texts(&e), h.session().1), (vec!["watch the log".to_string(), "how is it going?".into()], "watch the log (rewound)".into()));
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
@@ -6131,7 +6131,7 @@ mod tests {
         // A look that isn't there.
         h.rewind(7).unwrap();
         e.handle_cmds();
-        assert!(texts(&h).last().unwrap().contains("Could not go back") && said_texts(&e).len() == 3 && !link.leaving());
+        assert!(texts(&h).last().unwrap().contains("Couldn’t go back") && said_texts(&e).len() == 3 && !link.leaving());
         drop(e);
         drop((h, link));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
@@ -6202,7 +6202,7 @@ mod tests {
         e.cfg.budget_per_hour = 0.0;
         h.compact(None).unwrap();
         e.handle_cmds();
-        assert!(texts(&h).last().unwrap().starts_with("Could not compact the conversation: "));
+        assert!(texts(&h).last().unwrap().starts_with("Couldn’t compact the conversation: "));
         assert_eq!(whole(&mut e), before);
         assert_eq!(h.shared.lock().state, State::Held(TERMINAL_IN_FRONT.into()));
         assert_eq!(h.shared.lock().unread, 1);
@@ -6278,7 +6278,7 @@ mod tests {
         h.compact(Some("the file names")).unwrap();
         e.handle_cmds();
         let log = texts(&h);
-        assert!(log.last().unwrap().starts_with("Compacted the conversation · ") && log.last().unwrap().ends_with(" tokens"), "{log:?}");
+        assert!(log.last().unwrap().starts_with("Compacted the conversation from ") && log.last().unwrap().ends_with(" tokens"), "{log:?}");
         assert!(asked.lock().unwrap().contains("the file names"));
         assert_eq!((e.transcript.looks().count(), h.shared.lock().spent_hour), (1, 0.25));
         drop(e);
@@ -7307,7 +7307,7 @@ mod tests {
         rounds(&mut e, 11);
         assert!(e.refused.is_none(), "it starts over");
         e.refused = Some((CIRCLING.into(), REFUSALS));
-        assert!(e.follow_front().is_err_and(|why| why.contains("write to go on")));
+        assert!(e.follow_front().is_err_and(|why| why.contains("Write to go on")));
     }
 
     /// A model stuck in its reply isn't asked for the same again and again.

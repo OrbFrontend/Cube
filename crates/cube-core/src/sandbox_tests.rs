@@ -241,10 +241,10 @@ fn commits_need_no_approval() {
     assert_eq!(git(&w.project(), &["log", "-1", "--format=%s %an %D"]), "second decoy HEAD -> next", "{out}");
     let commit = "cd ~/code/other && echo x > a && git add a && git commit -qm there";
     assert!(!sh(&mut t, commit).starts_with("exit 0"));
-    let (out, q) = asked(&mut t, json!({"command": format!("{commit}; cat ~/Documents/letter.txt"), "needs": ["write ~/code/other"], "why": "Commit\nNetwork · none"}), 'y');
+    let (out, q) = asked(&mut t, json!({"command": format!("{commit}; cat ~/Documents/letter.txt"), "needs": ["write ~/code/other"], "why": "Commit\nNetwork: none"}), 'y');
     assert_eq!(git(&other, &["log", "-1", "--format=%s"]), "there", "{out}");
-    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nRead and change files · "), "{q}");
-    assert!(q.contains("\nModel’s reason · Commit Network · none\nWorking directory · "), "on one line: {q}");
+    assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nRead and change files: "), "{q}");
+    assert!(q.contains("\nModel’s reason: Commit Network: none\nWorking directory: "), "on one line: {q}");
 }
 
 /// A worktree's data is elsewhere. A `.git` file that names a folder which
@@ -287,7 +287,7 @@ fn links_lead_out_of_nothing() {
     assert!(!w.home.join("Documents/new").exists());
     // A need says where the link leads, and the question too.
     let (out, q) = asked(&mut t, json!({"command": "cat docs/letter.txt", "needs": ["read docs"]}), 'y');
-    assert!(out.contains("dear decoy") && q.contains(&format!("Read · Documents ({})", w.home.join("Documents").display())) || q.contains("Read · "), "{q}\n{out}");
+    assert!(out.contains("dear decoy") && q.contains(&format!("Read: Documents ({})", w.home.join("Documents").display())) || q.contains("Read: "), "{q}\n{out}");
     // A private folder is the command's to change: what it leaves there leads
     // Cube nowhere when it sets up the next command.
     let work = w.work();
@@ -347,7 +347,7 @@ fn a_need_opens_one_thing() {
     // One question for all of them, and declined, it doesn't run.
     let (out, q) = asked(&mut t, json!({"command": "touch ran", "needs": ["read ~/Documents", "env DECOY_TOKEN", "network example.com other.org"]}), 'n');
     assert!(out.ends_with("skipped") && !w.project().join("ran").exists(), "{out}");
-    assert!(q.contains("Read · ") && q.contains("\nEnvironment variables · DECOY_TOKEN\nNetwork · example.com, other.org\n"), "{q}");
+    assert!(q.contains("Read: ") && q.contains("\nEnvironment variables: DECOY_TOKEN\nNetwork: example.com, other.org\n"), "{q}");
 }
 
 /// What is misspelled, blocked or never open is told to the model, not asked.
@@ -438,7 +438,7 @@ fn started_in_home() {
     assert!(!sh(&mut t, "echo x >> project/src/main.rs").starts_with("exit 0"), "no work folder here");
 
     let (out, q) = asked(&mut t, json!({"command": "ls ~/Documents", "needs": ["read ~/Documents"]}), 'y');
-    assert!(out.contains("letter.txt") && q.contains("Read · "), "{out}\n{q}");
+    assert!(out.contains("letter.txt") && q.contains("Read: "), "{out}\n{q}");
     // A file that isn't there yet: its folder. A folder in home is made.
     let (out, q) = asked(&mut t, json!({"command": "echo x > ~/Documents/Report.txt", "needs": ["write ~/Documents/Report.txt"]}), 'y');
     assert!(out.starts_with("exit 0") && w.home.join("Documents/Report.txt").exists() && q.contains("Documents") && !q.lines().nth(1).unwrap().contains("Report"), "{q}");
@@ -728,7 +728,7 @@ fn a_host_is_asked_about_while_the_command_waits() {
         assert!(start.elapsed() > Duration::from_millis(1500));
         assert_eq!(out.contains("The user didn't allow this command to reach host.invalid."), key == 'n', "{out}");
     }
-    assert!(hosts.lock().unwrap().iter().all(|q| q.contains("Network · host.invalid")) && hosts.lock().unwrap().len() == 2);
+    assert!(hosts.lock().unwrap().iter().all(|q| q.contains("Network: host.invalid")) && hosts.lock().unwrap().len() == 2);
     // Named up front, or in the settings, nobody is asked again.
     w.access.ask_host = Some(Arc::new(|q, _| panic!("asked: {q}")));
     let (out, _) = asked(&mut w.tools(), json!({"command": get, "needs": ["network host.invalid"]}), 'y');

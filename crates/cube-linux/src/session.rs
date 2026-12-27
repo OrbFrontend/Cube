@@ -65,16 +65,16 @@ pub fn setup() -> Vec<(bool, String, String)> {
     let ax = crate::ax::is_trusted() || crate::ax::enable();
     out.push((
         ax,
-        "Accessibility (AT-SPI) · Read and operate app controls".into(),
+        "Accessibility (AT-SPI): read and operate app controls".into(),
         "could not switch it on: gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled \"<true>\"".into(),
     ));
     match r {
         Route::Kwin => {
-            out.push((crate::kwin::available(), "KWin · List and activate windows".into(), "KWin isn't answering on the session bus".into()));
-            out.push((which("spectacle"), "Window capture fallback · Spectacle".into(), "install Spectacle (Debian/Ubuntu: sudo apt install kde-spectacle)".into()));
+            out.push((crate::kwin::available(), "KWin: list and activate windows".into(), "KWin isn't answering on the session bus".into()));
+            out.push((which("spectacle"), "Window capture fallback: Spectacle".into(), "install Spectacle (Debian/Ubuntu: sudo apt install kde-spectacle)".into()));
             out.push((
                 crate::screen::kwin_capture_allowed(),
-                "Direct window capture · KWin ScreenShot2".into(),
+                "Direct window capture: KWin ScreenShot2".into(),
                 format!("Enable direct window capture with {}", grant_command()),
             ));
         }
@@ -98,14 +98,14 @@ pub fn setup() -> Vec<(bool, String, String)> {
         }
     }
     match crate::ocr::prepare() {
-        Ok(what) => out.push((true, format!("Text recognition · {what}"), String::new())),
+        Ok(what) => out.push((true, format!("Text recognition: {what}"), String::new())),
         Err(e) => out.push((false, "Text recognition (Myna OCR)".into(), e)),
     }
     out.push((which("bwrap"), "Sandbox for the shell tool (bubblewrap)".into(), "install bubblewrap (Debian/Ubuntu: sudo apt install bubblewrap)".into()));
     let (watch_what, watch_fix) = if r == Route::X11 {
-        ("Input monitoring (XInput2) · Detect activity and Esc", "the X server lacks XInput 2.2")
+        ("Input monitoring (XInput2): detect activity and Esc", "the X server lacks XInput 2.2")
     } else {
-        ("Input monitoring · Detect desktop activity", "this compositor has neither ext-idle-notify-v1 nor Mutter's IdleMonitor")
+        ("Input monitoring: detect desktop activity", "this compositor has neither ext-idle-notify-v1 nor Mutter's IdleMonitor")
     };
     out.push((crate::watch::start(), watch_what.into(), watch_fix.into()));
     let input = crate::input::prepare();

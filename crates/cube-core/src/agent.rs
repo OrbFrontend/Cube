@@ -1143,6 +1143,14 @@ pub(crate) enum Gate {
     Stop(String),
 }
 
+/// Why a security rule's Stop ends or pauses it, before the names of the rules.
+const MATCHED: &str = "Security rule matched on screen: ";
+
+/// The names of the rules in the why of `Gate::Stop`.
+pub(crate) fn stopped_by(why: &str) -> &str {
+    why.strip_prefix(MATCHED).unwrap_or(why)
+}
+
 /// The security rules' decision for a look at `frame`.
 pub(crate) fn gate(guard: &crate::security::Guard, frame: &Frame, seen: &Observation) -> Gate {
     use crate::security::Action;
@@ -1156,7 +1164,7 @@ pub(crate) fn gate(guard: &crate::security::Guard, frame: &Frame, seen: &Observa
     let v = &seen.verdict;
     match v.action() {
         None | Some(Action::Off) => Gate::Send(frame.clone(), String::new()),
-        Some(Action::Stop) => Gate::Stop(format!("Security rule matched on screen · {}", v.names(Action::Stop))),
+        Some(Action::Stop) => Gate::Stop(format!("{MATCHED}{}", v.names(Action::Stop))),
         Some(Action::Hold) => Gate::Hold(format!("Security rule matched on screen · {}", v.names(Action::Hold))),
         Some(Action::Redact) => Gate::Send(
             crate::security::black_out(frame, &v.boxes),

@@ -21,6 +21,13 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 - Debug mode (`config::debug`) keeps the last 50 looks (screenshot, conversation, reply, timings) in `looks/` in the settings folder. On in builds from source, off in GitHub releases; `CUBE_DEBUG=1` or `0` overrides.
 - `examples/pet/`: a Tauri desktop pet that users copy and restyle with their own agents, outside the workspace (on Linux it needs WebKitGTK headers). `src-tauri/` is the Rust shell for window and socket rules, `src/` the page, `character/` who the pet is; `src/cube.js` is the page's API, documented in `examples/pet/AGENTS.md`, which is written for those agents.
 
+## The TUI's conventions
+
+- Confirmation: `Doubt` in `tui.rs`, one box for all, drawn like an approval. Only for what loses or stops something; what can be undone or resumed just happens, and the message says how to get it back. `y` does it, `n` and Esc never do, a variant has its own letter, Enter does nothing. Buttons say the verb ("Delete"), not "Yes". An approval or question that comes up goes first, and no key meant for one may answer the other.
+- Messages: what happened or is wrong, then what to do: "No model chosen for X. Press Enter to choose one." One sentence has no final full stop, two or more all do. Failures are "Couldn’t …: reason" in LightRed. Yellow: you need to do something. Green: done.
+- Footers are `Key verb`, in this order: the main action, ↑↓, other keys, Esc, Ctrl+C. One word per action: ↑↓ "choose" in a list and "scroll" in text, typing "search", removing "delete", Esc "back" from a screen, "cancel" for an edit or a question, "close" for a list over the log.
+- Separators: a " · " only where nothing below fits, never a semicolon, "|" or dash in its place. Label and value take a colon, two thoughts two sentences, counts and state in a title parentheses (`with_facts`), short facts commas, or two spaces where they are scanned. What is left for the dot: whole items run together on one line that may have commas of their own (the lines of a command, cells of a narrow table, files changed and created). Curly quotes and apostrophes.
+
 ## Documentation
 
 - When user-visible behavior changes, update the relevant guide in `docs/` in the same change. Start at [docs/README.md](docs/README.md). Extend an existing guide when possible and link any new guide from that index.

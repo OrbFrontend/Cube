@@ -97,8 +97,8 @@ fn latest(http: &ureq::Agent) -> Result<(String, Option<Release>), String> {
         .header("Accept", "application/vnd.github+json")
         .call()
         .and_then(|mut r| r.body_mut().read_json())
-        .map_err(|e| format!("couldn't reach GitHub: {e}"))?;
-    let tag = json["tag_name"].as_str().ok_or("GitHub's answer has no release tag")?.to_string();
+        .map_err(|e| format!("couldn’t reach GitHub: {e}"))?;
+    let tag = json["tag_name"].as_str().ok_or("GitHub’s answer has no release tag")?.to_string();
     let notes = printable(json["body"].as_str().unwrap_or_default());
     let archive = asset_name(&tag);
     let url_of = |name: &str| {
@@ -329,7 +329,7 @@ fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
         .call()
         .and_then(|mut b| b.body_mut().read_to_string())
         .map_err(|e| format!("downloading {}: {e}", r.sums_url))?;
-    let want = checksum_for(&sums, &r.archive).ok_or_else(|| format!("the release's SHA256SUMS doesn't list {}", r.archive))?;
+    let want = checksum_for(&sums, &r.archive).ok_or_else(|| format!("the release’s SHA256SUMS doesn’t list {}", r.archive))?;
     let archive = lock.scratch.join(&r.archive);
     let file = std::fs::File::create_new(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     let got = download(http, &r.archive_url, &r.archive_url, &archive, file)?;

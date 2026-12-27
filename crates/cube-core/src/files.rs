@@ -89,7 +89,7 @@ impl Files {
         let t = match touched {
             Ok(t) => t,
             Err(why) => {
-                let rest = Some(Shown { line: format!("files not recorded · {why}"), list: None });
+                let rest = Some(Shown { line: format!("files not recorded: {why}"), list: None });
                 return Self { edits: None, rest, log: json!({"not_recorded": why}) };
             }
         };
