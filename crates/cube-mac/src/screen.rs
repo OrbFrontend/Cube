@@ -164,6 +164,11 @@ fn window_ids_of(pids: &[i32]) -> Vec<u32> {
 /// macOS can leave chosen windows out of a display capture (`capture_display`).
 pub const HIDES_WINDOWS: bool = true;
 
+/// Whether a window's capture is of the whole display it is on: never here.
+pub fn windows_show_display() -> bool {
+    false
+}
+
 /// Active displays, mirrors left out, numbered left to right (`order_displays`).
 pub fn displays() -> Vec<Display> {
     let mut ids = [0u32; 32];

@@ -37,6 +37,11 @@ fn info(h: HWND) -> Option<WindowInfo> {
 /// ghost uses it, the terminal can't).
 pub const HIDES_WINDOWS: bool = false;
 
+/// Whether a window's capture is of the whole display it is on: never here.
+pub fn windows_show_display() -> bool {
+    false
+}
+
 /// Monitors, numbered left to right (`order_displays`). The id is the n of
 /// `\\.\DISPLAYn`.
 pub fn displays() -> Vec<Display> {

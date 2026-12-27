@@ -135,6 +135,12 @@ fn watch_with(raw: Frame, side: usize, full: usize, look: impl FnOnce(&Frame) ->
 /// Cube's own terminal too, and holds while an excluded app is on screen.
 pub const HIDES_WINDOWS: bool = false;
 
+/// Whether a window's capture is of the whole display it is on: where windows
+/// are isn't known on the generic route.
+pub fn windows_show_display() -> bool {
+    route() == Route::Generic
+}
+
 /// Screen mode's displays: the X11 screen (one, spanning every monitor), else
 /// the outputs of screen sharing (the desktop asks once) or wlr-screencopy.
 pub fn displays() -> Vec<Display> {

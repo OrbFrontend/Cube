@@ -46,6 +46,7 @@ pub fn run() -> Result<(), String> {
     r.wait(Duration::from_secs(1), |_| false);
     let mut checks = vec![("Shows replies, questions and approvals itself", r.shows())];
 
+    r.play(State::Ready("Cube doesn’t have the screen".into()), "without the screen", 2);
     r.play(State::Watching, "watching", 2);
     r.play(State::Looking("the window"), "looking", 2);
     r.play(State::Thinking, "thinking", 2);

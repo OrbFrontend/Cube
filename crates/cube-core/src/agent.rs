@@ -612,8 +612,6 @@ pub(crate) struct Ctx {
     pub(crate) switched: bool,
     /// The model's `window` step brought another window to the front.
     pub(crate) brought: bool,
-    /// You moved to another window yourself: `window` waits until you write.
-    pub(crate) stay: bool,
     pub(crate) opts: Options,
     pub(crate) tiers: [usize; 3],
     /// Always-on mode: the user owns the front window; never bring an app
@@ -659,7 +657,6 @@ impl Ctx {
             hidden: own_pids(home),
             switched: false,
             brought: false,
-            stay: false,
             opts,
             tiers: [0; 3],
             ambient,
@@ -683,10 +680,18 @@ impl Ctx {
         self.open_windows().into_iter().find(|w| Some(w.id) == n).ok_or_else(|| format!("no open window {id:?}"))
     }
 
-    /// The open windows by id, for the model: all of them, or `others` than
-    /// the one it looks at. Empty when there are none.
-    pub(crate) fn window_list(&self, others: bool) -> String {
-        let listed = self.open_windows().into_iter().filter(|w| !others || w.id != self.win.id);
+    /// The open windows by id and app, for a model without the screen: titles
+    /// say what the user reads and writes. Empty when there are none.
+    pub(crate) fn app_list(&self) -> String {
+        let app = |w: &WindowInfo| Some(w.pid).filter(|p| *p != 0).and_then(ax::app_name).unwrap_or_else(|| "(unknown app)".into());
+        let listed = self.open_windows().into_iter().map(|w| format!("w{} {}", w.id, app(&w)));
+        listed.collect::<Vec<_>>().join(", ")
+    }
+
+    /// The other open windows than the one the model looks at, by id with
+    /// their titles. Empty when there are none.
+    pub(crate) fn window_list(&self) -> String {
+        let listed = self.open_windows().into_iter().filter(|w| w.id != self.win.id);
         let named = listed.map(|w| (w.id, self.window_name(&w))).filter(|(_, name)| !name.is_empty());
         named.map(|(id, name)| format!("w{id} {name}")).collect::<Vec<_>>().join(", ")
     }
@@ -785,7 +790,7 @@ impl Ctx {
 
     /// What the screenshot shows, for the prompt.
     pub(crate) fn shot_of(&self) -> &'static str {
-        match (self.display.is_some(), self.zoomed()) {
+        match (self.display.is_some() || screen::windows_show_display(), self.zoomed()) {
             (true, true) => "part of the display",
             (false, true) => "part of the window",
             (true, false) => "the whole display",
@@ -1167,8 +1172,6 @@ pub(crate) fn gate(guard: &crate::security::Guard, frame: &Frame, seen: &Observa
 pub(crate) enum MarkUse {
     /// List ids and places to act on.
     Prompt,
-    /// List only what is there: the model has no `computer` tool.
-    Read,
     RelocateText,
     RelocateControl,
 }
@@ -1272,10 +1275,7 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
             if ours { chrome += &line } else { content += &line }
         }
     }
-    if usage == MarkUse::Read {
-        content = marks.iter().map(|m| format!("{:?}\n", m.text)).collect();
-    }
-    let lists = matches!(usage, MarkUse::Prompt | MarkUse::Read);
+    let lists = usage == MarkUse::Prompt;
     let mut listed = vec![];
     let mut names = std::collections::HashMap::new();
     let mut n_ax = 0;
@@ -1306,18 +1306,13 @@ pub(crate) fn collect_marks(pid: i32, frame: &Frame, jpeg: &[u8], usage: MarkUse
         let (px, py) = grid_to_px(frame, mark.center());
         let label = control_label(&mark.text, &key, parent.as_deref(), names[&key] > 1);
         let state = state.map_or(String::new(), |s| format!(" ({})", s.name()));
-        controls += &if usage == MarkUse::Read {
-            format!("[{role}] {label:?}{state}\n")
-        } else {
-            format!("{} [{role}] {label:?}{state} ({px:.0},{py:.0}){}\n", mark.id, if chrome { " (app UI)" } else { "" })
-        };
+        controls += &format!("{} [{role}] {label:?}{state} ({px:.0},{py:.0}){}\n", mark.id, if chrome { " (app UI)" } else { "" });
     }
     let ax_ms = (walk_time + t_ax.elapsed()).as_millis();
     if !lists {
         return Observation { marks, listing: String::new(), n_ocr, n_ax, ocr_ms, ax_ms, ahead, miss, focus, verdict, ocr_error };
     }
-    let heading = if usage == MarkUse::Read { "" } else { "CONTENT:\n" };
-    let mut listing = format!("OCR ({n_ocr}):\n{heading}{content}");
+    let mut listing = format!("OCR ({n_ocr}):\nCONTENT:\n{content}");
     if !chrome.is_empty() {
         listing += &format!("APP UI (tabs/toolbars):\n{chrome}");
     }
@@ -1382,9 +1377,8 @@ fn short(s: &str) -> String {
     s.chars().take(40).collect()
 }
 
-/// The line under a look's screenshot. `acts`: the model has `computer`,
-/// without which there is no zoom either.
-pub(crate) fn shot_caption(of: &str, frame: &Frame, acts: bool) -> String {
+/// The line under a look's screenshot.
+pub(crate) fn shot_caption(of: &str, frame: &Frame) -> String {
     let old = if frame.maybe_old { " It may be out of date: Cube gets no new picture of this full-screen app until the app draws one." } else { "" };
     if let Some(r) = frame.zoom {
         let view = if of.ends_with("display") { "display" } else { "window" };
@@ -1393,8 +1387,7 @@ pub(crate) fn shot_caption(of: &str, frame: &Frame, acts: bool) -> String {
             r.x, r.x + r.w, r.y, r.y + r.h, frame.enlargement(), frame.width, frame.height
         );
     }
-    let size = if acts { format!(", {}x{} px. x,y are pixels in it", frame.width, frame.height) } else { String::new() };
-    format!("Above: screenshot of {of}{size}.{old}")
+    format!("Above: screenshot of {of}, {}x{} px. x,y are pixels in it.{old}", frame.width, frame.height)
 }
 
 const NO_VISIBLE_CHANGE: &str = "No visible change";
@@ -2665,7 +2658,7 @@ impl Task<'_> {
             preface: String::new(),
             text: format!("In front: {}", guard.scrub(&self.ctx.view_text(&app, true)).0),
             detail: guard.scrub(&std::mem::take(&mut seen.listing)).0,
-            caption: shot_caption(self.ctx.shot_of(), frame, true) + if settled { "" } else { STILL_CHANGING } + &hidden,
+            caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING } + &hidden,
             jpeg: Some(jpeg),
             images: std::mem::take(&mut self.images),
             id: look_id(),
@@ -3991,27 +3984,12 @@ pub(crate) mod tests {
         assert_eq!(slow.len(), 50);
     }
 
-    /// Without `computer` the listing has the text and states, and nothing to
-    /// point at.
-    #[test]
-    fn a_listing_only_to_read_has_no_ids_or_places() {
-        let frame = Frame::new(100, 100, vec![255; 100 * 100 * 4], ax::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
-        let listing = |usage| {
-            let text = platform::ocr::TextMark { text: "Inbox".into(), x: 100.0, y: 100.0, w: 200.0, h: 50.0, confidence: 1.0 };
-            let early = Early { text: Some((Ok(vec![text]), Duration::ZERO)), walk: Some((ax::Controls { list: vec![], chrome: Some(vec![]) }, None, Duration::ZERO)), miss: [None, None] };
-            collect_marks(0, &frame, &[], usage, false, None, early).listing
-        };
-        assert_eq!(listing(MarkUse::Prompt), "OCR (1):\nCONTENT:\nt1 \"Inbox\" (20,12)\n");
-        assert_eq!(listing(MarkUse::Read), "OCR (1):\n\"Inbox\"\n");
-    }
-
     #[test]
     fn an_old_picture_says_so() {
         let frame = Frame::new(64, 48, vec![255; 64 * 48 * 4], ax::Rect { x: 0.0, y: 0.0, w: 64.0, h: 48.0 });
         let plain = "Above: screenshot of the window, 64x48 px. x,y are pixels in it.";
-        assert_eq!(shot_caption("the window", &frame, true), plain);
-        assert_eq!(shot_caption("the window", &frame, false), "Above: screenshot of the window.");
-        assert!(shot_caption("the window", &frame.maybe_old(), true).starts_with(&format!("{plain} It may be out of date")));
+        assert_eq!(shot_caption("the window", &frame), plain);
+        assert!(shot_caption("the window", &frame.maybe_old()).starts_with(&format!("{plain} It may be out of date")));
     }
 
     /// Every action a step branch takes, in branch order.
@@ -4231,7 +4209,7 @@ pub(crate) mod tests {
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
         let ctx = Ctx {
             already_settled: None, sample: None, ahead: None, last_step: false, unswitched: false, wait_from: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
-            display: None, pinned: None, hidden: vec![], switched: false, brought: false, stay: false, zoom: None, zoom_exit: None,
+            display: None, pinned: None, hidden: vec![], switched: false, brought: false, zoom: None, zoom_exit: None,
             opts: Options { allow_cursor: false, code: None, scope: Scope::Window, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
         };
@@ -4404,7 +4382,7 @@ pub(crate) mod tests {
         let f = ctx.zoom.unwrap().crop(&whole, MAX_SIDE).unwrap();
         assert_eq!((f.width, f.height), (1440, 1056));
         assert_eq!(f.bounds, ctx.bounds());
-        let caption = shot_caption(ctx.shot_of(), &f, true);
+        let caption = shot_caption(ctx.shot_of(), &f);
         assert!(caption.contains("zoomed") && caption.contains("x 120–420, y 300–520") && caption.contains("4.8x"));
         assert!(ctx.view_text("Test", false).contains("zoomed"));
         let click = Aim::new(&json!({"action":"click","x":720,"y":528}), &[], &f);
@@ -4416,7 +4394,7 @@ pub(crate) mod tests {
         ctx.set_zoom(&json!({"action":"zoom","x":720,"y":528,"x2":1440,"y2":1056}), &f).unwrap();
         let nested = ctx.zoom.unwrap().crop(&whole, MAX_SIDE).unwrap();
         assert!(nested.bounds.approx_eq(&ax::Rect { x: 440., y: 860., w: 300., h: 220. }, 1e-6));
-        assert!(shot_caption(ctx.shot_of(), &nested, true).contains("x 270–420, y 410–520"));
+        assert!(shot_caption(ctx.shot_of(), &nested).contains("x 270–420, y 410–520"));
         assert!(ctx.set_zoom(&json!({"action":"zoom","x":10}), &nested).is_err());
         assert_eq!(ctx.bounds(), nested.bounds);
         ctx.set_zoom(&json!({"action":"zoom"}), &nested).unwrap();

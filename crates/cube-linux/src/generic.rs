@@ -1,8 +1,9 @@
 //! The generic Wayland desktop route (GNOME, Hyprland, Sway, COSMIC, …): only
 //! cross-desktop standards (lab note 15).
 //!
-//! - The app in front: the AT-SPI window whose state is ACTIVE. An app without
-//!   accessibility shows up as `UNKNOWN_PID` ("the app in front").
+//! - The app in front: the AT-SPI window whose state is ACTIVE. For an app
+//!   without accessibility, XWayland's active window if it is an X11 app, else
+//!   `UNKNOWN_PID` ("the app in front"): two such apps can't be told apart.
 //! - Where windows are: unknown (Wayland doesn't say). Every window gets the
 //!   bounds of the monitor the pointer was last on: Cube sees and points at
 //!   the whole screen, as you see it ("screen mode").
@@ -28,19 +29,55 @@ struct Open {
 /// The open windows, the active one first (front to back is unknown beyond
 /// that). There is always a first: "screen" when none is known to be active.
 fn open() -> Vec<Open> {
-    let frames: Vec<Open> = crate::ax::top_frames().iter().map(|f| Open { key: f.key(), pid: f.pid, app: f.app.clone(), title: f.title.clone(), active: f.active }).collect();
-    active_first(match toplevel::list() {
-        Some(tops) => paired(tops, &frames),
-        None => frames,
-    })
+    let frames = crate::ax::top_frames().into_iter().map(|f| Open { key: f.key(), pid: f.pid, active: f.active, app: f.app, title: f.title });
+    let (title_bars, frames): (Vec<_>, Vec<_>) = frames.partition(|f| f.app == X11_FRAMES);
+    let shell = frames.iter().find(|f| f.app == SHELL).cloned();
+    active_first(
+        match toplevel::list() {
+            Some(tops) => paired(tops, &frames),
+            None => frames,
+        },
+        || x11_app().or_else(|| title_bars.into_iter().find(|f| f.active)).or_else(|| shell.filter(|_| in_overview()).map(|s| Open { active: true, ..s })),
+    )
 }
 
-fn active_first(mut windows: Vec<Open>) -> Vec<Open> {
+/// The active window first: the one `unlisted` finds if none in the list is.
+fn active_first(mut windows: Vec<Open>, unlisted: impl FnOnce() -> Option<Open>) -> Vec<Open> {
     match windows.iter().position(|w| w.active) {
         Some(i) => windows[..=i].rotate_right(1),
-        None => windows.insert(0, Open { key: "screen".into(), pid: UNKNOWN_PID, app: String::new(), title: String::new(), active: true }),
+        None => {
+            let front = unlisted().unwrap_or(Open { key: "screen".into(), pid: UNKNOWN_PID, app: String::new(), title: String::new(), active: true });
+            windows.retain(|w| w.key != front.key);
+            windows.insert(0, front);
+        }
     }
     windows
+}
+
+/// GNOME Shell, as accessibility names it.
+const SHELL: &str = "gnome-shell";
+/// The process that draws the title bars of X11 apps on GNOME: accessibility
+/// lists their windows as its own.
+const X11_FRAMES: &str = "mutter-x11-frames";
+
+/// The desktop's own: GNOME Shell's stage, and the window that Ubuntu's
+/// extension draws the desktop icons in. No window to work in, also when it
+/// is active.
+fn is_desktop(w: &Open) -> bool {
+    w.app == SHELL || w.app == "gjs" && w.title.starts_with("Desktop Icons")
+}
+
+/// GNOME's overview is open: then no window is active.
+fn in_overview() -> bool {
+    crate::bus::session().is_ok_and(|c| crate::bus::get_prop(c, "org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "OverviewActive").unwrap_or(false))
+}
+
+/// XWayland's active window, if an X11 app is in front. Asking starts
+/// XWayland where it isn't running, so it isn't asked then.
+fn x11_app() -> Option<Open> {
+    let runs = std::fs::read_dir("/proc").ok()?.flatten().any(|p| std::fs::read(p.path().join("comm")).is_ok_and(|c| c == b"Xwayland\n"));
+    let (pid, key) = runs.then(crate::x11::active_window)??;
+    Some(Open { title: crate::x11::title(&key).unwrap_or_default(), key, pid, app: String::new(), active: true })
 }
 
 /// The compositor's windows, minimized ones left out as on the other routes,
@@ -78,8 +115,9 @@ pub(crate) fn desk() -> Result<Desk, String> {
         exact: false,
         boxes: vec![],
     };
-    let windows: Vec<Win> = open().into_iter().map(win).collect();
-    Ok(Desk { cursor: cast::last_cursor(), active_pid: windows.first().map(|w| w.pid), windows })
+    let open = open();
+    let active_pid = open.first().map(|w| w.pid);
+    Ok(Desk { cursor: cast::last_cursor(), active_pid, windows: open.into_iter().filter(|w| !is_desktop(w)).map(win).collect() })
 }
 
 /// The active window's pid and key.
@@ -108,7 +146,7 @@ mod tests {
         Open { key: format!("atspi:{pid}{title}"), pid, app: "a".into(), title: title.into(), active }
     }
     fn pids(tops: Vec<Top>, frames: &[Open]) -> Vec<(String, i32)> {
-        active_first(paired(tops, frames)).into_iter().map(|w| (w.key, w.pid)).collect()
+        active_first(paired(tops, frames), || None).into_iter().map(|w| (w.key, w.pid)).collect()
     }
 
     #[test]
@@ -124,6 +162,16 @@ mod tests {
         assert_eq!(pids(vec![top(1, "Notes *", true), top(2, "Inbox", false)], &frames), [("top:1".into(), 20), ("top:2".into(), 10)]);
         // Another window's title doesn't lend its app: this one is unknown.
         assert_eq!(pids(vec![top(1, "game", false)], &frames), [("screen".into(), UNKNOWN_PID), ("top:1".into(), UNKNOWN_PID)]);
+    }
+
+    /// An X11 app without accessibility has a window of its own, unlike others.
+    #[test]
+    fn an_app_only_xwayland_knows_comes_first() {
+        let x11 = || Some(Open { key: "x11:7".into(), pid: 30, app: String::new(), title: "game".into(), active: true });
+        let first = |active, unlisted: &dyn Fn() -> Option<Open>| active_first(vec![frame(20, "Notes", false), frame(10, "Inbox", active)], unlisted).swap_remove(0).key;
+        assert_eq!(first(false, &x11), "x11:7");
+        assert_eq!(first(false, &|| None), "screen");
+        assert_eq!(first(true, &x11), "atspi:10Inbox", "accessibility knows it");
     }
 
     #[test]

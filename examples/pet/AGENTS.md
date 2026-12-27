@@ -17,7 +17,7 @@ Cube is a program that uses the computer for its user. This folder is a desktop 
 
 | Field | What it is |
 |---|---|
-| `pose` | `offline`, `resting`, `watching`, `thinking`, `acting` or `asking`. Six drawings are enough |
+| `pose` | `offline`, `resting`, `watching`, `thinking`, `acting` or `asking`. Six drawings are enough. `watching` means Cube sees the screen; without it, waiting for the user is `resting` |
 | `bubble` | What the pet says, or null |
 | `reply` | `{seq, text, spoken, expression}`: the last thing Cube said, questions included, or null. It outlives the bubble. `text` can be Markdown; `spoken` is its words alone, for a voice. `expression` is one of the pet's, or null |
 | `buttons` | `[{label, send}]`. On a click, call `send(button.send)` |

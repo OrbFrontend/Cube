@@ -127,7 +127,7 @@ impl Fold {
         let state = s["state"].as_str().unwrap_or_default();
         let pose = match state {
             "starting" | "unavailable" => "offline",
-            "paused" | "pausing" | "held" | "yielding" | "waiting_for_app" | "ended" => "resting",
+            "paused" | "pausing" | "held" | "yielding" | "waiting_for_app" | "ready" | "ended" => "resting",
             "looking" | "thinking" => "thinking",
             "acting" | "running" => "acting",
             "approval" | "question" => "asking",
@@ -188,6 +188,8 @@ mod tests {
         let watching = status("watching", Value::Null, Value::Null);
         let mut f = after(&[watching.clone(), log("reply", "old"), json!({"type": "welcome", "protocol": 1, "id": 1})]);
         assert_eq!((f.view.pose, f.view.bubble.as_deref()), ("watching", None));
+        f.take(&status("ready", "Cube doesn’t have the screen".into(), Value::Null)).unwrap();
+        assert_eq!(f.view.pose, "resting", "it doesn't see the screen");
         f.take(&log("look", "not for the bubble")).unwrap();
         f.take(&log("reply", "new")).unwrap();
         f.take(&watching).unwrap();

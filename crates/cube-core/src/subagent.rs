@@ -1558,10 +1558,10 @@ impl Worker {
         let app = ax::app_name(self.ctx.pid).unwrap_or_else(|| format!("pid {}", self.ctx.pid));
         let waiting = lock(&self.hub.desk).waiting().map(|w| format!(" Waiting for it: {w}. Give it back at a good point.")).unwrap_or_default();
         look.text = format!("{} You have the computer.{waiting}\nIn front: {}", look.text, guard.scrub(&self.ctx.view_text(&app, false)).0);
-        let others = self.ctx.window_list(true);
+        let others = self.ctx.window_list();
         let listing = guard.scrub(&std::mem::take(&mut shot.seen.listing)).0;
         look.detail = if others.is_empty() || !self.ctx.picks_windows() { listing } else { format!("Other open windows: {others}\n\n{listing}").trim_end().into() };
-        look.caption = agent::shot_caption(self.ctx.shot_of(), &shot.frame, true) + if settled { "" } else { agent::STILL_CHANGING } + &hidden;
+        look.caption = agent::shot_caption(self.ctx.shot_of(), &shot.frame) + if settled { "" } else { agent::STILL_CHANGING } + &hidden;
         look.zoomed = shot.frame.zoom.is_some();
         look.jpeg = Some(jpeg);
         Some(shot)
@@ -1623,7 +1623,7 @@ impl Worker {
                 // The windows it can take the computer for.
                 if self.may_act() && self.cfg.scope == Scope::Auto {
                     self.ctx.hidden = self.hub.own_pids();
-                    look.detail = Some(self.ctx.window_list(false)).filter(|l| !l.is_empty()).map(|l| format!("Open windows: {l}")).unwrap_or_default();
+                    look.detail = Some(self.ctx.app_list()).filter(|l| !l.is_empty()).map(|l| format!("Open windows: {l}")).unwrap_or_default();
                 }
                 None
             }
@@ -1803,7 +1803,7 @@ impl Worker {
                 // It comes to the front, also if it has the computer already.
                 Ok(w) => (self.screen.window, self.screen.turn) = (Some(w.id), None),
                 Err(why) => {
-                    let all = self.ctx.window_list(false);
+                    let all = self.ctx.app_list();
                     return self.refuse(format!("Not done: {why}. Open windows: {}", if all.is_empty() { "none" } else { &all }));
                 }
             }

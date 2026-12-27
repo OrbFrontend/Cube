@@ -1,6 +1,13 @@
-//! Always-on mode: no task, only what you tell Cube. It watches the window
-//! you are in and acts on it in your quiet moments, while you keep using the
-//! computer.
+//! Always-on mode: no task, only what you tell Cube. It works beside you, and
+//! on the screen in your quiet moments, while you keep using the computer.
+//!
+//! Cube has no screen until the model calls `computer` or you run something
+//! (`Sight`, lab 83): nothing is captured, and no window title is sent. It
+//! gives the screen back with its next other tool, unless it watches (`idle`
+//! with `watch`), and with your next message. While it has it, it looks only
+//! at the window it works in: one you move to yourself isn't captured (except
+//! in Displays). With `computer` off it never has it. Without a look, a
+//! model call is a chat (below).
 //!
 //! The user and Cube share one screen, cursor and keyboard focus, so "the
 //! user touched something" can't mean pause here (it would mean always
@@ -14,12 +21,10 @@
 //!   security rule's text on screen, no window, the hourly budget spent, an
 //!   approval waiting, nothing said yet. Nothing is captured or sent while held,
 //!   with one exception: what you write while Cube's own window is in front
-//!   (you're talking to it) is answered at once, without a screenshot and
-//!   without acting on screen (a chat). Shell commands need no screen: with
+//!   or it doesn't have the screen is answered at once, without a screenshot
+//!   and without acting on screen (a chat). Shell commands need no screen: with
 //!   the tool on, a chat runs them as a look does, and another chat reads
-//!   what they gave. A wake that comes due is a chat there too. Anything on
-//!   screen waits for the next look, once
-//!   you're back in an app.
+//!   what they gave. A wake that comes due is a chat there too.
 //! - **Pause** (only you, until you resume): Esc in the TUI, a double tap
 //!   of right Option anywhere, or Esc *while Cube is acting* (any other Esc
 //!   belongs to your app). Nothing is captured or sent while paused; Cube
@@ -65,10 +70,10 @@
 //! (`subagent`). Their results and messages come to it as a finished command's
 //! output does. Everyone waits while the provider serves nobody (`holds`).
 //!
-//! Cube looks when the view changes or you write, and when the model's own
-//! timer comes due: `idle` and `computer` take an optional `wake` (minutes,
-//! what to check), so a still screen with a request in progress, like music
-//! playing, still gets a look later. One wake at a time; a new one replaces it.
+//! While it watches, Cube looks when the view changes. It goes on too when you
+//! write, and when the model's own timer comes due: `idle` and `computer` take an optional `wake` (minutes,
+//! what to check), so a request in progress, like music
+//! playing, is checked later. One wake at a time; a new one replaces it.
 //!
 //! After a reply, once nothing but you can move things on, the model is asked
 //! in the same conversation for the message you may want to send next
@@ -205,9 +210,8 @@ pub enum State {
     Resuming,
     /// Held automatically; resumes when the reason goes away.
     Held(String),
-    /// Cube's own window is in front, for this reason, and there are no
-    /// desktop actions to hold back (`computer` is off): what you write is
-    /// answered, and only watching waits.
+    /// Cube doesn't see the screen, for this reason, and needs nothing from
+    /// you: what you write is answered.
     Ready(String),
     /// Held until something in particular happens: why, and what it waits for.
     HeldUntil { why: String, until: String },
@@ -1548,6 +1552,9 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
             Scope::Window => "Stay in the front window. Never switch apps.".into(),
         });
     }
+    if has("computer") {
+        lines.push("You see the screen only from your call of computer until you use another tool. Take it only when the task needs it: the user's other work is private.".into());
+    }
     lines.push("Read FROM THE USER first. Follow earlier requests until changed. Don't repeat replies or actions for the same event.".into());
     lines.push(agent::RULES.into());
     if has("tell") {
@@ -1564,6 +1571,9 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
     }
     if has("idle") {
         lines.push("Use idle while waiting for an event or when no other tool applies.".into());
+        if has("computer") {
+            lines.push("To wait for something on screen, call idle with watch true: you then see the window again whenever it changes, until you call idle without it or the user writes.".into());
+        }
     }
     let waking: Vec<_> = ["idle", "computer"].into_iter().filter(|t| has(t)).collect();
     if has(subagent::TOOL) {
@@ -1620,6 +1630,13 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
             tool["function"]["parameters"]["properties"]["wake"] = wake.clone();
         }
     }
+    if on.contains(&"computer")
+        && let Some(idle) = out.iter_mut().find(|t| t["function"]["name"] == "idle")
+    {
+        let p = &mut idle["function"]["parameters"];
+        p["properties"]["watch"] = json!({"type":"boolean","description":"true only while the request needs you to see the screen change"});
+        p["required"] = json!(["note", "watch"]);
+    }
     if let Some(c) = character.filter(|c| !c.expressions.is_empty()) {
         for tool in &mut out {
             let f = &mut tool["function"];
@@ -1673,6 +1690,9 @@ fn count_refusal(refused: &mut Option<(String, u32)>, name: &str) -> u32 {
 
 /// How much of the window must differ for a new look (0.2%).
 const CHANGED: f64 = 0.002;
+/// The same while the model watches for something: one line of text that
+/// changes on a whole display is 0.13%, a clock 0.003% (lab 83).
+const CHANGED_WATCHING: f64 = 0.0005;
 /// A plan is dropped if this much of the window changed before acting.
 const STALE: f64 = 0.25;
 
@@ -1692,7 +1712,7 @@ const CHEAP_CHECKS: Duration = Duration::from_millis(300);
 
 /// Motion since the last check controls pacing. Change since the last look
 /// controls model calls, so many individually tiny updates still add up.
-fn watch_change(seen: Option<&Frame>, looked: Option<&Frame>, thumb: &Frame) -> (bool, bool) {
+fn watch_change(seen: Option<&Frame>, looked: Option<&Frame>, thumb: &Frame, enough: f64) -> (bool, bool) {
     let Some(prev) = seen else { return (true, true) };
     if prev.width == thumb.width && prev.height == thumb.height && prev.rgba() == thumb.rgba() {
         // The previous check already compared these exact pixels against
@@ -1700,9 +1720,7 @@ fn watch_change(seen: Option<&Frame>, looked: Option<&Frame>, thumb: &Frame) -> 
         return (false, looked.is_none());
     }
     let moved = screen::changed_more_than(prev, thumb, CHANGED);
-    let changed = looked.is_none_or(|last| {
-        if prev.shares_pixels(last) { moved } else { screen::changed_more_than(last, thumb, CHANGED) }
-    });
+    let changed = looked.is_none_or(|last| screen::changed_more_than(last, thumb, enough));
     (moved, changed)
 }
 
@@ -1796,15 +1814,10 @@ impl Watch {
     }
 
     /// Whether the full capture `frame` shows a change, scaled as the baseline was.
-    fn confirms(&self, frame: &Frame) -> bool {
-        !self.scaled || self.looked.as_ref().is_none_or(|l| screen::changed_more_than(l, &frame.scaled(THUMB_SIDE), CHANGED))
+    fn confirms(&self, frame: &Frame, enough: f64) -> bool {
+        !self.scaled || self.looked.as_ref().is_none_or(|l| screen::changed_more_than(l, &frame.scaled(THUMB_SIDE), enough))
     }
 }
-
-/// Screen mode: a display you're not on is looked at no more often than
-/// this, so one that keeps changing by itself (a video, a log) costs little.
-/// A forced look (Cube acted there) doesn't wait.
-const OTHER_DISPLAY_EVERY: Duration = Duration::from_secs(20);
 
 /// Shortest wake the model can set, in minutes (lab 30: Sonnet asked for
 /// the old 0.5 floor, or less, 13 times in 16 while a reply was streaming).
@@ -1912,6 +1925,7 @@ struct Engine<'a> {
     watches: std::collections::HashMap<u32, Watch>,
     /// Screen mode: the display your front window is on.
     here: Option<screen::Display>,
+    sight: Sight,
     /// Cube's terminal is on no desktop (SSH), and none can be used from
     /// here: what you write is answered without one.
     no_desktop: bool,
@@ -1980,6 +1994,8 @@ struct Engine<'a> {
     /// Auto window: where Cube works. None when you write: wherever you are
     /// when it next looks.
     place: Option<Place>,
+    /// You are in another window than that, by your own doing.
+    left: bool,
     /// Who Cube wrote to the user as in the last model call.
     character: Option<Character>,
     /// The model replied to you, and no next message was suggested since.
@@ -2001,6 +2017,10 @@ pub(crate) struct Place {
     pub(crate) acted: u64,
 }
 
+/// The pid of an app in front that nobody knows (Linux: one without
+/// accessibility on GNOME). All such apps look like one.
+const UNKNOWN: i32 = 0;
+
 /// How long the background agents get to stop: when you quit, which waits for
 /// little, and when Cube goes on without them.
 const QUITTING: Duration = Duration::from_millis(1000);
@@ -2019,11 +2039,6 @@ impl Place {
         self.window != window && input_since(self.acted.max(self.seen.saturating_sub(OPENS_WITHIN)))
     }
 }
-
-/// Why Cube doesn't switch then, for you.
-const MOVED: &str = "you moved to another window yourself · write to let Cube switch again";
-/// What the model hears while you are in a window you moved to (`Ctx::stay`).
-const STAY: &str = "The user moved to this window themselves: `window` works again once they write.";
 
 /// A run (`Handle::run`, or a chat that called `computer`), until a look
 /// takes it: no chat meanwhile, and the look comes as soon as you're in an app.
@@ -2049,42 +2064,31 @@ struct Shot {
     look: u128,
 }
 
-/// Hold reasons for Cube's own window in front: what you write then is
-/// answered at once (`Engine::chat`).
+/// Whether Cube has the screen (lab 83). Without it nothing is captured, and
+/// the model works from the conversation (`Engine::chat`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sight {
+    Off,
+    /// The model called `computer`, or you ran it: until it uses another tool.
+    Working,
+    /// The model watches (`idle` with `watch`): until it says otherwise.
+    Watching,
+}
+
+/// Reasons for no look in which what you write is answered at once
+/// (`Engine::chat`): Cube's own window in front, no screen taken, or you left
+/// the window Cube works in.
+const NO_SCREEN: &str = "Cube doesn’t have the screen";
+pub const AWAY: &str = "Another window than the one Cube works in is in front";
 const TERMINAL_IN_FRONT: &str = "Cube’s terminal has focus";
 const APP_IN_FRONT: &str = "An app connected to Cube has focus";
 
 /// How `State::Ready`'s reason starts while a background agent has the computer.
 pub const LENT: &str = "Agent ";
 
-/// Whether a hold is only for Cube's own window in front.
-fn own_window(why: &str) -> bool {
-    why == TERMINAL_IN_FRONT || why == APP_IN_FRONT
-}
-
-/// How long a message sent from a connected app waits for focus to go back
-/// to the app you were in, before it's answered without a screenshot.
-const FOCUS_BACK: Duration = Duration::from_millis(300);
-
-/// Whether you're back in an app (`in_app`) within `FOCUS_BACK`.
-fn focus_comes_back(mut in_app: impl FnMut() -> bool) -> bool {
-    let t = Instant::now();
-    loop {
-        if in_app() {
-            return true;
-        }
-        if t.elapsed() >= FOCUS_BACK {
-            return false;
-        }
-        overlay::pump(0.02);
-    }
-}
-
-/// Whether a chat could come to anything with the tools in `on`: every tool
-/// works in one but `computer`, which needs a screenshot (or, in Auto window,
-/// a window to go to). With only that on, what you wrote waits for the next look.
-fn chats(on: &[&str], scope: Scope) -> bool {
-    on.iter().any(|t| *t != "computer" || scope == Scope::Auto)
+/// Whether a hold is only for a look: a chat goes on.
+fn chats(why: &str) -> bool {
+    [NO_SCREEN, AWAY, TERMINAL_IN_FRONT, APP_IN_FRONT].contains(&why)
 }
 
 /// A look the model asked for (`wake`).
@@ -2211,6 +2215,7 @@ impl<'a> Engine<'a> {
             answered: vec![],
             watches: Default::default(),
             here: None,
+            sight: Sight::Off,
             no_desktop: false,
             last_view: None,
             last_look: None,
@@ -2242,6 +2247,7 @@ impl<'a> Engine<'a> {
             run_why: String::new(),
             lent: None,
             place: None,
+            left: false,
             character: None,
             replied: false,
             suggesting: None,
@@ -2444,7 +2450,7 @@ impl Engine<'_> {
             self.set_head();
         }
         if !cfg.tool_on("computer") {
-            self.ctx.leave_zoom("the user turned the computer tool off");
+            self.set_sight(Sight::Off);
         }
         if cfg.tools != self.cfg.tools {
             self.refused = None;
@@ -2455,11 +2461,6 @@ impl Engine<'_> {
         self.link.agents.configure(&cfg, self.home);
         if !cfg.tool_on(subagent::TOOL) && self.cfg.tool_on(subagent::TOOL) {
             self.stop_agents("the user turned agents off", LEAVING);
-        }
-        // In Cube's own window that is what tells a hold from being ready:
-        // the next check shows which it is now.
-        if cfg.tool_on("computer") != self.cfg.tool_on("computer") && self.held.as_deref().is_some_and(own_window) {
-            self.held = None;
         }
         if cfg.save_sessions != self.cfg.save_sessions {
             self.link.store(|s| s.set_on(cfg.save_sessions));
@@ -2508,6 +2509,11 @@ impl Engine<'_> {
         self.link.holds.try_now(Instant::now());
         self.inbox.push((at, text));
         self.reopen();
+        // Each message starts without the screen.
+        if self.sight == Sight::Watching {
+            self.transcript.note_next("You stopped watching the screen as the user wrote. Call idle with watch to go on.");
+        }
+        self.set_sight(Sight::Off);
         {
             // Taken in: from now on `said` has it.
             let mut s = self.link.shared.lock();
@@ -2554,7 +2560,29 @@ impl Engine<'_> {
                 self.look_now(self.here_key());
             }
         }
+        if self.cfg.tool_on("computer") && self.sight == Sight::Off {
+            self.set_sight(Sight::Working);
+        }
         self.run = Some(Run::Switch(at + SWITCH_WITHIN));
+    }
+
+    /// Take the screen, or give it back: then nothing is left to look at.
+    fn set_sight(&mut self, to: Sight) {
+        let from = std::mem::replace(&mut self.sight, to);
+        if (from == Sight::Off) == (to == Sight::Off) {
+            return;
+        }
+        // Tells a hold from being ready: the next check shows which it is now.
+        self.held.take_if(|w| chats(w));
+        self.watches.clear();
+        if to == Sight::Off {
+            self.ctx.release_cursor();
+            self.ctx.leave_zoom("you gave the screen back");
+            self.ctx.drop_settled();
+            self.left = false;
+            self.link.agents.main_done();
+            (self.after_batch, self.since_batch, self.settle, self.secured) = (None, None, None, None);
+        }
     }
 
     /// The view you're in: the window, or the display it is on.
@@ -2598,6 +2626,7 @@ impl Engine<'_> {
         }
         self.transcript.note(why);
         self.follow_up = true;
+        self.unread_result |= self.sight == Sight::Off;
         self.look_now(view);
     }
 
@@ -2787,7 +2816,7 @@ impl Engine<'_> {
         self.failed_looks = 0;
         self.unread_result = false;
         self.ran_at = None;
-        self.ctx.leave_zoom("another session was opened");
+        self.set_sight(Sight::Off);
         self.dead.clear();
         self.settle = None;
         self.run = None;
@@ -3179,22 +3208,28 @@ impl Engine<'_> {
     /// Wherever you are when Cube next looks is where it works from.
     fn settle_in(&mut self) {
         self.place = None;
-        self.ctx.stay = false;
+        self.left = false;
     }
 
-    /// Note whether you are in another window than Cube's by your own doing.
-    /// What you wrote and Cube hasn't read is from wherever you are.
-    fn note_move(&mut self) {
-        if !self.inbox.is_empty() {
-            self.settle_in();
-        }
-        let (window, seen) = ((self.ctx.pid, self.ctx.win.id), watch::now());
+    /// Whether you are in another window than Cube's by your own doing
+    /// (`window` is in front), or another app came up by itself while Cube
+    /// only watches: Cube doesn't look there. Displays shows all.
+    fn moved_away(&mut self, window: (i32, u32)) -> bool {
+        let seen = watch::now();
         let place = self.place.get_or_insert(Place { window, seen, acted: 0 });
+        if place.window.0 == UNKNOWN && window.0 != UNKNOWN && self.home.is_none() {
+            // That was Cube's terminal, as far as is known.
+            place.window = window;
+        }
         if place.window == window {
             place.seen = seen;
-        } else if place.left_for(window, watch::user_input_since) {
-            self.ctx.stay = true;
+            self.left = false;
+        } else if place.left_for(window, watch::user_input_since)
+            || self.sight == Sight::Watching && place.window.0 != window.0 && seen.saturating_sub(place.acted) > OPENS_WITHIN
+        {
+            self.left = true;
         }
+        self.left && self.ctx.opts.scope != Scope::Displays
     }
 
     /// Cube acts in this window, or brings it to the front, from the time `acted`.
@@ -3205,20 +3240,17 @@ impl Engine<'_> {
     /// The other open windows, under a look's "In front" line, or why the
     /// model can't go to them now. Empty unless it may choose windows.
     fn other_windows(&self) -> String {
-        if self.scope() != Scope::Auto || !self.tools_on().contains(&"computer") {
+        if self.scope() != Scope::Auto {
             return String::new();
         }
-        if self.ctx.stay {
-            return STAY.into();
-        }
-        Some(self.ctx.window_list(true)).filter(|l| !l.is_empty()).map(|l| format!("Other open windows: {l}")).unwrap_or_default()
+        Some(self.ctx.window_list()).filter(|l| !l.is_empty()).map(|l| format!("Other open windows: {l}")).unwrap_or_default()
     }
 
-    /// Whether `why` holds nothing back: Cube's own window is in front, and
-    /// `computer` is off. Or an agent has the computer, which its own entries
+    /// Whether `why` holds nothing back: Cube doesn't have the screen, or you
+    /// left its window. Or an agent has the computer, which its own entries
     /// in the log say.
     fn only_ready(&self, why: &str) -> bool {
-        own_window(why) && !self.cfg.tool_on("computer") || why.starts_with(LENT)
+        chats(why) && self.sight == Sight::Off || why == AWAY || why.starts_with(LENT)
     }
 
     /// What Cube shows while `why` keeps it from looking.
@@ -3261,8 +3293,12 @@ impl Engine<'_> {
                 }
             }
         }
+        // Back in the window, a look comes only if it changed or is owed.
+        let left = [&self.held, &why].iter().any(|w| w.as_deref().is_some_and(chats));
         self.held = why;
-        self.relook();
+        if !left {
+            self.relook();
+        }
     }
 
     /// A security rule holds: show it, once; the next look that passes ends it.
@@ -3325,11 +3361,12 @@ impl Engine<'_> {
         if self.own(pid).is_some() {
             return;
         }
+        let Some(win) = screen::front_window(pid) else { return };
         if !self.target.as_ref().is_some_and(|(p, _)| *p == pid) {
             let Some(app) = ax::app_name(pid) else { return };
             self.set_target(pid, &app);
         }
-        self.target_win = screen::front_window(pid).map(|w| w.id);
+        self.target_win = Some(win.id);
     }
 
     /// A run, with Cube's own window in front: bring back the app you were
@@ -3419,7 +3456,7 @@ impl Engine<'_> {
             if !lent.1.contains(&name) {
                 lent.1.push(name.clone());
             }
-            // As `note_move`: what you wrote is from wherever you are.
+            // What you wrote is from wherever you are.
             if !self.inbox.is_empty() {
                 self.settle_in();
             }
@@ -3428,9 +3465,13 @@ impl Engine<'_> {
         }
         if let Some((since, names)) = self.lent.take() {
             // The windows it left in front are no move of yours.
-            self.settle_in();
+            if self.sight == Sight::Off {
+                self.settle_in();
+            }
             self.dead.clear();
-            self.transcript.note_next(format!("From {since} to {} you saw nothing of the screen: the computer was with {}. Windows and what is in them may have changed.", clock(), names.join(", ")));
+            if self.sight != Sight::Off {
+                self.transcript.note_next(format!("From {since} to {} you saw nothing of the screen: the computer was with {}. Windows and what is in them may have changed.", clock(), names.join(", ")));
+            }
             // One look after the last of them, not at every hand-over.
             if !self.link.agents.in_line() || self.run.is_some() {
                 self.relook();
@@ -3443,6 +3484,7 @@ impl Engine<'_> {
                 self.no_desktop = true;
                 return Err(format!("No desktop to work on from here ({why})"));
             }
+            Err(_) if self.sight == Sight::Off => return Err(NO_SCREEN.into()),
             Err(why) => return Err(why),
         };
         if let Some(why) = self.own(pid) {
@@ -3450,16 +3492,31 @@ impl Engine<'_> {
         }
         let name = ax::app_name(pid);
         let app = name.clone().unwrap_or_else(|| format!("pid {pid}"));
-        if name.is_some() {
+        let win = screen::pick_window(pid, None, ax::main_window_frame(pid));
+        // The desktop or a panel in front is no app to go back to.
+        if let Some(w) = win.as_ref().filter(|w| name.is_some() && w.id != 0) {
             self.set_target(pid, &app);
+            self.target_win = Some(w.id);
         }
-        let win = match screen::pick_window(pid, None, ax::main_window_frame(pid)) {
+        if self.sight == Sight::Off {
+            // The window you're in after you wrote is the one to look at later.
+            // One that nobody knows may be Cube's own terminal.
+            if let Some(w) = win.filter(|_| pid != UNKNOWN) {
+                self.moved_away((pid, w.id));
+            }
+            return Err(NO_SCREEN.into());
+        }
+        let win = match win {
             Some(w) => w,
             None if self.ctx.opts.scope == Scope::Displays => agent::no_window(pid),
             None => return Err(format!("Waiting for a window in {app}")),
         };
-        if name.is_some() && win.id != 0 {
-            self.target_win = Some(win.id);
+        if self.moved_away((pid, win.id)) {
+            // What waits needs no screen: chats go on.
+            if self.run.take().is_some() {
+                self.relook();
+            }
+            return Err(AWAY.into());
         }
         if pid != self.ctx.pid {
             agent::wake_web(pid);
@@ -3482,7 +3539,6 @@ impl Engine<'_> {
             // You moved: look at where you are now.
             self.new_view(&app);
         }
-        self.note_move();
         Ok(())
     }
 
@@ -3506,19 +3562,11 @@ impl Engine<'_> {
             self.link.log(Kind::Info, format!("Primary capture display · {}{others}", here.describe()));
         }
         self.here = Some(here);
-        if self.ctx.zoomed() && !self.views().contains(&self.ctx.display) {
+        if self.ctx.zoomed() && self.ctx.display != self.here {
             self.ctx.leave_zoom("the selected display changed or became unavailable");
             self.relook();
         }
         Ok(())
-    }
-
-    /// What to check, in order: the window; or in screen mode the display
-    /// you're on, then your other displays (left to right).
-    fn views(&self) -> Vec<Option<screen::Display>> {
-        let Some(here) = &self.here else { return vec![None] };
-        let others = screen::displays().into_iter().filter(|d| d.id != here.id);
-        std::iter::once(here.clone()).chain(others).map(Some).collect()
     }
 
     /// Decide whether a look could be due; if so capture small, and look
@@ -3533,12 +3581,12 @@ impl Engine<'_> {
         if let Err(e) = self.follow_front() {
             // In Cube's own window with the provider due a try: still on hold
             // until that is answered.
-            if !(own_window(&e) && self.link.holds.on(&self.client)) {
+            if !(chats(&e) && self.link.holds.on(&self.client)) {
                 self.hold(Some(e.clone()));
             }
             self.held_up("on hold");
             let lent = e.starts_with(LENT);
-            let own = own_window(&e) || self.no_desktop || lent;
+            let own = chats(&e) || self.no_desktop || lent;
             // There is no app to go to, or nothing Cube may do there: a run
             // is answered as a message is.
             if own && !self.tools_on().contains(&"computer") && self.run.take().is_some() && self.no_desktop {
@@ -3583,13 +3631,7 @@ impl Engine<'_> {
             }
             let asked = !self.inbox.is_empty() || self.unread_result || self.woke.is_some();
             let due = may_look(asked, self.since_look(), self.cfg.min_look_secs, self.result_due() || self.follow_up) && self.failed_looks <= FAILED_LOOK_RETRIES;
-            if own && due && self.run.is_none() && chats(&self.tools_on(), self.scope()) {
-                // An app's typing box closes as it sends: focus may still be
-                // on its way back to the app you were in.
-                if e == APP_IN_FRONT && focus_comes_back(|| ax::frontmost_pid().is_ok_and(|p| self.own(p).is_none())) {
-                    self.next_check = Instant::now();
-                    return Ok(());
-                }
+            if own && due && self.run.is_none() && !self.tools_on().is_empty() {
                 let chatted = self.chat(&e);
                 self.compact();
                 // Unless the chat ended the conversation, or you paused meanwhile.
@@ -3645,20 +3687,11 @@ impl Engine<'_> {
         if fresh || Duration::from_secs_f64(idle.min(3600.0)) < self.every {
             self.every = CHECK_MIN;
         }
-        // Check each view small; look (full size) at the first that changed
-        // since its last look: at most one look per check.
+        // Check the view small; look (full size) if it changed since its last look.
         let t = Instant::now();
         let mut moved = false;
-        let mut found = None;
+        let found;
         let mut burst = false;
-        let mut views = self.views();
-        // Give the requested close-up its turn even on a busy second display.
-        if self.ctx.zoomed() {
-            let key = view_key(self.ctx.display.as_ref());
-            if self.watches.get(&key).is_some_and(|w| w.looked.is_none()) {
-                views.sort_by_key(|v| view_key(v.as_ref()) != key);
-            }
-        }
         // Right after a batch, its own last capture is what settling starts
         // from: two more to find that out would tell nothing new.
         if let Some(frame) = self.batch_frame() {
@@ -3669,17 +3702,12 @@ impl Engine<'_> {
             self.watches.insert(key, w);
             found = Some((key, frame));
             moved = true;
-            views.clear();
-        }
-        for view in views {
-            let key = view_key(view.as_ref());
-            let here = key == self.here_key();
+        } else {
+            let view = self.here.clone();
+            let key = self.here_key();
             let mut w = self.watches.remove(&key).unwrap_or_default();
-            if !here && w.looked.is_some() && w.last_look.is_some_and(|t| t.elapsed() < OTHER_DISPLAY_EVERY) {
-                self.watches.insert(key, w);
-                continue;
-            }
             let mut this_moved = false;
+            let enough = if self.sight == Sight::Watching { CHANGED_WATCHING } else { CHANGED };
             // With a baseline, a look comes only because the view changed.
             let by_change = w.looked.is_some();
             // Without one a look comes for certain: no small capture first.
@@ -3687,27 +3715,25 @@ impl Engine<'_> {
             let mut refuted = false;
             let grabbed = match certain {
                 Ok(Some(frame)) => {
-                    this_moved = watch_change(w.seen.as_ref(), None, &frame.scaled(THUMB_SIDE)).0;
+                    this_moved = watch_change(w.seen.as_ref(), None, &frame.scaled(THUMB_SIDE), enough).0;
                     Ok((None, Some(frame)))
                 }
                 Ok(None) => self.ctx.grab_watch(view, THUMB_SIDE, |thumb| {
-                    let change = watch_change(w.seen.as_ref(), w.looked.as_ref(), thumb);
+                    let change = watch_change(w.seen.as_ref(), w.looked.as_ref(), thumb, enough);
                     this_moved = change.0;
                     change.1
                 }, |frame| {
-                    refuted = !w.confirms(frame);
+                    refuted = !w.confirms(frame, enough);
                     !refuted
                 }).map(|(thumb, frame)| (Some(thumb), frame)),
                 Err(e) => Err(e),
             };
             let (thumb, frame) = match grabbed {
                 Ok(r) => r,
-                // Your own view must work; another display can fail alone (unplugged meanwhile).
-                Err(e) if here => {
+                Err(e) => {
                     self.link.set_state(State::Held("Can’t capture the screen. Retrying.".into()));
                     return Err(e);
                 }
-                Err(_) => continue,
             };
             moved |= this_moved && !refuted;
             if let Some(thumb) = thumb {
@@ -3725,10 +3751,7 @@ impl Engine<'_> {
                 w.by_change = by_change;
             }
             self.watches.insert(key, w);
-            if frame.is_some() {
-                found = frame.map(|f| (key, f));
-                break;
-            }
+            found = frame.map(|f| (key, f));
         }
         let cost = t.elapsed();
         self.every = if moved { CHECK_MIN } else { (self.every * 3 / 2).min(CHECK_MAX) };
@@ -3829,8 +3852,7 @@ impl Engine<'_> {
             self.dead.clear();
         }
         let guard = self.ctx.opts.guard.clone();
-        let acts = self.cfg.tool_on("computer");
-        let (jpeg, mut seen) = self.ctx.read_look(&frame, if acts { agent::MarkUse::Prompt } else { agent::MarkUse::Read })?;
+        let (jpeg, mut seen) = self.ctx.read_look(&frame, agent::MarkUse::Prompt)?;
         // Before anything is read from the inbox: a held look keeps what you wrote for the next.
         let (jpeg, hidden) = match agent::gate(&guard, &frame, &seen) {
             agent::Gate::Send(shown, hidden) => (if hidden.is_empty() { jpeg } else { screen::jpeg(&shown)? }, hidden),
@@ -3856,7 +3878,7 @@ impl Engine<'_> {
         let window = guard.scrub(&self.ctx.view_text(&ax::app_name(pid).unwrap_or_default(), false)).0;
         let woke = self.woke.as_ref().map(Wake::says);
         let said = self.unread();
-        let caption = agent::shot_caption(self.ctx.shot_of(), &frame, acts);
+        let caption = agent::shot_caption(self.ctx.shot_of(), &frame);
         let mut look = look_of(&said, woke.as_deref(), &window, &listing, &caption, &frame, jpeg);
         if !settled {
             look.caption.push_str(agent::STILL_CHANGING);
@@ -3883,22 +3905,21 @@ impl Engine<'_> {
         self.follow_up = false;
         self.link.set_state(State::Thinking);
         let others = self.other_windows();
-        self.call(same_look_of(&others, self.cfg.tool_on("computer")), vec![], Some(shot), Instant::now())
+        self.call(same_look_of(&others), vec![], Some(shot), Instant::now())
     }
 
-    /// You wrote, or a command gave its result, while Cube's own window is in
-    /// front (`why`): go on now, from the conversation and with the shell if
-    /// it's on, but with no screenshot and no actions on screen. What needs
-    /// the screen waits for the next look, once you're back in an app.
+    /// You wrote, or a command gave its result, and Cube doesn't see the
+    /// screen (`why`): go on now, from the conversation and with the shell if
+    /// it's on. For what needs the screen the model calls `computer`.
     fn chat(&mut self, why: &str) -> Result<(), String> {
         self.follow_up = false;
         self.link.set_state(State::Thinking);
         let said = self.unread();
         let on = self.tools_on();
         let mut windows = None;
-        if self.scope() == Scope::Auto && on.contains(&"computer") && !why.starts_with(LENT) {
+        if self.scope() == Scope::Auto && on.contains(&"computer") && !why.starts_with(LENT) && why != AWAY {
             self.ctx.hidden = self.own_pids();
-            windows = Some(if self.ctx.stay { String::new() } else { self.ctx.window_list(false) }).filter(|l| !l.is_empty());
+            windows = Some(self.ctx.app_list()).filter(|l| !l.is_empty());
         }
         let woke = self.woke.as_ref().map(Wake::says);
         let look = chat_look(&said, woke.as_deref(), why, &on, windows.as_deref());
@@ -4137,7 +4158,7 @@ impl Engine<'_> {
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {} call", call.name));
             self.transcript.note(PAUSED_BEFORE);
-            self.unread_result = crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
+            self.unread_result = self.sight == Sight::Off || crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
             return Ok(());
         }
         // You wrote while the model thought: its answer is from before that.
@@ -4148,6 +4169,14 @@ impl Engine<'_> {
         if matches!(call.name.as_str(), "idle" | "tell" | "end") {
             self.ctx.release_cursor();
             self.ctx.leave_zoom("you handed control back");
+        }
+        match call.name.as_str() {
+            "computer" => {}
+            // Left out, it goes on seeing what it saw: nothing else might wake it.
+            "idle" if call.args["watch"].as_bool().unwrap_or(self.sight != Sight::Off) && self.tools_on().contains(&"computer") => self.set_sight(Sight::Watching),
+            "idle" | "end" => self.set_sight(Sight::Off),
+            _ if self.sight == Sight::Working => self.set_sight(Sight::Off),
+            _ => {}
         }
         match call.name.as_str() {
             "idle" => {
@@ -4432,16 +4461,17 @@ impl Engine<'_> {
     }
 
     /// The model's answer in a chat is to act on screen, with no screenshot
-    /// to act on: bring back the app you were in, or the window the model
-    /// chose (Auto window), and look there, unless you're typing.
+    /// to act on: it takes the screen. Go to the window it chose (Auto
+    /// window), or the one it worked in, or the app you were in, and look
+    /// there, unless you're typing or moved to another window.
     fn act_from_chat(&mut self, turn: usize, args: &Value, view: u32) {
         let step = &args["steps"][0];
+        // The window you're in, if it's neither Cube's nor an agent's.
+        let front = ax::frontmost_pid().ok().filter(|p| self.own(*p).is_none() && self.link.agents.on_screen().is_none());
+        let front = front.and_then(|p| screen::pick_window(p, None, ax::main_window_frame(p))).map(|w| (w.pid, w.id));
+        let quiet = input::user_idle_secs() >= self.cfg.quiet_secs;
         let mut chosen = None;
         if step["action"] == "window" && self.ctx.picks_windows() {
-            if self.ctx.stay {
-                let _ = self.skip(format!("Skipped switching windows ({MOVED})"), format!("Not done. {STAY}"));
-                return;
-            }
             let win = match self.ctx.open_window(step["text"].as_str().unwrap_or("")) {
                 Ok(w) => w,
                 Err(why) => {
@@ -4454,32 +4484,64 @@ impl Engine<'_> {
             let name = self.ctx.window_name(&win);
             audit(json!({"turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step]}));
             chosen = Some((win, name));
+        } else if front.is_none()
+            && let Some(win) = self.place.and_then(|p| screen::window(p.window.1).filter(|w| w.pid == p.window.0))
+        {
+            let name = self.ctx.window_name(&win);
+            chosen = Some((win, name));
         }
-        let quiet = input::user_idle_secs() >= self.cfg.quiet_secs;
+        // You're in another window than the one it wants, or busy in it.
+        let wants = chosen.as_ref().map(|(w, _)| (w.pid, w.id));
+        let away = front.is_some_and(|w| wants != Some(w) && (self.moved_away(w) || wants.is_some() && !quiet));
+        if let Some(window) = wants {
+            self.place = Some(Place { window, seen: watch::now(), acted: 0 });
+        }
+        if self.sight == Sight::Off {
+            self.set_sight(Sight::Working);
+        }
+        if away {
+            self.left = true;
+            let _ = self.skip(
+                "Held back the model’s computer call: you’re in another window · go to the one it works in, or write",
+                "Not run: the user is in another window. You see yours once they go to it.",
+            );
+            return self.relook();
+        }
         self.run_why = args["note"].as_str().unwrap_or("").into();
+        let by = Instant::now() + SWITCH_WITHIN;
         match (chosen, self.target.clone()) {
             (Some((win, name)), _) if quiet => {
                 self.set_target(win.pid, &ax::app_name(win.pid).unwrap_or_else(|| name.clone()));
                 self.target_win = Some(win.id);
                 self.work_in((win.pid, win.id), watch::now());
-                self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
-                self.link.log(Kind::Info, format!("The model wants to act · switching to {name}"));
+                self.link.log(Kind::Info, format!("The model takes the screen · switching to {name}"));
+                self.run = Some(Run::Switch(by));
+                if front.is_some() {
+                    self.run = Some(Run::Look);
+                    self.link.agents.main_acts(&self.run_why);
+                    if let Err(why) = self.switch_back(by) {
+                        // It looks there once you go to it.
+                        self.left = true;
+                        self.link.log(Kind::Error, &*why);
+                        self.transcript.note(format!("Not done: Cube couldn't bring {name} to the front. You see it once the user goes to it."));
+                        return;
+                    }
+                }
                 self.transcript.note(format!("Cube brings {name} to the front, and you see it in your next look. Any other steps were not run."));
             }
             (None, Some((_, app))) if quiet => {
-                self.run = Some(Run::Switch(Instant::now() + SWITCH_WITHIN));
-                self.link.log(Kind::Info, format!("The model wants to act · switching to {app}"));
-                self.transcript.note(format!("Not run: there was no screenshot. Cube brings {app} forward and looks again."));
+                self.run = Some(if front.is_some() { Run::Look } else { Run::Switch(by) });
+                self.link.log(Kind::Info, format!("The model takes the screen · {} {app}", if front.is_some() { "looking at" } else { "switching to" }));
+                self.transcript.note(format!("Not run: there was no screenshot. You see {app} in your next look."));
+            }
+            _ if front.is_some() => {
+                self.link.log(Kind::Yield, "Held back the model’s computer call until you pause");
+                self.transcript.note("Not run: there was no screenshot, and the user is busy in the front app. Cube looks once they pause.");
+                self.relook();
             }
             _ => {
-                if ax::frontmost_pid().is_ok_and(|p| self.own(p).is_none()) {
-                    self.link.log(Kind::Yield, "Held back the model’s computer call until you pause");
-                    self.transcript.note("Not run: there was no screenshot, and the user is busy in the front app. Cube looks again once they pause.");
-                    self.relook();
-                } else {
-                    self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
-                    self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks again once the user is back in an app.");
-                }
+                self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
+                self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks once the user is back in an app.");
             }
         }
     }
@@ -4541,13 +4603,17 @@ impl Engine<'_> {
             None => self.transcript.note(agent::NO_ANSWER),
             Some(a) if a.is_empty() => self.transcript.note_user("The user dismissed the question."),
             Some(a) => {
-                self.settle_in();
+                // A watch stays with its window.
+                if self.sight == Sight::Off {
+                    self.settle_in();
+                }
                 self.transcript.note_user(agent::answered(&a));
                 self.link.log(Kind::User, a);
                 self.dead.clear();
                 self.repeats.clear();
             }
         }
+        self.unread_result |= self.sight == Sight::Off;
         self.look_now(view);
     }
 
@@ -4613,9 +4679,6 @@ impl Engine<'_> {
             return Ok(());
         }
         self.refused = None;
-        if self.ctx.stay && plan.steps.iter().any(|st| st["action"] == "window") {
-            return self.skip(format!("Skipped {steps} ({MOVED})"), format!("Not done. {STAY}"));
-        }
         let window = self.ctx.win.id;
         audit(json!({
             "turn": turn, "said": self.said().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), "model": self.client.model,
@@ -4827,12 +4890,10 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
     }
 }
 
-/// The turn after a shell command that left the view as it was. `acts`, here
-/// and below: the model has `computer`.
-fn same_look_of(others: &str, acts: bool) -> Look {
-    let holds = if acts { ": it and its ids still hold" } else { "" };
+/// The turn after a shell command that left the view as it was.
+fn same_look_of(others: &str) -> Look {
     Look {
-        text: format!("Now {}. The screen hasn't changed so far since your last screenshot{holds}. Go on from the result above.", clock()),
+        text: format!("Now {}. The screen hasn't changed so far since your last screenshot: it and its ids still hold. Go on from the result above.", clock()),
         detail: others.into(),
         id: agent::look_id(),
         ..Look::default()
@@ -4840,9 +4901,8 @@ fn same_look_of(others: &str, acts: bool) -> Look {
 }
 
 /// A chat: what the user said, if anything (else it is for a command's
-/// result), why there is no screenshot (`why`: Cube's own window is in
-/// front), what the tools in `on` can do now, and in Auto window the open
-/// `windows` the model can go to.
+/// result), why there is no screenshot (`why`), what the tools in `on` can do
+/// now, and in Auto window the apps whose `windows` the model can go to.
 fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&str], windows: Option<&str>) -> Look {
     let works = if on.contains(&crate::tools::NAME) { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
     let then = if !said.is_empty() {
@@ -4855,10 +4915,12 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&st
     let woke = woke.map(|w| format!(" {w}.")).unwrap_or_default();
     let desktop = if why.starts_with(LENT) && on.contains(&"computer") {
         " Call computer if you need it yourself: you take it from the agent after its batch, and see the screen on your next look."
+    } else if why == AWAY && on.contains(&"computer") {
+        " You see your window again once the user is back in it or writes."
     } else if windows.is_some() {
-        " The only available desktop action is window."
+        " Only if the task needs the screen, call computer: a window step goes to a listed window, others wait until you see it on your next look."
     } else if on.contains(&"computer") {
-        " Desktop actions must wait until the user returns to an app."
+        " Only if the task needs the screen, call computer: you see it on your next look, and steps wait until then."
     } else {
         ""
     };
@@ -6024,16 +6086,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
-    /// With `computer` off, Cube's own window in front holds nothing back:
-    /// it isn't shown or logged as a hold, also when that is turned off there.
+    /// Without the screen, Cube's own window in front holds nothing back:
+    /// it isn't shown or logged as a hold, also when `computer` is turned off there.
     #[test]
-    fn cubes_own_window_is_no_hold_with_computer_off() {
+    fn cubes_own_window_is_no_hold_without_the_screen() {
         let root = temp("ready");
         let (h, link) = started(&root, Session::Last);
         let mut e = engine(&link);
         let holds = || h.shared.lock().log().iter().filter(|e| e.kind == Kind::Hold).map(|e| e.text.clone()).collect::<Vec<_>>();
         let state = || h.shared.lock().state.clone();
         let own = || Some(TERMINAL_IN_FRONT.to_string());
+        e.hold(own());
+        assert_eq!((state(), holds().len()), (State::Ready(TERMINAL_IN_FRONT.into()), 0));
+        e.set_sight(Sight::Working);
         e.hold(own());
         assert_eq!(state(), State::Held(TERMINAL_IN_FRONT.into()));
         assert_eq!(holds(), [TERMINAL_IN_FRONT]);
@@ -6614,18 +6679,6 @@ mod tests {
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "batch?", false), Some('y'));
     }
 
-    /// A message from a connected app gets a look if focus leaves the app's
-    /// typing box soon after, and a chat only if you stay in it.
-    #[test]
-    fn a_message_waits_for_focus_to_come_back() {
-        let mut checks = 0;
-        assert!(focus_comes_back(|| { checks += 1; checks == 3 }), "the box closed a little later");
-        assert_eq!(checks, 3, "and no longer than that");
-        let t = Instant::now();
-        assert!(!focus_comes_back(|| false), "you're still in it");
-        assert!(t.elapsed() >= FOCUS_BACK);
-    }
-
     /// A frontend's commands follow the same rules whoever sends them.
     #[test]
     fn the_handle_checks_what_it_sends() {
@@ -6674,13 +6727,13 @@ mod tests {
         let system = Frame::new(720, 450, vec![255; 720 * 450 * 4], bounds);
         let mut w = Watch::default();
         w.look_at(&page);
-        assert!(watch_change(w.seen.as_ref(), w.looked.as_ref(), &system).1, "it looks changed small");
-        assert!(!w.confirms(&page));
+        assert!(watch_change(w.seen.as_ref(), w.looked.as_ref(), &system, CHANGED).1, "it looks changed small");
+        assert!(!w.confirms(&page, CHANGED));
         let dialog = shot(&|x, y| if (400..800).contains(&x) && (300..600).contains(&y) { 228 } else if x % 2 == 0 { 255 } else { 0 });
-        assert!(w.confirms(&dialog));
+        assert!(w.confirms(&dialog, CHANGED));
         // A baseline captured small needs no second opinion.
         (w.looked, w.scaled) = (Some(system), false);
-        assert!(w.confirms(&page));
+        assert!(w.confirms(&page, CHANGED));
     }
 
     #[test]
@@ -6919,12 +6972,14 @@ mod tests {
             Frame::new(50, 20, px, ax::Rect { x: 0.0, y: 0.0, w: 50.0, h: 20.0 })
         };
         let (a, b, c) = (sample(0), sample(2), sample(3));
-        assert_eq!(watch_change(None, None, &a), (true, true));
-        assert_eq!(watch_change(Some(&a), Some(&a), &b), (false, false));
-        assert_eq!(watch_change(Some(&b), Some(&a), &sample(2)), (false, false));
-        assert_eq!(watch_change(Some(&b), Some(&a), &c), (false, true));
-        assert_eq!(watch_change(Some(&c), Some(&c), &a), (true, true));
-        assert_eq!(watch_change(Some(&a), None, &sample(0)), (false, true));
+        assert_eq!(watch_change(None, None, &a, CHANGED), (true, true));
+        assert_eq!(watch_change(Some(&a), Some(&a), &b, CHANGED), (false, false));
+        assert_eq!(watch_change(Some(&b), Some(&a), &sample(2), CHANGED), (false, false));
+        assert_eq!(watch_change(Some(&b), Some(&a), &c, CHANGED), (false, true));
+        assert_eq!(watch_change(Some(&c), Some(&c), &a, CHANGED), (true, true));
+        assert_eq!(watch_change(Some(&a), None, &sample(0), CHANGED), (false, true));
+        // While the model watches for something, less is enough.
+        assert_eq!(watch_change(Some(&a), Some(&a), &b, CHANGED_WATCHING), (false, true));
     }
 
     /// What the user said outlasts its look: once the look is dropped, it
@@ -6986,7 +7041,7 @@ mod tests {
 
     #[test]
     fn a_command_that_changed_nothing_brings_no_screenshot() {
-        let look = same_look_of("Other open windows: w2 Files", true);
+        let look = same_look_of("Other open windows: w2 Files");
         assert!(look.jpeg.is_none() && look.preface.is_empty() && look.caption.is_empty());
         assert!(look.text.contains("hasn't changed") && look.text.contains("ids still hold"), "{}", look.text);
         assert_eq!(look.detail, "Other open windows: w2 Files");
@@ -7000,14 +7055,14 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_needs_a_tool_that_works_without_a_screenshot() {
-        assert!(chats(&Config::default().tools_on(), Scope::Window));
-        assert!(chats(&["computer", crate::tools::NAME], Scope::Window), "the shell needs no screen");
-        assert!(!chats(&["computer"], Scope::Window), "only refusals possible");
-        assert!(!chats(&[], Scope::Window));
-        for (t, _) in crate::config::TOOLS {
-            assert_eq!(chats(&[t], Scope::Window), t != "computer", "{t}");
+    fn the_model_takes_the_screen_itself() {
+        let text = |why, on: &[&str], windows| chat_look(&[], None, why, on, windows).text;
+        for windows in [None, Some("w2 Sheets")] {
+            assert!(text(NO_SCREEN, &["computer"], windows).contains("Only if the task needs the screen, call computer"));
         }
+        assert!(!text(AWAY, &["computer"], None).contains("call computer"));
+        let idle = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref(), &Access::default()).to_string().contains("\"watch\"");
+        assert!(idle(&["computer", "idle"]) && !idle(&["idle", crate::tools::NAME]), "with computer off there is nothing to watch");
     }
 
     /// Lab 30: only a change-look right after another change-look arms a
@@ -7073,7 +7128,7 @@ mod tests {
     #[test]
     fn nothing_is_said_of_a_computer_tool_that_is_off() {
         let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).filter(|t| *t != "computer").collect();
-        let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(&["shell"]).text, same_look_of("", false).text];
+        let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(&["shell"]).text];
         for scope in Scope::ALL {
             sent.push(system_prompt(&on, scope, None));
             sent.push(tools(&on, scope, None, "/scratch".as_ref(), &Access::default()).to_string());
@@ -7209,6 +7264,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The model has the screen while it acts or watches, and no longer (lab 83).
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn the_screen_goes_back_once_it_isnt_needed() {
+        let fake = Fake::new(|r| match r["messages"].as_array().unwrap().last().unwrap().to_string() {
+            t if t.contains("] watch it") => Answer::Call("idle", json!({"note": "waiting", "watch": true})),
+            t if t.contains("] wait") => Answer::Call("idle", json!({"note": "waiting", "watch": false})),
+            _ => Answer::Call("tell", json!({"note": "", "message": "hi"})),
+        });
+        let (dir, cfg) = (temp("sight"), fake.config("m"));
+        let (h, rx) = channel();
+        let link = Link::without_gesture(&h, rx);
+        link.open(&cfg, &Start { paused: false, session: Session::New, root: dir.clone() });
+        let mut e = Engine::new(cfg.clone(), &link, link.client(&cfg), None);
+        let parked = link.parked.lock().unwrap().take().unwrap();
+        e.install(parked);
+        let mut after = |had, text: &str| {
+            e.hear(text.into(), 1, vec![]);
+            assert_eq!(e.sight, Sight::Off, "each message starts without it");
+            e.set_sight(had);
+            e.chat(NO_SCREEN).unwrap();
+            e.sight
+        };
+        assert_eq!(after(Sight::Working, "hello"), Sight::Off, "a reply gives it back");
+        assert_eq!(after(Sight::Watching, "hello again"), Sight::Watching, "a watch goes on after a reply");
+        assert_eq!(after(Sight::Watching, "wait"), Sight::Off);
+        assert_eq!(after(Sight::Off, "watch it"), Sight::Watching);
+        let mut off = cfg.clone();
+        off.set_tool("computer", false);
+        e.apply(off);
+        assert_eq!(e.sight, Sight::Off);
+        e.go(None, Instant::now(), vec![]);
+        assert_eq!(e.sight, Sight::Off, "a run takes no screen with computer off");
+        e.apply(cfg);
+        e.go(None, Instant::now(), vec![]);
+        assert_eq!(e.sight, Sight::Working);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Only auto window has `window`, and a chat there can go to one (lab 65).
     #[test]
     fn auto_window_offers_other_windows() {
@@ -7218,9 +7313,8 @@ mod tests {
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
         }
-        let chat = chat_look(&[], None, TERMINAL_IN_FRONT, &["computer"], Some("w2 Sheets · \"Budget\""));
-        assert!(chat.detail.contains("w2 Sheets · \"Budget\""), "it is told what is open");
-        assert!(chats(&["computer"], Scope::Auto), "it can go to a window");
+        let chat = chat_look(&[], None, TERMINAL_IN_FRONT, &["computer"], Some("w2 Sheets"));
+        assert!(chat.detail.contains("w2 Sheets"), "it is told what is open");
     }
 
     /// Only your own doing takes switching away: not a dialog that the app or

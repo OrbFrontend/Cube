@@ -461,7 +461,7 @@ const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
     (Field::Quiet, "Idle time before desktop actions", "How long Cube waits after you stop typing or moving the mouse."),
     (Field::MinLook, "Minimum time between looks", "Space out looks to reduce costs. Cube can still look right after it changes the screen."),
-    (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work."),
+    (Field::BusyLook, "Look interval while active", "How often Cube can look at screen changes while you work, when you asked it to watch."),
     (Field::Notify, "Desktop notifications", cube_core::os::NOTIFY_HELP),
     (Field::Speak, "Speak replies", "Read replies and questions aloud."),
     (Field::Sessions, "Save sessions", "Keep conversations on this computer to continue them later. They include messages, pasted images, replies, window titles and command output, but no screenshots."),
@@ -1244,7 +1244,7 @@ const OPTS: [(Opt, &str, &str); 8] = [
 /// What each always-on tool lets the model do, by its name in `config::TOOLS`.
 fn tool_help(name: &str) -> &'static str {
     match name {
-        "computer" => "Control apps with clicks, keystrokes and gestures.",
+        "computer" => "See and control apps when a request needs it. Off: Cube never sees the screen.",
         "ask" => "Ask a question and wait for your answer.",
         "idle" => "Wait quietly when there’s nothing to do.",
         "tell" => "Send you a short message.",
@@ -1700,7 +1700,7 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         State::Held(why) => ("ON HOLD", Color::Blue, why.clone()),
         State::HeldUntil { until, .. } => ("ON HOLD", Color::Blue, until.clone()),
         State::Ready(why) if why.starts_with(ambient::LENT) => ("READY", Color::Green, format!("Ready for your message. {why}.")),
-        State::Ready(_) => ("READY", Color::Green, "Ready for your message. Watching goes on when you’re in another app.".into()),
+        State::Ready(why) => ("READY", Color::Green, if why == ambient::AWAY { "Ready for your message. Cube looks again once you’re back in the window it works in." } else { "Ready for your message. Cube doesn’t see your screen." }.into()),
         State::Ended(_) => ("ENDED", Color::Blue, "Waiting for your next message.".into()),
         State::WaitingForApp(app) => ("WAITING FOR APP", Color::Blue, format!("Switch back to {app} to continue the plan.")),
         State::Switching(app) => ("SWITCHING", Color::Blue, format!("Switching to {app}.")),
@@ -1710,7 +1710,7 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         }
         State::Pausing => ("PAUSING", Color::Yellow, "Pausing.".into()),
         State::Resuming => ("RESUMING", Color::Green, "Resuming.".into()),
-        State::Watching => ("WATCHING", Color::Green, "Watching for screen changes.".into()),
+        State::Watching => ("WATCHING", Color::Green, "Cube sees the screen, and looks when it changes.".into()),
         State::Yielding => ("WAITING FOR IDLE", Color::Cyan, "Waiting for you to finish typing or using the mouse.".into()),
         State::Looking(view) => ("LOOKING", Color::Magenta, format!("Looking at {view}.")),
         State::Thinking => ("THINKING", Color::Magenta, "Thinking.".into()),
@@ -4362,7 +4362,7 @@ impl App {
             Line::from("Sessions are saved on this computer with your messages, replies, window titles, command output and images you paste, but no screenshots of Cube’s. Turn Save sessions off to keep them in memory only."),
             Line::from(""),
             h("What the model sees"),
-            Line::from("Cube checks for screen changes locally. Each look sends the model a screenshot, screen text, available controls and recent context."),
+            Line::from("Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). Each look sends the model a screenshot, screen text, available controls and recent context."),
             Line::from(""),
             h("Desktop actions"),
             Line::from("Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan."),
@@ -6313,7 +6313,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 30);
         assert!(open.contains("▸ computer   ‹ On ›") && open.contains("shell      Off"), "{open}");
-        assert!(open.contains("Control apps with clicks"), "{open}");
+        assert!(open.contains("See and control apps"), "{open}");
         // Agents, the last row, then shell above it: on.
         press(&mut a, KeyCode::Up);
         assert!(sized(&a, 116, 30).contains("▸ agents     ‹ Off ›"));

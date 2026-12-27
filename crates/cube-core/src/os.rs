@@ -27,7 +27,7 @@ mod imp {
     pub const CODE_HELP: &str = "Let Cube run zsh commands and open image files. By default, commands run in a sandbox. Adjust permissions in Shell access.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
-    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
+    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. While it uses the screen, the titles of all open windows are sent to the model.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Option while dragging (iTerm2), or press ⌘R to turn off mouse reporting (Terminal).";
     /// Marks: done or fine, not so, and a step of a plan.
@@ -57,7 +57,7 @@ mod imp {
     pub const CODE_HELP: &str = "Let Cube run Bash commands (or sh if Bash is unavailable) and open image files. By default, bubblewrap limits commands. Adjust permissions in Shell access.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
     pub const WINDOW_HELP: &str = "Cube captures one app window. Some Wayland desktops supply the shared display instead.";
-    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). The titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
+    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). While it uses the screen, the titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
     /// The TUI takes the mouse: how to select past the edges of a box.
     pub const SELECT_TEXT: &str = "For the terminal’s own selection, hold Shift while dragging.";
     /// Marks: done or fine, not so, and a step of a plan.
@@ -87,7 +87,7 @@ mod imp {
     pub const CODE_HELP: &str = "Let Cube run PowerShell commands and open image files. By default, Cube asks before each command and limits which files it can read and change. Adjust permissions in Shell access.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
-    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
+    pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. While it uses the screen, the titles of all open windows are sent to the model.";
     /// The TUI takes the mouse: how to select past the edges of a box. Shift works in
     /// Windows Terminal only.
     pub const SELECT_TEXT: &str = "Right-click pastes, like Ctrl+V. For the terminal’s own selection, hold Shift while dragging (Windows Terminal).";

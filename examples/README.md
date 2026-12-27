@@ -50,12 +50,12 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `paused` | how | Paused by the user, until they resume |
 | `pausing`, `resuming` | | Switching |
 | `held` | why | Waiting on its own: screen locked, password field, Cube's window in front… |
-| `ready` | why | Cube's or your window is in front and the `computer` tool is off, so nothing is held back: messages are answered, and watching goes on in another app |
+| `ready` | why | Cube doesn't see the screen and needs nothing: messages are answered |
 | `ended` | why | The model ended the conversation; Cube looks again when the user writes. The reason is also logged, as `ended` |
-| `watching` | | Waiting for something worth a look |
+| `watching` | | Cube sees the screen, and waits for something worth a look |
 | `yielding` | | The user is busy; Cube waits for a quiet moment |
 | `looking` | what | A model call with a screenshot |
-| `thinking` | | A model call without a new screenshot, to read what the user wrote in Cube's window or what a shell command gave. What comes of it, a reply or another command, isn't known yet |
+| `thinking` | | A model call without a new screenshot, to read what the user wrote or what a shell command gave. What comes of it, a reply or another command, isn't known yet |
 | `acting` | | Clicking and typing. **Get out of the way** (see below) |
 | `running` | the command | Running a shell command |
 | `approval` | | Waiting on `approval` |

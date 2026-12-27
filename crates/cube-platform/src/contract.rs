@@ -104,6 +104,8 @@ fn contract() {
     let _: bool = screen::is_protected(0);
     // Display captures can leave windows of the given pids out.
     let _: bool = screen::HIDES_WINDOWS;
+    // A window's capture is of the whole display it is on.
+    let _: bool = screen::windows_show_display();
     let ds: Vec<screen::Display> = screen::displays();
     let w = win.unwrap();
     let f: Result<screen::Frame, String> = screen::capture(&w, 1440);

@@ -201,7 +201,7 @@ fn no_older_than(age: Duration, cache: &Mutex<Option<(Instant, Desk)>>, read: im
 /// for where the windows are.
 pub(crate) fn window_pids() -> Vec<i32> {
     match route() {
-        Route::Generic => crate::ax::top_frames().iter().map(|f| f.pid).collect(),
+        Route::Generic => crate::ax::top_frames().iter().map(|f| f.pid).chain([generic::active_window().0]).collect(),
         _ => desk().map(|d| d.windows.iter().map(|w| w.pid).collect()).unwrap_or_default(),
     }
 }

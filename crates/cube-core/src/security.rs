@@ -172,8 +172,16 @@ impl Guard {
     /// Match every rule against the text read on screen.
     pub fn check(&self, seen: &[Seen]) -> Verdict {
         let mut v = Verdict::default();
+        let wraps: Vec<_> = seen.iter().map(|s| wrapped(s, seen)).collect();
         for r in &self.rules {
-            for s in seen {
+            for (s, rest) in seen.iter().zip(&wraps) {
+                if r.until.is_none()
+                    && let Some(parts) = across(&r.pattern, s, rest)
+                {
+                    v.hit(&r.name, r.action);
+                    v.boxes.extend(parts.into_iter().map(pad));
+                    continue;
+                }
                 // A match in the text as read covers just its part of the
                 // line; one found only with spaces taken out, the line.
                 let at = match r.pattern.find(s.text) {
@@ -239,6 +247,61 @@ fn first_line(s: &str) -> &str {
 /// As read, or with the spaces OCR put inside a token taken out.
 fn matches(re: &Regex, text: &str) -> bool {
     re.is_match(text) || (text.contains(char::is_whitespace) && re.is_match(&text.split_whitespace().collect::<String>()))
+}
+
+/// The lines a long token at the end of `s` may go on in: an app wraps it, and
+/// what is left of it alone matches no rule.
+fn wrapped<'a>(s: &Seen, seen: &'a [Seen<'a>]) -> Vec<&'a Seen<'a>> {
+    let mut out: Vec<&Seen> = vec![];
+    let mut at = s.at;
+    while out.len() < 8 && out.last().is_none_or(|l| in_pieces(l.text)) {
+        let down = |c: &Seen| (c.at.y + c.at.h / 2.0) - (at.y + at.h / 2.0);
+        // A wrapped line starts where the one above does, or left of it.
+        let below = |c: &&Seen| {
+            (0.5 * at.h..=2.5 * at.h).contains(&down(c)) && (0.5 * at.h..=2.0 * at.h).contains(&c.at.h) && c.at.x <= at.x + at.h && token_end(c.text)
+        };
+        // In the nearest row, the one closest to it.
+        let Some(row) = seen.iter().filter(below).map(down).min_by(f64::total_cmp) else { break };
+        let Some(c) = seen.iter().filter(below).filter(|c| down(c) <= row + 0.5 * at.h).max_by(|a, b| a.at.x.total_cmp(&b.at.x)) else { break };
+        out.push(c);
+        at = c.at;
+    }
+    out
+}
+
+/// Whether a line's first word may be the rest of a token, not a word or a
+/// setting's name: it has a digit, a dash or a capital inside.
+fn token_end(line: &str) -> bool {
+    let word = line.split_whitespace().next().unwrap_or("");
+    let odd = |(i, c): (usize, char)| c.is_ascii_digit() || matches!(c, '-' | '_') || i > 0 && c.is_uppercase();
+    !word.trim_end_matches('=').contains(['=', ':']) && word.char_indices().any(odd)
+}
+
+/// Whether text is one token, or one in which OCR read a space.
+fn in_pieces(text: &str) -> bool {
+    text.split_whitespace().all(token_end)
+}
+
+/// The lines of a match that goes on from `s` into `rest`, or past a space
+/// that OCR read in it. Whole lines: the part of a token left in one is no
+/// match in the text the model reads.
+fn across(re: &Regex, s: &Seen, rest: &[&Seen]) -> Option<Vec<Rect>> {
+    let compact = |t: &str| t.split_whitespace().collect::<String>();
+    let (mut all, end) = match re.find(s.text) {
+        // One that ends within the line is whole.
+        Some(m) if !in_pieces(&s.text[m.end()..]) => return None,
+        Some(m) => (s.text[..m.end()].to_string() + &compact(&s.text[m.end()..]), m.end()),
+        None if matches(re, s.text) => (compact(s.text), compact(s.text).len()),
+        None => (s.text.to_string(), s.text.len()),
+    };
+    let mut ends = vec![all.len()];
+    for c in rest {
+        all += &if in_pieces(c.text) { compact(c.text) } else { c.text.to_string() };
+        ends.push(all.len());
+    }
+    let m = re.find(&all).filter(|m| m.start() < ends[0] && m.end() > end)?;
+    let lines = ends.iter().take_while(|e| **e < m.end()).count();
+    Some(std::iter::once(s.at).chain(rest.iter().map(|c| c.at)).take(lines + 1).collect())
 }
 
 /// OCR boxes hug the glyphs: a margin keeps their edges hidden too, short
@@ -348,6 +411,34 @@ mod tests {
         assert!(!v.covers(150.0, 610.0) && !v.covers(40.0, 140.0));
         // No END in view: down to the bottom.
         assert!(g.check(&seen[..3]).covers(500.0, 990.0));
+    }
+
+    /// An editor or a terminal breaks a long key over lines (seen in Kate).
+    #[test]
+    fn a_wrapped_token_is_covered_to_its_end() {
+        let g = Guard::new(&rules());
+        fn row(text: &str, y: f64) -> Seen<'_> {
+            Seen { text, at: Rect { x: 100.0, y, w: 300.0, h: 12.0 } }
+        }
+        let key = format!("KEY={}-{}", "sk", "a1B2".repeat(8));
+        let covers = |first: &str, below: &[&str]| {
+            let mut seen = vec![row(first, 100.0)];
+            seen.extend(below.iter().zip(1..).map(|(t, i)| row(t, 100.0 + 17.0 * i as f64)));
+            let v = g.check(&seen);
+            (0..seen.len()).map(|i| v.covers(250.0, 106.0 + 17.0 * i as f64)).collect::<Vec<_>>()
+        };
+        assert_eq!(covers(&key, &["eHOx-Xfq-jQAA", "Zk9", "Component"]), [true, true, true, false]);
+        // Broken so early that neither line alone matches.
+        assert_eq!(covers("sk-ab-", &["a1B2a1B2a1B2a1B2a1B2a1B2"]), [true, true]);
+        // A space that OCR read in it.
+        assert_eq!(covers("sk-ab -a1B2a1B2a1B2a1B2a1B2a1B2", &["eHOx-Xfq", "done"]), [true, true, false]);
+        assert_eq!(covers(&format!("{key} x9Qa"), &["eHOx-Xfq a1B2", "Zk9"]), [true, true, true]);
+        for other in ["Component", "MODEL_NAME=x1", "https://a-b.example/c1", "done"] {
+            assert_eq!(covers(&key, &[other]), [true, false], "{other}");
+        }
+        assert_eq!(covers("nothing here", &["eHOx-Xfq-jQAA"]), [false, false]);
+        // Further down is another paragraph.
+        assert!(!g.check(&[row(&key, 100.0), row("eHOx-Xfq", 150.0)]).covers(250.0, 156.0));
     }
 
     #[test]

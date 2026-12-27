@@ -115,6 +115,12 @@ pub(crate) fn active_window() -> Option<(i32, String)> {
     (w != 0 && pid > 0).then(|| (pid, format!("x11:{w}")))
 }
 
+/// The title of the window with this key of `active_window`'s.
+pub(crate) fn title(key: &str) -> Option<String> {
+    let (x, w) = (x().ok()?, key.strip_prefix("x11:")?.parse().ok()?);
+    x.text(w, x.atoms.wm_name, x.atoms.utf8).or_else(|| x.text(w, AtomEnum::WM_NAME.into(), AtomEnum::ANY))
+}
+
 /// Normal windows and dialogs of the current desktop, front to back.
 pub(crate) fn desk() -> Result<Desk, String> {
     let x = x()?;

@@ -26,7 +26,7 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 ## Notable Features
 
 1. **Task mode**: `cube agent "rename the files on my Desktop by date"`, and Cube works until it's done or needs you
-2. **Always-on mode**: Cube watches quietly, helps when it's useful, and waits while you're busy
+2. **Always-on mode**: Cube works beside you, sees the screen only when your request needs it, and waits while you're busy
 3. **Talk to it anytime**: type a message in the terminal, or press Ctrl+T and speak. Ctrl+V pastes an image into your message, and so does dropping an image file on the terminal. Cube can say its replies out loud. Type `/` to choose a command: `/compact`, `/clear`, `/cd`, `/rewind`, `/agents`, `/resume`, `/model` or `/help`. Before your first message, `/cd` changes the folder Cube works in: type part of a folder's name to find it. After a reply, the empty message box suggests your next message: press → to use it, or turn **Suggest messages** off in Settings
 4. **Window or screen**: work in the window in front, let Cube switch between your open windows (**Auto window** in Settings; it stops switching when you go to another window yourself, until you write again), or look at a whole display
 5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, and security rules black out secrets such as private keys and API tokens before the model sees the screen
