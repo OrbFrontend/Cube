@@ -244,7 +244,7 @@ impl Places {
             frames,
             home: std::env::home_dir().map(real).filter(|h| h.parent().is_some()),
             closed,
-            cube: std::env::current_exe().ok().and_then(|p| canonical(&p).ok()),
+            cube: cube_dirs::exe().ok().and_then(|p| canonical(&p).ok()),
             vars: std::env::vars_os().collect(),
         }
     }

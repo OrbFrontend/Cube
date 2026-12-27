@@ -3,6 +3,7 @@
 //! variables (HOME, APPDATA), each falls back to the temporary folder.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// A variable that names a folder, if set and not empty.
 fn var(name: &str) -> Option<PathBuf> {
@@ -11,6 +12,13 @@ fn var(name: &str) -> Option<PathBuf> {
 
 fn home() -> PathBuf {
     var("HOME").unwrap_or_else(std::env::temp_dir)
+}
+
+/// The cube that runs, with links followed. Found once, and `main` asks first:
+/// after an update replaced the file, Linux calls the running one "(deleted)".
+pub fn exe() -> Result<PathBuf, String> {
+    static EXE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("finding where cube is: {e}"))).clone()
 }
 
 /// Settings, what you said, the logs and saved looks (debug mode). macOS:
@@ -64,4 +72,29 @@ pub fn make_private(dir: &std::path::Path) -> std::io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Command;
+
+    /// An update by another Cube replaces the file of this one: a copy of this
+    /// test asks, is deleted, and asks again.
+    #[test]
+    fn cube_is_found_after_its_file_was_replaced() {
+        const COPY: &str = "CUBE_TEST_COPY";
+        if std::env::var_os(COPY).is_some() {
+            let exe = super::exe().unwrap();
+            std::fs::remove_file(&exe).unwrap();
+            assert!(std::env::current_exe().and_then(std::fs::canonicalize).is_err());
+            assert_eq!(super::exe(), Ok(exe));
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        let copy = me.with_file_name(format!("cube-dirs-copy-{}", std::process::id()));
+        std::fs::copy(&me, &copy).unwrap();
+        let ran = Command::new(&copy).args(["--exact", "tests::cube_is_found_after_its_file_was_replaced"]).env(COPY, "1").output().unwrap();
+        let _ = std::fs::remove_file(&copy);
+        assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("1 passed"), "{ran:?}");
+    }
 }

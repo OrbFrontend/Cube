@@ -341,7 +341,7 @@ pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
     let (downs, ups) = events.split_at(events.len() / 2);
     send_keys(downs)?;
     let since = crate::watch::now();
-    cube_frame::input::keep_down(hold.max(TAP), || crate::watch::user_key_since(since) || crate::watch::cancelled());
+    cube_frame::input::keep_down(hold.max(TAP), || crate::watch::user_key_since(since) || crate::watch::cancelled_since(since));
     release(ups)?;
     sleep(Duration::from_millis(30));
     Ok(())

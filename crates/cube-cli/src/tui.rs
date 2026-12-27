@@ -2310,9 +2310,10 @@ impl App {
         // The engine stops within a moment once its waits end. A wait nothing
         // interrupts mustn't keep the terminal from you: a last resort, and
         // the log says when it was needed.
-        let exe = updated.clone();
+        let (exe, voice) = (updated.clone(), self.voice.clone());
         std::thread::spawn(move || {
             std::thread::sleep(QUIT_GRACE);
+            voice.end();
             match exe {
                 // On Windows this waits for good if Cube has restarted.
                 Some(exe) => restart(&exe),
@@ -2358,7 +2359,13 @@ impl App {
             match k.code {
                 KeyCode::Enter | KeyCode::Esc => {
                     let reply = std::mem::take(&mut self.reply);
-                    let _ = self.cube.reply_with(&if k.code == KeyCode::Esc { String::new() } else { reply.value() }, &self.pasted);
+                    let text = if k.code == KeyCode::Esc { String::new() } else { reply.value() };
+                    // It closed just now: what you wrote isn't lost.
+                    if self.cube.reply_with(&text, &self.pasted).is_err() && !text.trim().is_empty() {
+                        let had = self.input.value();
+                        self.input.set(&if had.is_empty() { text } else { format!("{had} {text}") });
+                        self.flash = yellow("The question closed before your answer was sent. It’s in the message box: press Enter to send it as a message.");
+                    }
                     self.forget_images();
                 }
                 code => match scroll_step(code, self.asked.get_mut().rows) {
@@ -5334,6 +5341,19 @@ mod tests {
             assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t.is_empty()));
         }
         assert!(!a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    /// On the way to another session no answer is taken: it goes in the message box.
+    #[test]
+    fn an_answer_too_late_is_kept_in_the_message_box() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.input.set("Hi.");
+        a.shared.lock().state = State::Question("Which file?".into());
+        type_text(&mut a, "Notes");
+        a.cube.new_session().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::New(_))));
+        press_keys(&mut a, [KeyCode::Enter]);
+        assert!(rx.try_recv().is_err() && a.input.value() == "Hi. Notes");
     }
 
     /// A draft typed for a question answered elsewhere isn't sent to the next one.

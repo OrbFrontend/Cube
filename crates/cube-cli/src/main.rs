@@ -917,6 +917,8 @@ fn main() {
     // Die quietly on a closed pipe (`cube ax dump | head`) instead of panicking.
     #[cfg(unix)]
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    // Before an update by another Cube can replace the file.
+    let _ = cube_dirs::exe();
     platform::init();
     let code = match run() {
         Ok(()) => 0,

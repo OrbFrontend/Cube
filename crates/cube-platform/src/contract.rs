@@ -150,6 +150,7 @@ fn contract() {
     let _: bool = watch::start();
     let t: u64 = watch::now();
     let _: bool = watch::cancelled();
+    let _: bool = watch::cancelled_since(t);
     // While set, input is Cube's own (tier 3 borrows the cursor).
     let _: () = watch::set_borrowing(true);
     let _: bool = watch::user_input_since(t);

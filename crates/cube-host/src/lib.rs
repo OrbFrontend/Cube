@@ -36,7 +36,7 @@ pub fn start(cfg: &Config) -> (Host, Link) {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        self.voice.stop();
+        self.voice.end();
         // `_serving` goes next, closing the socket.
     }
 }

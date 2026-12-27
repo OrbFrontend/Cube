@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
+static LAST_CANCEL_MS: AtomicU64 = AtomicU64::new(0);
 static BORROWING: AtomicBool = AtomicBool::new(false);
 static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_KEY_MS: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +36,7 @@ pub fn saw_input(ms: u64) {
 pub fn saw_key(esc: bool) {
     let t = now();
     if esc {
-        CANCELLED.store(true, Relaxed);
+        LAST_CANCEL_MS.store(t, Relaxed);
         LAST_ESC_MS.store(t, Relaxed);
     }
     LAST_KEY_MS.store(t, Relaxed);
@@ -67,14 +67,21 @@ pub fn saw_pause_modifier() {
 /// A pause shortcut of the desktop's, which also stops a task.
 pub fn saw_pause_shortcut() {
     PAUSE_TAPS.fetch_add(1, Relaxed);
-    CANCELLED.store(true, Relaxed);
+    LAST_CANCEL_MS.store(now(), Relaxed);
 }
 
 // ---- what Cube asks ------------------------------------------------------------
 
-/// Esc (or the pause shortcut) was pressed since the run started.
+/// Esc (or the pause shortcut) was pressed since the run started. It stays so:
+/// only for a task, which that ends. Always-on Cube goes on, and what it does
+/// next asks `cancelled_since`.
 pub fn cancelled() -> bool {
-    CANCELLED.load(Relaxed)
+    LAST_CANCEL_MS.load(Relaxed) > 0
+}
+
+/// The same after `since_ms`.
+pub fn cancelled_since(since_ms: u64) -> bool {
+    LAST_CANCEL_MS.load(Relaxed) > since_ms
 }
 
 /// Bracket Cube's own borrowed-cursor actions so they don't count as the user's.
@@ -120,4 +127,28 @@ pub fn esc_since(since_ms: u64) -> bool {
 /// How many times the user made the pause gesture.
 pub fn pause_taps() -> u64 {
     PAUSE_TAPS.load(Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::keep_down;
+    use std::time::{Duration, Instant};
+
+    /// Always-on Cube goes on after an Esc: only one pressed during a hold ends it.
+    #[test]
+    fn an_esc_ends_the_hold_it_came_in_and_no_later_one() {
+        let hold = |during: fn()| {
+            let (since, start) = (now(), Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+            during();
+            keep_down(Duration::from_millis(200), || user_key_since(since) || cancelled_since(since));
+            start.elapsed() >= Duration::from_millis(200)
+        };
+        for cancel in [|| saw_key(true), saw_pause_shortcut] {
+            assert!(!hold(cancel));
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(hold(|| {}) && cancelled(), "a task still sees it");
+        }
+    }
 }

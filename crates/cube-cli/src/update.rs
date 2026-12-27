@@ -140,12 +140,6 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     }
 }
 
-/// The cube that runs, with links followed: what an update replaces. Found
-/// before replacing it: on Linux the running one is "(deleted)" after.
-fn installed_exe() -> Result<PathBuf, String> {
-    std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("finding where cube is: {e}"))
-}
-
 /// One update at a time, across Cubes, in a scratch folder of Cube's own (in
 /// the data folder, open to this user only). What an update that was stopped
 /// left there goes when the next one starts, and this one's when it ends.
@@ -260,7 +254,7 @@ fn commit(staged: Vec<Staged>) -> Result<(), String> {
 /// Remove the old files an update kept beside cube (`keep`): those still in
 /// use by a Cube that hasn't quit stay until the next time.
 fn tidy() {
-    let Ok(exe) = installed_exe() else { return };
+    let Ok(exe) = cube_dirs::exe() else { return };
     let (Some(dir), Some(exe)) = (exe.parent(), exe.file_name()) else { return };
     let names: Vec<String> = [Some(exe.to_string_lossy().into_owned()), LIBRARY.map(String::from)].into_iter().flatten().collect();
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -309,7 +303,7 @@ impl Release {
 
 /// Download, check and install `r`, returning the cube it replaced.
 fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
-    let target = installed_exe()?;
+    let target = cube_dirs::exe()?;
     let dir = target.parent().ok_or_else(|| format!("{} has no folder", target.display()))?.to_path_buf();
     let lock = Lock::take()?;
     // Another Cube may have installed this one, or a newer one, since this one started.

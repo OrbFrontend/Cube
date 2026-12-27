@@ -346,7 +346,7 @@ impl Focus {
                     self.press(k)?;
                     if !down.is_zero() {
                         let since = watch::now();
-                        cube_frame::input::keep_down(down, || watch::user_key_since(since) || watch::cancelled());
+                        cube_frame::input::keep_down(down, || watch::user_key_since(since) || watch::cancelled_since(since));
                     }
                     // Never wait for a focus read with a repeating key down.
                     // The last key may itself change focus (Return, Ctrl+O).

@@ -105,6 +105,8 @@ struct Facts {
     /// The model's context in tokens, once asked: None inside if the
     /// endpoint's model list doesn't say.
     context: Option<Option<u64>>,
+    /// The model list took too long: it isn't asked for the context before then.
+    list_again: Option<Instant>,
     /// The most tokens the model writes in one reply, where that list says.
     output: Option<u64>,
     /// How long its last tool calls took to begin, latest last.
@@ -128,6 +130,11 @@ fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
     let slowest = took.iter().max().filter(|_| took.len() >= *PACE.start());
     (attempt < 3).then(|| slowest.map_or(QUIET, |s| (*s * 4).max(PATIENCE)) * attempt)
 }
+
+/// How long a look waits for the model list once the reply is there.
+const LIST_GRACE: Duration = Duration::from_secs(3);
+/// When a list that took too long is asked for again.
+const LIST_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
@@ -897,16 +904,19 @@ impl Client {
             let reply = self.answer(messages, tools, words);
             return (reply, self.load(&self.model).context.flatten());
         }
+        let replied: Mutex<Option<Instant>> = Mutex::default();
         std::thread::scope(|s| {
-            let context = s.spawn(|| self.context_tokens());
-            (self.answer(messages, tools, words), context.join().unwrap())
+            let context = s.spawn(|| self.context_unless(|| replied.lock().unwrap().is_some_and(|t| t.elapsed() >= LIST_GRACE)));
+            let reply = self.answer(messages, tools, words);
+            *replied.lock().unwrap() = Some(Instant::now());
+            (reply, context.join().unwrap())
         })
     }
 
     /// Model ids the endpoint lists, sorted. Models an endpoint says can't
     /// take images (OpenRouter lists input modalities) are left out.
     pub fn list_models(&self) -> Result<Vec<String>, String> {
-        let (r, data) = self.model_entries().map_err(|e| e.why)?;
+        let (r, data) = self.model_entries(|| false).map_err(|e| e.why)?;
         let dialect = Dialect::of(&r.url);
         let mut ids: Vec<String> = data
             .iter()
@@ -924,18 +934,34 @@ impl Client {
     /// before what the model takes: llama.cpp's `context_length` is its
     /// training size, often far more than the server holds (`meta.n_ctx`).
     pub fn context_tokens(&self) -> Option<u64> {
-        if let Some(known) = self.load(&self.model).context {
-            return known;
+        self.context_unless(|| false)
+    }
+
+    /// `context_tokens`, given up once `late` says so.
+    fn context_unless(&self, late: impl Fn() -> bool) -> Option<u64> {
+        let known = self.load(&self.model);
+        if let Some(context) = known.context {
+            return context;
         }
-        let (context, output) = match self.model_entries() {
+        if known.list_again.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        let asked = Instant::now();
+        let (context, output) = match self.model_entries(late) {
             Ok((r, data)) => {
                 let dialect = Dialect::of(&r.url);
                 let entry = data.iter().find(|m| m["id"].as_str().is_some_and(|id| dialect.normalize_model_id(id.trim()) == self.model));
                 (entry.and_then(context_of), entry.and_then(output_of))
             }
             Err(e) if e.answered => (None, None),
-            // Stopped, or the endpoint out of reach: asked again next time.
-            Err(_) => return None,
+            // Stopped, or the endpoint out of reach: asked again next time. One
+            // that hangs would hold up every look, so not at the next.
+            Err(_) => {
+                if self.stopped().is_none() && asked.elapsed() >= LIST_GRACE {
+                    self.update(&self.model, |f| f.list_again = Some(Instant::now() + LIST_AGAIN));
+                }
+                return None;
+            }
         };
         self.update(&self.model, |f| (f.context, f.output) = (Some(context), output));
         context
@@ -943,7 +969,8 @@ impl Client {
 
     /// The endpoint's model list as it answers it, and the route that did.
     /// Walks the same routes as a request and remembers the one that answers.
-    fn model_entries(&self) -> Result<(Route, Vec<Value>), NoList> {
+    /// `late`: no longer worth waiting for.
+    fn model_entries(&self, late: impl Fn() -> bool) -> Result<(Route, Vec<Value>), NoList> {
         let learned = self.load("").route;
         let mut seen = std::collections::HashSet::new();
         let mut last = None;
@@ -959,7 +986,7 @@ impl Client {
             };
             let (get, headers) = (url.clone(), self.headers(&r, r.auth));
             let (status, text) = self
-                .exchange(|_| false, |_| {}, move |http, _| {
+                .exchange(|_| late(), |_| {}, move |http, _| {
                     let mut req = http.get(&get).config().timeout_global(Some(Duration::from_secs(20))).build();
                     for (k, v) in headers {
                         req = req.header(k, v);
@@ -1582,6 +1609,33 @@ mod tests {
         let (c, server) = serve("/v1", vec![(200, words("", "stop")), (200, words(" ", "stop"))]);
         assert!(c.reply(&turn(), &json!([])).unwrap_err().contains("empty reply"));
         server.join().unwrap();
+    }
+
+    /// The reply is there, the model list never comes: the look goes on, and
+    /// the next one doesn't ask for the list again.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_model_list_that_hangs_holds_up_no_look() {
+        let (c, server) = stub("/v1", |listener| {
+            let (mut held, mut replies) = (vec![], 0);
+            while replies < 2 {
+                let mut reader = accept(&listener);
+                if read_request(&mut reader).0.starts_with("GET") {
+                    held.push(reader);
+                } else {
+                    answer(&mut reader, 200, &tool("idle"));
+                    replies += 1;
+                }
+            }
+            held.len()
+        });
+        for within in [LIST_GRACE + Duration::from_secs(3), LIST_GRACE] {
+            let start = Instant::now();
+            let (call, context) = c.call_for_look(&turn(), &json!([]), false);
+            assert_eq!((call.unwrap().name.as_str(), context), ("idle", None));
+            assert!(start.elapsed() < within, "{:?}", start.elapsed());
+        }
+        assert_eq!(server.join().unwrap(), 1);
     }
 
     /// Asked the same way again, it would run into the same limit.

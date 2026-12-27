@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use cube_frame::watch::{borrowing, saw_click, saw_input, saw_key, saw_pause_modifier};
-pub use cube_frame::watch::{cancelled, esc_since, now, pause_taps, set_borrowing, user_click_since, user_input_since, user_key_since};
+pub use cube_frame::watch::{cancelled, cancelled_since, esc_since, now, pause_taps, set_borrowing, user_click_since, user_input_since, user_key_since};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,

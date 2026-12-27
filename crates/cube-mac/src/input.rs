@@ -67,7 +67,7 @@ fn post_key(pid: i32, src: &CGEventSource, code: u16, flags: CGEventFlags, text:
     let (press, release) = (make(true)?, make(false)?);
     post(Route::Pid(pid), press);
     let since = crate::watch::now();
-    cube_frame::input::keep_down(down, || crate::watch::user_key_since(since) || crate::watch::cancelled());
+    cube_frame::input::keep_down(down, || crate::watch::user_key_since(since) || crate::watch::cancelled_since(since));
     post(Route::Pid(pid), release);
     sleep(Duration::from_millis(8));
     Ok(())

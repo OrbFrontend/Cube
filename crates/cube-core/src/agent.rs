@@ -446,10 +446,15 @@ pub(crate) fn audit_shell(mut entry: Value, ran: Option<&mut crate::tools::Ran>)
 /// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`,
 /// capped by `config::open_log`).
 pub(crate) fn audit(entry: Value) {
-    use std::io::Write;
     if let Some(mut f) = crate::config::open_log("audit.jsonl") {
-        let _ = writeln!(f, "{entry}");
+        let _ = write_line(&mut f, &entry);
     }
+}
+
+/// In one write: agents and other Cubes add lines at the same time, and only
+/// a write is kept whole.
+fn write_line(f: &mut impl std::io::Write, entry: &Value) -> std::io::Result<()> {
+    f.write_all(format!("{entry}\n").as_bytes())
 }
 
 /// How many looks `save_look` keeps.
@@ -2356,7 +2361,7 @@ fn type_text(pid: i32, text: &str, soft: bool) -> Result<(), String> {
     for (i, line) in lines.iter().enumerate() {
         let typed = |e: String| if i == 0 { e } else { format!("{e} ({i} of {} lines were typed)", lines.len()) };
         if i > 0 {
-            if platform::watch::cancelled() || platform::watch::user_key_since(since) {
+            if platform::watch::cancelled_since(since) || platform::watch::user_key_since(since) {
                 return Err(typed("the user pressed a key; stopped typing".into()));
             }
             input::key_combo(pid, SOFT_BREAK, Duration::ZERO).map_err(typed)?;
@@ -3654,6 +3659,24 @@ pub(crate) mod tests {
         let shown = |i: usize| if i == 0 { 0 } else { shows[(i - 1).min(shows.len() - 1)] };
         assert_eq!((before.rgba()[0] / 50, frame.rgba()[0] / 50), (shown(i - 1), shown(i)));
         ((frame.rgba()[0] / 50, settled, now.get().as_millis() as u64, taken.get()), held.get())
+    }
+
+    /// Agents and other Cubes write to the same file: only a write is kept whole.
+    #[test]
+    fn a_line_of_the_audit_log_is_one_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.push(b.into());
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = Writes(vec![]);
+        write_line(&mut w, &json!({"tool": "shell", "args": {"command": "echo \"a\nb\""}})).unwrap();
+        assert!(w.0.len() == 1 && w.0[0].iter().filter(|b| **b == b'\n').count() == 1 && w.0[0].ends_with(b"\n"));
     }
 
     #[test]

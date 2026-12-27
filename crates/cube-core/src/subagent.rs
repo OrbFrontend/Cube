@@ -404,11 +404,19 @@ impl Hub {
         let (hub, agent) = (Arc::downgrade(self), agent.cloned());
         Arc::new(move |question, over| {
             let hub = hub.upgrade()?;
-            let was = agent.as_ref().map(|a| std::mem::replace(&mut a.book().doing, Doing::Approval));
+            // It may end, or be stopped, before the command that asks has:
+            // what it does by then stays.
+            let was = agent.as_ref().and_then(|a| {
+                let mut b = a.book();
+                (!b.doing.ended()).then(|| std::mem::replace(&mut b.doing, Doing::Approval))
+            });
             hub.publish();
             let answer = hub.ask(agent.as_deref(), ApprovalScope::Network, question, over);
             if let (Some(a), Some(was)) = (&agent, was) {
-                a.book().doing = was;
+                let mut b = a.book();
+                if b.doing == Doing::Approval {
+                    b.doing = was;
+                }
             }
             hub.publish();
             answer
@@ -821,7 +829,21 @@ impl Hub {
 
     /// Give the agent a thread.
     fn launch(self: &Arc<Self>, agent: &Arc<Agent>) {
-        let mut b = agent.book();
+        self.launch_in(agent, &mut agent.book());
+        self.publish();
+    }
+
+    /// The same for whoever has its `Book`.
+    fn launch_in(self: &Arc<Self>, agent: &Arc<Agent>, b: &mut Book) {
+        // One left behind (`wait_for`) is saved again, from here on.
+        if !b.store.saves() {
+            let dir = self.shared.lock().agents_dir();
+            b.store = AgentStore::new(dir.as_deref(), agent.n);
+            let Book { state, store, parked, .. } = &mut *b;
+            if let Some(t) = parked {
+                store.save(t, state, true);
+            }
+        }
         b.run += 1;
         b.stop = None;
         agent.stopping.store(false, Ordering::SeqCst);
@@ -836,8 +858,6 @@ impl Hub {
         if let Err(e) = thread {
             b.end(agent, Status::Failed, Some(format!("couldn't be started: {e}")));
         }
-        drop(b);
-        self.publish();
     }
 
     /// From the main agent.
@@ -846,16 +866,14 @@ impl Hub {
             return Err("`text` is empty".into());
         }
         if to.eq_ignore_ascii_case("all") {
-            let running = self.running();
-            if running.is_empty() {
+            let sent: Vec<_> = self.all().into_iter().filter(|a| self.deliver(a, "", text)).collect();
+            if sent.is_empty() {
                 return Err("no agent is at work".into());
             }
-            running.iter().for_each(|a| self.deliver(a, "", text));
-            return Ok(format!("Sent to {}.", names(&running)));
+            return Ok(format!("Sent to {}.", names(&sent)));
         }
         let agent = self.known(to)?;
-        if agent.running() {
-            self.deliver(&agent, "", text);
+        if self.deliver(&agent, "", text) {
             return Ok(format!("Sent. {} reads it in its next turn.", agent.name));
         }
         self.able()?;
@@ -863,7 +881,8 @@ impl Hub {
         if agent.book().parked.is_none() {
             return Err(format!("{} is still ending the call it was stopped in. Try again in a moment", agent.name));
         }
-        self.deliver(&agent, "", text);
+        let at = self.put_in_inbox(&mut agent.book(), "", text);
+        self.log_message(&agent, "", text, at);
         self.launch(&agent);
         Ok(format!("Agent {} goes on where it left off. Its result comes in a later turn, by itself.", agent.name))
     }
@@ -875,16 +894,27 @@ impl Hub {
         })
     }
 
-    /// Put a message in an agent's inbox, on disk at once. `from` is empty for
-    /// the main agent.
-    fn deliver(&self, to: &Agent, from: &str, text: &str) {
-        let at = clock::now_ms();
-        {
+    /// Send an agent at work a message, which it reads in its next turn, also
+    /// if it was about to end (`Worker::finish`). False: it has ended.
+    fn deliver(&self, to: &Agent, from: &str, text: &str) -> bool {
+        let sent = {
             let mut b = to.book();
-            b.state.inbox.push(Message { at, from: from.into(), text: text.into() });
-            let Book { state, store, .. } = &mut *b;
-            store.save_state(state);
-        }
+            let on = b.meta.status == Status::Running;
+            on.then(|| self.put_in_inbox(&mut b, from, text))
+        };
+        sent.map(|at| self.log_message(to, from, text, at)).is_some()
+    }
+
+    /// Put a message in an agent's inbox, on disk at once: when. `from` is
+    /// empty for the main agent.
+    fn put_in_inbox(&self, b: &mut Book, from: &str, text: &str) -> u64 {
+        let at = clock::now_ms();
+        b.state.inbox.push(Message { at, from: from.into(), text: text.into() });
+        b.store.save_state(&b.state);
+        at
+    }
+
+    fn log_message(&self, to: &Agent, from: &str, text: &str, at: u64) {
         let who = if from.is_empty() { "main" } else { from };
         self.log(to, Entry::new(clock::time(at), Kind::Agent, format!("{who} → {}: {text}", to.name)));
     }
@@ -1287,6 +1317,7 @@ impl Worker {
         let turns = self.agent.book().state.turns;
         let cost = Some(self.agent.book().state.cost).filter(|c| *c > 0.0).map(|c| format!(", ${c:.2}")).unwrap_or_default();
         let at = format!("({}, {turns} turn{}{cost})", now(), if turns == 1 { "" } else { "s" });
+        let by_itself = matches!(end, End::Finished(..) | End::GaveUp(_));
         let (status, shown, report) = match end {
             End::Finished(summary, evidence) => {
                 let cited = evidence.iter().map(|(look, shows)| format!("\nLook {look}: {shows}")).collect::<String>();
@@ -1306,7 +1337,14 @@ impl Worker {
         b.parked = Some(transcript);
         // One that was left behind has ended already.
         if b.meta.status == Status::Running && b.run == run {
-            b.end(&agent, status, report);
+            // A message came since `done`. Whoever sent it was told that it
+            // is read, so it never ends in between.
+            if by_itself && !b.state.inbox.is_empty() && b.stop.is_none() && !hub.abort.load(Ordering::SeqCst) {
+                b.meta.unread.extend(report.map(|r| format!("AGENT {} {r}\nIt goes on: a message came as it ended.", agent.name)));
+                hub.launch_in(&agent, &mut b);
+            } else {
+                b.end(&agent, status, report);
+            }
         }
         drop(b);
         hub.publish();
@@ -2083,19 +2121,17 @@ impl Worker {
             self.hub.tell_main(&self.agent, &says);
             ("Sent to the main agent.".to_string(), None)
         } else if to.eq_ignore_ascii_case("all") {
-            let others: Vec<_> = self.hub.running().into_iter().filter(|a| a.name != me).collect();
-            others.iter().for_each(|a| self.hub.deliver(a, &me, &says));
+            let others: Vec<_> = self.hub.all().into_iter().filter(|a| a.name != me && self.hub.deliver(a, &me, &says)).collect();
             self.hub.tell_main(&self.agent, &says);
             (format!("Sent to {}.", others.iter().map(|a| a.name.as_str()).chain(["the main agent"]).collect::<Vec<_>>().join(", ")), None)
         } else {
             let other = match self.hub.known(&to) {
                 Ok(a) if a.name == me => return self.refuse("Not sent: that is you".into()),
-                Ok(a) if !a.running() => return self.refuse(format!("Not sent: {} has ended. Ask the main agent if you need it", a.name)),
+                Ok(a) if !self.hub.deliver(&a, &me, &says) => return self.refuse(format!("Not sent: {} has ended. Ask the main agent if you need it", a.name)),
                 Ok(a) => a,
                 Err(_) if to.eq_ignore_ascii_case("user") => return self.refuse("Not sent: only the main agent talks to the user".into()),
                 Err(why) => return self.refuse(format!("Not sent: {why}")),
             };
-            self.hub.deliver(&other, &me, &says);
             (format!("Sent to {}.", other.name), Some(other))
         };
         self.failures = 0;
@@ -2404,6 +2440,76 @@ mod tests {
         assert!(h.agent_log("greeter", (0, 0)).new.iter().any(|e| e.kind == Kind::Look), "its turns are only in its own");
         assert!(h.shared.lock().agents[0].context.is_some_and(|(used, most)| 0 < used && used < most));
         assert_eq!(h.shared.lock().agents[0].doing, Doing::Ended(Status::Finished));
+    }
+
+    /// One that didn't stop in time is no longer kept; sent on, it is again,
+    /// with all it did.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_agent_left_behind_is_saved_again_once_it_goes_on() {
+        let fake = Fake::new(|r| match (told(r).contains("go on"), turn(r)) {
+            (false, _) => Answer::Silence,
+            (true, 0) => Answer::Call(tools::NAME, json!({"command": "echo one"})),
+            (true, _) => done("all of it"),
+        });
+        let (_root, h, link, _over) = cube("left-behind", &fake.with_agents());
+        h.say("hello").unwrap();
+        start(&link, "a");
+        let a = link.agents.find("a").unwrap();
+        until("it asks", || fake.asked().len() == 1);
+        link.agents.stop_all("test", Duration::ZERO);
+        until("its thread ends", || a.book().parked.is_some());
+        link.agents.read(link.agents.unread());
+        assert!(says(&link, "a", "go on").contains("goes on where it left off"));
+        result(&link, "a", Status::Finished);
+        let dir = h.shared.lock().agents_dir().expect("sessions are saved");
+        let (mut saved, damaged) = sessions::load_agents(&dir);
+        let (meta, state) = { let b = a.book(); (b.meta.clone(), b.state.turns) };
+        assert!(damaged.is_empty(), "{damaged:?}");
+        assert_eq!((saved[0].state.turns, saved[0].meta.status), (state, Status::Finished));
+        assert_eq!(saved[0].meta.unread, meta.unread, "what was read isn't heard again");
+        assert!(saved[0].transcript.checkpoint().to_string().contains("echo one"));
+    }
+
+    /// Whoever is told that a message is read, isn't told wrong.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_message_as_an_agent_ends_is_read() {
+        let fake = Fake::new(|_| done("x"));
+        let (_root, h, link, _over) = cube("message-at-end", &fake.with_agents());
+        h.say("hello").unwrap();
+        for i in 0..30 {
+            let (name, text) = (format!("a{i}"), format!("also do {i}."));
+            start(&link, &name);
+            let a = link.agents.find(&name).unwrap();
+            // It said that it is done, and is about to end.
+            until("it finishes", || a.book().log.iter().any(|e| e.text.contains("finished: x")));
+            let said = says(&link, &name, &text);
+            assert!(said.starts_with("Sent.") || said.contains("goes on where it left off"), "{said}");
+            until("it ends", || !a.running());
+            assert!(a.book().state.inbox.is_empty() && fake.asked().iter().any(|r| told(r).contains(&text)), "{said}");
+        }
+    }
+
+    /// Stopped while its command waits for your answer about a host: it has
+    /// ended, whatever it did before.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_question_about_a_host_brings_no_ended_agent_back() {
+        let fake = Fake::new(|_| done("x"));
+        let (_root, _h, link, _over) = cube("host-at-end", &fake.with_agents());
+        start(&link, "a");
+        result(&link, "a", Status::Finished);
+        let a = link.agents.find("a").unwrap();
+        let ask = link.agents.asks_hosts(Some(&a));
+        let running = Doing::Running("curl".into());
+        a.book().doing = running.clone();
+        assert_eq!(ask("Reach example.com?", &|| a.book().doing == Doing::Approval), None);
+        assert_eq!(a.book().doing, running, "it goes on with its command");
+        assert_eq!(ask("Reach example.com?", &|| { a.book().doing = Doing::Ended(Status::Stopped); true }), None);
+        assert_eq!(a.book().doing, Doing::Ended(Status::Stopped));
+        ask("Reach example.com?", &|| true);
+        assert_eq!(a.book().doing, Doing::Ended(Status::Stopped));
     }
 
     #[test]

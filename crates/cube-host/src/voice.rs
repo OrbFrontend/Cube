@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use cube_core::ambient::{self, Entry, Handle, Hearing, Kind};
 use cube_core::config::Config;
@@ -32,6 +33,8 @@ struct Inner {
     may_download: AtomicBool,
     /// The voice is no longer wanted: its threads end.
     stopped: AtomicBool,
+    /// The thread that speaks.
+    mouth: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Clone, Default)]
@@ -63,9 +66,13 @@ pub fn start(cube: Handle, cfg: &Config) -> Voice {
     let ear = voice.clone();
     std::thread::spawn(move || ear.ear(asks));
     let mouth = voice.clone();
-    std::thread::spawn(move || mouth.mouth());
+    let mouth = std::thread::spawn(move || mouth.mouth());
+    *voice.0.mouth.lock().unwrap() = Some(mouth);
     voice
 }
+
+/// How long quitting waits for the voice to fall silent.
+const ENDS_WITHIN: Duration = Duration::from_millis(500);
 
 const TO_DOWNLOAD: &str = "Whisper has to be downloaded first (250 MB)";
 
@@ -141,7 +148,7 @@ fn listen<M: Send>(
 impl Voice {
     fn new(cube: Handle, cfg: &Config) -> (Self, Receiver<()>) {
         let (listen, asks) = mpsc::channel();
-        let inner = Inner { cube, settings: Mutex::new(Settings::of(cfg)), listen, done: AtomicBool::new(false), hush: AtomicBool::new(false), may_download: AtomicBool::new(false), stopped: AtomicBool::new(false) };
+        let inner = Inner { cube, settings: Mutex::new(Settings::of(cfg)), listen, done: AtomicBool::new(false), hush: AtomicBool::new(false), may_download: AtomicBool::new(false), stopped: AtomicBool::new(false), mouth: Mutex::default() };
         (Self(Arc::new(inner)), asks)
     }
 
@@ -185,6 +192,19 @@ impl Voice {
         self.0.hush.store(true, Ordering::SeqCst);
         self.0.done.store(true, Ordering::SeqCst);
         let _ = self.0.listen.send(());
+    }
+
+    /// `stop`, and wait until nothing is said any more, at most `ENDS_WITHIN`:
+    /// the system voice is a process of its own, and would talk on after Cube.
+    pub fn end(&self) {
+        self.stop();
+        let mouth = self.0.mouth.lock().unwrap();
+        let Some(mouth) = mouth.as_ref() else { return };
+        mouth.thread().unpark();
+        let since = Instant::now();
+        while !mouth.is_finished() && since.elapsed() < ENDS_WITHIN {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn log(&self, kind: Kind, text: String) {
@@ -298,7 +318,8 @@ impl Voice {
         let board = &self.0.cube.shared;
         let (mut version, mut seen) = (board.version(), board.lock().log_end());
         while !self.0.stopped.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(100));
+            // `end` wakes it.
+            std::thread::park_timeout(Duration::from_millis(100));
             if board.version() == version {
                 continue;
             }
@@ -365,6 +386,17 @@ mod tests {
 
     fn said(n: usize) -> Vec<f32> {
         vec![0.1; n]
+    }
+
+    /// Quitting waits for the thread that speaks, and no longer than it takes.
+    #[test]
+    fn ending_the_voice_ends_the_thread_that_speaks() {
+        let (cube, _link) = ambient::channel();
+        let voice = start(cube, &Config::default());
+        let since = Instant::now();
+        voice.end();
+        assert!(since.elapsed() < ENDS_WITHIN);
+        assert!(voice.0.mouth.lock().unwrap().as_ref().unwrap().is_finished());
     }
 
     #[test]

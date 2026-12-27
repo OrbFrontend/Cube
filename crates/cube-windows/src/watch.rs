@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use cube_frame::watch::{borrowing, last_input_ms, saw_click, saw_input, saw_key, saw_pause_modifier};
 pub(crate) use cube_frame::watch::begin_warp;
-pub use cube_frame::watch::{cancelled, esc_since, now, pause_taps, set_borrowing, user_click_since, user_input_since, user_key_since};
+pub use cube_frame::watch::{cancelled, cancelled_since, esc_since, now, pause_taps, set_borrowing, user_click_since, user_input_since, user_key_since};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN};

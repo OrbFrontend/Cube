@@ -433,6 +433,12 @@ impl Shared {
         self.next_approval();
     }
 
+    /// Whether an answer would reach a question. On the way to another session
+    /// it wouldn't: what you send then is for that one.
+    fn question_open(&self) -> bool {
+        matches!(self.state, State::Question(_)) && !self.store().leaving()
+    }
+
     /// Cube's own question comes before any approval: one that is shown goes
     /// back in line, and none comes until the question is closed.
     fn next_approval(&mut self) {
@@ -967,7 +973,7 @@ impl Handle {
 
     /// Whether Cube is asking you a question now.
     pub fn question_open(&self) -> bool {
-        matches!(self.shared.lock().state, State::Question(_))
+        self.shared.lock().question_open()
     }
 
     /// Answer Cube's open question; empty declines it. Only to an open
@@ -978,17 +984,25 @@ impl Handle {
 
     /// `reply`, with the images whose markers are in the text.
     pub fn reply_with(&self, text: &str, images: &[Pasted]) -> Result<(), String> {
+        const CLOSED: &str = "no question is open";
         if !self.question_open() {
-            return Err("no question is open".into());
+            return Err(CLOSED.into());
         }
         let (text, images) = self.keep(text.trim(), images);
+        // Sent under the lock that closes the question: what is taken here,
+        // `put_question` still reads.
+        let s = self.shared.lock();
+        if !s.question_open() {
+            return Err(CLOSED.into());
+        }
         self.send(Cmd::Reply(text, images))
     }
 
     /// What you typed or said, where it belongs: the answer to an open
     /// question, else a message.
     pub fn input(&self, text: &str) -> Result<(), String> {
-        if self.question_open() { self.reply(text) } else { self.say(text).map(drop) }
+        // It may close just now: then it is a message.
+        if self.question_open() && self.reply(text).is_ok() { Ok(()) } else { self.say(text).map(drop) }
     }
 
     /// Answer the approval `id` with `choice`, one of its keys (any case).
@@ -4649,29 +4663,25 @@ impl Engine<'_> {
         if self.notify(Notice::Question) {
             session::notify("Cube has a question", q);
         }
-        let mut paused = false;
-        let reply = loop {
+        let (mut paused, mut closed) = (false, None);
+        let mut reply = loop {
             if self.link.pause.is_on() {
                 paused = true;
                 break None;
             }
             if self.link.leaving() {
-                self.transcript.note("Not answered: the user closed this session.");
-                return;
+                closed = Some("Not answered: the user closed this session.");
+                break None;
             }
             if watch::esc_since(since) {
                 break Some(String::new());
             }
             match self.link.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Reply(line, images)) => {
-                    let line = self.link.store(|s| s.add_images(line.trim(), images));
-                    self.answered.extend(images::mentioned(&line));
-                    break Some(line);
-                }
+                Ok(Cmd::Reply(line, images)) => break Some(self.reply_text(&line, images)),
                 Ok(Cmd::Quit) => {
                     self.quit = true;
-                    self.transcript.note("Not answered: the user closed Cube.");
-                    return;
+                    closed = Some("Not answered: the user closed Cube.");
+                    break None;
                 }
                 Ok(c) => self.link.deferred.lock().unwrap().push(c),
                 Err(RecvTimeoutError::Timeout) if !self.link.shared.lock().input_closed || self.link.apps_connected() => overlay::pump(0.01),
@@ -4680,11 +4690,32 @@ impl Engine<'_> {
         };
         self.link.set_state(State::Watching);
         self.link.shared.lock().next_approval();
-        match reply {
-            None if paused => {
-                self.transcript.note("Not answered: the user paused Cube.");
-                self.sync_pause();
+        // No reply is taken from here on. One that was, as the question closed
+        // or after the first, counts as well.
+        while let Ok(c) = self.link.rx.try_recv() {
+            match c {
+                Cmd::Reply(line, images) => {
+                    let line = self.reply_text(&line, images);
+                    reply = Some(reply.into_iter().chain([line]).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n"));
+                }
+                c => self.link.deferred.lock().unwrap().push(c),
             }
+        }
+        if let Some(why) = closed {
+            match reply.filter(|a| !a.is_empty()) {
+                Some(a) => {
+                    self.transcript.note_user(agent::answered(&a));
+                    // On the way to another session, the log may already be that one's.
+                    if !self.link.leaving() {
+                        self.link.log(Kind::User, a);
+                    }
+                }
+                None => self.transcript.note(why),
+            }
+            return;
+        }
+        match reply {
+            None if paused => self.transcript.note("Not answered: the user paused Cube."),
             None => self.transcript.note(agent::NO_ANSWER),
             Some(a) if a.is_empty() => self.transcript.note_user("The user dismissed the question."),
             Some(a) => {
@@ -4698,8 +4729,18 @@ impl Engine<'_> {
                 self.repeats.clear();
             }
         }
+        if paused {
+            self.sync_pause();
+        }
         self.unread_result |= self.sight == Sight::Off;
         self.look_now(view);
+    }
+
+    /// A reply as the conversation has it, with its images in the session.
+    fn reply_text(&mut self, line: &str, images: Vec<Pasted>) -> String {
+        let line = self.link.store(|s| s.add_images(line.trim(), images));
+        self.answered.extend(images::mentioned(&line));
+        line
     }
 
     /// Cube's terminal has focus: what Cube shows there is in view. (A
@@ -5201,6 +5242,36 @@ mod tests {
 
     fn request(e: &Engine) -> String {
         serde_json::to_string(&e.transcript.messages(&e.client, "sys", &Look::default())).unwrap()
+    }
+
+    /// A reply counts if it was taken before the question closed. After that it
+    /// is turned down, and what you type is for the session you go to.
+    #[test]
+    fn a_reply_as_the_session_is_left_is_not_lost() {
+        cube!(root, h, link, e, "reply-leaving", Last);
+        link.pause.set(false, "test");
+        takes(&mut e, h.say("one"));
+        reads(&mut e, "ask");
+        link.set_state(State::Question("Which file?".into()));
+        h.reply("the blue one").unwrap();
+        h.new_session().unwrap();
+        assert!(!h.question_open() && h.reply("too late").is_err());
+        h.input("for the new one").unwrap();
+        e.put_question("Which file?", None, 0);
+        assert!(!h.question_open() && request(&e).contains("the blue one"));
+        e.handle_cmds();
+        assert_eq!(e.unread().iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["for the new one"]);
+        assert!(!request(&e).contains("the blue one") && !texts(&h).iter().any(|t| t.contains("the blue one")));
+        // Two before Cube reads the first, and one as you pause.
+        takes(&mut e, h.say("two"));
+        reads(&mut e, "ask");
+        link.set_state(State::Question("Which file?".into()));
+        for part in ["the red", "", "one"] {
+            h.reply(part).unwrap();
+        }
+        link.pause.set(true, "test");
+        e.put_question("Which file?", None, 0);
+        assert!(request(&e).contains("the red\\none"), "{}", request(&e));
     }
 
     /// Out of credits: Cube waits with everything as it was, shows what the

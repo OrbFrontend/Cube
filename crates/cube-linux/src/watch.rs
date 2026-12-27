@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use cube_frame::watch::{self as seen, saw_input};
-pub use cube_frame::watch::{cancelled, now, pause_taps};
+pub use cube_frame::watch::{cancelled, cancelled_since, now, pause_taps};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
