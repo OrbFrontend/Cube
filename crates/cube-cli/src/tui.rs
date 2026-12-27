@@ -1307,9 +1307,7 @@ fn tool_help(name: &str) -> &'static str {
     match name {
         "computer" => "See and control apps when a request needs it. Off: Cube never sees the screen.",
         "ask" => "Ask a question and wait for your answer.",
-        "idle" => "Wait quietly when there’s nothing to do.",
-        "tell" => "Send you a short message.",
-        "end" => "Stop watching when the task is done, until you write again.",
+        "idle" => "Wait, keep watching the screen, and set or cancel a timer.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
         cube_core::subagent::TOOL => "Start background agents that work on tasks of their own while Cube goes on. Each makes its own model calls, so this costs more. They have a shell if it is on, and take turns on screen unless Capture scope is Active window. They use at most 80 % of the hourly budget.",
         _ => "",
@@ -6747,7 +6745,7 @@ mod tests {
     #[test]
     fn tools_panel_turns_each_tool_on_and_off() {
         let (mut a, rx) = app_with(settings(Field::Tools));
-        shows(&sized(&a, 116, 30), &["computer, ask, idle, tell, end"], &["Shell commands"]);
+        shows(&sized(&a, 116, 30), &["computer, ask, idle"], &["Shell commands"]);
         press(&mut a, KeyCode::Enter);
         shows(&sized(&a, 116, 30), &["▸ computer   ‹ On ›", "shell      Off", "See and control apps"], &[]);
         // Agents, the last row, then shell above it: on.
@@ -6763,7 +6761,7 @@ mod tests {
         tap(&mut a, "idle   ");
         assert!(!a.cfg.tool_on("idle"));
         // All off but one: that one stays.
-        for name in ["computer", "ask", "tell", "end"] {
+        for name in ["computer", "ask"] {
             a.panel = Some(Panel { sel: TOOLS.iter().position(|t| t.0 == name).unwrap(), ..Panel::new(PanelOf::Tools) });
             press(&mut a, KeyCode::Enter);
         }

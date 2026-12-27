@@ -173,8 +173,9 @@ impl Default for Config {
 
 /// The always-on tools, in the order the model is given them, and whether
 /// each is on until you change it. `agents` stands for three
-/// (`subagent::main_tools`).
-pub const TOOLS: [(&str, bool); 7] = [("computer", true), ("ask", true), ("idle", true), ("tell", true), ("end", true), (crate::tools::NAME, false), (crate::subagent::TOOL, false)];
+/// (`subagent::main_tools`). None is needed to write to the user: the
+/// model's words do that.
+pub const TOOLS: [(&str, bool); 5] = [("computer", true), ("ask", true), ("idle", true), (crate::tools::NAME, false), (crate::subagent::TOOL, false)];
 
 /// Where a key in use came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -1025,10 +1026,10 @@ mod tests {
     #[test]
     fn tools_keep_only_changes_and_read_the_old_shell_switch() {
         let mut c = Config::default();
-        assert_eq!(c.tools_on(), ["computer", "ask", "idle", "tell", "end"]);
+        assert_eq!(c.tools_on(), ["computer", "ask", "idle"]);
         c.set_tool("idle", false);
         c.set_tool(crate::tools::NAME, true);
-        assert_eq!(c.tools_on(), ["computer", "ask", "tell", "end", crate::tools::NAME]);
+        assert_eq!(c.tools_on(), ["computer", "ask", crate::tools::NAME]);
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["tools"], serde_json::json!({"idle": false, "shell": true}));
         assert!(json.get("code_tools").is_none());

@@ -65,8 +65,8 @@ impl Failure {
 /// How a run ended, as Cube saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The model says the goal is met (task: `done` whose evidence passed
-    /// the check; always-on: `end`). Whether it is, the lab's check decides.
+    /// The model says the goal is met (`done` whose evidence passed the
+    /// check). Whether it is, the lab's check decides.
     Finished,
     /// `None`: needs triage.
     Failed(Option<Failure>),

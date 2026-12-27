@@ -61,8 +61,8 @@ use crate::images::{Pasted, marker};
 use crate::subagent::Status;
 
 /// The version of these files. A Cube opens no newer one. 2 is 1 as builds
-/// from source wrote it for a while.
-const VERSION: u64 = 2;
+/// from source wrote it for a while. 3 has replies in words alone, without a call.
+const VERSION: u64 = 3;
 const CONTEXT: &str = "context.jsonl";
 const HISTORY: &str = "history.jsonl";
 const IMAGES: &str = "images";
@@ -124,7 +124,7 @@ pub(crate) struct State {
     pub wake: Option<Wake>,
     /// Where the next shell command starts.
     pub folder: Option<String>,
-    /// Why the model ended the conversation.
+    /// Why the conversation stopped until you write (`State::Ended`).
     pub ended: Option<String>,
     /// A shell command that goes on while the model does something else: when
     /// it started, as the model knows it.

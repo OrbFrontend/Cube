@@ -2685,7 +2685,7 @@ impl Task<'_> {
         let messages = self.transcript.messages(&self.client, &self.system, &look);
         self.repeats.look(started);
         let t0 = Instant::now();
-        let (result, context) = self.client.call_for_look(&messages, &self.tools);
+        let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
         drop(messages);
         save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen), None);
         // Cancelled while the model thought: the answer, if one came, isn't

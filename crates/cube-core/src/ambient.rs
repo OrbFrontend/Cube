@@ -79,11 +79,15 @@
 //! in the same conversation for the message you may want to send next
 //! (`Engine::suggest`). The TUI shows it in the empty message box.
 //!
-//! Only the model ends the conversation, by calling `end` with a reason once
-//! every request is finished and nothing is left to watch for. The reason
-//! is shown as a reply, and Cube looks and spends nothing until you write
-//! again. Without it every change on screen would cost a
-//! look for good.
+//! What the model writes is what you read (`words`): beside a call it goes on,
+//! and in words alone it hands the turn to you. Nothing else is needed to
+//! write to you, so it has no tool for that. Only where the request forces a
+//! call (`Options::must_call`) does `TELL` carry the words.
+//!
+//! Nothing ends a conversation: once the work is done, words hand the turn to
+//! you, end a watch, and Cube looks and spends nothing until you write or a
+//! wake, command or agent brings the model back. A `wake` in 0 minutes cancels
+//! the one that is set.
 
 use std::cell::OnceCell;
 use std::collections::VecDeque;
@@ -131,7 +135,7 @@ pub enum Kind {
     /// The other files it touched.
     Files,
     Tell,
-    /// Why the model ended the conversation.
+    /// Why the model ended the conversation, in sessions from when it could.
     End,
     Yield,
     Hold,
@@ -244,7 +248,8 @@ pub enum State {
     Ready(String),
     /// Held until something in particular happens: why, and what it waits for.
     HeldUntil { why: String, until: String },
-    /// The model ended the conversation, for this reason: no looks until you write.
+    /// The conversation stopped, for this reason: no looks until you write.
+    /// You rewound it, or the model ended it when it still could.
     Ended(String),
     /// Nothing new on screen, or waiting for the next look.
     Watching,
@@ -761,7 +766,7 @@ pub enum Cmd {
 /// What a connected app shows the user itself: Cube doesn't notify for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Notice {
-    /// `tell`, and the conversation ending.
+    /// What the model writes to you.
     Reply,
     Question,
     Approval,
@@ -780,11 +785,25 @@ pub struct Character {
 }
 
 impl Character {
-    /// The expression in a call's arguments, as the pet spells it. None for
-    /// one it didn't list: models leave it out or make one up (lab 66).
+    /// The face a message starts with ("[glad] Hi."), as the pet spells it,
+    /// and the message without it. Other brackets are the message's own.
+    fn face<'a>(&self, text: &'a str) -> (Option<String>, &'a str) {
+        let tag = text.trim_start().strip_prefix('[').and_then(|t| t.split_once(']'));
+        match tag.and_then(|(said, rest)| Some((self.listed(said)?, rest.trim_start()))) {
+            Some((face, rest)) if !rest.is_empty() => (Some(face), rest),
+            _ => (None, text),
+        }
+    }
+
+    /// The expression in a question's arguments.
     fn expression(&self, args: &Value) -> Option<String> {
-        let said = args["expression"].as_str()?.trim();
-        self.expressions.iter().find(|e| e.eq_ignore_ascii_case(said)).cloned()
+        self.listed(args["expression"].as_str()?)
+    }
+
+    /// This expression as the pet spells it. None for one it didn't list:
+    /// models leave it out or make one up (lab 66).
+    fn listed(&self, said: &str) -> Option<String> {
+        self.expressions.iter().find(|e| e.eq_ignore_ascii_case(said.trim())).cloned()
     }
 }
 
@@ -1609,10 +1628,13 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
         });
         lines.push("You see the screen only from your call of computer until you use another tool. Take it only when the task needs it: the user's other work is private.".into());
     }
-    lines.push("Read FROM THE USER first. Follow earlier requests until changed. Don't repeat replies or actions for the same event.".into());
-    lines.push(agent::RULES.into());
-    if has("tell") {
-        lines.push("Use tell for answers, requested findings or blockers.".into());
+    lines.push("Read FROM THE USER first. Follow earlier requests until changed. Answer and act on each event once.".into());
+    if has(TELL) {
+        lines.push(agent::RULES.into());
+        lines.push("Use tell for everything you write to the user: answers, requested findings, blockers. It hands the turn to them, so finish the work first.".into());
+    } else {
+        lines.push("Each look, call one tool or reply in words. The user reads all you write outside tools.".into());
+        lines.push("To say something and keep working, write it beside your next call. Words alone hand the turn to the user: reply that way once the work is done or blocked. A result or timer you wait for still brings you back.".into());
     }
     if has("ask") {
         lines.push(agent::ASK.into());
@@ -1620,13 +1642,11 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
     if has("computer") {
         lines.push(agent::POINTING.into());
     }
-    if has("end") {
-        lines.push("Use end once all requests are complete. Never end while anything remains to watch, maintain or wait for.".into());
-    }
     if has("idle") {
-        lines.push("Use idle while waiting for an event or when no other tool applies.".into());
+        lines.push("Use idle to wait for an event, or when a look needs neither words nor action.".into());
         if has("computer") {
-            lines.push("To wait for something on screen, call idle with watch true: you then see the window again whenever it changes, until you call idle without it or the user writes.".into());
+let words = if has(TELL) { "" } else { ", reply in words alone" };
+            lines.push(format!("To wait for something on screen, call idle with watch true: you then see the window again whenever it changes, until you use another tool{words} or the user writes. To report something and keep watching, write it beside idle with watch true."));
         }
     }
     let waking: Vec<_> = ["idle", "computer"].into_iter().filter(|t| has(t)).collect();
@@ -1634,26 +1654,38 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
         lines.push(subagent::PROMPT.into());
     }
     if !waking.is_empty() {
-        lines.push(format!("On {}, you can set wake to check later even if the screen stays still. A new wake replaces the previous one.", waking.join(" or ")));
+        lines.push(format!("On {}, you can set wake to check later even if the screen stays still. A new wake replaces the previous one, and minutes 0 cancels it. Cancel a wake once its purpose is met.", waking.join(" or ")));
     }
-    if let Some(Character { name, persona, .. }) = character {
+    if let Some(Character { name, persona, expressions }) = character {
         lines.push(format!("\nSpeak to the user as {name}. This character affects only your wording. The rules above still determine what to do and when to speak.\n\n{name}:\n{persona}"));
+        if !expressions.is_empty() {
+            let faces = expressions.iter().map(|e| format!("[{e}]")).collect::<Vec<_>>().join(" ");
+            lines.push(format!("\nStart each message to the user with {name}'s face while saying it, one of: {faces}"));
+        }
     }
     lines.join("\n")
 }
 
-/// The text the model wrote beside its call (or before it, when it was asked
-/// again for one), unless it only repeats the `tell` message (lab 44: a model
-/// answered in prose, then called `end` saying it had answered).
-fn prose_to_show(call: &cube_llm::ToolCall) -> Option<&str> {
+/// The tool that carries the model's words where the request forces a call
+/// (`Options::must_call`). Everywhere else they need none, and it isn't there.
+const TELL: &str = "tell";
+
+/// What a reply says to the user, as one message: its words, alone or beside
+/// a call, and those `TELL` carries.
+fn words(call: &cube_llm::ToolCall) -> Option<String> {
     let text = call.text.trim();
-    let repeat = call.name == "tell" && call.args["message"].as_str().is_some_and(|m| m.trim() == text);
-    (!text.is_empty() && !repeat).then_some(text)
+    let carried = if call.name == TELL && !call.cut_off { call.args["message"].as_str().unwrap_or("").trim() } else { "" };
+    let parts: Vec<&str> = [text, carried].into_iter().filter(|s| !s.is_empty()).collect();
+    match parts[..] {
+        [] => None,
+        [a, b] if a == b => Some(a.into()),
+        _ => Some(parts.join("\n\n")),
+    }
 }
 
 /// The schemas of the tools in `on` (names from `config::TOOLS`), in that
-/// list's order; `computer` has `window` only in Auto window, and what is
-/// said to the user takes one of the character's expressions, if it has any.
+/// list's order, and `TELL` if it is there; `computer` has `window` only in
+/// Auto window, and a question takes one of the character's expressions, if it has any.
 /// `work` is the shell's folder for temporary files, `access` what it may do.
 fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access) -> Value {
     let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name) && *name != subagent::TOOL).map(|&(name, _)| match name {
@@ -1661,14 +1693,13 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
         "ask" => agent::ask_tool(),
         "idle" => json!({"type":"function","function":{"name":"idle","description":"Wait without acting.",
             "parameters":{"type":"object","required":["note"],"properties":{"note":{"type":"string","description":"One brief observation."}}}}}),
-        "tell" => json!({"type":"function","function":{"name":"tell","description":"Show the user a short message.",
-            "parameters":{"type":"object","required":["note","message"],"properties":{"note":{"type":"string"},"message":{"type":"string","minLength":1}}}}}),
-        "end" => json!({"type":"function","function":{"name":"end","description":"Stop looking until the user writes again.",
-            "parameters":{"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1,
-                "description":"Tell the user why no further looks are needed."}}}}}),
         crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work, access),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
+    if on.contains(&TELL) {
+        out.push(json!({"type":"function","function":{"name":TELL,"description":"Write to the user and hand them the turn.",
+            "parameters":{"type":"object","required":["message"],"properties":{"message":{"type":"string","minLength":1}}}}}));
+    }
     if on.contains(&crate::tools::NAME) {
         out.push(crate::tools::view_schema());
     }
@@ -1678,7 +1709,7 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
     // A timer the model sets on its own call (lab 24: as a separate tool
     // it lost to `idle`; as a field Haiku set it whenever it mattered).
     let wake = json!({"type":"object","required":["minutes","check"],
-        "properties":{"minutes":{"type":"number","description":"0.1–120 minutes"},"check":{"type":"string","description":"what to check or do then"}}});
+        "properties":{"minutes":{"type":"number","description":"0.1–120 minutes. 0 cancels the wake"},"check":{"type":"string","description":"what to check or do then"}}});
     for tool in &mut out {
         if matches!(tool["function"]["name"].as_str(), Some("computer" | "idle")) {
             tool["function"]["parameters"]["properties"]["wake"] = wake.clone();
@@ -1694,9 +1725,9 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
     if let Some(c) = character.filter(|c| !c.expressions.is_empty()) {
         for tool in &mut out {
             let f = &mut tool["function"];
-            if matches!(f["name"].as_str(), Some("tell" | "ask")) {
+            if f["name"] == "ask" {
                 f["parameters"]["properties"]["expression"] = json!({"type":"string","enum":c.expressions,"description":format!("{}'s face while saying it", c.name)});
-                f["parameters"]["required"].as_array_mut().expect("both name what they need").push("expression".into());
+                f["parameters"]["required"].as_array_mut().expect("it names what it needs").push("expression".into());
             }
         }
     }
@@ -1711,8 +1742,7 @@ const USER_KEPT: usize = 10;
 fn missing_text(name: &str, args: &Value) -> Option<&'static str> {
     let key = match name {
         "ask" => "question",
-        "tell" => "message",
-        "end" => "reason",
+        TELL => "message",
         _ => return None,
     };
     args[key].as_str().is_none_or(|s| s.trim().is_empty()).then_some(key)
@@ -2032,7 +2062,7 @@ struct Engine<'a> {
     /// Settle look: (view, when), armed by a look in a stretch of change;
     /// any other look first disarms it.
     settle: Option<(u32, Instant)>,
-    /// The model ended the conversation, for this reason: hold until you write.
+    /// The conversation stopped, for this reason (`State::Ended`): hold until you write.
     ended: Option<String>,
     /// Where a run goes: the last app you were in that Cube may act on (pid, name).
     target: Option<(i32, String)>,
@@ -2944,27 +2974,7 @@ impl Engine<'_> {
         }
     }
 
-    /// The model calls `end`: no more looks, wakes or settle looks until you
-    /// write. A call without a reason ends nothing.
-    fn end(&mut self, reason: &str) {
-        let reason = reason.trim();
-        debug_assert!(!reason.is_empty());
-        (self.wake, self.woke, self.settle) = (None, None, None);
-        self.publish_wake();
-        self.ended = Some(reason.to_string());
-        // Right after a reply, what that one led to still fits.
-        self.replied |= self.suggesting.is_none();
-        let mut entry = crate::triage::Outcome::Finished.json(reason);
-        (entry["ts"], entry["mode"], entry["turns"]) = (json!(agent::now_secs()), json!("ambient"), json!(self.turn));
-        agent::audit(entry);
-        self.link.log(Kind::End, reason);
-        if self.notify(Notice::Reply) {
-            session::notify("Cube ended the conversation", reason);
-        }
-        self.transcript.note("Ended. Cube looks again only when the user writes.");
-    }
-
-    /// You wrote: an ended conversation goes on.
+    /// You wrote: a conversation that stopped goes on.
     fn reopen(&mut self) {
         self.settle_in();
         self.ended = None;
@@ -3149,9 +3159,22 @@ impl Engine<'_> {
         (s.said, s.unread, s.rewind_points) = (said, self.inbox.len(), points);
     }
 
-    /// The model asked to look again later: replaces any earlier wake.
+    /// The model asked to look again later: replaces any earlier wake. In 0
+    /// minutes, it only cancels that.
     fn set_wake(&mut self, wake: &Value) {
         let Some(minutes) = wake["minutes"].as_f64().filter(|m| m.is_finite()) else { return };
+        if minutes <= 0.0 {
+            let cancelled = self.wake.take();
+            self.publish_wake();
+            self.transcript.note(match &cancelled {
+                Some(w) => format!("The wake for {} is cancelled.", w.at()),
+                None => "No wake was set.".into(),
+            });
+            if let Some(w) = cancelled {
+                self.link.log(Kind::Info, format!("wake at {} cancelled", w.at()));
+            }
+            return;
+        }
         let minutes = minutes.clamp(WAKE_MIN, 120.0);
         let check = wake["check"].as_str().unwrap_or("").trim().to_string();
         let wake = Wake { due: now_ms() + (minutes * 60_000.0) as u64, check, late: false };
@@ -3227,7 +3250,7 @@ impl Engine<'_> {
     }
 
     /// The tools the model has: those on in settings, the shell only once
-    /// it could start.
+    /// it could start, and `TELL` where every reply has to be a call.
     fn tools_on(&self) -> Vec<&'static str> {
         let mut on = self.cfg.tools_on();
         if self.ctx.opts.code.is_none() {
@@ -3235,6 +3258,9 @@ impl Engine<'_> {
         }
         if self.no_desktop {
             on.retain(|t| *t != "computer");
+        }
+        if !on.is_empty() && self.client.options.must_call() {
+            on.push(TELL);
         }
         on
     }
@@ -3679,8 +3705,8 @@ impl Engine<'_> {
             if own && due && self.run.is_none() && !self.tools_on().is_empty() {
                 let chatted = self.chat(&e);
                 self.compact();
-                // Unless the chat ended the conversation, or you paused meanwhile.
-                if self.ended.is_none() && !self.paused {
+                // Unless you paused meanwhile.
+                if !self.paused {
                     self.link.set_state(self.held_state(e));
                 }
                 chatted?;
@@ -4060,7 +4086,7 @@ impl Engine<'_> {
         self.repeats.look(started);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        let (result, context) = self.client.call_for_look(&messages, &tools);
+        let (result, context) = self.client.call_for_look(&messages, &tools, !self.client.options.must_call());
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
         if self.link.leaving() || self.link.wanted() {
@@ -4152,18 +4178,21 @@ impl Engine<'_> {
         }
         let acts = matches!(call.name.as_str(), "computer" | "ask") || crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
         let expression = self.character.as_ref().and_then(|c| c.expression(&call.args));
-        // What the model wrote outside its tools was said to you too.
-        let prose = prose_to_show(&call);
-        if !matches!(call.name.as_str(), "idle" | "end") || prose.is_some() {
+        let words = words(&call);
+        if call.name != "idle" || words.is_some() {
             self.drop_suggestion();
         }
-        if let Some(text) = prose {
+        if let Some(said) = &words {
+            let (face, text) = self.character.as_ref().map_or((None, said.as_str()), |c| c.face(said));
             self.replied = !acts;
-            self.link.tell(text, None);
+            self.link.tell(text, face);
             if !acts && self.notify(Notice::Reply) {
                 session::notify("Cube", text);
             }
-            self.transcript.note("Your text was shown to the user.");
+            // Words alone have no result: that they were read goes without saying.
+            if !call.is_words() {
+                self.transcript.note("Your text was shown to the user.");
+            }
         }
         let note = call.args["note"].as_str().unwrap_or("").trim();
         let line = || format!("{note}  ({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
@@ -4173,6 +4202,15 @@ impl Engine<'_> {
             // In Cube's own window no look comes: another chat.
             self.unread_result = shot.is_none();
             self.refuse(CUT_OFF, &agent::cut_off(&call), view);
+            return Ok(());
+        }
+        // Words, and no more to do: your turn, and the screen is yours again.
+        if let Some(said) = words.filter(|_| call.is_words() || call.name == TELL) {
+            self.refused = None;
+            self.ctx.release_cursor();
+            self.ctx.leave_zoom("you handed control back");
+            self.set_sight(Sight::Off);
+            self.circles(TELL, &json!({"message": said}), (), Duration::ZERO);
             return Ok(());
         }
         // Only the tools it was given: one that's off is refused, and it hears why.
@@ -4217,7 +4255,7 @@ impl Engine<'_> {
             self.follow_up = true;
             return self.skip(format!("Held back the model’s {} call (you wrote meanwhile)", call.name), WROTE_BEFORE);
         }
-        if matches!(call.name.as_str(), "idle" | "tell" | "end") {
+        if call.name == "idle" {
             self.ctx.release_cursor();
             self.ctx.leave_zoom("you handed control back");
         }
@@ -4225,7 +4263,7 @@ impl Engine<'_> {
             "computer" => {}
             // Left out, it goes on seeing what it saw: nothing else might wake it.
             "idle" if call.args["watch"].as_bool().unwrap_or(self.sight != Sight::Off) && self.tools_on().contains(&"computer") => self.set_sight(Sight::Watching),
-            "idle" | "end" => self.set_sight(Sight::Off),
+            "idle" => self.set_sight(Sight::Off),
             _ if self.sight == Sight::Working => self.set_sight(Sight::Off),
             _ => {}
         }
@@ -4236,30 +4274,9 @@ impl Engine<'_> {
                 }
                 self.link.agents.main_done();
                 self.transcript.note("ok");
-                if call.args["wake"].is_object() {
+                if self.wake.is_some() && call.args["wake"].is_object() {
                     self.repeats.fresh();
                 }
-            }
-            "tell" => {
-                let msg = call.args["message"].as_str().unwrap_or("").to_string();
-                self.link.tell(&msg, expression);
-                self.replied = true;
-                let notify = self.notify(Notice::Reply);
-                if notify {
-                    session::notify("Cube", &msg);
-                }
-                self.transcript.note(if notify { "Shown to the user, and as a notification." } else { "Shown to the user." });
-                self.circles("tell", &call.args, (), Duration::ZERO);
-            }
-            // Its result would never be read.
-            "end" if self.job.is_some() => self.transcript.note("Not ended: a shell command is still running. Cube goes on when it ends."),
-            "end" if self.link.agents.unfinished().is_some() => {
-                let names = self.link.agents.unfinished().unwrap_or_default();
-                self.transcript.note(format!("Not ended: agents still work or have something to tell you ({names}). You hear from them by themselves. To end now, stop them first."));
-            }
-            "end" => {
-                self.link.agents.main_done();
-                self.end(call.args["reason"].as_str().unwrap_or(""));
             }
             "ask" => {
                 self.ctx.release_cursor();
@@ -5158,7 +5175,7 @@ mod tests {
         cube!(root, h, link, e, "refused", Last);
         let up = Arc::new(AtomicBool::new(false));
         let serves = up.clone();
-        let fake = Fake::new(move |_| if serves.load(Ordering::SeqCst) { Answer::Call("tell", json!({"message": "Hi."})) } else { Answer::Refused(402) });
+        let fake = Fake::new(move |_| if serves.load(Ordering::SeqCst) { Answer::Words("Hi.") } else { Answer::Refused(402) });
         e.apply(fake.config("m"));
         takes(&mut e, h.say("hello"));
         e.chat(TERMINAL_IN_FRONT).unwrap();
@@ -5208,7 +5225,7 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_summary_sends_what_the_look_before_it_sent() {
         cube!(root, h, link, e, "same-request", Last);
-        let fake = Fake::new(|r| if fake::told(r).contains("Cube is shortening this conversation") { Answer::Words("The user said hi.") } else { Answer::Call("tell", json!({"message": "Hi."})) });
+        let fake = Fake::new(|r| if fake::told(r).contains("Cube is shortening this conversation") { Answer::Words("The user said hi.") } else { Answer::Words("Hi.") });
         link.pause.set(false, "test");
         let mut cfg = fake.with_agents();
         e.apply(cfg.clone());
@@ -5242,7 +5259,7 @@ mod tests {
     }
 
     /// The main agent hands off a task, goes on, and hears of the result by
-    /// itself. It can't end the conversation before that.
+    /// itself, also once Cube left the turn to you.
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn an_agents_result_wakes_cube() {
@@ -5257,8 +5274,8 @@ mod tests {
                 done(1)
             }
             (false, 0) => Answer::Call("start_agent", json!({"name": "look-up", "task": "find the number"})),
-            (false, 1 | 3) => Answer::Call("end", json!({"reason": "nothing left"})),
-            _ => Answer::Call("tell", json!({"message": "It is 42."})),
+            (false, 1) => Answer::Words("On it."),
+            _ => Answer::Words("It is 42."),
         });
         link.pause.set(false, "test");
         e.apply(fake.with_agents());
@@ -5267,7 +5284,7 @@ mod tests {
         assert!(e.unread_result, "it goes on at once");
         e.collect_agents();
         e.chat(TERMINAL_IN_FRONT).unwrap();
-        assert!(!e.quit && request(&e).contains("Not ended: agents still work or have something to tell you (look-up)"), "{}", request(&e));
+        assert!(!e.unread_result && texts(&h).last().unwrap() == "On it.");
         let asked = fake.asked();
         let mine = asked.iter().rfind(|r| !asker(r).0).map(fake::told).unwrap();
         assert!(mine.contains("Agents at work: look-up (thinking, turn 1)."), "{mine}");
@@ -6130,9 +6147,7 @@ mod tests {
         fake::until("the answer", || h.shared.lock().spent_hour > 0.0);
         assert_eq!(shown().as_deref(), Some("Any gaps left?"));
         assert_eq!(request(&e), before);
-        // Ending right after that reply asks for no other.
-        e.end("Done.");
-        assert!(!e.replied && shown().is_some());
+        assert!(!e.replied, "one for each reply");
         h.say("and the tests").unwrap();
         assert_eq!(shown(), None);
         e.handle_cmds();
@@ -6660,7 +6675,7 @@ mod tests {
         assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[])), "/scratch".as_ref(), &Access::default()), plain);
         for (with, without) in tools(&on, Scope::Window, Some(&rex), "/scratch".as_ref(), &Access::default()).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
             let f = &with["function"];
-            if matches!(f["name"].as_str(), Some("tell" | "ask")) {
+            if f["name"] == "ask" {
                 assert_eq!(f["parameters"]["properties"]["expression"]["enum"], json!(["glad", "Sad"]));
                 assert!(f["parameters"]["required"].as_array().unwrap().contains(&json!("expression")));
             } else {
@@ -6883,10 +6898,13 @@ mod tests {
     fn ambient_rules_follow_enabled_tools_and_scope() {
         for scope in Scope::ALL {
             let shell = system_prompt(&[crate::tools::NAME], scope, None);
-            assert!(shell.contains(agent::RULES) && !shell.contains(agent::POINTING));
+            assert!(shell.contains("call one tool or reply in words") && !shell.contains(agent::POINTING));
             assert!(!shell.contains("Use window") && !shell.contains("wake"));
             let desktop = system_prompt(&["computer"], scope, None);
-            assert!(desktop.contains(agent::RULES) && desktop.contains(agent::POINTING));
+            assert!(desktop.contains("call one tool or reply in words") && desktop.contains(agent::POINTING));
+            assert!(!desktop.contains(agent::RULES) && !desktop.contains("tell"), "one way to write");
+            let forced = system_prompt(&["computer", "idle", TELL], scope, None);
+            assert!(forced.contains(agent::RULES) && forced.contains("Use tell") && !forced.contains("in words"));
             assert!(!desktop.contains(agent::ASK));
             assert_eq!(desktop.contains("Use window"), scope == Scope::Auto);
             assert!(desktop.contains("On computer,") && desktop.contains("replaces the previous"));
@@ -6914,7 +6932,7 @@ mod tests {
 
     #[test]
     fn user_facing_calls_require_nonblank_text() {
-        for (name, key) in [("ask", "question"), ("tell", "message"), ("end", "reason")] {
+        for (name, key) in [("ask", "question"), ("tell", "message")] {
             for args in [json!({}), json!({key:42}), json!({key:"  "})] {
                 assert_eq!(missing_text(name, &args), Some(key));
             }
@@ -6932,12 +6950,11 @@ mod tests {
         assert!(actions.iter().any(|a| a == "scroll") && actions.iter().any(|a| a == "zoom"));
         let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap().as_array().unwrap();
         assert!(branches.iter().filter(|b| b["properties"]["action"]["enum"] == json!(["scroll"])).all(|b| b["required"].to_string().contains("\"dy\"")));
-        assert!(s.contains("\"idle\"") && s.contains("\"tell\""));
+        assert!(s.contains("\"idle\"") && !s.contains("\"tell\""), "words need no tool");
         let has_wake = |i: usize| t[i]["function"]["parameters"]["properties"]["wake"]["properties"]["minutes"].is_object();
         assert!(has_wake(0) && has_wake(2), "computer and idle take a wake");
-        assert!(!has_wake(1) && !has_wake(3) && !has_wake(4), "ask, tell and end don't");
-        assert_eq!(t[4]["function"]["name"], "end");
-        assert_eq!(t[4]["function"]["parameters"]["required"], json!(["reason"]), "ending always says why");
+        assert!(!has_wake(1), "ask doesn't");
+        assert!(t.get(3).is_none(), "nothing ends the conversation");
         assert!(!s.contains("\"done\"") && !s.contains("\"shell\"") && !s.contains(crate::tools::VIEW));
         assert_eq!(t[1], agent::ask_tool());
         assert_eq!(s, schemas(&Config::default().tools_on(), Scope::Window).to_string());
@@ -7035,6 +7052,64 @@ mod tests {
         assert_eq!(summary.unwrap().text, "The user said hi.");
     }
 
+    /// Words alone hand you the turn in one request, and the model has no
+    /// other way to write. Where every reply has to be a call, `TELL` carries them.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_reply_is_one_request_and_one_message() {
+        for forced in [false, true] {
+            let fake = Fake::new(move |_| if forced { Answer::Call(TELL, json!({"message": "[Glad] It is 42."})) } else { Answer::Words("[Glad] It is 42.") });
+            let (root, mut cfg) = (Temp::new("ambient-words"), fake.config("m"));
+            if forced {
+                cfg.set_options(Role::Cube, cube_llm::options::Options { tool_choice: cube_llm::options::ToolChoice::Forced, ..Default::default() });
+            }
+            let (h, link) = started_with(&cfg, &root, Session::New, false);
+            link.frontends.lock().unwrap().push(Frontend { id: 1, character: Some(a_character("Rex", &["glad"])), ..Default::default() });
+            let mut e = engine_with(cfg, &link);
+            e.hear("which number is it?".into(), 1, vec![]);
+            e.set_sight(Sight::Working);
+            e.chat(NO_SCREEN).unwrap();
+            assert_eq!((e.sight, e.unread_result, e.follow_up, e.ended.is_none()), (Sight::Off, false, false, true));
+            let asked = fake.asked();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0]["tools"].to_string().contains("\"tell\""), forced);
+            assert_eq!(fake::told(&asked[0]).contains("Use tell"), forced);
+            let s = h.shared.lock();
+            let said: Vec<_> = s.log().iter().filter(|e| e.kind == Kind::Tell).map(|e| (e.text.as_str(), e.expression.as_deref())).collect();
+            assert_eq!(said, [("It is 42.", Some("glad"))]);
+        }
+    }
+
+    /// `idle` lets go of all that would bring the model back.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn idle_cancels_the_wake() {
+        let fake = Fake::new(|_| Answer::Call("idle", json!({"note": "", "watch": false, "wake": {"minutes": 0, "check": ""}})));
+        let (root, cfg) = (Temp::new("ambient-cancels"), fake.config("m"));
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg, &link);
+        e.set_wake(&json!({"minutes": 5, "check": "the bread"}));
+        assert!(e.wake.is_some() && h.shared.lock().wake.is_some());
+        for told in ["is cancelled.", "No wake was set."] {
+            e.hear("forget the bread".into(), 1, vec![]);
+            e.set_sight(Sight::Watching);
+            e.chat(NO_SCREEN).unwrap();
+            assert!(e.wake.is_none() && h.shared.lock().wake.is_none() && e.sight == Sight::Off);
+            assert!(request(&e).contains(told), "{}", request(&e));
+        }
+    }
+
+    #[test]
+    fn a_message_may_start_with_a_face() {
+        let rex = a_character("Rex", &["glad", "Sad"]);
+        let face = |text| rex.face(text);
+        assert_eq!(face("[glad] Hi."), (Some("glad".into()), "Hi."));
+        assert_eq!(face(" [ sad ]\nOh."), (Some("Sad".into()), "Oh."));
+        for own in ["[Image 2] shows it.", "Hi [glad]", "[glad]", "Hi."] {
+            assert_eq!(face(own), (None, own));
+        }
+    }
+
     /// The model has the screen while it acts or watches, and no longer (lab 83).
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
@@ -7042,7 +7117,7 @@ mod tests {
         let fake = Fake::new(|r| match r["messages"].as_array().unwrap().last().unwrap().to_string() {
             t if t.contains("] watch it") => Answer::Call("idle", json!({"note": "waiting", "watch": true})),
             t if t.contains("] wait") => Answer::Call("idle", json!({"note": "waiting", "watch": false})),
-            _ => Answer::Call("tell", json!({"note": "", "message": "hi"})),
+            _ => Answer::Words("hi"),
         });
         let (root, cfg) = (Temp::new("ambient-sight"), fake.config("m"));
         let (_h, link) = started_with(&cfg, &root, Session::New, false);
@@ -7055,7 +7130,7 @@ mod tests {
             e.sight
         };
         assert_eq!(after(Sight::Working, "hello"), Sight::Off, "a reply gives it back");
-        assert_eq!(after(Sight::Watching, "hello again"), Sight::Watching, "a watch goes on after a reply");
+        assert_eq!(after(Sight::Watching, "hello again"), Sight::Off, "from a watch too");
         assert_eq!(after(Sight::Watching, "wait"), Sight::Off);
         assert_eq!(after(Sight::Off, "watch it"), Sight::Watching);
         let mut off = cfg.clone();
@@ -7105,15 +7180,20 @@ mod tests {
         cube_llm::ToolCall { name: name.into(), args, message: json!({"role":"assistant"}), text: text.into(), ..Default::default() }
     }
 
-    /// Text beside or before a call reaches the user; a `tell` isn't shown twice.
+    /// All a reply says to the user is one message, however it is carried.
     #[test]
-    fn prose_is_shown_once() {
+    fn what_a_reply_says_is_one_message() {
         let answer = "Checked the catalog: /vcg/ has the most replies.";
-        assert_eq!(prose_to_show(&said("end", json!({"reason":"Reported the busiest thread."}), answer)), Some(answer));
-        assert_eq!(prose_to_show(&said("computer", json!({}), "  Opening the catalog.\n")), Some("Opening the catalog."));
-        assert_eq!(prose_to_show(&said("tell", json!({"message": answer}), answer)), None);
-        assert_eq!(prose_to_show(&said("tell", json!({"message":"Done."}), answer)), Some(answer));
-        assert_eq!(prose_to_show(&said("idle", json!({}), " \n")), None);
+        let shown = |name: &str, args: Value, text: &str| words(&said(name, args, text));
+        assert_eq!(shown("", Value::Null, answer).as_deref(), Some(answer));
+        assert_eq!(shown("idle", json!({"watch":false}), answer).as_deref(), Some(answer));
+        assert_eq!(shown("computer", json!({}), "  Opening the catalog.\n").as_deref(), Some("Opening the catalog."));
+        assert_eq!(shown("idle", json!({}), " \n"), None);
+        // Where every reply has to be a call.
+        assert_eq!(shown(TELL, json!({"message": answer}), "").as_deref(), Some(answer));
+        assert_eq!(shown(TELL, json!({"message": answer}), answer).as_deref(), Some(answer));
+        assert_eq!(shown(TELL, json!({"message":"Done."}), answer), Some(format!("{answer}\n\nDone.")));
+        assert_eq!(shown(TELL, json!({}), ""), None);
     }
 
     /// Lab 44: replay a saved look (kept in debug mode) against a
@@ -7127,7 +7207,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("CUBE_LOOK").expect("CUBE_LOOK"));
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let dir = path.parent().unwrap();
-        let mut messages = vec![cube_llm::system_message(&system_prompt(&["computer", "ask", "idle", "tell", "end"], Scope::Displays, None), cube_llm::Ttl::Hour)];
+        let mut messages = vec![cube_llm::system_message(&system_prompt(&["computer", "ask", "idle"], Scope::Displays, None), cube_llm::Ttl::Hour)];
         for m in saved["conversation"].as_array().unwrap() {
             let mut m = m.clone();
             if let Some(parts) = m["content"].as_array_mut() {
@@ -7145,8 +7225,8 @@ mod tests {
         let model = std::env::var("CUBE_MODEL").unwrap_or(saved["model"].as_str().unwrap().into());
         let client = Client::new(&endpoint, &std::env::var("CUBE_API_KEY").unwrap_or_default(), &model);
         for _ in 0..std::env::var("CUBE_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
-            let call = client.one_tool_call(&messages, &schemas(&["computer", "ask", "idle", "tell", "end"], Scope::Displays)).unwrap();
-            println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
+            let call = client.reply(&messages, &schemas(&["computer", "ask", "idle"], Scope::Displays)).unwrap();
+            println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, words(&call));
         }
     }
 }

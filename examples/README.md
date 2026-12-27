@@ -51,7 +51,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 | `pausing`, `resuming` | | Switching |
 | `held` | why | Waiting on its own: screen locked, password field, Cube's window in front… |
 | `ready` | why | Cube doesn't see the screen and needs nothing: messages are answered |
-| `ended` | why | The model ended the conversation; Cube looks again when the user writes. The reason is also logged, as `ended` |
+| `ended` | why | The conversation stopped, as after the user rewound it; Cube looks again when the user writes |
 | `watching` | | Cube sees the screen, and waits for something worth a look |
 | `yielding` | | The user is busy; Cube waits for a quiet moment |
 | `looking` | what | A model call with a screenshot |
@@ -104,7 +104,7 @@ The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice 
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
-`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `agent` (a background agent started, ended, or sent a message), `info` (also a background agent that got or gave back the computer), `error`. An entry about what a background agent did has its name as `agent`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
+`kind`: `reply` (Cube talking to the user: all the model writes outside its tools, and its questions), `ended` (why the model ended the conversation, only in sessions from older versions), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `agent` (a background agent started, ended, or sent a message), `info` (also a background agent that got or gave back the computer), `error`. An entry about what a background agent did has its name as `agent`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 

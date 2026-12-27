@@ -1737,7 +1737,7 @@ impl Worker {
         let messages = self.transcript.messages(&self.client, &self.system, look);
         let t0 = Instant::now();
         self.screen.repeats.look(t0);
-        let (result, context) = self.client.call_for_look(&messages, &self.tools);
+        let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
         self.agent.end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));

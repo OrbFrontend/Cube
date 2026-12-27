@@ -132,6 +132,9 @@ fn patience(took: &[Duration], attempt: u32) -> Option<Duration> {
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
 const NUDGE: &str = "Answer by calling exactly one of the tools.";
 
+/// The same where words alone are an answer too: there was no usable reply.
+const NUDGE_OR_WORDS: &str = "Reply to the user in words, or call one of the tools.";
+
 /// The same for a reply that went in circles (`circles`).
 const STRAIGHT_ON: &str = "Your last reply repeated the same passage over and over, so it was stopped and nothing of it was kept. Think briefly this time.";
 
@@ -189,13 +192,13 @@ impl Piece {
 
 /// What the retry says to a reply without a call. One that reached its length
 /// limit hears so, or it would think as long again under the same limit.
-fn nudge(reply: &ToolCall) -> String {
+fn nudge(reply: &ToolCall, ask: &str) -> String {
     if !reply.cut_off {
-        return NUDGE.into();
+        return ask.into();
     }
     let at = if reply.output_tokens > 0 { format!(" ({} tokens, reasoning included)", reply.output_tokens) } else { String::new() };
     let lost = if reply.text.trim().is_empty() { ", and nothing of it was kept" } else { "" };
-    format!("Your last reply reached its length limit{at} before it called a tool{lost}. Think briefly this time. {NUDGE}")
+    format!("Your last reply reached its length limit{at} before it was complete{lost}. Think briefly this time. {ask}")
 }
 
 /// A stop flag's test, as `with_halt` takes it.
@@ -257,6 +260,7 @@ pub fn new_session() -> String {
 
 #[derive(Debug, Default)]
 pub struct ToolCall {
+    /// Empty: the model replied in words alone (`is_words`).
     pub name: String,
     pub args: Value,
     /// What the provider says the call cost (OpenRouter's `usage.cost`);
@@ -287,6 +291,11 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// A reply in words alone, without a call (`Client::reply`).
+    pub fn is_words(&self) -> bool {
+        self.name.is_empty()
+    }
+
     /// "1830/4102 tokens cached, 96 out, 412 KB sent" for logs.
     pub fn usage_note(&self) -> String {
         format!("{}/{} tokens cached, {} out, {} KB sent", self.cached_tokens, self.prompt_tokens, self.output_tokens, self.sent_bytes.div_ceil(1024))
@@ -763,12 +772,24 @@ impl Client {
     /// One request; the model must answer with exactly one tool call. A model
     /// that answers in prose, or whose reply went in circles, is asked once more.
     pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
+        self.answer(messages, tools, false)
+    }
+
+    /// One request, answered with one tool call or in words alone, whichever
+    /// the model chose. Only an empty, cut-off or circling reply is asked for again.
+    pub fn reply(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
+        self.answer(messages, tools, true)
+    }
+
+    fn answer(&self, messages: &[Value], tools: &Value, words: bool) -> Result<ToolCall, String> {
+        let complete = |called: bool, r: &ToolCall| called || words && !r.cut_off && !r.text.trim().is_empty();
+        let ask = if words { NUDGE_OR_WORDS } else { NUDGE };
         let (v, protocol, mut sent) = self.request(messages, tools, false)?;
         let circled = stream::went_in_circles(&v);
         let (mut called, mut reply) = parse(&v, protocol)?;
-        if !called {
-            eprintln!("{} answered without a tool call; asking again.", self.model);
-            let nudge = if circled { format!("{STRAIGHT_ON} {NUDGE}") } else { nudge(&reply) };
+        if circled && !called || !complete(called, &reply) {
+            eprintln!("{} answered without {}; asking again.", self.model, if words { "a complete reply" } else { "a tool call" });
+            let nudge = if circled { format!("{STRAIGHT_ON} {ask}") } else { nudge(&reply, ask) };
             let mut again = messages.to_vec();
             // Reasoning without text (mostly a reply cut off in it) isn't
             // sent back. Messages accepts it before a user turn, but its docs
@@ -793,13 +814,19 @@ impl Client {
             let cost = if circled { second.cost } else { reply.cost.zip(second.cost).map(|(a, b)| a + b) };
             let prose = reply.text;
             reply = ToolCall { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
-            reply.prepend_prose(&prose);
+            // Words that broke off are written again in full.
+            if !words {
+                reply.prepend_prose(&prose);
+            }
             sent += sent_again;
         }
         if !called && reply.cut_off {
-            return Err(format!("{} reached its output limit before it called a tool. Check its Max output tokens in Settings.", self.model));
+            return Err(format!("{} reached its output limit before its reply was complete. Check its Max output tokens in Settings.", self.model));
         }
-        if !called {
+        if !complete(called, &reply) {
+            if words {
+                return Err(format!("{} sent an empty reply", self.model));
+            }
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
         }
@@ -864,14 +891,15 @@ impl Client {
 
     /// Only trimming needs the context, so the first look can ask for it
     /// while the model answers, unless the request itself waits for that list.
-    pub fn call_for_look(&self, messages: &[Value], tools: &Value) -> (Result<ToolCall, String>, Option<u64>) {
+    /// `words`: a reply in words alone is an answer too (`reply`).
+    pub fn call_for_look(&self, messages: &[Value], tools: &Value, words: bool) -> (Result<ToolCall, String>, Option<u64>) {
         if self.load(&self.model).context.is_some() || matches!(&self.routes()[..], [r] if self.needs_maximum(r)) {
-            let reply = self.one_tool_call(messages, tools);
+            let reply = self.answer(messages, tools, words);
             return (reply, self.load(&self.model).context.flatten());
         }
         std::thread::scope(|s| {
             let context = s.spawn(|| self.context_tokens());
-            (self.one_tool_call(messages, tools), context.join().unwrap())
+            (self.answer(messages, tools, words), context.join().unwrap())
         })
     }
 
@@ -1470,7 +1498,7 @@ mod tests {
             let list = json!({"data":[{"id":"test","max_input_tokens":400_000,"max_tokens":listed}]}).to_string();
             let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
             let (mut c, server) = serve("/v1/messages", vec![(200, list), (200, reply.clone()), (200, reply)]);
-            let (call, context) = c.call_for_look(&turn(), &json!([]));
+            let (call, context) = c.call_for_look(&turn(), &json!([]), false);
             assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(400_000)));
             // Yours comes before it.
             c.options.max_tokens = Some(900);
@@ -1532,6 +1560,28 @@ mod tests {
         // Both requests count: what was written and what went up.
         assert_eq!(got.output_tokens, 42);
         assert_eq!(got.sent_bytes, seen.iter().map(|s| s.2.to_string().len()).sum::<usize>());
+    }
+
+    /// Where words are an answer, one request is enough. Without any, or cut
+    /// off in them, the model is asked once more, and what broke off isn't kept.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn words_alone_are_a_reply() {
+        let words = |text: &str, finish: &str| json!({"choices":[{"message":{"content":text,"reasoning_content":"Hm."},"finish_reason":finish}],"usage":{"cost":0.001}}).to_string();
+        let (c, server) = serve("/v1", vec![(200, words("It is 42.", "stop"))]);
+        let got = c.reply(&turn(), &json!([])).unwrap();
+        assert_eq!((got.is_words(), got.text.as_str(), got.cost), (true, "It is 42.", Some(0.001)));
+        assert_eq!(server.join().unwrap().len(), 1);
+        for (text, finish) in [("", "stop"), ("It is", "length")] {
+            let (c, server) = serve("/v1", vec![(200, words(text, finish)), (200, words("It is 42.", "stop"))]);
+            let got = c.reply(&turn(), &json!([])).unwrap();
+            assert_eq!((got.is_words(), got.text.as_str()), (true, "It is 42."));
+            let last = server.join().unwrap()[1].2["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+            assert!(last.contains(NUDGE_OR_WORDS) && last.contains("length limit") == (finish == "length"), "{last}");
+        }
+        let (c, server) = serve("/v1", vec![(200, words("", "stop")), (200, words(" ", "stop"))]);
+        assert!(c.reply(&turn(), &json!([])).unwrap_err().contains("empty reply"));
+        server.join().unwrap();
     }
 
     /// Asked the same way again, it would run into the same limit.
@@ -1768,7 +1818,7 @@ mod tests {
         let mut reply: Value = serde_json::from_str(&tool("idle")).unwrap();
         reply["data"] = json!([{"id":"test","context_length":32768}]);
         let (c, server) = serve("/v1", vec![(200, reply.to_string()); 2]);
-        let (call, context) = c.call_for_look(&turn(), &json!([]));
+        let (call, context) = c.call_for_look(&turn(), &json!([]), false);
         assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(32768)));
         server.join().unwrap();
         assert!(c.load("test").route.is_some());

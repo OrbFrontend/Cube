@@ -203,10 +203,11 @@ fn one_line(text: &str, limit: usize) -> String {
     line
 }
 
-/// The model's call and what came of it. Saved as it is.
+/// The model's call and what came of it, or its reply in words. Saved as it is.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Call {
-    /// The assistant message, with the id `result` answers.
+    /// The assistant message, with the id `result` answers. Words alone have
+    /// no call, so no id and no result either.
     reply: Value,
     /// `reply`'s size as sent.
     reply_chars: usize,
@@ -223,6 +224,13 @@ struct Call {
     /// Nothing more comes of the call by itself (`finish`).
     #[serde(default)]
     done: bool,
+}
+
+impl Call {
+    /// A reply in words alone.
+    fn is_words(&self) -> bool {
+        !self.reply["tool_calls"].is_array()
+    }
 }
 
 #[derive(Debug)]
@@ -531,6 +539,9 @@ impl Transcript {
                 strip_reasoning(&mut reply);
             }
             out.push(reply);
+            if t.call.is_words() {
+                continue;
+            }
             let result = if result.is_empty() { NO_RESULT.into() } else { result.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") };
             out.push(json!({"role":"tool","tool_call_id":id,"content":result}));
         }
@@ -546,17 +557,21 @@ impl Transcript {
     pub fn push(&mut self, client: &Client, mut look: Look, call: &ToolCall) {
         self.calls += 1;
         let mut reply = call.message.clone();
-        if !reply["tool_calls"].is_array() {
+        let words = call.is_words();
+        if !words && !reply["tool_calls"].is_array() {
             reply["tool_calls"] = json!([{"type":"function","function":{"name":call.name,"arguments":call.args.to_string()}}]);
         }
         // Each result answers one call: a provider that numbers every call
         // the same (or not at all) gets ids of its own. Nine letters and
         // digits, which every provider takes.
         let id = match reply["tool_calls"][0]["id"].as_str() {
+            _ if words => String::new(),
             Some(id) if !id.is_empty() && !self.turns.iter().any(|t| t.call.id == id) => id.to_string(),
             _ => format!("call{:05}", self.calls % 100_000),
         };
-        reply["tool_calls"][0]["id"] = id.clone().into();
+        if !words {
+            reply["tool_calls"][0]["id"] = id.clone().into();
+        }
         // Rendered the same as it was sent, the lines for this look first.
         if !self.next.is_empty() {
             let next = std::mem::take(&mut self.next).join("\n");
@@ -568,7 +583,7 @@ impl Transcript {
             strip_reasoning(&mut sent);
         }
         let reply_chars = sent.to_string().len();
-        let mut line = call.name.clone();
+        let mut line = if words { format!("replied: {}", call.text) } else { call.name.clone() };
         for (key, value) in call.args.as_object().into_iter().flatten().filter(|(key, _)| *key != "steps") {
             line.push_str(&format!(" {key}={value}"));
         }
@@ -584,8 +599,8 @@ impl Transcript {
         }
     }
 
-    /// Something that came of the last call; before any call, something the
-    /// first look says.
+    /// Something that came of the last call. Before any call, or after a
+    /// reply in words, something the next look says.
     pub fn note(&mut self, line: impl Into<String>) {
         self.result(line.into(), false);
     }
@@ -597,7 +612,7 @@ impl Transcript {
     }
 
     fn result(&mut self, text: String, user: bool) {
-        match self.turns.last_mut() {
+        match self.turns.last_mut().filter(|t| !t.call.is_words()) {
             Some(t) => {
                 t.call.result.push(Line { text, user, turns: 1 });
                 self.changed(|t| Change::Result(t.turns.last().and_then(|t| t.call.result.last()).expect("just added").clone()));
@@ -1179,6 +1194,30 @@ mod tests {
         let line = &t.earlier.lines[0].text;
         assert!(line.contains("tell message=\"Draft ready\"; Shown. 🌏"));
         assert!(line.ends_with('…') && line.chars().count() == LINE_CHARS);
+    }
+
+    /// Words alone go back as they were, with no call and no result. What
+    /// comes after them is said in the next look, from disk too.
+    #[test]
+    fn a_reply_in_words_has_no_result() {
+        let c = client("m");
+        let words = ToolCall { text: "It is 42.".into(), message: json!({"role":"assistant","content":"It is 42."}), ..Default::default() };
+        let mut t = Transcript::new("", Ttl::Short);
+        t.keep_changes();
+        t.push(&c, look(1), &words);
+        t.note("a note");
+        t.finish();
+        let sent = t.messages(&c, "s", &look(2));
+        assert_eq!((sent.len(), &sent[2]), (4, &json!({"role":"assistant","content":"It is 42."})));
+        assert!(sent[3]["role"] == "user" && sent[3].to_string().contains("a note"));
+        assert!(t.unfinished().is_none());
+        let mut again = Transcript::new("", Ttl::Short);
+        t.take_changes().iter().for_each(|change| again.apply(change).unwrap());
+        assert_eq!(again.messages(&c, "s", &look(2))[2..], sent[2..]);
+        assert!(t.turns[0].summary().text.contains("replied: It is 42."));
+        t.push(&c, look(2), &call("idle", "x", ""));
+        t.note("ok");
+        assert_eq!(t.messages(&c, "s", &look(3))[5], json!({"role":"tool","tool_call_id":"x","content":"ok"}));
     }
 
     #[test]
