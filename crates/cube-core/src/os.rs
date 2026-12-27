@@ -24,10 +24,10 @@ mod imp {
     pub const PERM_INPUT: &str = "Input Monitoring · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Grant access to this terminal app in System Settings › Privacy & Security, then restart Cube.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Enable commands in zsh, and opening image files. Approve one command or the current shell session. Approval Off skips these prompts.";
+    pub const CODE_HELP: &str = "Enable commands in zsh, in a sandbox, and opening image files. Commands work in their folder without asking. What else they may do is under Shell access.";
     /// Approval in Settings: Changes only, and Off.
-    pub const EFFECTS_HELP: &str = "Cube asks before lasting actions and shell commands.";
-    pub const NEVER_HELP: &str = "Cube skips all prompts, even for enabled shell commands.";
+    pub const EFFECTS_HELP: &str = "Cube asks before lasting actions and extra shell access.";
+    pub const NEVER_HELP: &str = "Cube never asks. Shell access on Ask is refused.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";

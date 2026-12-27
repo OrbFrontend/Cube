@@ -1,8 +1,8 @@
 # Shell privileges
 
-**Built on Linux on 2026-12-27** (steps 1 and 3 below; measurements in [lab 80](lab/80-shell-access.md)). macOS and Windows don't limit commands yet: they say so in Settings and ask about each command, as before. Where the build differs from the design, the text below was changed, and [What changed while building](#what-changed-while-building) lists it.
+**Built on Linux and macOS on 2026-12-27** (steps 1 to 3 below; measurements in [lab 80](lab/80-shell-access.md) for Linux and [lab 81](lab/81-shell-access-macos.md) for macOS). Windows doesn't limit commands yet: it says so in Settings and asks about each command, as before. Where the build differs from the design, the text below was changed, and [What changed while building](#what-changed-while-building) lists it.
 
-Design, 2026-12-27, with your decisions of the same day in it. Reference: [openai/codex](https://github.com/openai/codex) `2c3aa99`, read but not run. Measured on Ubuntu 26.04 (KDE Wayland, bubblewrap 0.11.1); nothing was run on macOS or Windows.
+Design, 2026-12-27, with your decisions of the same day in it. Reference: [openai/codex](https://github.com/openai/codex) `2c3aa99`, read but not run. Measured on Ubuntu 26.04 (KDE Wayland, bubblewrap 0.11.1), and later on macOS 27.2; nothing was run on Windows.
 
 ## Summary
 
@@ -11,7 +11,7 @@ Today a shell command can do anything you can, and approval is the only guard. T
 - With everything on Ask (the default), a command can read and change the work folder, use your installed programs and write temporary files, and it runs without asking. For anything more, the model names what it needs, and you approve exactly that.
 - An approval opens one thing, once. Or you choose **Don't ask again this session**, which opens everything that is on Ask, everywhere, until the session ends.
 - With everything on Allow, commands run as they do today.
-- Linux can enforce all six privileges with `bwrap`, which Cube already requires. macOS should be able to with `sandbox-exec`. Windows can limit writes without an administrator, but not reads or the network.
+- Linux can enforce all six privileges with `bwrap`, which Cube already requires. macOS can with `sandbox-exec`, with the differences [below](#macos-sandbox-exec). Windows can limit writes without an administrator, but not reads or the network.
 
 **This covers commands, not the `computer` tool.** A model that may click and type can open a terminal and type there, outside any sandbox. See [What this doesn't stop](#what-this-doesnt-stop).
 
@@ -126,7 +126,7 @@ The model has to know that it was the sandbox, or it will try `sudo` or `chmod`:
 
 - **Network**: the proxy knows which hosts it refused.
 - **Files, Linux**: the record of touched files (`cube-linux/src/files.rs`) already sees each path a command opens, so attempts outside the limits can be named. It sees no reads that stop at `stat` (`cat` on Ubuntu 26.04 looks before it opens), and no folder that is only listed. So a path in the command's errors counts too, if it is a folder or the command itself names it. The output never counts: `cat` prints whatever a file says, and Cube would repeat it in its own voice. What your OK couldn't change, such as `/usr/bin/bash`, isn't named. The record doesn't exist before Linux 5.19; there, the errors are all there is.
-- **Files, elsewhere**: as Codex does, a failed exit plus "operation not permitted", "permission denied" or similar. It is a guess, and worded as one.
+- **Files, macOS**: only the errors, as nothing records what a command tried. "Operation not permitted" is said of reading and writing alike, so which it was is a guess: from the program that complains, a `>` before the path, or that the file isn't there. A refused `/tmp` path is answered with `$TMPDIR`. Of programs that need the desktop, such as `pbpaste` and `osascript`, the name is enough: some say nothing at all.
 
 The result gets a line such as `Blocked by Cube's sandbox: network github.com. Ask for it with needs if the task requires it.` Nothing reruns by itself.
 
@@ -214,11 +214,17 @@ To handle (all done, but older `bwrap` versions weren't run):
 
 ### macOS: `sandbox-exec`
 
-Replace `(allow default)` with `(deny default)` plus Codex's base policy (`sandboxing/src/seatbelt_base_policy.sbpl`, Apache-2.0), then rules for files, and only the proxy's port for the network.
+`(deny default)`, then what programs need to run at all, the rules for files from the plan, and one port for the network (`cube-mac/src/sandbox.rs`). The kernel applies the rules to the path a file really has, so links, letter case and other names for a disk don't get around them. What differs from Linux:
 
-- **`platform::left` would silently stop working.** It finds Cube's processes by one denied service name and one allowed name, `cube.shell.TOKEN.other`. With `(deny default)` both are denied. The profile must allow `.other`.
-- `osascript` drives other apps, so it needs `desktop`. The tool description must stop offering it otherwise.
-- There are no private mounts: `HOME` and `TMPDIR` point at session folders, and a hard-coded `/tmp` path is refused.
+- **Nothing can be mounted**, so a path is itself or closed. `HOME` is a folder of links instead: private folders for what programs keep, and a link for each name in your home, which leads to something open or something that says "Operation not permitted". `TMPDIR` is private too. Both are in your temporary folder (`access::private`), not next to the session: that path has a space in it, which breaks scripts, and is too long for a socket. macOS clears what nobody used there for some days. A hard-coded `/tmp` is refused.
+- **A rule doesn't move with its folder.** `mv sub sub2` freed `sub/AGENTS.md`, and moving the whole work folder into another open one freed `.git`. So no folder above a closed path in it can be renamed, nor a folder that is open itself.
+- **`(deny default)` isn't all.** Another process's environment stayed readable, Cube's with its model keys included, until `process-info*` and one `sysctl` were denied by name. With `desktop`, where the rest is allowed, both matter as well.
+- **The loopback is the computer's**, your own services with it. A command reaches one port there, where Cube answers. A development server or a test that listens on localhost needs `network *`.
+- **Certificates.** The service that checks them (`trustd`) fetches addresses that a certificate names, for any program that asks: a command without a network could send data with it. So it is open only with `network *`. For the rest there is a file with macOS's root certificates, which `curl`, `git` and `cargo` are told of. Programs in Go ask the service, and need `network *`.
+- **Nothing runs as root**: no `sudo`, and no `ps` or `crontab` either.
+- **No overlays**: with a network approved, downloads go to a cache of the session's, and what you already have is fetched again.
+- **`platform::left`** finds Cube's processes by a service name they are denied and another they are allowed, so the profile allows that one by name.
+- `osascript` drives other apps, so it needs `desktop`. The tool description says so, or doesn't offer it when that is on Block.
 
 ### Windows
 
@@ -284,8 +290,8 @@ The tool description states facts only ("Can change files in /path. No network."
 ## Order of work
 
 1. (Done) **Linux, files and services.** `access.rs`, the arguments above, environment, seccomp, `needs`, `view_image`. Network is all or nothing: `network *` or none. This closes every hole in the first table.
-2. **macOS**, the same.
-3. **Network by host**, on both. (Done on Linux)
+2. (Done) **macOS**, the same.
+3. (Done) **Network by host**, on both.
 4. **Windows**, first column.
 5. Decide on the Windows setup.
 
@@ -299,11 +305,11 @@ Each runs a real command and checks from outside:
 - For each need: it opens its own thing, and the other five stay closed.
 - Approval Off with a need: refused.
 - After `s`: a command that needs anything runs without asking, a background agent's too; what is on Block is still refused; a new session asks again.
-- Started in home: `ls ~/Documents` says "Permission denied", a write to `~/x` fails, and both work once approved.
+- Started in home: `ls ~/Documents` says "Permission denied" ("Operation not permitted" on macOS), a write to `~/x` fails, and both work once approved.
 - A sandbox that can't start: the command doesn't run.
 - `view_image` on a hidden path, and on a link to one.
 
-They are in `cube-core/src/sandbox_tests.rs`. CI now installs bubblewrap, and the tests fail there without it instead of returning early (lab 62).
+They are in `cube-core/src/sandbox_tests.rs`, for both systems; what only a Mac has is in its module `mac`. CI now installs bubblewrap, and the tests fail there without it instead of returning early (lab 62).
 
 Then a day of ordinary work, counting prompts and blocked commands: in this repository, and from home with documents, pictures and downloads. If needs are asked for more than a few times an hour, the defaults are wrong.
 
@@ -314,7 +320,7 @@ Then a day of ordinary work, counting prompts and blocked commands: in this repo
 - **Repositories inside the project**, and a new `.git` where there was none: not protected.
 - **Sending data to an approved host.** `github.com` accepts uploads from anyone with an account.
 - **Your model provider.** It sees everything a command prints. Security rules redact known patterns only.
-- **Kernel bugs.** Commands share your kernel.
+- **Kernel bugs.** Commands share your kernel. On macOS, Apple calls `sandbox-exec` deprecated and doesn't document its rules: the tests are what tells if an update changes them.
 
 ## Decided
 

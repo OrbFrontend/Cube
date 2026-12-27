@@ -10,7 +10,7 @@
 //!   ended) is never taken for a place without looking where it leads.
 //! - What you would look for and a command can't see is there by name, and
 //!   says "Permission denied": told "No such file", the model would tell you
-//!   that you have no documents.
+//!   that you have no documents. (On a Mac it is "Operation not permitted".)
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -27,6 +27,10 @@ use serde_json::Value;
 pub use platform::sandbox::Privilege;
 
 use crate::agent::ApprovalPolicy;
+
+/// Where nothing can be put in another's place, a command finds a file at its
+/// own path or not at all (`Draft::without_mounts`, lab 81).
+const MAC: bool = cfg!(target_os = "macos");
 
 /// The names in `config.json` and `cube agent --allow`.
 pub fn name(p: Privilege) -> &'static str {
@@ -55,10 +59,13 @@ pub fn label(p: Privilege) -> &'static str {
 /// What a setting is about, and what holds whatever it says.
 pub fn help(p: Privilege) -> &'static str {
     match p {
+        Privilege::Write if MAC => "Changing files outside the work folder. A command can always change the work folder and its session's own folders, one for temporary files among them.",
         Privilege::Write => "Changing files outside the work folder. A command can always change the work folder, /tmp and its session's own folder.",
         Privilege::Git => "Changing the work folder's Git data: commit, checkout, fetch. Status, log and diff always work.",
         Privilege::Read => "Reading the rest of your home folder and other disks. A command can always read the work folder, system folders and installed programs.",
+        Privilege::Network if MAC => "Connections to other computers, and to services on this one.",
         Privilege::Network => "Connections to other computers. A command always has its own loopback.",
+        Privilege::Desktop if MAC => "Your apps and what runs in the background: AppleScript, opening apps, the clipboard, Keychain, Spotlight, the SSH agent, Docker.",
         Privilege::Desktop => "Your apps and what runs in the background: D-Bus, the display, audio, SSH and GPG agents, Docker, systemd.",
         Privilege::Env => "Variables besides PATH, HOME, LANG and the like. Tokens are often kept in them. Those with Cube's own model keys stay closed.",
     }
@@ -126,6 +133,7 @@ impl Levels {
             return None;
         }
         match p {
+            Privilege::Desktop if MAC => Some("Allow undoes every other setting here, at once: a command can have another app or Docker run anything."),
             Privilege::Desktop => Some("Allow undoes every other setting here, at once: a command can have systemd or Docker run anything."),
             Privilege::Write => Some("Allow undoes every other setting here, later: a command can change what runs when you log in or open a terminal."),
             Privilege::Git => Some("Allow undoes every other setting here, the next time you use Git in this folder: a command can add a hook or a setting that runs a program."),
@@ -327,17 +335,36 @@ pub fn limited() -> Result<(), &'static str> {
 }
 
 /// System folders, which hold nothing of yours: open for reading.
+#[cfg(target_os = "macos")]
+const SYSTEM: [&str; 12] = [
+    "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/opt", "/nix", "/private/etc", "/private/var/select", "/private/var/db/timezone",
+    // A link: where Apple's compilers and git are.
+    "/private/var/db/xcode_select_link",
+];
+
+/// In those, what is yours after all: the disk by its other name, and what
+/// services installed with Homebrew keep, databases among them.
+const NOT_SYSTEM: [&str; 4] = ["/System/Volumes/Data", "/opt/homebrew/var", "/usr/local/var", "/opt/local/var"];
+
+/// System folders, which hold nothing of yours: open for reading.
 /// Of /sys what tells of the computer, not of the kernel: that is a dozen
 /// mounts of its own, and each takes time.
+#[cfg(not(target_os = "macos"))]
 const SYSTEM: [&str; 19] = [
     "/usr", "/etc", "/opt", "/nix", "/gnu", "/sys/devices", "/sys/class", "/sys/bus", "/sys/dev", "/sys/block", "/sys/fs/cgroup", "/run/current-system", "/var/lib/dpkg", "/var/lib/apt", "/var/lib/rpm", "/var/lib/pacman",
     "/var/lib/flatpak", "/var/lib/alternatives", "/var/lib/ca-certificates",
 ];
 
 /// Not work folders: they are too much, or no command could change them.
+#[cfg(target_os = "macos")]
+const TOO_MUCH: [&str; 9] = ["/", "/Users", "/Volumes", "/opt", "/private", "/private/tmp", "/private/var", "/private/var/folders", "/private/var/tmp"];
+#[cfg(not(target_os = "macos"))]
 const TOO_MUCH: [&str; 12] = ["/", "/home", "/media", "/mnt", "/srv", "/run", "/run/media", "/run/user", "/tmp", "/var", "/var/tmp", "/opt"];
 
 /// Where disks are put. What is in them by name can be listed.
+#[cfg(target_os = "macos")]
+const DISKS: [&str; 1] = ["/Volumes"];
+#[cfg(not(target_os = "macos"))]
 const DISKS: [&str; 4] = ["/media", "/mnt", "/srv", "/run/media"];
 
 /// Programs people install in their home folder, and what those run: the
@@ -378,6 +405,15 @@ const KITS: [(&str, &[&str], &[&str]); 30] = [
     ("", &[".deno", "go"], &["bin"]),
     ("", &[".nix-profile"], &["."]),
 ];
+/// Where a Mac has them besides.
+const MAC_KITS: &[(&str, &[&str], &[&str])] = &[
+    ("", &["Library/pnpm"], &["."]),
+    ("", &["Library/Application Support/fnm"], &["aliases", "node-versions"]),
+    ("", &["Library/Android/sdk"], ANDROID),
+    ("", &["Library/Java/JavaVirtualMachines"], &["."]),
+    ("", &["Library/Python"], &["."]),
+    ("", &["Applications"], &["."]),
+];
 const ENV_KIT: &[&str] = &["bin", "completions", "libexec", "plugins", "shims", "version", "versions"];
 const ANDROID: &[&str] = &["build-tools", "cmake", "cmdline-tools", "emulator", "licenses", "ndk", "ndk-bundle", "platform-tools", "platforms", "sources", "tools"];
 
@@ -390,6 +426,9 @@ const CACHES: [&str; 10] = [
 ];
 
 /// Where programs keep files of their own: private to the session.
+#[cfg(target_os = "macos")]
+const PRIVATE: [&str; 7] = [".cache", ".config", ".local", ".npm", "Library/Application Support", "Library/Caches", "Library/Preferences"];
+#[cfg(not(target_os = "macos"))]
 const PRIVATE: [&str; 4] = [".cache", ".config", ".local", ".npm"];
 
 /// Variables every command gets. Tokens have all kinds of names: hence a
@@ -399,6 +438,8 @@ const VARS: [&str; 34] = [
     "SSL_CERT_DIR", "NIX_SSL_CERT_FILE", "JAVA_HOME", "RUSTUP_HOME", "CARGO_HOME", "GOROOT", "GOPATH", "NVM_DIR", "FNM_DIR", "VOLTA_HOME", "PYENV_ROOT",
     "VIRTUAL_ENV", "CONDA_PREFIX", "RBENV_ROOT", "SDKMAN_DIR", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DOTNET_ROOT", "PNPM_HOME", "BUN_INSTALL", "ASDF_DATA_DIR",
 ];
+/// The same on a Mac besides: where Apple's and Homebrew's tools are.
+const MAC_VARS: [&str; 6] = ["DEVELOPER_DIR", "SDKROOT", "HOMEBREW_PREFIX", "HOMEBREW_CELLAR", "HOMEBREW_REPOSITORY", "__CF_USER_TEXT_ENCODING"];
 /// How programs find the desktop.
 const DESKTOP_VARS: [&str; 17] = [
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "ICEAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_SESSION_ID",
@@ -461,6 +502,7 @@ impl Access {
         let holds = |inner: &Path| inner.starts_with(d);
         let system = |s: &&str| !TOO_MUCH.contains(s) && d.starts_with(s) || d == Path::new(s);
         !self.places.home.as_deref().is_some_and(holds)
+            && !temp().is_some_and(holds)
             && !self.places.closed.iter().any(|c| holds(c) || d.starts_with(c))
             && !TOO_MUCH.iter().any(|t| d == Path::new(t))
             && !SYSTEM.iter().chain(&["/proc", "/dev", "/sys", "/bin", "/sbin", "/lib", "/boot"]).any(system)
@@ -561,22 +603,7 @@ impl Access {
     /// The path as named, without `~`, links or dots. It is one of yours, not
     /// the private one a command may see there.
     fn named(&self, path: &str, folder: &Path) -> PathBuf {
-        let path = self.path(path, folder);
-        // As far as it exists: a link must not hide where it leads.
-        let mut there = path.as_path();
-        let mut rest = vec![];
-        loop {
-            if let Ok(real) = there.canonicalize() {
-                return rest.iter().rev().fold(real, |p, name| p.join(name));
-            }
-            match (there.parent(), there.components().next_back()) {
-                (Some(up), Some(Component::Normal(name))) => {
-                    rest.push(name.to_os_string());
-                    there = up;
-                }
-                _ => return path,
-            }
-        }
+        resolved(&self.path(path, folder))
     }
 
     fn checked(&self, path: PathBuf) -> Result<PathBuf, String> {
@@ -598,7 +625,9 @@ impl Access {
         let p = self.checked(self.named(path, folder))?;
         let home = self.places.home.as_deref();
         let private = |p: &Path| home.is_some_and(|h| PRIVATE.iter().any(|d| p == h.join(d)));
-        let too_much = |p: &Path| home.is_some_and(|h| h.starts_with(p)) || TOO_MUCH.iter().filter(|t| !t.ends_with("tmp")).any(|t| p == Path::new(t));
+        // On a Mac, `/tmp` is the computer's: a folder in it can be opened.
+        let shared = |p: &Path| MAC && TOO_MUCH.iter().any(|t| t.ends_with("tmp") && p == Path::new(t));
+        let too_much = |p: &Path| home.is_some_and(|h| h.starts_with(p)) || shared(p) || TOO_MUCH.iter().filter(|t| !t.ends_with("tmp")).any(|t| p == Path::new(t));
         if p.exists() {
             return if too_much(&p) { Err(format!("`write {}` is too much: name a folder inside it", p.display())) } else { Ok(Need::Write(p, false)) };
         }
@@ -608,7 +637,7 @@ impl Access {
             return Ok(Need::Write(up, false));
         }
         let first = up.join(p.strip_prefix(&up).ok().and_then(|r| r.iter().next()).unwrap_or_default());
-        if (Some(&*up) == home || private(&up)) && (first != p || path.ends_with('/')) {
+        if (Some(&*up) == home || private(&up) || shared(&up)) && (first != p || path.ends_with('/')) {
             return Ok(Need::Write(first, true));
         }
         Err(format!("{} would be directly in {}, which stays closed. Name a folder inside it; one that ends in / is made for you", p.display(), up.display()))
@@ -789,7 +818,7 @@ impl Access {
         let mut d = Draft { home, plan: Plan { desktop, net: self.net(needs), frames: self.places.frames.clone(), ..Plan::default() } };
         if all {
             d.put("/".into(), Point::Real { at: "/".into(), write });
-            if !desktop {
+            if !desktop && !MAC {
                 d.put("/run".into(), Point::Shut { dir: true });
                 for p in ["/run/media", "/run/current-system"].map(Path::new).into_iter().filter(|p| p.exists()) {
                     d.open(p, real(p, write));
@@ -804,6 +833,16 @@ impl Access {
                     Ok(m) if m.is_symlink() && s.parent() != Some(Path::new("/")) => d.open(s, Point::Link(std::fs::read_link(s).map_err(failed)?)),
                     Ok(m) if m.is_dir() => d.open(s, real_at(s.canonicalize().map_err(failed)?, false)),
                     _ => {}
+                }
+            }
+            if MAC {
+                for p in NOT_SYSTEM.iter().chain(&["/private/tmp", "/private/var/tmp"]).map(Path::new).filter(|p| p.is_dir()) {
+                    d.way(p.parent().unwrap_or(p));
+                    d.put(p.into(), Point::Shut { dir: true });
+                }
+                // What Homebrew knows of what it installed.
+                for p in ["/opt/homebrew/var/homebrew", "/usr/local/var/homebrew"].map(Path::new).into_iter().filter(|p| p.is_dir()) {
+                    d.open(p, real(p, false));
                 }
             }
             if let Some(home) = home {
@@ -843,8 +882,10 @@ impl Access {
                 }
             }
         }
-        d.open(Path::new("/tmp"), real_at(private.join("tmp"), true));
-        d.open(Path::new("/var/tmp"), if all { real_at(private.join("tmp"), true) } else { Point::Link("/tmp".into()) });
+        if !MAC {
+            d.open(Path::new("/tmp"), real_at(private.join("tmp"), true));
+            d.open(Path::new("/var/tmp"), if all { real_at(private.join("tmp"), true) } else { Point::Link("/tmp".into()) });
+        }
         for (p, write) in &opened {
             if p != Path::new("/") {
                 d.uncover(p, *write);
@@ -917,16 +958,24 @@ impl Access {
             d.open(&w, real(&w, true));
         }
         d.open(work, real_at(real_work, true));
-        if !all && let Some(home) = home {
+        if !all && !MAC && let Some(home) = home {
             self.caches(&mut d, home, &private, needs);
         }
-        let cache = private.join("home/.cache");
+        let cache = private.join(if MAC { "cache" } else { "home/.cache" });
         let own_cache = home.is_some_and(|h| !matches!(d.plan.at(&h.join(".cache")), Place::Open { write: true, .. }));
         if own_cache {
             // The real one is read-only here: programs are told of another.
             d.open(&cache, real(&cache, true));
         }
         d.settle_links();
+        if MAC {
+            d.without_mounts(&private, &self.places.closed);
+            if let Some(home) = d.plan.home.clone() {
+                self.caches(&mut d, &home, &private, needs);
+            }
+            d.plan.sockets = std::iter::once(private.clone()).chain(project.clone()).collect();
+            d.plan.no_sockets.clone_from(&self.places.closed);
+        }
         let mut plan = d.plan;
         let places: Vec<&PathBuf> = opened.iter().map(|o| &o.0).chain(&project).collect();
         plan.held = plan.points.keys().filter(|p| places.iter().any(|o| p.starts_with(o))).cloned().collect();
@@ -956,7 +1005,7 @@ impl Access {
     /// The parts of the kits inside home.
     fn kits(&self, home: &Path) -> Vec<PathBuf> {
         let mut all = vec![];
-        for (var, usual, parts) in KITS {
+        for (var, usual, parts) in KITS.iter().chain(if MAC { MAC_KITS } else { &[] }).copied() {
             // One that has other things in it, too, isn't only a kit.
             let only = |p: &PathBuf| p.is_absolute() && p.starts_with(home) && !PRIVATE.iter().any(|d| home.join(d).starts_with(p));
             let named = self.places.var(var).map(PathBuf::from).filter(only);
@@ -973,7 +1022,8 @@ impl Access {
     }
 
     /// Downloads need somewhere to go once there is a network: over the caches
-    /// where bubblewrap has layers, else in their place.
+    /// where bubblewrap has layers, else in their place. There, what you have
+    /// downloaded isn't seen, and is fetched again.
     fn caches(&self, d: &mut Draft, home: &Path, private: &Path, needs: &[Need]) {
         let network = d.plan.net == Net::On || !self.also.hosts.is_empty() || needs.iter().any(|n| matches!(n, Need::Network(_)));
         if !network {
@@ -982,6 +1032,20 @@ impl Access {
         for c in CACHES {
             let (path, own) = (home.join(c), private.join("caches").join(c.replace('/', "-")));
             let closed = matches!(d.plan.at(&path), Place::Shut | Place::Own);
+            if MAC {
+                // `home` is the one that stands for yours: a link in it leads here.
+                let read_only = |p: &Path| matches!(d.plan.at(p), Place::Open { write: false, .. });
+                let replace = match d.plan.points.get(&path) {
+                    Some(Point::Link(to)) => read_only(to),
+                    None => read_only(&path),
+                    _ => false,
+                };
+                if replace {
+                    d.open(&own, real(&own, true));
+                    d.put(path, Point::Link(own));
+                }
+                continue;
+            }
             let point = match (d.plan.points.get(&path), layers()) {
                 (Some(Point::Real { at, write: false }), true) => Point::Over { at: at.clone(), changes: own.join("changes"), scratch: own.join("scratch") },
                 (Some(Point::Real { write: false, .. }), false) => real_at(own.join("changes"), true),
@@ -1010,7 +1074,9 @@ impl Access {
     }
 
     fn open_desktop(&self, d: &mut Draft) -> std::io::Result<()> {
-        let mut paths: Vec<PathBuf> = ["/run", "/tmp/.X11-unix", "/tmp/.ICE-unix"].map(PathBuf::from).into();
+        // On a Mac most services have a name, not a path.
+        let known: &[&str] = if MAC { &["/private/var/run"] } else { &["/run", "/tmp/.X11-unix", "/tmp/.ICE-unix"] };
+        let mut paths: Vec<PathBuf> = known.iter().map(PathBuf::from).collect();
         paths.extend(["XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "XAUTHORITY", "ICEAUTHORITY"].iter().filter_map(|v| self.places.var(v).map(PathBuf::from)));
         paths.extend(self.places.home.iter().flat_map(|h| [".Xauthority", ".docker/run", ".docker/desktop"].map(|p| h.join(p))));
         for p in paths.into_iter().filter_map(|p| p.canonicalize().ok()) {
@@ -1037,13 +1103,40 @@ impl Access {
         let asked = |n: &OsStr| needs.iter().any(|need| matches!(need, Need::Env(e) if n == OsStr::new(e))) || self.also.env.iter().any(|e| n == OsStr::new(e));
         let mut env: BTreeMap<OsString, OsString> = self.places.vars.iter().filter(|(k, v)| {
             let known = |list: &[&str]| k.to_str().is_some_and(|k| list.contains(&k));
-            let usual = known(&VARS) || k.to_str().is_some_and(|k| k.starts_with("LC_"));
+            let usual = known(&VARS) || MAC && known(&MAC_VARS) || k.to_str().is_some_and(|k| k.starts_with("LC_"));
             let open = all || usual || asked(k) || plan.desktop && known(&DESKTOP_VARS) || plan.net == Net::On && known(&PROXY_VARS);
             // The shell's start-up files stay out.
             open && !self.secret(k, v) && !known(&["BASH_ENV", "ENV"])
         }).cloned().collect();
+        if let (Some(own), Some(home)) = (&plan.home, &self.places.home) {
+            // Where a kit keeps its downloads: next to those of the session.
+            for v in env.values_mut() {
+                if let Ok(rest) = Path::new(v.as_os_str()).strip_prefix(home)
+                    && CACHES.iter().any(|c| Path::new(c).starts_with(rest) && !rest.as_os_str().is_empty())
+                {
+                    *v = own.join(rest).into();
+                }
+            }
+        }
         let mut set = |k: &str, v: OsString| _ = env.insert(k.into(), v);
-        set("TMPDIR", "/tmp".into());
+        if MAC {
+            let tmp = usual(&plan.sockets[0].join("tmp"));
+            // zsh keeps here-documents in /tmp, whatever TMPDIR says.
+            set("TMPPREFIX", tmp.join("zsh").into());
+            set("TMPDIR", tmp.into());
+            if let Some(own) = &plan.home {
+                set("HOME", own.into());
+                if !plan.desktop {
+                    // Apple's libraries ask the system where home is, not HOME.
+                    set("CFFIXED_USER_HOME", own.into());
+                }
+            }
+            if let Some(cache) = cache {
+                set("GOCACHE", cache.join("go-build").into());
+            }
+        } else {
+            set("TMPDIR", "/tmp".into());
+        }
         if let Net::Door(port) = plan.net {
             for k in PROXY_VARS.iter().filter(|k| !k.eq_ignore_ascii_case("no_proxy")) {
                 set(k, format!("http://127.0.0.1:{port}").into());
@@ -1095,21 +1188,34 @@ impl Access {
         own.push(work.display().to_string());
         own.extend(self.also.write.iter().cloned());
         // What you are told of a file there has to say where you find it.
-        let mut s = format!("Can change files in {} and /tmp (its own: outside the shell that is {})", own.join(", "), private(work).join("tmp").display());
+        let tmp = private(work).join("tmp");
+        let mut s = if MAC {
+            format!("Can change files in {} and $TMPDIR ({}; /tmp is closed)", own.join(", "), usual(&tmp).display())
+        } else {
+            format!("Can change files in {} and /tmp (its own: outside the shell that is {})", own.join(", "), tmp.display())
+        };
         if allow(Privilege::Write) {
             s += ", and wherever it can read";
         }
-        s += if allow(Privilege::Read) { ". Can read files anywhere." } else { ". Can read those, system folders and installed programs; the rest is closed: \"Permission denied\"." };
+        let refused = if MAC { "Operation not permitted" } else { "Permission denied" };
+        s += &if allow(Privilege::Read) { ". Can read files anywhere.".into() } else { format!(". Can read those, system folders and installed programs; the rest is closed: \"{refused}\".") };
+        if MAC && !allow(Privilege::Read) {
+            s += " `~` is a stand-in for the user's home folder, with links to what is in it.";
+        }
         if !self.also.read.is_empty() && !allow(Privilege::Read) {
             s += &format!(" Also open to read: {}.", self.also.read.join(", "));
         }
         s += &match (allow(Privilege::Network), self.also.hosts.is_empty()) {
             (true, _) => " Has the network.".to_string(),
+            (false, true) if MAC => " No network, localhost included.".into(),
             (false, true) => " No network.".into(),
             (false, false) => format!(" Network: only {}.", self.also.hosts.join(", ")),
         };
         if !allow(Privilege::Desktop) {
-            s += " No desktop apps, D-Bus, agents or other services.";
+            s += if MAC { " No desktop apps, clipboard, Keychain, agents or other services." } else { " No desktop apps, D-Bus, agents or other services." };
+        }
+        if MAC {
+            s += " Programs that run as root, such as ps and sudo, don't start.";
         }
         if !allow(Privilege::Env) {
             s += " Few environment variables.";
@@ -1143,7 +1249,7 @@ const FORMS: [(&str, &str, &str); 7] = [
     ("read", "`read PATH`", "a file or folder"),
     ("git", "`git`", "commit, checkout, fetch in the work folder; `git PATH` for another repository"),
     ("network", "`network HOST`", "`network *` for programs that ignore proxy variables, such as ssh, and for this computer's own services"),
-    ("desktop", "`desktop`", "D-Bus, display, audio, SSH and GPG agents, Docker"),
+    ("desktop", "`desktop`", if MAC { "AppleScript, opening apps, clipboard, Keychain, Spotlight, SSH agent, Docker" } else { "D-Bus, display, audio, SSH and GPG agents, Docker" }),
     ("env", "`env NAME`", "a variable"),
     ("everything", "`everything`", "run without a sandbox, when the others don't cover it"),
 ];
@@ -1179,7 +1285,7 @@ pub fn shown(needs: &[Need]) -> String {
             Need::Git(p) => (label(Privilege::Git), path(p)),
             Need::Network(None) => (label(Privilege::Network), "any address, this computer's own services and network included".into()),
             Need::Network(Some(h)) => (label(Privilege::Network), h.clone()),
-            Need::Desktop => (label(Privilege::Desktop), "your apps, D-Bus, display, audio, agents, Docker. With these it can do anything you can".into()),
+            Need::Desktop => (label(Privilege::Desktop), format!("your apps, {}, Docker. With these it can do anything you can", if MAC { "clipboard, Keychain, agents" } else { "D-Bus, display, audio, agents" })),
             Need::Env(n) => (label(Privilege::Env), n.clone()),
             Need::Everything => ("Everything", "no sandbox. It runs as you do: your files, network, apps and variables".into()),
         };
@@ -1225,12 +1331,57 @@ pub fn session_of(work: &Path) -> Option<PathBuf> {
     Some(agents.unwrap_or(dir).to_path_buf())
 }
 
-/// The folder of private things next to `work`: a command's `/tmp`, and what
-/// programs keep in home. Not in `work`, which other commands of the session
-/// can change while this one starts.
+/// The folder of private things that belongs to `work`: a command's `/tmp`,
+/// and what programs keep in home. Not in `work`, which other commands of the
+/// session can change while this one starts, but next to it. On a Mac commands
+/// see where it is: a path with a space in it breaks scripts, and a long one
+/// can't have a socket, so there it is in your temporary folder, unless `work`
+/// is in that itself.
 pub fn private(work: &Path) -> PathBuf {
+    let at = resolved(work);
+    if let Some(temp) = temp().filter(|t| !at.starts_with(t)) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        at.hash(&mut h);
+        return temp.join(format!("cube-{:016x}", h.finish()));
+    }
     let name = work.file_name().unwrap_or_default().to_string_lossy();
     work.with_file_name(format!("{name}-private"))
+}
+
+/// Your temporary folder, on a Mac.
+#[cfg(target_os = "macos")]
+use platform::sandbox::temp;
+#[cfg(not(target_os = "macos"))]
+fn temp() -> Option<&'static Path> {
+    None
+}
+
+/// A path of a Mac's as people and programs write it.
+fn usual(p: &Path) -> PathBuf {
+    match p.strip_prefix("/private") {
+        Ok(rest) if ["var", "tmp", "etc"].iter().any(|d| rest.starts_with(d)) => Path::new("/").join(rest),
+        _ => p.into(),
+    }
+}
+
+/// `path` without links or dots, as far as it exists: a link must not hide
+/// where it leads.
+fn resolved(path: &Path) -> PathBuf {
+    let mut there = path;
+    let mut rest = vec![];
+    loop {
+        if let Ok(real) = there.canonicalize() {
+            return rest.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match (there.parent(), there.components().next_back()) {
+            (Some(up), Some(Component::Normal(name))) => {
+                rest.push(name.to_os_string());
+                there = up;
+            }
+            _ => return path.into(),
+        }
+    }
 }
 
 fn real(at: &Path, write: bool) -> Point {
@@ -1280,6 +1431,10 @@ fn make(plan: &Plan, own: &Path, needs: &[Need]) -> std::io::Result<()> {
             && at.starts_with(own)
         {
             std::fs::create_dir_all(at)?;
+        }
+        if MAC {
+            // The platform makes the links of `Plan::home` itself.
+            continue;
         }
         // In a private folder there has to be something to put it on.
         let up = path.ancestors().skip(1).find_map(|a| plan.points.get_key_value(a));
@@ -1426,6 +1581,60 @@ impl Draft<'_> {
         matches!(self.plan.at(p), Place::Open { at, .. } if !at.starts_with(private))
     }
 
+    /// The same where nothing can be put in another's place. Each path is what
+    /// it is on the computer: what a private folder was to stand for is closed.
+    /// Another folder stands for home (`Plan::home`, and `HOME`), with the
+    /// private folders in it, and a link for all else that is there by name.
+    fn without_mounts(&mut self, private: &Path, closed: &[PathBuf]) {
+        let own = private.join("home");
+        let home = self.home.filter(|h| !matches!(self.plan.at(h), Place::Open { .. }));
+        let mut stands: BTreeMap<PathBuf, Point> = BTreeMap::new();
+        let mut elsewhere = vec![];
+        for (path, point) in std::mem::take(&mut self.plan.points) {
+            let (now, its) = match point {
+                Point::Real { at, write } if at != path && at.starts_with(private) => (Some(Point::Shut { dir: true }), Point::Real { at, write }),
+                Point::Real { at, write } if at != path => {
+                    elsewhere.push((path.clone(), at.clone(), write));
+                    (None, Point::Link(at))
+                }
+                point => (Some(point), Point::Link(path.clone())),
+            };
+            if let Some(rest) = home.and_then(|h| path.strip_prefix(h).ok()).filter(|r| !r.as_os_str().is_empty())
+                && now != Some(Point::Way)
+                && !closed.iter().any(|c| path.starts_with(c))
+            {
+                let p = own.join(rest);
+                // What is under a link is there with it.
+                if !p.ancestors().skip(1).any(|a| matches!(stands.get(a), Some(Point::Link(_)))) {
+                    stands.insert(p, its);
+                }
+            }
+            if let Some(now) = now {
+                self.put(path, now);
+            }
+        }
+        for (path, at, write) in elsewhere {
+            if self.plan.at(&at) == Place::Shut {
+                self.open(&at, Point::Real { at: at.clone(), write });
+            }
+            // The link that leads there, itself or a folder it is in.
+            let links: Vec<&Path> = path.ancestors().filter(|p| p.is_symlink()).collect();
+            if let Some(link) = links.last()
+                && let Ok(to) = std::fs::read_link(link)
+            {
+                self.plan.points.retain(|p, _| !p.starts_with(link));
+                self.way(link.parent().unwrap_or(link));
+                self.put(link.to_path_buf(), Point::Link(to));
+            }
+        }
+        self.open(&private.join("tmp"), real(&private.join("tmp"), true));
+        if home.is_some() {
+            self.open(&own, real(&own, false));
+            self.plan.points.append(&mut stands);
+            self.plan.home = Some(own);
+        }
+    }
+
     /// Links by name that lead nowhere open are closed, not broken.
     fn settle_links(&mut self) {
         let links: Vec<PathBuf> = self.plan.points.iter().filter(|(_, p)| matches!(p, Point::Link(_))).map(|(p, _)| p.clone()).collect();
@@ -1518,6 +1727,15 @@ impl Repository {
     }
 }
 
+/// What the user knows a private file by: `/tmp/x` where commands have that of
+/// their own, and `~/x` for one in what is home to them.
+pub(crate) fn as_yours(p: &Path, private: &Path, home: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = p.strip_prefix(private.join("tmp")) {
+        return (!MAC).then(|| Path::new("/tmp").join(rest));
+    }
+    p.strip_prefix(private.join("home")).ok().map(|rest| if rest.as_os_str().is_empty() { home.into() } else { home.join(rest) })
+}
+
 /// Open a file that a command may have put there: only a real one, as a pipe or
 /// a device could keep Cube waiting for good. What is read of it needs a limit.
 pub fn open_file(at: &Path) -> std::io::Result<std::fs::File> {
@@ -1545,7 +1763,14 @@ pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
     regular(file)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The same: here the system refuses any link on the way.
+#[cfg(target_os = "macos")]
+pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    regular(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY).open(at)?)
+}
+
+#[cfg(windows)]
 pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
     open_file(at)
 }

@@ -217,11 +217,14 @@ fn contract() {
     // ---- extras used on one OS only ----------------------------------------
     #[cfg(target_os = "macos")]
     {
-        let _: fn() -> String = crate::left::rule;
         // Tells a Cube restarted by an update its terminal's process id.
         let _: &str = session::TERMINAL;
         let _: fn() -> Result<(), String> = crate::left::guard;
         let _: fn(&str) = crate::left::stop;
+        // The command's way to the network, which Cube answers.
+        let _: fn(crate::sandbox::Door) -> Result<Option<std::net::TcpListener>, String> = crate::sandbox::Door::open;
+        // The user's temporary folder, whatever TMPDIR says.
+        let _: fn() -> Option<&'static std::path::Path> = crate::sandbox::temp;
     }
     #[cfg(windows)]
     {

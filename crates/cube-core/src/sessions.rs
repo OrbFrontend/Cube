@@ -15,6 +15,7 @@
 //!   agents/<n>/    a background agent (`subagent`): its own meta.json,
 //!                  context.jsonl, history.jsonl and work/
 //!   work-private/  what commands have as /tmp and in hidden folders of home
+//!                  (on a Mac in your temporary folder: `access::private`)
 //! ```
 //!
 //! `context.jsonl` is replaced by a new checkpoint after each compaction and
@@ -1301,6 +1302,13 @@ pub(crate) fn delete(root: &Path, id: &str, keep: Option<&Path>) -> Result<(), S
         cube_dirs::make_private(to.parent().unwrap_or(&to)).map_err(|e| e.to_string())?;
         fs::rename(&work, &to).map_err(|e| format!("its files couldn't be moved to {}: {e}", to.display()))?;
     }
+    // On a Mac they are somewhere else.
+    for d in numbered(&dir.join(AGENTS)).into_iter().map(|(_, d)| d).chain([dir.clone()]) {
+        let private = crate::access::private(&d.join(WORK));
+        if private.is_dir() {
+            remove(&private).map_err(|e| e.to_string())?;
+        }
+    }
     // Held until it is gone, so no Cube opens it meanwhile. But Windows
     // deletes no open file.
     let lock = (!cfg!(windows)).then_some(lock);
@@ -1631,17 +1639,24 @@ mod tests {
 
     #[test]
     fn deleting_can_keep_the_files() {
-        let root = Temp::new("delete");
+        // Not in the temporary folder, where sessions never are.
+        let root = Temp(std::env::current_exe().unwrap().with_file_name(format!("cube-sessions-delete-{}", std::process::id())));
         let (id, dir) = crashed(&root);
         fs::create_dir_all(dir.join("work/sub")).unwrap();
         fs::write(dir.join("work/sub/notes.txt"), "hi").unwrap();
+        // Theirs is somewhere else on a Mac.
+        let private = crate::access::private(&dir.join("work"));
+        assert_eq!(private.starts_with(&*root), !cfg!(target_os = "macos"));
+        fs::create_dir_all(private.join("tmp")).unwrap();
+        fs::write(private.join("tmp/made.txt"), "hi").unwrap();
         let listed = list(&root);
-        assert_eq!((listed.len(), listed[0].files, listed[0].title.as_str()), (1, 1, "tidy my desktop"));
+        assert_eq!((listed.len(), listed[0].files, listed[0].title.as_str()), (1, 2, "tidy my desktop"));
         assert!(listed[0].bytes > 2 && listed[0].used > 0);
         let keep = root.join("kept/files");
         delete(&root, &id, Some(&keep)).unwrap();
         assert_eq!(fs::read_to_string(keep.join("sub/notes.txt")).unwrap(), "hi");
-        assert!(!dir.exists() && list(&root).is_empty());
+        assert_eq!(fs::read_to_string(keep.join("tmp/made.txt")).unwrap(), "hi");
+        assert!(!dir.exists() && !private.exists() && list(&root).is_empty());
     }
 
     #[test]

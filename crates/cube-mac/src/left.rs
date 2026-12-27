@@ -48,9 +48,11 @@ fn token() -> &'static str {
     })
 }
 
-/// The line of a command's sandbox profile that marks it as this Cube's.
+/// The lines of a command's sandbox profile that mark it as this Cube's. The
+/// second name says that it isn't just any sandbox: where everything is closed
+/// (`sandbox`), it has to be opened.
 pub fn rule() -> String {
-    format!("(deny mach-lookup (global-name \"cube.shell.{}\"))\n", token())
+    format!("(deny mach-lookup (global-name \"cube.shell.{0}\"))\n(allow mach-lookup (global-name \"cube.shell.{0}.other\"))\n", token())
 }
 
 /// Every process with `token`'s denial.

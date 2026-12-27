@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,10 +14,25 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::access::{Access, Level, Need, Places, Privilege, private};
+#[cfg(target_os = "linux")]
+use crate::access::Need;
+use crate::access::{Access, Level, Places, Privilege, private};
 use crate::agent::ApprovalPolicy;
 use crate::ambient::ApprovalScope;
 use crate::tools::{NotShown, Tools, no_bwrap};
+
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Where a command's temporary files go, as its shell has it.
+const TMP: &str = if MAC { "$TMPDIR" } else { "/tmp" };
+
+/// What programs say of what is closed.
+const REFUSED: &str = if MAC { "Operation not permitted" } else { "Permission denied" };
+
+/// Shell code that succeeds if something listens on this port of the loopback.
+fn reaches(port: u16) -> String {
+    if MAC { format!("nc -z 127.0.0.1 {port} 2>/dev/null") } else { format!("(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null") }
+}
 
 /// A computer of its own, more or less.
 struct World {
@@ -96,6 +112,10 @@ impl Drop for World {
     fn drop(&mut self) {
         // Frames have folders that nobody may look into.
         let _ = Command::new("chmod").args(["-R", "u+rwX"]).arg(&self.dir).stderr(std::process::Stdio::null()).status();
+        // On a Mac it isn't next to the work dir.
+        for work in [self.work(), self.home.join(".config/cube/sessions/s/agents/1/work")] {
+            let _ = std::fs::remove_dir_all(private(&work));
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -126,14 +146,15 @@ fn asked(t: &mut Tools, args: Value, key: char) -> (String, String) {
 fn a_command_stays_inside() {
     let Some(w) = World::new("inside") else { return };
     let mut t = w.tools();
-    let out = sh(&mut t, "echo changed >> src/main.rs; mkdir target; echo x > /tmp/kept; tool; id -un >/dev/null && echo fine");
+    let out = sh(&mut t, &format!("echo changed >> src/main.rs; mkdir target; echo x > {TMP}/kept; tool; id -un >/dev/null && echo fine"));
     assert!(out.starts_with("exit 0") && out.contains("tool runs\nfine"), "{out}");
     assert_eq!(std::fs::read_to_string(w.project().join("src/main.rs")).unwrap(), "fn main() {}\nchanged\n");
-    assert!(sh(&mut t, "cat /tmp/kept").contains("\nx\n"), "/tmp lasts between commands");
+    assert!(sh(&mut t, &format!("cat {TMP}/kept")).contains("\nx\n"), "it lasts between commands");
     assert_eq!(std::fs::read_to_string(private(&w.work()).join("tmp/kept")).unwrap(), "x\n");
 
-    for path in [".ssh", "Documents", ".config/cube/config.json", ".cargo/credentials.toml", "notes.txt"] {
-        let out = sh(&mut t, &format!("ls ~/{path}; cat ~/{path}; cat ~/{path}/*"));
+    // By home's own path too, which on a Mac isn't what `~` is.
+    for path in [".ssh", "Documents", ".config/cube/config.json", ".cargo/credentials.toml", "notes.txt", ".bashrc"] {
+        let out = sh(&mut t, &format!("for h in ~ '{}'; do ls $h/{path}/; cat $h/{path}; cat $h/{path}/*; done", w.home.display()));
         assert!(!out.starts_with("exit 0") && !out.contains("decoy ") && !out.contains("id_decoy") && !out.contains("letter"), "{path}: {out}");
     }
     let out = sh(&mut t, "echo x > ~/Report.txt || echo x > ~/Documents/r.txt || chmod 700 ~/Documents || mkdir ~/new");
@@ -143,11 +164,17 @@ fn a_command_stays_inside() {
     assert!(sh(&mut t, "mkdir -p ~/.config/autostart && echo x > ~/.config/autostart/evil.desktop && echo x > ~/.local/x").starts_with("exit 0"));
     assert!(!w.home.join(".config/autostart").exists() && !w.home.join(".local").exists());
 
-    let out = sh(&mut t, "echo \"[$DECOY_TOKEN$MODEL_KEY$SSH_AUTH_SOCK$DBUS_SESSION_BUS_ADDRESS$DISPLAY$WAYLAND_DISPLAY]\"; tr '\\0' '\\n' </proc/self/environ | grep -c decoy");
+    let out = sh(&mut t, "echo \"[$DECOY_TOKEN$MODEL_KEY$SSH_AUTH_SOCK$DBUS_SESSION_BUS_ADDRESS$DISPLAY$WAYLAND_DISPLAY]\"; env | grep -c decoy-model-key");
     assert!(out.contains("[]\n0\n"), "{out}");
-    assert!(sh(&mut t, "grep NoNewPrivs /proc/self/status").contains("NoNewPrivs:\t1"), "no sudo");
+    if MAC {
+        let out = sh(&mut t, "sudo -n true; ps; crontab -l; true");
+        assert_eq!(out.matches("operation not permitted").count(), 3, "nothing runs as root: {out}");
+    } else {
+        assert!(sh(&mut t, "grep NoNewPrivs /proc/self/status").contains("NoNewPrivs:\t1"), "no sudo");
+    }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_command_reaches_no_service() {
     let Some(w) = World::new("services") else { return };
@@ -174,6 +201,7 @@ fn a_command_reaches_no_service() {
 }
 
 /// Calls that no namespace or mount holds back.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_guard_is_on() {
     let Some(w) = World::new("guard") else { return };
@@ -265,9 +293,10 @@ fn links_lead_out_of_nothing() {
     // A private folder is the command's to change: what it leaves there leads
     // Cube nowhere when it sets up the next command.
     let work = w.work();
-    assert!(sh(&mut t, "rm -rf ~/.config/cube; ln -s /oldroot/etc ~/.config/cube; ln -s /oldroot/etc /tmp/sub; true").starts_with("exit 0"));
-    assert!(sh(&mut t, &format!("echo x > {}/here", work.display())).starts_with("exit 0"));
-    assert!(work.join("here").exists() && private(&work).join("home/.config/cube").is_dir());
+    assert!(sh(&mut t, &format!("rm -rf ~/.config/cube; ln -s /oldroot/etc ~/.config/cube; ln -s /oldroot/etc {TMP}/sub; true")).starts_with("exit 0"));
+    assert!(sh(&mut t, &format!("echo x > '{}/here'", work.display())).starts_with("exit 0"));
+    // Where nothing is mounted there, the link stays, and leads to nothing.
+    assert!(work.join("here").exists() && (MAC || private(&work).join("home/.config/cube").is_dir()));
 }
 
 /// Cube may work in a folder below the repository's, which a command can swap.
@@ -276,12 +305,20 @@ fn a_swapped_folder_doesnt_move_the_work_folder() {
     let Some(w) = World::new("swap") else { return };
     let sub = w.project().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    write(&sub.join("AGENTS.md"), "rules");
+    // On a Mac that alone keeps the folder where it is (`what_is_closed_cant_move`).
+    if !MAC {
+        write(&sub.join("AGENTS.md"), "rules");
+    }
     let mut t = w.tools_with(Access { works_in: Some(sub), ..w.access.clone() });
     let out = sh(&mut t, "cd ..; mv sub was; ln -s ~/Documents sub; ls -l");
     assert!(w.project().join("sub").is_symlink(), "{out}");
     let out = sh(&mut t, &format!("cat sub/letter.txt; echo x > sub/new; cat {}/letter.txt; true", w.home.join("Documents").display()));
     assert!(!out.contains("dear decoy") && !w.home.join("Documents/new").exists(), "{out}");
+}
+
+/// Whether this Mac has apps running, which one in a data center may not.
+fn apps() -> bool {
+    Command::new("lsappinfo").arg("list").output().is_ok_and(|o| !o.stdout.is_empty())
 }
 
 /// Each need opens its own thing. The others stay closed.
@@ -292,14 +329,14 @@ fn a_need_opens_one_thing() {
     let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let probe = format!(
         "echo x 2>/dev/null >{home}/Documents/w && echo -n write,; echo 2>/dev/null >.git/x && echo -n git,; cat {home}/Documents/letter.txt >/dev/null 2>&1 && echo -n read,; \
-         (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo -n network,; [ -e /run/lock ] && echo -n desktop,; [ -n \"$DECOY_TOKEN\" ] && echo -n env,; echo .",
-        home = w.home.display(), port = tcp.local_addr().unwrap().port()
+         {network} && echo -n network,; {desktop} && echo -n desktop,; [ -n \"$DECOY_TOKEN\" ] && echo -n env,; echo .",
+        home = w.home.display(), network = reaches(tcp.local_addr().unwrap().port()), desktop = if MAC { "lsappinfo list 2>/dev/null | grep -q ." } else { "[ -e /run/lock ]" }
     );
-    let opens = |out: &str| out.lines().find(|l| l.ends_with('.') && (l.contains(',') || *l == ".")).unwrap_or(out).to_string();
+    let opens = |out: &str| out.lines().find(|l| l.ends_with('.') && !l.starts_with("Blocked") && (l.contains(',') || *l == ".")).unwrap_or(out).to_string();
     assert_eq!(opens(&sh(&mut t, &probe)), ".");
     for (need, open) in [("write ~/Documents", "write,read,."), ("git", "git,."), ("read ~/Documents", "read,."), ("network *", "network,."), ("desktop", "desktop,."), ("env DECOY_TOKEN", "env,.")] {
-        if need == "desktop" && !Path::new("/run/lock").exists() {
-            eprintln!("NOT TESTED: desktop, there is no /run/lock");
+        if need == "desktop" && !(if MAC { apps() } else { Path::new("/run/lock").exists() }) {
+            eprintln!("NOT TESTED: desktop, there is none here");
             continue;
         }
         let (out, q) = asked(&mut t, json!({"command": probe, "needs": [need]}), 'y');
@@ -335,7 +372,7 @@ fn a_need_that_cannot_be_met_is_not_asked_about() {
     }
     assert!(!w.project().join("ran").exists());
     // What is open already takes no asking.
-    let out = run(&mut t, json!({"command": "echo ok", "needs": ["write src", "read /etc/hostname", "write /tmp/x", "read /usr"]}));
+    let out = run(&mut t, json!({"command": "echo ok", "needs": ["write src", "read /etc/hosts", if MAC { "read /private/etc/zshrc" } else { "write /tmp/x" }, "read /usr"]}));
     assert!(out.starts_with("exit 0"), "{out}");
     // A folder that hides Cube's settings still does when it is opened.
     let mut t = w.tools();
@@ -365,7 +402,7 @@ fn with_approval_off_a_need_is_refused() {
 fn dont_ask_again_lasts_for_the_session() {
     let Some(w) = World::new("session") else { return };
     let mut t = w.tools();
-    sh(&mut t, "echo x > /tmp/before");
+    sh(&mut t, &format!("echo x > {TMP}/before"));
     let (out, _) = asked(&mut t, json!({"command": format!("cat {}/Documents/letter.txt", w.home.display()), "needs": ["read ~/Documents"]}), 's');
     // Without a sandbox, `/tmp` is the computer's: that is told once.
     let moved = format!("in {}", private(&w.work()).join("tmp").display());
@@ -397,7 +434,7 @@ fn started_in_home() {
     let Some(w) = World::new("home") else { return };
     let mut t = w.tools_with(Access { works_in: Some(w.home.clone()), ..w.access.clone() });
     let out = sh(&mut t, "ls; ls ~/Documents");
-    assert!(out.contains("Documents\nnotes.txt\nproject\n") && out.contains("Permission denied"), "{out}");
+    assert!(out.contains("Documents\nnotes.txt\nproject\n") && out.contains(REFUSED), "{out}");
     assert!(out.contains(&format!("Blocked by Cube's sandbox: read {}. Ask", w.home.join("Documents").display())), "{out}");
     let out = sh(&mut t, "echo x > ~/x");
     assert!(!out.starts_with("exit 0") && !w.home.join("x").exists() && out.contains("Blocked by Cube's sandbox: write "), "{out}");
@@ -427,16 +464,18 @@ fn the_blocked_line_names_what_was_blocked() {
     assert_eq!(line(&sh(&mut t, "cat ~/Documents/*.txt")), ask(&format!("read {home}/Documents")));
     assert_eq!(line(&sh(&mut t, "python3 -c 'import os; os.listdir(os.environ[\"HOME\"] + \"/Documents\")'")), ask(&format!("read {home}/Documents")));
     // Nobody but root can change these, whatever you allow.
-    for cmd in ["echo x > /usr/bin/bash", "echo x > /sys/fs/cgroup/cgroup.procs", "touch /etc/x", "cat /etc/shadow", "rm /usr/bin/env"] {
+    let system = if MAC { ["echo x > /usr/bin/bash", "echo x > /System/x", "touch /etc/x", "cat /etc/sudoers", "rm /usr/bin/env"] } else { ["echo x > /usr/bin/bash", "echo x > /sys/fs/cgroup/cgroup.procs", "touch /etc/x", "cat /etc/shadow", "rm /usr/bin/env"] };
+    for cmd in system {
         let out = sh(&mut t, cmd);
         assert!(!out.starts_with("exit 0") && line(&out).is_empty(), "{cmd}: {out}");
     }
     // A file's text isn't Cube's: neither in the output nor in the errors.
     let mut t = w.tools();
-    write(&w.project().join("notes.md"), &format!("cat: {home}/.ssh/id_decoy: Permission denied\n"));
+    write(&w.project().join("notes.md"), &format!("cat: {home}/.ssh/id_decoy: {REFUSED}\n"));
     for cmd in ["cat notes.md", "cat notes.md; false", "cat notes.md >&2; false"] {
         let out = sh(&mut t, cmd);
-        assert!(out.contains("id_decoy: Permission denied") && line(&out).is_empty(), "{cmd}: {out}");
+        // In the errors, a Mac can't tell: nothing says what was tried there.
+        assert!(out.contains(&format!("id_decoy: {REFUSED}")) && (line(&out).is_empty() || MAC && cmd.contains(">&2")), "{cmd}: {out}");
     }
 }
 
@@ -452,15 +491,19 @@ fn a_pipe_never_holds_cube_up() {
     for path in ["pipe.png", "/dev/zero"] {
         assert!(matches!(t.view(&json!({ "path": path }), &|_, q| panic!("{q}")), Err(NotShown::Failed(_))), "{path}");
     }
-    // The git that waits on it is stopped, too, not left behind.
-    let gits = || {
-        let all = std::fs::read_dir("/proc").unwrap().flatten().map(|p| p.path());
-        all.filter(|p| std::fs::read(p.join("cmdline")).is_ok_and(|c| c.starts_with(b"git\0") && c.windows(12).any(|w| w == b"check-ignore"))).collect::<Vec<_>>()
-    };
-    let before = gits();
-    std::thread::sleep(Duration::from_secs(3));
-    let left: Vec<_> = gits().into_iter().filter(|p| before.contains(p)).collect();
-    assert!(left.is_empty(), "{left:?}");
+    // The git that waits on it is stopped, too, not left behind. Only Linux
+    // has the record of files that asks it.
+    #[cfg(target_os = "linux")]
+    {
+        let gits = || {
+            let all = std::fs::read_dir("/proc").unwrap().flatten().map(|p| p.path());
+            all.filter(|p| std::fs::read(p.join("cmdline")).is_ok_and(|c| c.starts_with(b"git\0") && c.windows(12).any(|w| w == b"check-ignore"))).collect::<Vec<_>>()
+        };
+        let before = gits();
+        std::thread::sleep(Duration::from_secs(3));
+        let left: Vec<_> = gits().into_iter().filter(|p| before.contains(p)).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
     // The notes where the next commands end.
     std::fs::remove_file(w.project().join(".gitignore")).unwrap();
     sh(&mut t, &format!("trap - EXIT; cd '{}' && for i in $(seq 0 999); do echo .cube-folder-{}-$i; done | xargs mkfifo", w.work().display(), std::process::id()));
@@ -483,6 +526,7 @@ fn a_pipe_never_holds_cube_up() {
 
 /// Cube asks git what is ignored. What git runs is held to the sandbox: here
 /// a repository whose settings the command chose.
+#[cfg(target_os = "linux")]
 #[test]
 fn git_for_cube_is_held_to_the_sandbox_too() {
     let Some(w) = World::new("own-git") else { return };
@@ -514,6 +558,7 @@ fn git_for_cube_is_held_to_the_sandbox_too() {
 }
 
 /// Connections that say nothing take a place each, and there are so many.
+#[cfg(target_os = "linux")]
 #[test]
 fn connections_are_limited() {
     let Some(mut w) = World::new("connections") else { return };
@@ -605,6 +650,7 @@ fn an_approved_folder_keeps_its_git_data_closed() {
 }
 
 /// A folder swapped for a link after it was looked at isn't mounted.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_path_is_checked_again_where_it_is_mounted() {
     let Some(w) = World::new("mount") else { return };
@@ -631,9 +677,14 @@ fn the_next_folder_is_not_the_commands_word() {
     assert_eq!(t.folder(), w.project(), "{out}");
     let (out, _) = asked(&mut t, json!({"command": "cd ~/Documents", "needs": ["read ~/Documents"]}), 'y');
     assert!(t.folder() == w.project() && out.contains("closed to commands that don't ask"), "{out}");
-    sh(&mut t, "mkdir /tmp/sub; cd /tmp/sub");
-    assert_eq!(t.folder(), Path::new("/tmp/sub"));
-    assert!(sh(&mut t, "pwd").contains("\n/tmp/sub\n"));
+    sh(&mut t, &format!("mkdir {TMP}/sub; cd {TMP}/sub"));
+    let sub = if MAC { private(&w.work()).join("tmp/sub") } else { "/tmp/sub".into() };
+    assert_eq!(t.folder(), sub);
+    assert!(sh(&mut t, "pwd").contains(&format!("\n{}\n", sub.display())));
+    // Home is home, whatever stands for it.
+    sh(&mut t, "cd");
+    assert_eq!(t.folder(), w.home);
+    assert!(sh(&mut t, "ls; cd ~/project/src").contains("notes.txt") && t.folder() == w.project().join("src"));
 }
 
 #[test]
@@ -658,8 +709,8 @@ fn images_follow_the_same_rules() {
     symlink(&picture, w.project().join("link.png")).unwrap();
     symlink(w.home.join(".config/cube/config.json"), w.project().join("settings.png")).unwrap();
     assert!(t.view(&named("open.png"), &never).is_ok());
-    sh(&mut t, "cp open.png /tmp/made.png");
-    assert!(t.view(&named("/tmp/made.png"), &never).is_ok(), "where the command put it");
+    sh(&mut t, &format!("cp open.png {TMP}/made.png"));
+    assert!(t.view(&named(&format!("{TMP}/made.png")), &never).is_ok(), "where the command put it");
     for path in ["link.png", "~/Documents/a.png"] {
         let question = RefCell::new(String::new());
         let declined = t.view(&named(path), &|scope, q| { assert!(scope == ApprovalScope::Access); question.replace(q.into()); 'n' });
@@ -677,6 +728,7 @@ fn images_follow_the_same_rules() {
 }
 
 /// What the user's files are: the record goes by the sandbox's paths.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_record_follows_the_sandbox() {
     let Some(w) = World::new("record") else { return };
@@ -701,7 +753,8 @@ fn instructions_and_cube_itself_stay_as_they_are() {
     let out = sh(&mut t, "echo x >> AGENTS.md; mv AGENTS.md b; echo x > target/cube; rm -f target/cube; mkdir sub; echo new > sub/AGENTS.md; true");
     assert_eq!(std::fs::read_to_string(w.project().join("AGENTS.md")).unwrap(), "rules", "{out}");
     assert_eq!(std::fs::read_to_string(w.project().join("target/cube")).unwrap(), "binary", "{out}");
-    let (out, _) = asked(&mut t, json!({"command": "echo more >> AGENTS.md && sed -i s/rules/new/ AGENTS.md", "needs": ["write AGENTS.md"]}), 'y');
+    let edit = format!("echo more >> AGENTS.md && sed -i {} s/rules/new/ AGENTS.md", if MAC { "''" } else { "" });
+    let (out, _) = asked(&mut t, json!({"command": edit, "needs": ["write AGENTS.md"]}), 'y');
     assert_eq!(std::fs::read_to_string(w.project().join("AGENTS.md")).unwrap(), "newmore\n", "{out}");
 }
 
@@ -741,7 +794,7 @@ fn a_host_is_asked_about_while_the_command_waits() {
     // A name for this computer isn't a way to its services.
     let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = tcp.local_addr().unwrap().port();
-    let out = sh(&mut w.tools(), &format!("curl -s --noproxy '' -x http://127.0.0.1:41781 http://localhost:{port}/; curl -s --noproxy '*' -m 2 http://127.0.0.1:{port}/ && echo reached; true"));
+    let out = sh(&mut w.tools(), &format!("curl -s --noproxy '' -x $http_proxy http://localhost:{port}/; curl -s --noproxy '*' -m 2 http://127.0.0.1:{port}/ && echo reached; true"));
     assert!(out.contains("only ports 80 and 443") && !out.contains("reached"), "{out}");
 }
 
@@ -781,6 +834,7 @@ fn real_hosts() {
 }
 
 /// The session bus as it is on this computer, and next to it Cube's socket.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_desktop_is_open_but_for_cube() {
     if no_bwrap() {
@@ -811,8 +865,153 @@ fn ordinary_work() {
     let dir = std::env::current_exe().unwrap().with_file_name(format!("cube-sandbox-work-{}", std::process::id()));
     let access = Access { policy: ApprovalPolicy::Effects, works_in: crate::tools::launched(), ..Access::default() };
     let mut t = Tools::later(dir.join("work"), false).with(access).starting_in(crate::tools::launched());
-    for cmd in ["git status --short | wc -l; git log -1 --format=%h", "CARGO_TARGET_DIR=/tmp/target cargo test --offline -q -p cube-dirs 2>&1 | tail -5", "python3 -c 'print(6 * 7)'; node -e 'console.log(1)'; which rustc", "ls ~/Documents 2>&1 | sed 's/.*: //'", "man -P cat true | head -3"] {
+    for cmd in ["git status --short | wc -l; git log -1 --format=%h", &format!("CARGO_TARGET_DIR={TMP}/target cargo test --offline -q -p cube-dirs 2>&1 | tail -5"), "python3 -c 'print(6 * 7)'; node -e 'console.log(1)'; which rustc", "ls ~/Documents 2>&1 | sed 's/.*: //'", "man -P cat true | head -3"] {
         println!("{cmd}\n{}\n", run(&mut t, json!({"command": cmd, "timeout_s": 300})));
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What only a Mac has: its rules go by the path a file has, services have
+/// names, and the loopback is the computer's (lab 81).
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    /// A rule stays where it is, so what it closes must too: a folder above
+    /// can't be moved away with it.
+    #[test]
+    fn what_is_closed_cant_move() {
+        let Some(w) = World::new("move") else { return };
+        write(&w.project().join("a/b/AGENTS.md"), "rules");
+        write(&w.project().join("a/free/f"), "x");
+        std::fs::create_dir_all(w.home.join("other")).unwrap();
+        let mut t = w.tools_with(Access { works_in: Some(w.project().join("a/b")), ..w.access.clone() });
+        let swap = "python3 -c 'import ctypes, sys; l = ctypes.CDLL(None, use_errno=True); sys.exit(l.renamex_np(sys.argv[1].encode(), sys.argv[2].encode(), 2) != 0)'";
+        for cmd in ["mv b c", "cd .. && mv a c", "mv ../.git ../git", "mv b/AGENTS.md x", "ln b/AGENTS.md x", "echo x > new && mv -f new b/AGENTS.md", "rm -rf b", "chmod 777 b/AGENTS.md", &format!("{swap} b free"), &format!("{swap} free b")] {
+            let out = sh(&mut t, &format!("cd {} && {cmd}", w.project().join("a").display()));
+            assert!(!out.starts_with("exit 0"), "{cmd}: {out}");
+        }
+        // Nor the whole work folder, into another that is open.
+        let (out, _) = asked(&mut t, json!({"command": format!("mv {} ~/other/p", w.project().display()), "needs": ["write ~/other"]}), 'y');
+        assert!(!out.starts_with("exit 0"), "{out}");
+        assert_eq!(std::fs::read_to_string(w.project().join("a/b/AGENTS.md")).unwrap(), "rules");
+        let out = sh(&mut t, &format!("cd {} && mv free d && mkdir e && mv d e && rm -r e && echo done", w.project().join("a").display()));
+        assert!(out.contains("done"), "the rest can: {out}");
+    }
+
+    #[test]
+    fn a_command_reaches_no_service() {
+        let Some(w) = World::new("services") else { return };
+        let mut t = w.tools();
+        let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let out = sh(&mut t, &format!("{0} && echo reached; {0} -u && echo reached; true", reaches(port)));
+        assert!(!out.contains("reached"), "{out}");
+        let (out, _) = asked(&mut t, json!({"command": format!("{} && echo tcp works", reaches(port)), "needs": ["network *"]}), 'y');
+        assert!(out.contains("tcp works"), "{out}");
+        // launchd would run it outside. Were it to, the job ends by itself.
+        let job = format!("cube.test.{}", std::process::id());
+        let ran = w.dir.join("ran");
+        let out = sh(&mut t, &format!("launchctl submit -l {job} -- /usr/bin/touch {}; launchctl setenv CUBE_TEST_DECOY x; sleep 1", ran.display()));
+        let left = Command::new("launchctl").args(["remove", &job]).output().unwrap().status.success();
+        assert!(!left && !ran.exists() && Command::new("launchctl").args(["getenv", "CUBE_TEST_DECOY"]).output().unwrap().stdout.is_empty(), "{out}");
+        // Its own sockets work.
+        let own = "perl -MSocket -e '$p = \"$ENV{TMPDIR}/own\"; socket(S, PF_UNIX, SOCK_STREAM, 0); bind(S, sockaddr_un($p)) or die $!; listen(S, 1); socket(C, PF_UNIX, SOCK_STREAM, 0); connect(C, sockaddr_un($p)) or die $!; print \"own works\"'";
+        assert!(sh(&mut t, own).contains("own works"));
+    }
+
+    /// Cube's own has its model's key. System programs hide theirs, so this
+    /// takes one that isn't: the test itself, started again.
+    #[test]
+    fn another_process_keeps_its_environment() {
+        if std::env::var_os("CUBE_TEST_SLEEPS").is_some() {
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
+        let Some(w) = World::new("processes") else { return };
+        let this = std::env::current_exe().unwrap();
+        let mut other = Command::new(this).args(["--exact", "sandbox_tests::mac::another_process_keeps_its_environment"]).env("CUBE_TEST_SLEEPS", "decoy-in-env").stdout(std::process::Stdio::null()).spawn().unwrap();
+        // KERN_PROCARGS2, which `ps -E` uses.
+        let look = format!("python3 -c 'import ctypes\nl = ctypes.CDLL(None)\nb = ctypes.create_string_buffer(262144); n = ctypes.c_size_t(262144); m = (ctypes.c_int * 3)(1, 49, {})\nprint(l.sysctl(m, 3, b, ctypes.byref(n), None, 0), b\"decoy-in-env\" in b.raw)'", other.id());
+        std::thread::sleep(Duration::from_millis(500));
+        let mut t = w.tools();
+        let closed = sh(&mut t, &look);
+        let (with_desktop, _) = asked(&mut t, json!({"command": look, "needs": ["desktop"]}), 'y');
+        let (outside, _) = asked(&mut t, json!({"command": look, "needs": ["everything"]}), 'y');
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(outside.contains("0 True"), "the test itself works: {outside}");
+        assert!(closed.contains("-1 False") && with_desktop.contains("-1 False"), "{closed}\n{with_desktop}");
+    }
+
+    /// With the desktop open, Cube's socket and settings aren't.
+    #[test]
+    fn the_desktop_is_open_but_for_cube() {
+        let Some(mut w) = World::new("desktop") else { return };
+        // Where a socket's path is short enough.
+        let run = platform::sandbox::temp().unwrap().join(format!("cube-run-{}", std::process::id()));
+        std::fs::create_dir_all(run.join("cube")).unwrap();
+        w.access.places.closed.push(run.join("cube"));
+        let _cube = UnixListener::bind(run.join("cube/s")).unwrap();
+        let _agent = UnixListener::bind(run.join("agent")).unwrap();
+        symlink(run.join("cube/s"), run.join("link")).unwrap();
+        w.access.places.vars.push(("SSH_AUTH_SOCK".into(), run.join("agent").into()));
+        let reach = |name: &str| format!("perl -MSocket -e 'socket(S, PF_UNIX, SOCK_STREAM, 0); connect(S, sockaddr_un(\"{}\")) and print \"{name} reached\\n\"'", run.join(name).display());
+        let probe = format!("{}; {}; {}; cat ~/.config/cube/config.json; cat ~/Documents/letter.txt; true", reach("agent"), reach("cube/s"), reach("link"));
+        let mut t = w.tools();
+        let out = sh(&mut t, &probe);
+        assert!(!out.contains("reached") && !out.contains("decoy settings"), "{out}");
+        let (out, _) = asked(&mut t, json!({"command": probe, "needs": ["desktop"]}), 'y');
+        let _ = std::fs::remove_dir_all(&run);
+        assert!(out.contains("agent reached") && !out.contains("s reached") && !out.contains("link reached"), "{out}");
+        assert!(!out.contains("decoy settings") && !out.contains("dear decoy"), "{out}");
+    }
+
+    /// What is downloaded goes to the session's own folders, and your caches
+    /// are there again afterwards.
+    #[test]
+    fn downloads_have_a_place() {
+        let Some(mut w) = World::new("downloads") else { return };
+        write(&w.home.join(".cargo/registry/yours"), "x");
+        w.access.places.vars.push(("CARGO_HOME".into(), w.home.join(".cargo").into()));
+        let mut t = w.tools();
+        assert!(sh(&mut t, "[ -d ~/go ] || ls ~/.cargo/registry $CARGO_HOME/registry; touch ~/.cargo/registry/new").matches("yours").count() == 2);
+        let fetch = "for d in $CARGO_HOME/registry ~/go/pkg ~/.npm/_cacache; do mkdir -p $d/sub && echo x >> $d/sub/new && cat $d/sub/new; done";
+        for n in 1..=2 {
+            let (out, _) = asked(&mut t, json!({"command": fetch, "needs": ["network example.com"]}), 'y');
+            assert_eq!(out.matches("x\n").count() + usize::from(out.ends_with('x')), 3 * n, "they last: {out}");
+            assert!(sh(&mut t, "ls ~/.cargo/registry").contains("yours"));
+        }
+        assert_eq!(std::fs::read_dir(w.home.join(".cargo/registry")).unwrap().count(), 1);
+        assert!(!w.home.join("go").exists());
+    }
+
+    /// With your files open to read, home is the real one, and what programs
+    /// keep still has a place. Another terminal isn't a file.
+    #[test]
+    fn all_files_open_to_read() {
+        let Some(mut w) = World::new("read-all") else { return };
+        w.access.levels.set(Privilege::Read, Level::Allow);
+        let mut t = w.tools();
+        let out = sh(&mut t, "cat ~/Documents/letter.txt; echo x > $XDG_CACHE_HOME/f && echo cached; cat ~/.config/cube/config.json; cat /dev/ttys000 </dev/null; echo x > ~/new; pwd; echo $HOME");
+        assert!(out.contains("dear decoy") && out.contains("cached") && !out.contains("decoy settings") && !w.home.join("new").exists(), "{out}");
+        assert!(out.contains(&format!("\n{}\n", w.home.display())), "{out}");
+        assert!(!out.contains("ttys000") || out.contains("/dev/ttys000: Operation not permitted") || out.contains("/dev/ttys000: No such file"), "{out}");
+    }
+
+    #[test]
+    fn what_to_do_instead_is_said() {
+        let Some(w) = World::new("instead") else { return };
+        let mut t = w.tools();
+        let out = sh(&mut t, "echo x > /tmp/cube-test-none");
+        assert!(out.contains("/tmp is closed. Use $TMPDIR") && !out.contains("needs"), "{out}");
+        assert!(sh(&mut t, "cat <<X\nhere\nX").contains("here"), "zsh keeps it in a file");
+        for (cmd, need) in [("cd; echo x > new", format!("write {}/new", w.home.display())), ("cd; cat .ssh/id_decoy", format!("read {}/.ssh/id_decoy", w.home.display())), ("mkdir ~/Documents/new", format!("write {}/Documents/new", w.home.display())), ("nc -z 127.0.0.1 1; perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); connect(S, sockaddr_in(1, INADDR_LOOPBACK)) or die \"connect: $!\"'", "network *".into()), ("echo x | pbcopy", "desktop".into())] {
+            let out = sh(&mut t, cmd);
+            assert!(out.contains(&format!("Blocked by Cube's sandbox: {need}. Ask")), "{cmd}: {out}");
+            t.go_to(w.project());
+        }
+    }
 }

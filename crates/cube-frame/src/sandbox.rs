@@ -67,7 +67,9 @@ pub enum Net {
     /// Not at all.
     #[default]
     Off,
-    /// Only through a socket of Cube's, on this port of its own loopback.
+    /// Only through a socket of Cube's, on this port of its own loopback. Where
+    /// the loopback is everyone's (macOS), the platform takes a free port
+    /// instead, and names that one in the environment.
     Door(u16),
     /// As the user does.
     On,
@@ -88,6 +90,15 @@ pub struct Plan {
     /// Whether it may use the desktop: the display's and the sound's devices,
     /// and sockets that have no path.
     pub desktop: bool,
+    /// The folder that stands for home where nothing can be put in another's
+    /// place (macOS). The links and folders `points` has in it are the
+    /// platform's to make. None: home is where it always is.
+    pub home: Option<PathBuf>,
+    /// Folders whose Unix sockets it may use without `desktop`, and those whose
+    /// sockets it may never use, where that is a matter of its own (macOS).
+    /// Elsewhere, what it finds it can connect to.
+    pub sockets: Vec<PathBuf>,
+    pub no_sockets: Vec<PathBuf>,
 }
 
 /// Links followed for one path, as many as Linux does.

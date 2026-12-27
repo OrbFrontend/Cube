@@ -189,7 +189,14 @@ pub fn launched() -> Option<PathBuf> {
 /// `start`: where the first command starts; `scratch`: the work dir.
 pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
     let scripting = if cfg!(target_os = "macos") {
-        " `osascript` scripts apps directly (AppleScript or JXA)."
+        let desktop = access.levels.get(Privilege::Desktop);
+        if access::limited().is_err() || desktop == Level::Allow {
+            " `osascript` scripts apps directly (AppleScript or JXA)."
+        } else if desktop == Level::Ask && access.policy != crate::agent::ApprovalPolicy::Never {
+            " With `desktop` in `needs`, `osascript` scripts apps directly (AppleScript or JXA)."
+        } else {
+            ""
+        }
     } else if cfg!(windows) {
         " Text files are read as UTF-8. Write them with [IO.File]::WriteAllText and a full path: Set-Content, Out-File and > add a BOM."
     } else {
@@ -420,7 +427,8 @@ impl Tools {
             self.own_tmp = base.is_some() && !self.access.is_granted();
             let was = access::private(&self.workdir).join("tmp");
             if std::fs::read_dir(&was).is_ok_and(|mut d| d.next().is_some()) {
-                let moved = format!("No sandbox: /tmp was the computer's own here. What earlier commands put in theirs is in {}.", was.display());
+                let theirs = if cfg!(target_os = "macos") { "$TMPDIR and `~` were" } else { "/tmp was" };
+                let moved = format!("No sandbox: {theirs} the computer's own here. What earlier commands put in theirs is in {}.", was.display());
                 note = Some(note.map_or(String::new(), |n| n + "\n") + &moved);
             }
         }
@@ -492,6 +500,9 @@ impl Tools {
 
     /// A path as the shell would take it: from its folder, `~` as home.
     fn path_of(&self, named: &str) -> PathBuf {
+        if cfg!(target_os = "macos") && let Some(rest) = named.strip_prefix("$TMPDIR/") {
+            return access::private(&self.workdir).join("tmp").join(rest);
+        }
         self.access.path(named, &self.folder)
     }
 
@@ -506,11 +517,11 @@ impl Tools {
             let (ask, open) = if asks { (self.access.ask_host.clone(), self.access.granted.clone()) } else { (None, Arc::default()) };
             Gate::new(self.access.also.hosts.iter().cloned().chain(hosts).collect(), ask, open)
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let named = needs.iter().any(|n| matches!(n, Need::Network(_)));
         Ready {
             cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note, gate,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             named,
             limits: plan.is_some().then(|| self.access.clone()),
             private: access::private(&self.workdir),
@@ -542,7 +553,7 @@ pub struct Ready {
     /// Its network, if that is up to Cube.
     gate: Option<Arc<Gate>>,
     /// It asked for the network: without, it doesn't run.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     named: bool,
 }
 
@@ -636,7 +647,12 @@ impl Ready {
     fn ended(&self, cmd: &str, mut ran: Ran) -> Ran {
         // It may have been removed while the shell was in it, or be closed to
         // the next command.
-        ran.ended_in = told(&self.told).filter(|f| {
+        let at = told(&self.told).map(|f| {
+            // In the folder that stands for home, yours is meant.
+            let yours = access::as_yours(&f, &self.private, &self.home()).filter(|y| cfg!(target_os = "macos") && enter(self.base.as_ref(), y));
+            yours.unwrap_or(f)
+        });
+        ran.ended_in = at.filter(|f| {
             let open = enter(self.base.as_ref(), f);
             if !open && enter(self.plan.as_deref(), f) {
                 ran.add(&format!("{} is closed to commands that don't ask for it.", f.display()));
@@ -673,10 +689,8 @@ impl Ready {
             if self.plan.is_none() {
                 return;
             }
-            if let Ok(rest) = p.strip_prefix(self.private.join("tmp")) {
-                *p = Path::new("/tmp").join(rest);
-            } else if let Ok(rest) = p.strip_prefix(self.private.join("home")) {
-                *p = home.join(rest);
+            if let Some(yours) = access::as_yours(p, &self.private, &home) {
+                *p = yours;
             }
         };
         t.changed.iter_mut().for_each(|(p, _)| seen(p));
@@ -727,10 +741,33 @@ impl Ready {
         // A file that isn't there: the closed folder it would be in.
         let there = |p: &Path| p.ancestors().find(|d| d.exists()).filter(|d| plan.at(d) == Place::Shut).map(Path::to_path_buf);
         let complaints = said.iter().flat_map(|t| t.lines()).filter(|l| l.len() < 4096 && COMPLAINTS.iter().any(|w| l.contains(w)));
+        let (home, mut shared_tmp) = (self.home(), false);
         for line in complaints.take(50) {
             let changes = line.contains(COMPLAINTS[1]) || ["cannot create", "cannot touch", "cannot remove", "cannot move", "can't create"].iter().any(|w| line.contains(w));
-            for word in paths_in(line) {
-                let (p, place) = plan.find(&self.folder.join(word), true);
+            // Where Cube can't tell what was tried, a path may also be from where
+            // it went: `cd sub && cat x`.
+            let went = ran.ended_in.as_deref().filter(|f| cfg!(target_os = "macos") && *f != self.folder);
+            let froms = std::iter::once(&*self.folder).chain(went);
+            for (word, from) in froms.flat_map(|from| paths_in(line).into_iter().map(move |w| (w, from))) {
+                let (p, place) = plan.find(&from.join(word), true);
+                if line.contains(NOT_PERMITTED) {
+                    // The same words for all: whether it was to be changed is a
+                    // guess. What can be read, or isn't there, wasn't read.
+                    let write = match place {
+                        Place::Open { write, .. } => !write,
+                        Place::Own | Place::Shut => std::fs::symlink_metadata(&p).is_err() || changing(line, &self.cmd, word),
+                    };
+                    let p = access::as_yours(&p, &self.private, &home).unwrap_or(p);
+                    if matches!(place, Place::Open { write: true, .. }) || word.contains(' ') && !p.parent().is_some_and(Path::is_dir) {
+                        continue;
+                    }
+                    if write && ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].iter().any(|t| p.starts_with(t)) {
+                        shared_tmp = true;
+                    } else if let Some(p) = if write { Some(p) } else { there(&p) } {
+                        path(&p, write);
+                    }
+                    continue;
+                }
                 // `open /a/b` is no name with a space in it.
                 if word.contains(' ') && !p.parent().is_some_and(Path::is_dir) {
                     continue;
@@ -746,7 +783,6 @@ impl Ready {
                 }
             }
         }
-        let home = self.home();
         for (p, write) in refused.unwrap_or_default() {
             let named = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| said.iter().any(|t| t.contains(n)));
             let own = p.strip_prefix(&home).unwrap_or(p).iter().any(|n| n.as_encoded_bytes().starts_with(b"."));
@@ -765,12 +801,16 @@ impl Ready {
             hosts.iter().for_each(|h| add(Privilege::Network, format!("network {h}")));
         }
         let trouble = self.gate.as_ref().map(|g| g.trouble()).unwrap_or_default();
-        const UNREACHED: [&str; 6] = ["ould not resolve host", "ame or service not known", "emporary failure in name resolution", "etwork is unreachable", "ENOTFOUND", "EAI_AGAIN"];
-        if plan.net != platform::sandbox::Net::On && hosts.is_empty() && failed && has(&UNREACHED) {
-            add(Privilege::Network, "network HOST (or `network *` for programs that ignore proxy variables)".into());
+        const UNREACHED: [&str; 7] = ["ould not resolve host", "ame or service not known", "odename nor servname provided", "emporary failure in name resolution", "etwork is unreachable", "ENOTFOUND", "EAI_AGAIN"];
+        if plan.net != platform::sandbox::Net::On {
+            if hosts.is_empty() && failed && has(&UNREACHED) {
+                add(Privilege::Network, "network HOST (or `network *` for programs that ignore proxy variables)".into());
+            } else if failed && cfg!(target_os = "macos") && said.iter().flat_map(|t| t.lines()).any(refused_locally) {
+                add(Privilege::Network, "network *".into());
+            }
         }
         const NO_DESKTOP: [&str; 8] = ["annot open display", "an't open display", "ailed to connect to bus", "ailed to connect to user scope bus", "ould not connect to display", "annot autolaunch D-Bus", "docker.sock", "authentication agent"];
-        if !plan.desktop && failed && has(&NO_DESKTOP) {
+        if !plan.desktop && (failed && has(&NO_DESKTOP) || cfg!(target_os = "macos") && takes_desktop(&self.cmd, failed || !err.is_empty())) {
             add(Privilege::Desktop, "desktop".into());
         }
         let (off, open): (Vec<_>, Vec<_>) = found.into_iter().partition(|(p, _)| access.levels.get(*p) == Level::Block || access.policy == crate::agent::ApprovalPolicy::Never);
@@ -782,6 +822,9 @@ impl Ready {
         let mut say = |s: String| line = if line.is_empty() { s } else { format!("{line}\n{s}") };
         for why in trouble {
             say(format!("Cube's proxy for this command: {why}."));
+        }
+        if shared_tmp {
+            say("Blocked by Cube's sandbox: /tmp is closed. Use $TMPDIR instead.".into());
         }
         if !open.is_empty() {
             say(format!("Blocked by Cube's sandbox: {}. Ask for it with `needs` if the task requires it.", list(open)));
@@ -810,12 +853,6 @@ impl Ready {
         (self.cmd.len() > NAMED).then(|| self.shown())
     }
 
-    /// Everything allowed, and the mark that says whose command this is.
-    #[cfg(target_os = "macos")]
-    fn profile(&self) -> String {
-        format!("(version 1)\n(allow default)\n{}", platform::left::rule())
-    }
-
     #[cfg(unix)]
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
         // An earlier command could have left a pipe there, for this one to wait on.
@@ -838,9 +875,9 @@ impl Ready {
     #[cfg(target_os = "macos")]
     fn command(&self, cmd: &str) -> Result<Launch, String> {
         let sh = shell();
-        let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.args(["-p", &self.profile()]).arg(&sh.path).args(sh.args).arg(cmd).current_dir(&self.folder);
-        Ok(c.into())
+        let start: Vec<std::ffi::OsString> = [sh.path.as_os_str()].into_iter().chain(sh.args.iter().map(std::ffi::OsStr::new)).chain([cmd.as_ref()]).map(Into::into).collect();
+        let boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
+        Ok(Launch { command: boxed.command, network: boxed.door.zip(self.gate.clone()), named: self.named })
     }
 
     #[cfg(target_os = "linux")]
@@ -889,7 +926,34 @@ fn paths_in(line: &str) -> Vec<&str> {
 }
 
 /// How programs say that a path was refused, without the capital.
-const COMPLAINTS: [&str; 3] = ["ermission denied", "ead-only file system", "o such file"];
+const COMPLAINTS: [&str; 5] = ["ermission denied", "ead-only file system", "o such file", NOT_PERMITTED, "o matches found"];
+
+/// What a Mac says of anything its sandbox refuses.
+const NOT_PERMITTED: &str = "peration not permitted";
+
+/// Whether the command was to change what `line` complains about, `word`: going
+/// by the program that complains, or a `>` before the path in the command.
+fn changing(line: &str, cmd: &str, word: &str) -> bool {
+    let program = line.split(':').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let name = word.rsplit('/').next().unwrap_or(word);
+    let into = |part: &str| part.trim_start_matches(['>', '|', '&', ' ']).split([';', '|', '&', '\n', ' ']).next().is_some_and(|to| !name.is_empty() && to.trim_matches(['"', '\'', ')']).ends_with(name));
+    ["touch", "mkdir", "rm", "rmdir", "mv", "ln", "tee", "chmod", "chflags", "truncate", "install", "unlink"].contains(&program) || cmd.split('>').skip(1).any(into)
+}
+
+/// Whether `line` says that an address on this computer was refused, which on a
+/// Mac has the words of a file's.
+fn refused_locally(line: &str) -> bool {
+    (line.contains(NOT_PERMITTED) || line.contains("EPERM")) && ["onnect", "bind", "listen", "127.0.0.1", "::1", "localhost"].iter().any(|w| line.contains(w))
+}
+
+/// Whether `cmd` runs a program of a Mac's that is no use without the desktop.
+/// Most don't say what is missing, some not even that anything is.
+fn takes_desktop(cmd: &str, failed: bool) -> bool {
+    let starts = cmd.split([';', '|', '&', '\n', '(', '`']).filter_map(|part| part.split_whitespace().next());
+    starts.map(|p| p.rsplit('/').next().unwrap_or(p)).any(|p| {
+        ["pbpaste", "pbcopy", "mdfind", "lsappinfo"].contains(&p) || failed && ["osascript", "open", "defaults", "security", "screencapture", "ssh-add", "docker", "shortcuts", "launchctl"].contains(&p)
+    })
+}
 
 #[cfg(unix)]
 fn poll_fd(pipe: &impl AsRawFd) -> libc::pollfd {
@@ -918,20 +982,21 @@ struct Launch {
     #[cfg(target_os = "linux")]
     plan: Option<Arc<Plan>>,
     /// Its way to the network, and who answers there.
-    #[cfg(target_os = "linux")]
     network: Option<(platform::sandbox::Door, Arc<Gate>)>,
     /// It doesn't go on without that.
-    #[cfg(target_os = "linux")]
     named: bool,
 }
 
 #[cfg(unix)]
 impl From<Command> for Launch {
     fn from(command: Command) -> Self {
-        #[cfg(target_os = "linux")]
-        return Self { command, plan: None, network: None, named: false };
-        #[cfg(not(target_os = "linux"))]
-        Self { command }
+        Self {
+            command,
+            #[cfg(target_os = "linux")]
+            plan: None,
+            network: None,
+            named: false,
+        }
     }
 }
 
@@ -966,8 +1031,8 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     // It holds ends of pipes that are to close with the child.
     drop(cmd);
     match child {
-        #[cfg(target_os = "linux")]
         Ok(mut child) => {
+            #[cfg(target_os = "linux")]
             let watch = trace.start();
             let mut open = None;
             if let Some((door, gate)) = launch.network {
@@ -985,10 +1050,10 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
             if let Some((listener, gate)) = open {
                 gate.end(&listener);
             }
-            Ran { touched: Some(watch.finish()), ..ran }.or_no_sandbox()
+            #[cfg(target_os = "linux")]
+            let ran = Ran { touched: Some(watch.finish()), ..ran }.or_no_sandbox();
+            ran
         }
-        #[cfg(target_os = "macos")]
-        Ok(child) => collect(child, timeout, halt, leftovers, None),
         Err(e) => Ran::said(format!("Could not start the shell command: {e}")),
     }
 }
@@ -1282,6 +1347,10 @@ impl Tools {
 
 /// Whether to skip a test that takes bwrap. Never in CI: a broken sandbox
 /// would pass there.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn no_bwrap() -> bool {
+    false
+}
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn no_bwrap() -> bool {
     if platform::sandbox::program("bwrap").is_some() {
@@ -2020,7 +2089,7 @@ mod tests {
 
 /// How long a command takes to start and end (lab 80). By hand:
 /// `cargo test --release -p cube-core latency -- --ignored --nocapture`.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod latency_tests {
     use super::*;
 

@@ -313,7 +313,9 @@ mod tests {
         fn new(test: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("find-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            for d in ["work/Cube/.git", "work/Cube/crates", "work/notes", "old/cubes", ".hidden/cube", "node_modules/cube", "My Papers"] {
+            // No word of these is in the path of a temporary folder: a Mac's are
+            // in /var/folders, which has "old" in it.
+            for d in ["work/Cube/.git", "work/Cube/crates", "work/notes", "past/cubes", ".hidden/cube", "node_modules/cube", "My Papers"] {
                 std::fs::create_dir_all(dir.join(d)).unwrap();
             }
             std::fs::write(dir.join("file"), "").unwrap();
@@ -363,17 +365,17 @@ mod tests {
     fn part_of_a_name_finds_it_anywhere() {
         let h = Home::new("find");
         let mut f = h.finder("");
-        assert_eq!(h.found(&f, "cube", "work/notes"), ["work/Cube", "old/cubes"]);
+        assert_eq!(h.found(&f, "cube", "work/notes"), ["work/Cube", "past/cubes"]);
         assert_eq!(h.found(&f, "papers", ""), ["My Papers"]);
-        assert_eq!(h.found(&f, "old cub", ""), ["old/cubes"], "every word counts");
+        assert_eq!(h.found(&f, "past cub", ""), ["past/cubes"], "every word counts");
         let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(h.found(&f, &format!("k{sep}cub"), "old"), ["work/Cube"], "part of a path");
+        assert_eq!(h.found(&f, &format!("k{sep}cub"), "past"), ["work/Cube"], "part of a path");
         assert!(h.found(&f, "crates", "").is_empty(), "it is part of a project");
         // What is in the folder comes before the rest.
-        assert_eq!(h.found(&f, "c", "old")[0], "old/cubes");
+        assert_eq!(h.found(&f, "c", "past")[0], "past/cubes");
         // With nothing typed: where you were, what is here, then projects.
         f.remember(&h.0.join("work/notes"));
-        assert_eq!(h.found(&f, "", ""), ["work/notes", "My Papers", "node_modules", "old", "work", "work/Cube"]);
+        assert_eq!(h.found(&f, "", ""), ["work/notes", "My Papers", "node_modules", "past", "work", "work/Cube"]);
         // Where Cube is already isn't one to go to.
         assert_eq!(h.found(&f, "", "work/notes"), ["work/Cube"]);
     }
@@ -385,11 +387,11 @@ mod tests {
         let mut f = h.finder("work");
         assert_eq!(f.version(), 2);
         assert_eq!(h.found(&f, "papers", "work"), ["work/notes/2026/more papers", "My Papers"], "also further down");
-        f.remember(&h.0.join("old/cubes"));
-        assert_eq!(h.found(&f, "", "work"), ["old/cubes", "work/Cube", "work/notes"]);
-        assert_eq!(h.found(&f, "cub", "work"), ["old/cubes", "work/Cube"], "also by name");
+        f.remember(&h.0.join("past/cubes"));
+        assert_eq!(h.found(&f, "", "work"), ["past/cubes", "work/Cube", "work/notes"]);
+        assert_eq!(h.found(&f, "cub", "work"), ["past/cubes", "work/Cube"], "also by name");
         assert_eq!(h.found(&f, "Cube", "work")[0], "work/Cube", "it is what you typed");
-        assert_eq!(h.found(&f, "papers", "old")[0], "My Papers", "what was found is for that folder");
+        assert_eq!(h.found(&f, "papers", "past")[0], "My Papers", "what was found is for that folder");
         // Many here leave room for the others.
         for n in 0..LISTED {
             std::fs::create_dir_all(h.0.join(format!("work/papers{n}"))).unwrap();
@@ -404,7 +406,7 @@ mod tests {
         let f = Finder::default();
         assert_eq!(h.found(&f, "work/", ""), ["work", "work/Cube", "work/notes"]);
         assert_eq!(h.found(&f, "work/c", ""), ["work/Cube"]);
-        assert_eq!(h.found(&f, "../o", "work"), ["old"]);
+        assert_eq!(h.found(&f, "../pa", "work"), ["past"]);
         assert_eq!(h.found(&f, "..", "work")[0], "");
         assert_eq!(h.found(&f, ".h", ""), [".hidden"]);
         assert!(h.found(&f, "gone/x", "").is_empty());
@@ -416,10 +418,10 @@ mod tests {
         let kept = h.0.join("folders.json");
         let (mut a, mut b) = (Finder::on(kept.clone(), None), Finder::on(kept.clone(), None));
         a.remember(&h.0.join("work"));
-        b.remember(&h.0.join("old"));
+        b.remember(&h.0.join("past"));
         a.remember(&h.0.join("work"));
-        assert_eq!(read(&kept), [h.0.join("work"), h.0.join("old")]);
-        std::fs::remove_dir_all(h.0.join("old")).unwrap();
+        assert_eq!(read(&kept), [h.0.join("work"), h.0.join("past")]);
+        std::fs::remove_dir_all(h.0.join("past")).unwrap();
         assert_eq!(h.found(&a, "", "work/notes"), ["work"], "one that is gone isn't listed");
         // The last five, besides the one Cube works in.
         for n in 0..8 {
@@ -428,7 +430,7 @@ mod tests {
             a.remember(&dir);
         }
         assert_eq!(h.found(&a, "", "work/notes/7"), [6, 5, 4, 3, 2].map(|n| format!("work/notes/{n}")));
-        assert_eq!(h.found(&a, "", "old").len(), RECENT);
+        assert_eq!(h.found(&a, "", "past").len(), RECENT);
         Finder::default().remember(&h.0);
     }
 }

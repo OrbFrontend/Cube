@@ -19,11 +19,11 @@ mod holds;
 pub mod images;
 pub mod os;
 mod project;
-// Only commands that are held to a plan go through it: on Linux, for now.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Only commands that are held to a plan go through it: not on Windows yet.
+#[cfg_attr(windows, allow(dead_code))]
 mod proxy;
 mod repeats;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod sandbox_tests;
 pub mod security;
 pub mod sessions;
