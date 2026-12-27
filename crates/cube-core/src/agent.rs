@@ -1403,6 +1403,7 @@ pub(crate) fn shot_caption(of: &str, frame: &Frame) -> String {
 }
 
 const NO_VISIBLE_CHANGE: &str = "No visible change";
+const REPEATED: &str = "BLOCKED: the same action at this spot already had no visible effect; try something different";
 const CARET_ONLY: &str = "No visible change beyond the caret, if it moved";
 const SMALL_CHANGE: &str = "a small change on screen, as a letter or two make";
 const KEEPS_CHANGING: &str = "Can't tell whether it worked: something small on screen keeps changing with no input";
@@ -1506,6 +1507,41 @@ fn watch_typing(
         last = Some(frame);
         pause((started + TYPED_GAP).saturating_sub(clock()));
     }
+}
+
+/// How long a caret may take to blink: 600 ms, and a capture.
+const BLINK: Duration = Duration::from_millis(700);
+
+/// Whether a caret blinks in the field at grid point `at`, from `last` on, and
+/// the latest capture. A click into a field that already had the keyboard
+/// shows nothing else, and there may be no accessibility tree to ask.
+fn caret_blinks(
+    mut last: Frame,
+    at: (f64, f64),
+    mut capture: impl FnMut() -> Result<Frame, String>,
+    clock: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<(Frame, bool), String> {
+    let end = clock() + BLINK;
+    let mut started = clock();
+    while started < end {
+        pause((started + TYPED_GAP).saturating_sub(clock()));
+        started = clock();
+        let frame = capture()?;
+        if screen::caret_blinked_at(&last, &frame, at) {
+            return Ok((frame, true));
+        }
+        last = frame;
+    }
+    Ok((last, false))
+}
+
+/// What to add when the click `steps[i]` did nothing visible and the typing
+/// after it is skipped.
+fn typing_hint(steps: &[Value], i: usize, result: &str) -> Option<&'static str> {
+    let types = steps.get(i + 1).is_some_and(|st| matches!(st["action"].as_str(), Some("type_text" | "key")));
+    (steps[i]["action"] == "click" && types && (result.contains(NO_VISIBLE_CHANGE) || result == REPEATED))
+        .then_some("   (if you see a caret in that field, it already has the keyboard: type without clicking it)")
 }
 
 fn judge_scroll(before: &Frame, after: &Frame, at: (f64, f64), asked: i64, settled: bool, first: &Frame) -> (bool, String) {
@@ -1666,7 +1702,7 @@ impl Ctx {
         // Reaching the bottom doesn't rule out scrolling back up.
         let repeat = if action == "scroll" && dy < 0 { "scroll_up" } else { action };
         if dead.iter().any(|(a, start, stop)| a == repeat && close(*start, (x, y)) && close(*stop, end)) {
-            return refused(frame, "BLOCKED: the same action at this spot already had no visible effect; try something different");
+            return refused(frame, REPEATED);
         }
         self.unswitched = false;
         let r = if action == "drag" { self.drag(frame, (x, y), to)? } else { self.pointer(frame, action, x, y, dy)? };
@@ -2179,7 +2215,7 @@ impl Ctx {
             Ok(sent) => sent,
             Err(e) => return refused(before, format!("ERROR {e}")),
         };
-        let (after, mut what, mut ok) = if kind == "scroll" {
+        let (mut after, mut what, mut ok) = if kind == "scroll" {
             // A bounce can move a whole pane temporarily. Measure only
             // after the usual settling pass, using its first and last frames.
             platform::overlay::pump(observation_delay(true, sent.elapsed()).as_secs_f64());
@@ -2205,6 +2241,13 @@ impl Ctx {
                 ok = true;
                 what = format!("keyboard focus is in the {} now", node.role.trim_start_matches("AX").to_lowercase());
             }
+        if !ok && kind == "click" && press.is_none() && field.is_none() && !after.maybe_old {
+            let pause = |d: Duration| platform::overlay::pump(d.as_secs_f64());
+            (after, ok) = caret_blinks(after, (x, y), || self.capture(), || sent.elapsed(), pause)?;
+            if ok {
+                what = "keyboard focus is in the text field there now: its caret blinks".into();
+            }
+        }
         if ok {
             self.tiers[slot] += 1;
         } else if route != Route::Global {
@@ -3612,6 +3655,7 @@ pub(crate) fn run_batch(
             log.push(format!("   (the view changed; remaining {rest} step(s) skipped: look at it first)"));
         } else {
             skip_rest(log);
+            log.extend(typing_hint(&plan.steps, i, &result).map(String::from));
         }
         break;
     }
@@ -3885,6 +3929,38 @@ pub(crate) mod tests {
         }
         // Typed, but the clock leaves it open.
         assert_eq!(typed(None, |ms| vec![when(ms > 0, LETTER), digit((ms + 700) / 1000)]).1, KEEPS_CHANGING);
+    }
+
+    /// `caret_blinks` for a click at (300, 60) px, 650 ms after it, in a view
+    /// that shows `boxes(ms)`: (whether it does, when it knew).
+    fn blinks(boxes: impl Fn(u64) -> Vec<[usize; 4]>) -> (bool, u64) {
+        let now = std::cell::Cell::new(650);
+        let shot = || painted(1000, 600, [255, 0], &boxes(now.get()));
+        let clock = || Duration::from_millis(now.get());
+        let (_, ok) = caret_blinks(shot(), (300., 100.), || Ok(shot()), clock, |d| now.set(now.get() + d.as_millis() as u64)).unwrap();
+        (ok, now.get())
+    }
+
+    #[test]
+    fn a_click_into_a_field_that_had_the_keyboard_is_told_by_its_caret() {
+        for period in [500, 530, 600] {
+            for into in (0..2 * period).step_by(50) {
+                let (ok, at) = blinks(|ms| if ((ms + into) / period).is_multiple_of(2) { vec![[20, 26, 1, 16]] } else { vec![] });
+                assert!(ok && at < 1600, "a caret that blinks every {period} ms, {into} ms in: {at}");
+            }
+        }
+        assert!(!blinks(|_| vec![[20, 26, 1, 16]]).0, "a line that stays");
+        assert!(!blinks(|_| vec![]).0, "nothing at all");
+        assert!(!blinks(|ms| vec![[980 + (ms / 300) as usize % 5, 580, 6, 10]]).0, "a spinner");
+    }
+
+    #[test]
+    fn typing_skipped_after_a_click_that_shows_nothing_gets_a_hint() {
+        let steps = [json!({"action": "click"}), json!({"action": "type_text", "text": "a"}), json!({"action": "click"})];
+        let nothing = format!("borrowed cursor · {NO_VISIBLE_CHANGE}");
+        assert!(typing_hint(&steps, 0, &nothing).is_some() && typing_hint(&steps, 0, REPEATED).is_some());
+        assert!(typing_hint(&steps, 0, "ERROR no").is_none() && typing_hint(&steps, 2, &nothing).is_none());
+        assert!(typing_hint(&steps, 1, &nothing).is_none());
     }
 
     #[test]

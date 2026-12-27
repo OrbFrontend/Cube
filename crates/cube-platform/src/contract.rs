@@ -120,6 +120,7 @@ fn contract() {
     let _: fn((&screen::Frame, &screen::Frame), (&screen::Frame, &screen::Frame)) -> Option<screen::Moving> = screen::Moving::between;
     let _: fn(&screen::Frame, &screen::Frame, (f64, f64), Option<&screen::Moving>) -> f64 = screen::diff_near_except;
     let _: fn(&screen::Frame, &screen::Frame) -> bool = screen::only_caret_differs;
+    let _: fn(&screen::Frame, &screen::Frame, (f64, f64)) -> bool = screen::caret_blinked_at;
     let _: fn(&screen::Frame, &screen::Frame) -> Option<(usize, [usize; 4])> = screen::differing;
     let _: fn(&screen::Frame, &screen::Frame, (f64, f64), i64, Option<&screen::Moving>) -> (f64, f64) = screen::changed_around;
     let _: fn(&screen::Frame, &screen::Frame, Option<&screen::Moving>) -> f64 = screen::changed_share;

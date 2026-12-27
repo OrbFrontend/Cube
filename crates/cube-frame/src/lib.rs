@@ -410,6 +410,48 @@ pub fn only_caret_differs(a: &Frame, b: &Frame) -> bool {
     true
 }
 
+/// Whether all that differs between two pictures is a text caret that blinked
+/// in the field at grid point `at`: no line (a field's border, the edge of a
+/// panel) runs between the caret and the point.
+pub fn caret_blinked_at(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> bool {
+    /// How far a line must run to be a border, not part of a letter.
+    const LINE: usize = 40;
+    if !only_caret_differs(a, b) {
+        return false;
+    }
+    let Some((n, [left, top, w, h])) = differing(a, b) else { return false };
+    // Upright and filled: not the colon of a clock.
+    if n == 0 || h < 8 || h < 3 * w || n * 5 < w * h * 4 {
+        return false;
+    }
+    let pixel = |f: &Frame, x: usize, y: usize| f.rgba().as_chunks::<4>().0[y * f.width + x];
+    let px = |x, y| pixel(b, x, y);
+    // One picture shows the caret there, the other the field behind it: the
+    // field's colour is the one there is more of around it.
+    let around = |colour: &[u8; 4]| {
+        let near = (left.saturating_sub(8)..(left + w + 8).min(b.width)).filter(|x| !(left..left + w).contains(x));
+        near.flat_map(|x| (top..top + h).map(move |y| (x, y))).filter(|&(x, y)| distance(&px(x, y), colour) <= 24).count()
+    };
+    let [p, q] = [a, b].map(|f| pixel(f, left + w / 2, top + h / 2));
+    let field = if around(&p) > around(&q) { p } else { q };
+    // Letters leave more of a row in the field's colour than a tenth.
+    let line = |along: &mut dyn Iterator<Item = [u8; 4]>| {
+        let (n, other) = along.fold((0, 0), |(n, other), p| (n + 1, other + usize::from(distance(&p, &field) > 12)));
+        other * 10 >= n * 9
+    };
+    let at = |n: f64, size: usize| ((n / 1000.0 * size as f64) as usize).min(size - 1);
+    let (x, y) = (at(nx, b.width), at(ny, b.height));
+    let (lo, hi) = (left.min(x), left.max(x));
+    // Next to a field's side, 40 px one way cross it and 40 the other don't.
+    let (right, back) = ((lo + LINE).max(hi).min(b.width - 1), hi.saturating_sub(LINE).min(lo));
+    let mut rows = if y < top { y..top } else { (top + h).min(y + 1)..y + 1 };
+    if rows.any(|y| line(&mut (lo..=right).map(|x| px(x, y))) || line(&mut (back..=hi).map(|x| px(x, y)))) {
+        return false;
+    }
+    let mut columns = if x < left { x..left } else { (left + w).min(x + 1)..x + 1 };
+    !columns.any(|x| line(&mut (top..top + h).map(|y| px(x, y))))
+}
+
 /// How two pictures of the same place differ: pixels that are not the same,
 /// however faintly, and the box around them (x, y, w, h). None: another place or size.
 pub fn differing(a: &Frame, b: &Frame) -> Option<(usize, [usize; 4])> {
@@ -681,6 +723,41 @@ mod tests {
             }
         }
         Frame::new(w, h, rgba, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+    }
+
+    #[test]
+    fn a_caret_blinks_in_the_field_that_was_clicked() {
+        // Two bordered fields with letters in the first, and a caret in it.
+        let shot = |caret: bool, inked: fn(usize, usize) -> bool| {
+            frame(400, 300, move |x, y| {
+                let edge = |t: usize, b: usize| {
+                    (20..=300).contains(&x) && (y == t || y == b) || (t..=b).contains(&y) && (x == 20 || x == 300)
+                };
+                match () {
+                    _ if caret && x == 23 && (45..60).contains(&y) => 230,
+                    _ if edge(40, 120) || edge(140, 180) => 110,
+                    _ if inked(x, y) => 180,
+                    _ if (20..=300).contains(&x) => 40,
+                    _ => 20,
+                }
+            })
+        };
+        let grid = |x: f64, y: f64| (x / 0.4, y / 0.3);
+        let letters = |x: usize, y: usize| (26..90).contains(&x) && (48..58).contains(&y) && x % 7 < 2;
+        for inked in [(|_, _| false) as fn(usize, usize) -> bool, letters] {
+            let (on, off) = (shot(true, inked), shot(false, inked));
+            for (p, q) in [(&on, &off), (&off, &on)] {
+                for (x, y) in [(23., 50.), (22., 42.), (150., 52.), (150., 100.), (290., 118.), (24., 110.)] {
+                    assert!(caret_blinked_at(p, q, grid(x, y)), "in the field, at {x},{y}");
+                }
+                for (x, y) in [(150., 160.), (24., 160.), (150., 20.), (24., 20.), (350., 52.), (5., 52.), (350., 280.)] {
+                    assert!(!caret_blinked_at(p, q, grid(x, y)), "outside it, at {x},{y}");
+                }
+            }
+            assert!(!caret_blinked_at(&on, &on.clone(), grid(150., 52.)), "no blink");
+        }
+        let colon = frame(400, 300, |x, y| if x == 100 && [50, 51, 58, 59].contains(&y) { 230 } else { 40 });
+        assert!(!caret_blinked_at(&colon, &frame(400, 300, |_, _| 40), grid(100., 55.)), "a clock's colon");
     }
 
     #[test]
