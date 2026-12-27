@@ -1,0 +1,53 @@
+[Cube user guide](README.md)
+
+# Work with Cube
+
+Run `cube` in a terminal. Type a message and press **Enter**. You can ask a question, give Cube a task, or ask it to watch for a change. Try this with a download in progress.
+
+> Let me know when the current download finishes. Leave the file unopened.
+
+Keep Cube running while you work. Turn on **Settings › Desktop notifications** to get replies and approval requests while another app has focus.
+
+## Send a request
+
+| To… | Do this |
+| --- | --- |
+| Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. |
+| Attach an image | Press **Ctrl+V** or **Alt+V**, drop an image file on the terminal, or paste its path. Check the image for private details before sending. |
+| Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
+| Answer a question | Type the answer and press **Enter**. Press **Esc** to dismiss the question. |
+| See more of a message | Click the entry to expand it. **Ctrl+O** copies the open entry. **PgUp** and **PgDn** scroll the activity log. |
+| Open settings or help | Press **Tab** for Settings or type `/help` for commands and keys. **Esc** goes back. |
+| Pause or resume | Press **Esc** on the main screen or use the [desktop shortcut](privacy.md#pause-or-take-over). |
+| Quit | Press **Ctrl+C**. If Cube asks about running commands, review the list before leaving any running. |
+
+If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window**. Check [what each scope shares](privacy.md#choose-what-to-share) first.
+
+## Speak to Cube
+
+Press **Ctrl+T** and allow microphone access if prompted. The first use downloads about 250 MB for speech recognition. Wait until Cube is listening, then speak. Pause or press **Ctrl+T** again to finish. Cube transcribes your speech locally and sends the text as your message.
+
+Turn on **Settings › Speak replies** to hear replies and questions aloud. To test the microphone and voice separately, use [the voice commands](command-line.md#check-voice-and-desktop-access).
+
+## Manage sessions
+
+Each time you start `cube`, you get a new conversation. By default Cube saves it on this computer once you send a message.
+
+- **Continue a conversation.** Type `/resume` or press **Ctrl+S**. Type to search, use **↑** and **↓** to choose a session, then press **Enter**. Opening a session in use by another Cube moves it here.
+- **Rename or delete a session.** In that list, press **Ctrl+R** to rename or **Del** to delete. If the session has files, choose **k** to keep them or **d** to delete them with the session.
+- **Start over.** Type `/clear` or press **Ctrl+L**. Previously saved sessions remain available.
+- **Try a different instruction.** Type `/rewind`, choose one of your messages and press **Enter**. Cube starts a new conversation just before that message and puts it back in the box for editing. **Rewinding leaves changes to apps and files in place.**
+- **Make room in a long conversation.** Type `/compact` and optionally say what to keep, for example `/compact keep the filenames and decisions`. You can only rewind to messages that haven't already been summarized.
+
+Before the first message, use `/cd` to choose a [work folder](shell-access.md#choose-the-work-folder). Use `/model` to [switch models](models.md). Type `/` to browse all commands. Start a message with a space to send a slash command as plain text.
+
+## Use background agents
+
+You can ask Cube to divide a job among up to four background agents. For example, ask one to summarize a folder of notes while another checks a draft against a checklist.
+
+1. Press **Tab** and open **Tools**. Turn on **agents** with **Enter**.
+2. Give the agents something they can use. Enable [shell](shell-access.md) for files and commands. For desktop work, enable **computer** and choose **Auto window** or **Displays** under **Capture scope**. With **Active window**, only the main Cube can use the screen.
+3. Return to chat and describe what to delegate. Shell commands can run at the same time. Agents take turns on the desktop, with you and then the main Cube getting priority.
+4. Type `/agents` to see their progress. Select an agent and press **Enter** for its log or **Ctrl+D** to stop it. Cube reports the results in chat.
+
+Quitting or switching sessions stops the agents. They share the session’s shell approvals and make their own [model requests](models.md#manage-costs).

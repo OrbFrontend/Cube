@@ -1,4 +1,6 @@
-# Shell access
+# Shell access design notes
+
+December 2026. These notes accompany labs 80–82. For current instructions, see [Shell access](../docs/shell-access.md).
 
 ## Summary
 
@@ -12,7 +14,7 @@ Cube runs shell commands in a sandbox by default. You can choose **Block**, **As
 
 ## Before the sandbox
 
-The original Linux shell used `bwrap --bind / /`, which gave commands access to your files, network and sockets. The macOS profile tracked processes without restricting them. See [lab 80](lab/80-shell-access.md), [lab 81](lab/81-shell-access-macos.md) and [lab 82](lab/82-shell-access-windows.md) for the December 2026 measurements and [What changed while building](#what-changed-while-building) for implementation details. The design also drew on [openai/codex](https://github.com/openai/codex) at `2c3aa99`.
+The original Linux shell used `bwrap --bind / /`, which gave commands access to your files, network and sockets. The macOS profile tracked processes without restricting them. See [lab 80](80-shell-access.md), [lab 81](81-shell-access-macos.md) and [lab 82](82-shell-access-windows.md) for the December 2026 measurements and [What changed while building](#what-changed-while-building) for implementation details. The design also drew on [openai/codex](https://github.com/openai/codex) at `2c3aa99`.
 
 | From a command | Before | Prototype |
 |---|---|---|
