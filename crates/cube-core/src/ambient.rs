@@ -5020,8 +5020,9 @@ mod tests {
         (h, link)
     }
 
+    /// Lacks only a key: the endpoint has a usual model.
     fn no_model() -> Config {
-        Config { settings_only: true, ..Config::default() }
+        Config { endpoint: cube_llm::route::OLD_DEFAULT_ENDPOINT.into(), settings_only: true, ..Config::default() }
     }
 
     fn engine(link: &Link) -> Engine<'_> {

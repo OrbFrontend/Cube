@@ -31,7 +31,7 @@ pub struct Route {
     pub authoritative: bool,
 }
 
-/// An endpoint offered in settings.
+/// An endpoint Cube knows by its host.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preset {
     pub name: &'static str,
@@ -48,22 +48,27 @@ const fn p(name: &'static str, url: &'static str, key_var: &'static str, model: 
     Preset { name, url, key_var, model, keys_page }
 }
 
-pub const PRESETS: [Preset; 7] = [
+/// The endpoints offered in settings.
+pub const PRESETS: [Preset; 1] = [p("llama.cpp", "http://localhost:8080/v1", "", "", "")];
+
+/// Not offered, but once you type their URL they still have their key
+/// variable, usual model and keys page.
+pub const KNOWN: [Preset; 4] = [
     p("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "anthropic/claude-haiku-5.5", "https://openrouter.ai/settings/keys"),
     p("Anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY", "claude-haiku-5-5", "https://console.anthropic.com/settings/keys"),
     p("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", "", "https://platform.openai.com/api-keys"),
     p("Google AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "", "https://aistudio.google.com/apikey"),
-    p("Ollama", "http://localhost:11434/v1", "", "", ""),
-    p("LM Studio", "http://localhost:1234/v1", "", "", ""),
-    p("llama.cpp", "http://localhost:8080/v1", "", "", ""),
 ];
 
 pub const DEFAULT_ENDPOINT: &str = PRESETS[0].url;
 
-/// The preset an endpoint URL belongs to, by host.
+/// The default endpoint of older Cubes, which their configs don't name.
+pub const OLD_DEFAULT_ENDPOINT: &str = KNOWN[0].url;
+
+/// The provider an endpoint URL belongs to, by host, offered or not.
 pub fn preset(url: &str) -> Option<Preset> {
     let host = split(url.trim()).map(|u| u.host.to_ascii_lowercase())?;
-    PRESETS.into_iter().find(|p| split(p.url).is_some_and(|u| u.host == host))
+    PRESETS.into_iter().chain(KNOWN).find(|p| split(p.url).is_some_and(|u| u.host == host))
 }
 
 /// Whether the endpoint is on this machine, where servers rarely want a key.

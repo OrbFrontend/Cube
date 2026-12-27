@@ -41,7 +41,7 @@ type OptionsBy = BTreeMap<String, BTreeMap<String, Options>>;
 #[serde(default)]
 pub struct Config {
     /// Where model requests go: a base URL (`…/v1`) or a full resource URL
-    /// (`…/chat/completions`, `…/messages`). Empty: `CUBE_LLM_URL`, else OpenRouter.
+    /// (`…/chat/completions`, `…/messages`). Empty: `CUBE_LLM_URL`, else llama.cpp on this machine.
     pub endpoint: String,
     /// Endpoints you typed, offered after the presets when stepping through them.
     pub added_endpoints: Vec<String>,
@@ -52,7 +52,7 @@ pub struct Config {
     #[serde(rename = "api_key", skip_serializing)]
     pub legacy_api_key: Option<String>,
     /// The model for each endpoint, by URL. None for the one in use: `CUBE_MODEL`,
-    /// else the provider's usual one (`route::PRESETS`), else you choose.
+    /// else the provider's usual one (`route::preset`), else you choose.
     pub models: BTreeMap<String, String>,
     /// Where the background agents' requests go. Empty: where Cube's do.
     pub agent_endpoint: String,
@@ -171,9 +171,6 @@ impl Default for Config {
     }
 }
 
-/// The model on the default endpoint until you choose one.
-pub const DEFAULT_MODEL: &str = route::PRESETS[0].model;
-
 /// The always-on tools, in the order the model is given them, and whether
 /// each is on until you change it. `agents` stands for three
 /// (`subagent::main_tools`).
@@ -223,7 +220,7 @@ impl Config {
         if self.settings_only { None } else { env(name) }
     }
 
-    /// The endpoint in use: settings, else `CUBE_LLM_URL`, else OpenRouter.
+    /// The endpoint in use: settings, else `CUBE_LLM_URL`, else the default.
     pub fn endpoint(&self) -> String {
         set(&self.endpoint).or_else(|| self.env("CUBE_LLM_URL")).unwrap_or_else(|| route::DEFAULT_ENDPOINT.into())
     }
@@ -527,6 +524,13 @@ impl Config {
 
     pub(crate) fn parse(json: &[u8]) -> Option<Self> {
         let mut c: Self = serde_json::from_slice(json).ok()?;
+        // Before the default endpoint changed: a key or model saved with none
+        // named was for the old one, and must not go to the new one.
+        let old = route::OLD_DEFAULT_ENDPOINT;
+        let used = c.legacy_api_key.is_some() || c.legacy_model.is_some() || c.api_keys.contains_key(old) || c.models.contains_key(old);
+        if used && set(&c.endpoint).is_none() && env("CUBE_LLM_URL").is_none() {
+            c.set_endpoint(Role::Cube, old);
+        }
         if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
             let e = c.endpoint();
             c.api_keys.entry(e).or_insert(k);
@@ -818,11 +822,12 @@ mod tests {
     #[test]
     fn request_options_per_endpoint_and_model() {
         let mut c = Config::default();
+        c.set_model(Role::Cube, "m");
         let o = Options { top_p: Some(0.9), ..Default::default() };
         c.set_options(Role::Cube, o.clone());
         assert_eq!(c.options(), o);
         let saved = serde_json::to_value(&c).unwrap();
-        assert_eq!(saved["request_options"], serde_json::json!({"https://openrouter.ai/api/v1": {DEFAULT_MODEL: {"top_p": 0.9}}}));
+        assert_eq!(saved["request_options"], serde_json::json!({"http://localhost:8080/v1": {"m": {"top_p": 0.9}}}));
         assert_eq!(Config::parse(saved.to_string().as_bytes()).unwrap().options(), o);
         c.endpoint = "https://api.openai.com/v1".into();
         assert!(c.options().is_default());
@@ -858,7 +863,8 @@ mod tests {
 
     #[test]
     fn background_agents_follow_cube_until_told_otherwise() {
-        let [router, anthropic, openai, ..] = route::PRESETS;
+        let [local] = route::PRESETS;
+        let [router, google, ..] = route::KNOWN;
         let gpu = "http://gpu-box:9000/v1";
         let warm = |t| Options { temperature: Some(t), ..Default::default() };
         let mut c = Config { settings_only: true, ..Config::default() };
@@ -872,23 +878,23 @@ mod tests {
         c.set_options(Role::Agents, warm(0.1));
         assert!(c.agents_follow() && c.agent_options.is_empty());
         // Another endpoint has its own key and model, never Cube's.
-        c.set_endpoint(Role::Agents, anthropic.url);
-        assert_eq!(c.line(Role::Agents), (anthropic.url.into(), String::new(), anthropic.model.into()));
+        c.set_endpoint(Role::Agents, google.url);
+        assert_eq!(c.line(Role::Agents), (google.url.into(), String::new(), google.model.into()));
         assert!(c.not_ready_of(Role::Agents).is_some_and(|e| e.contains("Settings › Subagent model")) && c.not_ready().is_none());
-        c.set_endpoint(Role::Cube, openai.url);
-        assert_eq!(c.endpoint_of(Role::Agents), anthropic.url, "it stays when Cube moves");
+        c.set_endpoint(Role::Cube, router.url);
+        assert_eq!(c.endpoint_of(Role::Agents), google.url, "it stays when Cube moves");
         // Stepping starts with the same as Cube's.
         c.step_endpoint(Role::Agents, -1);
-        assert_eq!(c.endpoint_of(Role::Agents), router.url);
+        assert_eq!(c.endpoint_of(Role::Agents), local.url);
         c.step_endpoint(Role::Agents, -1);
-        assert!(c.agents_follow() && c.endpoint_of(Role::Agents) == openai.url);
+        assert!(c.agents_follow() && c.endpoint_of(Role::Agents) == router.url);
         // A URL both use isn't forgotten under Cube; forgotten by Cube, they
         // follow it again.
         c.set_endpoint(Role::Cube, gpu);
         c.set_endpoint(Role::Agents, gpu);
         assert!(c.delete_endpoint(Role::Agents).is_err());
         c.delete_endpoint(Role::Cube).unwrap();
-        assert!(c.agent_endpoint.is_empty() && c.added_endpoints.is_empty());
+        assert!(c.agent_endpoint.is_empty() && !c.added_endpoints.contains(&gpu.into()));
     }
 
     #[test]
@@ -903,9 +909,24 @@ mod tests {
             let custom = Config { endpoint: "https://llm.example.com/v1".into(), ..Config::default() };
             assert_eq!(custom.api_key().1, KeySource::Missing);
         }
-        // Older configs have neither field.
-        let old = Config::parse(br#"{"model": "x/y"}"#).unwrap();
-        assert_eq!((old.endpoint.as_str(), old.api_keys.len(), old.model()), ("", 0, "x/y".to_string()));
+    }
+
+    /// What was saved for the default endpoint of older Cubes stays there.
+    #[test]
+    fn the_old_default_endpoint_keeps_its_setup() {
+        if std::env::var_os("CUBE_LLM_URL").is_some() {
+            return;
+        }
+        let old = route::OLD_DEFAULT_ENDPOINT;
+        let c = Config::parse(br#"{"api_key": "sk-old", "model": "x/y"}"#).unwrap();
+        assert_eq!((c.endpoint.as_str(), c.api_key().0.as_str(), c.model().as_str()), (old, "sk-old", "x/y"));
+        assert_eq!((c.added_endpoints.as_slice(), c.api_keys.len()), (&[old.to_string()][..], 1));
+        let json = serde_json::json!({"endpoint": "", "api_keys": {old: "sk-old"}}).to_string();
+        assert_eq!(Config::parse(json.as_bytes()).unwrap().endpoint, old);
+        // Another endpoint stays the one in use; nothing saved: the new default.
+        let json = serde_json::json!({"endpoint": "http://gpu-box:9000/v1", "api_keys": {old: "sk-old"}}).to_string();
+        assert_eq!(Config::parse(json.as_bytes()).unwrap().endpoint, "http://gpu-box:9000/v1");
+        assert_eq!(Config::parse(b"{}").unwrap().endpoint(), route::DEFAULT_ENDPOINT);
     }
 
     #[test]
@@ -954,8 +975,10 @@ mod tests {
         if std::env::var_os("CUBE_MODEL").is_some() {
             return;
         }
-        let [router, anthropic, openai, ..] = route::PRESETS;
+        let [router, anthropic, openai, _] = route::KNOWN;
         let mut c = Config::default();
+        assert_eq!((c.endpoint(), c.model()), (route::DEFAULT_ENDPOINT.into(), String::new()));
+        c.set_endpoint(Role::Cube, router.url);
         assert_eq!(c.model(), router.model);
         // A provider's usual model until you choose; none where it has none.
         c.set_endpoint(Role::Cube, anthropic.url);
@@ -983,7 +1006,7 @@ mod tests {
         let n = route::PRESETS.len();
         let mut c = Config::default();
         c.set_endpoint(Role::Cube, " http://gpu-box:9000/v1 ");
-        c.set_endpoint(Role::Cube, route::PRESETS[1].url);
+        c.set_endpoint(Role::Cube, route::PRESETS[0].url);
         c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
         assert_eq!(c.added_endpoints, ["http://gpu-box:9000/v1"]);
         assert_eq!((c.endpoints().len(), c.endpoints()[n].as_str()), (n + 1, "http://gpu-box:9000/v1"));

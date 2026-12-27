@@ -1,5 +1,5 @@
-//! A provider's rejection as one sentence for you to read. Nothing decides
-//! anything from these words. Ported from Orb's `inference/errors.py`.
+//! A provider's rejection as one sentence for you to read. Only `refused.rs`
+//! decides anything from a provider's words. Ported from Orb's `inference/errors.py`.
 
 use serde_json::Value;
 
