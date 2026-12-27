@@ -37,7 +37,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use cube_core::ambient::{self, Approval, Board, Handle, Hearing, Kind, RewindPoint, Shared, State};
 #[cfg(test)]
 use cube_core::ambient::Cmd;
-use cube_core::agent::{ApprovalPolicy, Scope, over_ssh};
+use cube_core::agent::{Scope, over_ssh};
 use cube_core::config::{Config, KeySource, Role};
 use cube_core::folders::{self, Finder, Folder, Why};
 use cube_core::images::{self, Pasted};
@@ -433,7 +433,6 @@ enum Field {
     Screen,
     Cursor,
     Tools,
-    Approval,
     /// Opens the panel with what shell commands may do.
     Access,
     Quiet,
@@ -450,13 +449,12 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 17] = [
+const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Model(Role::Cube), "Model", "Choose where Cube’s requests go: the endpoint, API key, model and request options."),
     (Field::Model(Role::Agents), "Subagent model", "Background agents use this once the agents tool is on. It is the same as Cube’s until you give them an endpoint, model or request options of their own. Del goes back to Cube’s."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
-    (Field::Approval, "Approval", ""),
     (Field::Access, "Shell access", "Choose when shell commands need permission to access files, the network, apps and environment variables. Enable the shell in Tools."),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
@@ -472,7 +470,7 @@ const FIELDS: [(Field, &str, &str); 17] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 4)], [("Looks and actions", 5), ("App", 4)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups. The second
 /// ones start side by side.
 const COLUMN_ROWS: u16 = 12;
@@ -494,7 +492,6 @@ impl Field {
     /// What the setting does, or what the choice it is on does.
     fn help(self, c: &Config) -> &'static str {
         match self {
-            Field::Approval => c.approval_policy.describe(),
             Field::Screen if c.tool_on(cube_core::subagent::TOOL) && c.scope == Scope::Window => SHELL_ONLY,
             Field::Screen => c.scope.describe(),
             _ => FIELDS.iter().find(|f| f.0 == self).map_or("", |f| f.2),
@@ -502,7 +499,7 @@ impl Field {
     }
     /// Every text `help` can give, so the box for it keeps its height.
     fn helps() -> impl Iterator<Item = &'static str> {
-        FIELDS.iter().map(|f| f.2).chain(ApprovalPolicy::ALL.map(ApprovalPolicy::describe)).chain(Scope::ALL.map(Scope::describe)).chain([SHELL_ONLY])
+        FIELDS.iter().map(|f| f.2).chain(Scope::ALL.map(Scope::describe)).chain([SHELL_ONLY])
     }
     fn value(self, c: &Config) -> String {
         let onoff = |b: bool| if b { "On" } else { "Off" }.to_string();
@@ -514,7 +511,6 @@ impl Field {
                 let on = c.tools_on();
                 if on.is_empty() { "None".into() } else { on.join(", ") }
             }
-            Field::Approval => c.approval_policy.label().into(),
             Field::Access => access_line(c),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
@@ -548,7 +544,6 @@ impl Field {
         match self {
             Field::Screen => c.scope = step(&Scope::ALL, &c.scope, way),
             Field::Cursor => c.allow_cursor = !c.allow_cursor,
-            Field::Approval => c.approval_policy = step(&ApprovalPolicy::ALL, &c.approval_policy, way),
             Field::Suggest => c.suggest = !c.suggest,
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
@@ -563,10 +558,21 @@ impl Field {
     }
 }
 
+/// Rows in Shell access: a level for each privilege and what is open besides,
+/// or only whether to ask, where commands can't be limited.
+fn access_rows() -> usize {
+    if access::limited().is_ok() { Privilege::ALL.len() + ALSO.len() } else { 1 }
+}
+
+/// Whether every command asks, where they can't be limited.
+fn each_command(c: &Config) -> Level {
+    if c.ask_commands { Level::Ask } else { Level::Allow }
+}
+
 /// One line on what commands may do.
 fn access_line(c: &Config) -> String {
-    if let Err(why) = access::limited() {
-        return why.into();
+    if access::limited().is_err() {
+        return format!("Run commands · {}", each_command(c).label());
     }
     let count = |l| (l, Privilege::ALL.iter().filter(|p| c.shell_access.get(**p) == l).count());
     let counts: Vec<_> = Level::ALL.map(count).into_iter().filter(|(_, n)| *n > 0).collect();
@@ -579,12 +585,12 @@ fn access_line(c: &Config) -> String {
 /// What a row of Shell access is about, and what its choice does.
 fn access_help(c: &Config, sel: usize) -> String {
     if let Err(why) = access::limited() {
-        return format!("{why}. Commands run with your permissions. Cube asks before each command unless you turn off Approval or approve the whole session.");
+        let asks = if c.ask_commands { "Cube asks before each one, unless you allow all for the session." } else { "Cube runs them without asking." };
+        return format!("{why}. They run with your permissions. {asks}");
     }
     let Some(&p) = Privilege::ALL.get(sel) else { return ALSO[sel - Privilege::ALL.len()].1.into() };
     let lead = match c.shell_access.get(p) {
         Level::Block => "Commands can’t",
-        Level::Ask if c.approval_policy == ApprovalPolicy::Never => "With Approval off, Cube denies requests to",
         Level::Ask => "Cube asks before a command can",
         Level::Allow => "Commands can",
     };
@@ -1982,7 +1988,7 @@ impl App {
 
     fn access_key(&mut self, k: KeyEvent) {
         let Some(p) = &mut self.access else { return };
-        let (sel, all) = (p.sel, Privilege::ALL.len() + ALSO.len());
+        let (sel, all) = (p.sel, access_rows());
         let list = sel.checked_sub(Privilege::ALL.len()).map(|i| ALSO[i].2);
         let mut cfg = self.cfg.clone();
         if let (Some(ed), Some(list)) = (&mut p.edit, list) {
@@ -2007,8 +2013,9 @@ impl App {
             KeyCode::Delete | KeyCode::Backspace => 0,
             _ => return,
         };
-        if let Err(why) = access::limited() {
-            return self.flash = Some((why.into(), Color::Yellow));
+        if access::limited().is_err() {
+            cfg.ask_commands = way == 0 || !cfg.ask_commands;
+            return self.commit(cfg);
         }
         if let Some(list) = list {
             if way != 0 {
@@ -2259,7 +2266,7 @@ impl App {
                 // Typed before you could read it.
                 KeyCode::Char(_) | KeyCode::Esc if !settled => {}
                 // The key alone (Shift aside): Ctrl+Y is an editor's yank, not a yes.
-                KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) && q.scope.key(c).is_some() => {
+                KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) && ambient::choice_key(c).is_some() => {
                     let _ = self.cube.answer(q.id, c);
                 }
                 KeyCode::Esc => {
@@ -3052,7 +3059,7 @@ impl App {
                     return;
                 }
                 let (sel, all, list) = match (&self.model_panel, self.tool_sel, &self.security) {
-                    _ if let Some(p) = &self.access => (p.sel, Privilege::ALL.len() + ALSO.len(), self.opt_list.get_mut()),
+                    _ if let Some(p) = &self.access => (p.sel, access_rows(), self.opt_list.get_mut()),
                     (Some(p), _, _) => (p.sel, Part::all().len(), self.opt_list.get_mut()),
                     (_, Some(t), _) => (t, cube_core::config::TOOLS.len(), self.opt_list.get_mut()),
                     (_, _, Some(p)) => (p.sel, BUILTIN.len() + self.cfg.security_rules.len() + 1, self.opt_list.get_mut()),
@@ -3495,7 +3502,7 @@ impl App {
             let mut row = Line::default();
             // Where each button sits: (row, column, width, key).
             let mut spots = Vec::new();
-            for &(key, label) in q.scope.choices() {
+            for &(key, label) in &ambient::CHOICES {
                 let color = match key { 'y' => Color::Green, 's' => Color::Cyan, _ => Color::Red };
                 let label = format!(" {label}   ");
                 if row.width() > 0 && row.width() + 3 + label.len() > width {
@@ -3995,8 +4002,8 @@ impl App {
 
     /// What commands may do: a level for each privilege, then what is open besides.
     fn access_text(&self, p: &AccessPanel, width: usize) -> OptsText {
-        let limited = access::limited();
-        let labels = Privilege::ALL.into_iter().map(access::label).chain(ALSO.map(|a| a.0));
+        let limited = access::limited().is_ok();
+        let labels = Privilege::ALL.into_iter().map(|p| if limited { access::label(p) } else { "Run commands" }).chain(ALSO.map(|a| a.0)).take(access_rows());
         let pad = labels.clone().map(str::len).max().unwrap_or(0) + 2;
         let mut also = self.cfg.shell_also.clone();
         let mut rows = vec![];
@@ -4005,7 +4012,7 @@ impl App {
             let label = format!(" {} {label:<pad$}", if on { "▸" } else { " " });
             let room = width.saturating_sub(label.width());
             let (value, style) = match Privilege::ALL.get(i) {
-                _ if let Err(why) = limited => (ellipsize(why, room), Style::new().dark_gray()),
+                _ if !limited => (format!("‹ {} ›", each_command(&self.cfg).label()), Style::new().cyan()),
                 Some(privilege) => {
                     let level = self.cfg.shell_access.get(*privilege).label();
                     let undoes = self.cfg.shell_access.undoes(*privilege).is_some();
@@ -4029,7 +4036,7 @@ impl App {
         // The longest there can be: a warning on top of the help.
         let mut open = self.cfg.clone();
         Privilege::ALL.into_iter().skip(1).for_each(|p| open.shell_access.set(p, Level::Allow));
-        let most = (0..Privilege::ALL.len() + ALSO.len()).map(|i| wrap(&access_help(&open, i), width).len()).max().unwrap_or(0) + 1;
+        let most = (0..access_rows()).map(|i| wrap(&access_help(&open, i), width).len()).max().unwrap_or(0) + 1;
         OptsText { rows, at: p.sel..p.sel + 1, most: most.max(about.len()), about }
     }
 
@@ -4335,7 +4342,7 @@ impl App {
             h("Desktop actions"),
             Line::from("Cube waits until you’re idle. Switching targets or changing the screen significantly cancels the plan."),
             Line::from(cube_core::os::INPUT_STOPS_ACTIONS),
-            Line::from("One approval covers all listed desktop actions. You can approve shell commands individually or for the session."),
+            Line::from("Cube doesn’t ask before it clicks or types. Shell requests can be approved one at a time or for the session."),
             Line::from(""),
             h("Background agents"),
             Line::from("With the agents tool on, Cube can hand tasks to agents that work on their own while it goes on with you. They run shell commands, and take turns on the computer if Capture scope isn’t Active window. Nobody acts while you do, and what Cube itself does on screen goes first."),
@@ -4888,28 +4895,6 @@ mod tests {
     }
 
     #[test]
-    fn approval_setting_fits_a_narrow_terminal() {
-        let screen = settings(Field::Approval);
-        let Screen::Settings { sel, .. } = screen else { unreachable!() };
-        let mut a = app(screen);
-        let mut terminal = Terminal::new(TestBackend::new(60, 28)).unwrap();
-
-        for policy in [ApprovalPolicy::Effects, ApprovalPolicy::Every, ApprovalPolicy::Never] {
-            let label = policy.label();
-            terminal.draw(|f| a.draw(f)).unwrap();
-            let shown = format!("{}", terminal.backend());
-            assert!(shown.contains("▸ Approval") && shown.contains(&format!("‹ {label} ›")), "{shown}");
-            // Only what the chosen one does.
-            for p in ApprovalPolicy::ALL {
-                assert_eq!(shown.contains(p.describe()), p == policy, "{shown}");
-            }
-            let row = terminal.backend().buffer().content().chunks(60).nth(sel + 2).unwrap();
-            assert!(row.iter().all(|cell| !cell.modifier.contains(Modifier::BOLD)));
-            Field::Approval.adjust(&mut a.cfg, -1);
-        }
-    }
-
-    #[test]
     fn capture_scope_describes_only_the_chosen_one() {
         let mut a = app(settings(Field::Screen));
         for _ in Scope::ALL {
@@ -4940,16 +4925,15 @@ mod tests {
         a.screen = Screen::Home;
         a.shared.lock().pending = Some(Approval {
             id: 7,
-            scope: ambient::ApprovalScope::ActionBatch,
-            question: "Run these desktop actions in Slack?\nclick t3 \"Send\"".into(),
+            scope: ambient::ApprovalScope::ShellCommand,
+            question: "Run this shell command?\nls".into(),
             agent: None,
         });
         let shown = render(&a);
         assert!(shown.contains("Approval required") && shown.contains("Allow once"));
-        assert!(!shown.contains("this session"), "{shown}");
         let settle = |a: &App| a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
         settle(&a);
-        a.key(KeyEvent::from(KeyCode::Char('s')));
+        a.key(KeyEvent::from(KeyCode::Char('x')));
         assert!(rx.try_recv().is_err());
         a.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
         assert!(rx.try_recv().is_err(), "Ctrl+Y isn't a yes");
@@ -5632,13 +5616,13 @@ mod tests {
     fn a_key_that_comes_too_early_answers_nothing() {
         let (mut a, rx) = app_with(Screen::Home);
         let ask = |a: &App, id, agent: &str| {
-            a.shared.lock().pending = Some(Approval { id, scope: ambient::ApprovalScope::ActionBatch, question: format!("Agent {agent} wants to click Send."), agent: None });
+            a.shared.lock().pending = Some(Approval { id, scope: ambient::ApprovalScope::ShellCommand, question: format!("Agent {agent} wants to run ls."), agent: None });
         };
         let settle = |a: &App| a.approval.borrow_mut().as_mut().unwrap().at -= CLICK_GUARD;
         ask(&a, 1, "mail");
         press(&mut a, KeyCode::Char('y'));
         assert!(rx.try_recv().is_err(), "not even drawn yet");
-        assert!(render(&a).contains("Agent mail wants to click Send."));
+        assert!(render(&a).contains("Agent mail wants to run ls."));
         settle(&a);
         press(&mut a, KeyCode::Char('y'));
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(1, 'y'))));
@@ -5972,7 +5956,7 @@ mod tests {
         a.perms.capture_fix = None;
         a.log_path = "C:\\cube.log".into();
         let top = sized(&a, w, h);
-        assert!(top.contains("Settings · lines 1–7 of 17") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
+        assert!(top.contains("Settings · lines 1–7 of 16") && top.contains("▸ Model") && !top.contains("Borrow cursor"), "{top}");
         // Every setting is on screen once it is selected, with its value.
         for (_, label, _) in FIELDS {
             let out = sized(&a, w, h);
@@ -5982,10 +5966,10 @@ mod tests {
         assert_eq!(sized(&a, w, h), top, "down from the last goes around");
         press(&mut a, KeyCode::Up);
         let end = sized(&a, w, h);
-        assert!(end.contains("lines 11–17 of 17") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
+        assert!(end.contains("lines 10–16 of 16") && end.contains("▸ Check for updates") && !end.contains("Subagent"), "{end}");
         // Up moves the mark first, and the list only once it has to.
         press(&mut a, KeyCode::Up);
-        assert!(sized(&a, w, h).contains("lines 11–17 of 17"));
+        assert!(sized(&a, w, h).contains("lines 10–16 of 16"));
 
         // PgDn goes on to the rest of the setup, PgUp back.
         assert!(end.contains("Setup · lines 1–4 of ") && !end.contains("cube.log"), "{end}");
@@ -6127,9 +6111,6 @@ mod tests {
         a.key(KeyEvent::from(KeyCode::Enter));
         assert!(render(&a).contains("Desktop and services"), "{}", render(&a));
         assert!(sized(&a, 60, 24).contains("Cube asks before a command can"));
-        a.cfg.approval_policy = ApprovalPolicy::Never;
-        assert!(sized(&a, 60, 24).contains("With Approval off, Cube denies requests"));
-        a.cfg.approval_policy = ApprovalPolicy::Effects;
         a.access.as_mut().unwrap().sel = Privilege::Desktop as usize;
         a.key(KeyEvent::from(KeyCode::Right));
         assert_eq!(a.cfg.shell_access.get(Privilege::Desktop), Level::Allow);
@@ -6146,6 +6127,22 @@ mod tests {
         assert_eq!(a.cfg.shell_also.hosts, ["github.com", "a.org"]);
         a.key(KeyEvent::from(KeyCode::Esc));
         assert!(a.access.is_none() && render(&a).contains("▸ Shell access"));
+    }
+
+    /// Where nothing limits commands, there is one choice: to ask or not.
+    #[cfg(windows)]
+    #[test]
+    fn shell_access_asks_or_not_without_limits() {
+        let (mut a, rx) = app_with(settings(Field::Access));
+        assert!(render(&a).contains("Run commands · Ask"), "{}", render(&a));
+        press(&mut a, KeyCode::Enter);
+        let open = sized(&a, 60, 24);
+        assert!(open.contains("▸ Run commands") && open.contains("‹ Ask ›") && open.contains("asks before each one") && !open.contains("Writable paths"), "{open}");
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Right]);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if !c.ask_commands));
+        assert!(sized(&a, 60, 24).contains("without asking"));
+        press(&mut a, KeyCode::Delete);
+        assert!(a.cfg.ask_commands);
     }
 
     #[test]

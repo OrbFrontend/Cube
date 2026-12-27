@@ -25,9 +25,6 @@ mod imp {
     pub const PERM_NOTE: &str = "Grant access to this terminal app in System Settings › Privacy & Security, then restart Cube.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
     pub const CODE_HELP: &str = "Let Cube run zsh commands and open image files. By default, commands run in a sandbox. Adjust permissions in Shell access.";
-    /// Approval in Settings: Changes only, and Off.
-    pub const EFFECTS_HELP: &str = "Ask about desktop changes and extra shell access.";
-    pub const NEVER_HELP: &str = "Skip prompts and deny shell permissions set to Ask.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";
@@ -58,8 +55,6 @@ mod imp {
     pub const PERM_NOTE: &str = "Run cube setup to enable accessibility, request desktop access, and configure the pause shortcut.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as desktop notifications while another app has focus.";
     pub const CODE_HELP: &str = "Let Cube run Bash commands (or sh if Bash is unavailable) and open image files. By default, bubblewrap limits commands. Adjust permissions in Shell access.";
-    pub const EFFECTS_HELP: &str = "Ask about desktop changes and extra shell access.";
-    pub const NEVER_HELP: &str = "Skip prompts and deny shell permissions set to Ask.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
     pub const WINDOW_HELP: &str = "Cube captures one app window. Some Wayland desktops supply the shared display instead.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). The titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
@@ -89,9 +84,7 @@ mod imp {
     pub const PERM_INPUT: &str = "Input hooks · Detect takeover and pause keys";
     pub const PERM_NOTE: &str = "Run cube setup to check what Cube can reach. Apps running as administrator don't accept Cube's input unless Cube runs as administrator too.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
-    pub const CODE_HELP: &str = "Let Cube run PowerShell commands and open image files. Commands run with your permissions. Approve each command or the whole session, or turn off Approval to skip prompts.";
-    pub const EFFECTS_HELP: &str = "Ask about desktop changes and shell commands.";
-    pub const NEVER_HELP: &str = "Cube skips all prompts, even for enabled shell commands.";
+    pub const CODE_HELP: &str = "Let Cube run PowerShell commands and open image files. Commands run with your permissions. Choose in Shell access whether Cube asks before each one.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. The titles of all open windows are sent to the model.";

@@ -65,8 +65,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 `approval`, while one is open:
 
 ```json
-{"id": 4, "scope": "actions", "question": "Click Send in Mail?",
- "choices": [{"key": "y", "label": "Allow once"}, {"key": "n", "label": "Decline"}], "agent": null}
+{"id": 4, "scope": "shell", "question": "Run this shell command?\nls",
+ "choices": [{"key": "y", "label": "Allow once"}, {"key": "s", "label": "Allow all shell requests this session"}, {"key": "n", "label": "Decline"}], "agent": null}
 ```
 
 `agent` names the background agent that asks, or is null for Cube itself. The question names it too. Requests come one at a time: the next has another `id`, so ignore a click or key that comes right after it appears.
@@ -90,9 +90,9 @@ Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` 
 
 `character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 
-The `scope` field identifies what needs approval. Use `actions` for a batch of desktop actions, `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, and `network` when a running command is waiting to connect to a host.
+The `scope` field identifies what needs approval. Use `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, and `network` when a running command is waiting to connect to a host.
 
-Every scope except `actions` offers `s` (**Allow all shell requests this session**). This grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
+`s` (**Allow all shell requests this session**) grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
 
 **`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
 

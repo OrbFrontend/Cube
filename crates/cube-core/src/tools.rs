@@ -63,7 +63,7 @@ use platform::output::Text;
 use platform::output::{Output, settle_lines};
 use serde_json::{Value, json};
 
-use crate::access::{self, Access, Level, Need, Privilege, Verdict};
+use crate::access::{self, Access, Level, Need, Privilege};
 use crate::ambient::ApprovalScope;
 use crate::files::Files;
 use crate::proxy::Gate;
@@ -192,7 +192,7 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
         let desktop = access.levels.get(Privilege::Desktop);
         if access::limited().is_err() || desktop == Level::Allow {
             " `osascript` scripts apps directly (AppleScript or JXA)."
-        } else if desktop == Level::Ask && access.policy != crate::agent::ApprovalPolicy::Never {
+        } else if desktop == Level::Ask {
             " With `desktop` in `needs`, `osascript` scripts apps directly (AppleScript or JXA)."
         } else {
             ""
@@ -311,7 +311,7 @@ impl Tools {
 
     /// Whether the next call may ask you.
     pub fn may_ask(&self) -> bool {
-        self.access.asks_always() || self.access.policy != crate::agent::ApprovalPolicy::Never && !self.access.unlimited()
+        self.access.asks_always() || !self.access.unlimited()
     }
 
     /// The first command starts in `folder`, not in the work dir.
@@ -388,20 +388,19 @@ impl Tools {
             let why = format!("Not run: the working directory, {}, is {how}. The next command starts in {}", gone.display(), self.folder.display());
             return Err(not_run(&format!("its working directory is {how}"), why));
         }
-        let verdict = self.access.verdict(needs.clone()).map_err(|e| not_run("approval is off", format!("Not run: {e}")))?;
         let mut note = unknown_args(args);
         let about = {
             let limit = if timeout > TIMEOUT { format!("\nTime limit · {timeout:.0} s") } else { String::new() };
             format!("Working directory · {}{limit}\n\n{}", self.folder.display(), visible(cmd))
         };
-        let question = match verdict {
+        let extra = self.access.to_ask(needs.clone());
+        let question = if !extra.is_empty() {
             // What it needs comes first: that is the decision.
-            Verdict::Ask(needs) => {
-                let what = access::shown(&needs);
-                Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{what}\nModel’s reason · {}\n{about}", why(args))))
-            }
-            Verdict::Run if self.access.asks_always() => Some((ApprovalScope::ShellCommand, format!("Run this shell command?\n{about}"))),
-            Verdict::Run => None,
+            Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{}\nModel’s reason · {}\n{about}", access::shown(&extra), why(args))))
+        } else if self.access.asks_always() {
+            Some((ApprovalScope::ShellCommand, format!("Run this shell command?\n{about}")))
+        } else {
+            None
         };
         if let Some((scope, q)) = question {
             match ask(scope, &q) {
@@ -459,8 +458,9 @@ impl Tools {
             if !at.is_file() {
                 return Err(failed(format!("there is no file {shown}")));
             }
-            if let Verdict::Ask(needs) = self.access.verdict(needs).map_err(failed)? {
-                let q = format!("Show this image to the model?\n{}\n\n{}", access::shown(&needs), visible(&at.to_string_lossy()));
+            let extra = self.access.to_ask(needs);
+            if !extra.is_empty() {
+                let q = format!("Show this image to the model?\n{}\n\n{}", access::shown(&extra), visible(&at.to_string_lossy()));
                 match ask(ApprovalScope::Access, &q) {
                     'y' => {}
                     's' => self.access.grant(),
@@ -513,7 +513,7 @@ impl Tools {
         let gate = plan.as_ref().filter(|p| matches!(p.net, platform::sandbox::Net::Door(_))).map(|_| {
             let hosts = needs.iter().filter_map(|n| if let Need::Network(h) = n { h.clone() } else { None });
             // Off in Settings, "s" at a prompt doesn't turn it on.
-            let asks = self.access.levels.get(Privilege::Network) == Level::Ask && self.access.policy != crate::agent::ApprovalPolicy::Never;
+            let asks = self.access.levels.get(Privilege::Network) == Level::Ask;
             let (ask, open) = if asks { (self.access.ask_host.clone(), self.access.granted.clone()) } else { (None, Arc::default()) };
             Gate::new(self.access.also.hosts.iter().cloned().chain(hosts).collect(), ask, open)
         });

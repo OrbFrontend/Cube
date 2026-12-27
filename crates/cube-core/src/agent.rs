@@ -34,7 +34,7 @@ use crate::triage::{self, Failure};
 
 /// Shared across task and always-on, including when only the shell can act.
 /// Nothing here or below warns the model of what it reads or does: those lines
-/// were taken out on purpose (lab 77). What needs your OK is `ApprovalPolicy`'s.
+/// were taken out on purpose (lab 77). What commands may do is `access`'s.
 pub(crate) const RULES: &str = "Call exactly one tool per look.";
 
 pub(crate) const POINTING: &str = "Prefer listed target IDs (t7, a3). Otherwise aim at the centre in screenshot pixels from top left. Zoom for precision. IDs and pixels always refer to the current view, even when zoomed.
@@ -111,9 +111,7 @@ const CORNERS: [&str; 4] = ["x", "y", "x2", "y2"];
 /// What `type_text` can press for a line break instead of Return.
 const SOFT_BREAK: &str = "shift+return";
 
-const EFFECTS: [&str; 7] = ["none", "send", "submit", "pay", "delete", "install", "settings"];
-
-/// Step shapes: the actions that take them and their keys, `effect` aside.
+/// Step shapes: the actions that take them and their keys.
 const SHAPES: [(&[&str], &[&str]); 14] = [
     (&["click", "double_click", "right_click", "hover"], &["target"]),
     (&["click", "double_click", "right_click", "hover"], &["x", "y"]),
@@ -132,7 +130,7 @@ const SHAPES: [(&[&str], &[&str]); 14] = [
 ];
 
 /// All fields in each branch are required. Optional nested fields break
-/// drags and effects on decoders that constrain key order (labs 49 and 50).
+/// drags on decoders that constrain key order (labs 49 and 50).
 /// Keep shared guidance on the tool so it isn't repeated in every branch.
 pub(crate) fn computer_tool(nav: Navigation) -> Value {
     let branches: Vec<Value> = SHAPES.iter().map(|&(names, keys)| {
@@ -152,13 +150,12 @@ pub(crate) fn computer_tool(nav: Navigation) -> Value {
             };
             props.insert(key.into(), field);
         }
-        props.insert("effect".into(), json!({"type":"string","enum":EFFECTS}));
         let required: Vec<_> = props.keys().collect();
         json!({"type":"object","required":required,"properties":props})
     }).collect();
     json!({"type":"function","function":{
         "name":"computer",
-        "description":"Run steps in order. Declare each lasting effect, otherwise none. Drag from target or x,y to to_target or x2,y2. Scroll by nonzero dy in screenshot pixels. Positive reveals content below. Zoom ends the batch with effect none. Give top-left x,y and bottom-right x2,y2 or omit all four to reset.",
+        "description":"Run steps in order. Drag from target or x,y to to_target or x2,y2. Scroll by nonzero dy in screenshot pixels. Positive reveals content below. Zoom ends the batch. Give top-left x,y and bottom-right x2,y2 or omit all four to reset.",
         "parameters":{"type":"object","required":["note","steps"],"properties":{
             "note":{"type":"string","description":"One sentence on what you see and your progress."},
             "steps":{"type":"array","minItems":1,"maxItems":6,"items":{"anyOf":branches}}
@@ -189,49 +186,6 @@ pub(crate) fn tools(screen: bool) -> Value {
         }},
         ask_tool()
     ])
-}
-
-/// Which actions Cube asks about before doing them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ApprovalPolicy {
-    /// Only batches with a lasting effect (send, delete, pay…), and commands
-    /// that need more than is open to them.
-    #[default]
-    Effects,
-    /// Every batch.
-    Every,
-    /// Nothing: full auto. A command that needs what is on Ask is refused.
-    Never,
-}
-
-impl ApprovalPolicy {
-    pub const ALL: [Self; 3] = [Self::Every, Self::Effects, Self::Never];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Effects => "Changes only",
-            Self::Every => "Always",
-            Self::Never => "Off",
-        }
-    }
-
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::Effects => crate::os::EFFECTS_HELP,
-            Self::Every => "Cube asks before all desktop actions and shell commands.",
-            Self::Never => crate::os::NEVER_HELP,
-        }
-    }
-
-    /// Whether a desktop action batch needs approval.
-    pub fn requires_approval(self, effects: &[String]) -> bool {
-        match self {
-            ApprovalPolicy::Every => true,
-            ApprovalPolicy::Effects => !effects.is_empty(),
-            ApprovalPolicy::Never => false,
-        }
-    }
 }
 
 /// What Cube looks at.
@@ -270,8 +224,6 @@ impl Scope {
 
 pub struct Options {
     pub allow_cursor: bool,
-    /// Which batches need the user's OK.
-    pub approval_policy: ApprovalPolicy,
     /// The code tool (shell), if enabled with --code.
     pub code: Option<crate::tools::Tools>,
     /// What to look at.
@@ -604,18 +556,6 @@ fn wait_for_screen(console: &dyn Console, quiet_since: &mut u64) -> bool {
 
 /// While a security rule holds a task, capture again this often (seconds).
 const HOLD_RECHECK_SECS: u32 = 3;
-
-/// Words that make a click consequential regardless of what the model declared.
-const RISKY: [&str; 22] = [
-    "pay", "purchase", "buy", "checkout", "check out", "place order", "order now", "send", "submit", "delete",
-    "remove", "erase", "install", "uninstall", "transfer", "subscribe", "unsubscribe", "publish", "post", "sign in",
-    "log in", "confirm",
-];
-
-fn risky_word(text: &str) -> Option<&'static str> {
-    let t = format!(" {} ", text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
-    RISKY.iter().copied().find(|w| t.contains(&format!(" {w} ")))
-}
 
 pub fn now_secs() -> u64 {
     since_epoch().as_secs()
@@ -1162,9 +1102,6 @@ pub(crate) struct Mark {
 impl Mark {
     fn center(&self) -> (f64, f64) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
-    }
-    fn contains(&self, x: f64, y: f64, pad: f64) -> bool {
-        x >= self.x - pad && x <= self.x + self.w + pad && y >= self.y - pad && y <= self.y + self.h + pad
     }
 }
 
@@ -2328,7 +2265,7 @@ impl Ctx {
 fn step_keys() -> &'static [&'static str] {
     static KEYS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
-        let mut keys = vec!["action", "effect"];
+        let mut keys = vec!["action"];
         for (_, fields) in SHAPES {
             keys.extend_from_slice(fields);
         }
@@ -2338,17 +2275,16 @@ fn step_keys() -> &'static [&'static str] {
     })
 }
 
-/// A key the schema doesn't have. Refused rather than ignored (lab 50): a
-/// decoder that barred `effect` made a model write `"effect "`, and dropped,
-/// a declared send would have gone out as no effect, without approval.
+/// A key the schema doesn't have. Refused rather than ignored (lab 50): with
+/// `"x2 "` dropped, a drag would end elsewhere. Steps once had an `effect`: a
+/// model that goes on with a conversation from then still writes it.
 fn unknown_key(st: &Value) -> Option<&str> {
-    st.as_object()?.keys().map(String::as_str).find(|k| !step_keys().contains(k))
+    st.as_object()?.keys().map(String::as_str).find(|k| *k != "effect" && !step_keys().contains(k))
 }
 
 /// Why a batch can't run, checked before its first step: the schema isn't
 /// enforced by every route (OpenAI-compatible servers mostly pass arguments
-/// through), and a step with no `effect` would count as none and skip
-/// approval. A bad later step refuses the whole batch, so nothing runs on
+/// through). A bad later step refuses the whole batch, so nothing runs on
 /// half a plan (opensky 0dd125d).
 fn check_steps(steps: &[Value], given: usize, ctx: &Ctx) -> Result<(), String> {
     if steps.is_empty() {
@@ -2375,11 +2311,6 @@ fn check_step(st: &Value, ctx: &Ctx) -> Result<(), String> {
     let nav = if ctx.ambient { Navigation::ambient(ctx.picks_windows()) } else { Navigation::task(ctx.opts.scope == Scope::Displays) };
     if shapes.is_empty() || !nav.offers(action) {
         return Err(format!("unknown action {action:?}"));
-    }
-    match st.get("effect").and_then(Value::as_str) {
-        Some(e) if EFFECTS.contains(&e) => {}
-        Some(e) => return Err(format!("effect {e:?} is not one of {}", EFFECTS.join(", "))),
-        None => return Err(format!("no effect (one of {})", EFFECTS.join(", "))),
     }
     let has = |k: &str| match k {
         "text" => st[k].is_string(),
@@ -2837,8 +2768,8 @@ impl Task<'_> {
                 // Answering is your own input, not a takeover; what you do once
                 // the command runs still is.
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let ask = |scope: crate::ambient::ApprovalScope, q: &str| {
-                    let choice = console.choose(q, scope.choices());
+                let ask = |_: crate::ambient::ApprovalScope, q: &str| {
+                    let choice = console.choose(q, &crate::ambient::CHOICES);
                     quiet.set(platform::watch::now());
                     choice
                 };
@@ -2872,8 +2803,8 @@ impl Task<'_> {
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let viewed = self.ctx.prepare_shell().view(&call.args, &|scope: crate::ambient::ApprovalScope, q: &str| {
-                    let choice = console.choose(q, scope.choices());
+                let viewed = self.ctx.prepare_shell().view(&call.args, &|_: crate::ambient::ApprovalScope, q: &str| {
+                    let choice = console.choose(q, &crate::ambient::CHOICES);
                     quiet.set(platform::watch::now());
                     choice
                 });
@@ -2949,9 +2880,9 @@ impl Task<'_> {
         }
     }
 
-    /// A `computer` call: approve, run, and keep track of stalls.
+    /// A `computer` call: run it, and keep track of stalls.
     fn batch(&mut self, turn: usize, args: &Value, marks: &[Mark], before_first: &mut dyn FnMut()) -> Result<Flow, String> {
-        let plan = Plan::new(args, marks, &self.frame, &self.ctx, self.ctx.opts.approval_policy);
+        let plan = Plan::new(args, marks, &self.ctx);
         let note = args["note"].as_str().unwrap_or("").trim();
         if let Some(why) = &plan.invalid {
             say!(self.ctx.console, "turn {turn}: batch refused: {why}");
@@ -2960,10 +2891,7 @@ impl Task<'_> {
             return Ok(Flow::Next);
         }
         let did = plan.did(marks, &self.frame);
-        // Steps you approve yourself may repeat.
-        if !plan.needs_ok
-            && let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now())
-        {
+        if let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now()) {
             self.transcript.note(looped(n));
             if !std::mem::replace(&mut self.looping, true) {
                 return Ok(Flow::Next);
@@ -2972,22 +2900,10 @@ impl Task<'_> {
         }
         self.looping = false;
         let window = self.ctx.win.id;
-        let approved = !plan.needs_ok || {
-            self.ctx.release_cursor();
-            let yes = self.ctx.console.choose(&plan.question("", note), crate::ambient::ApprovalScope::ActionBatch.choices()) == 'y';
-            self.quiet_since = platform::watch::now(); // the answer is not a takeover
-            yes
-        };
         audit(json!({
             "ts": now_secs(), "turn": turn, "goal": self.goal, "model": self.client.model, "window": self.ctx.win.title,
-            "note": note, "steps": plan.steps, "effects": plan.effects, "approval_needed": plan.needs_ok, "approved": approved,
+            "note": note, "steps": plan.steps,
         }));
-        if !approved {
-            say!(self.ctx.console, "turn {turn}: skipped desktop actions");
-            let why = if plan.effects.is_empty() { "approval required".into() } else { plan.effects.join(", ") };
-            self.transcript.note_user(format!("The user declined this batch ({why}). Do not retry it; choose another way or call done."));
-            return Ok(Flow::Next);
-        }
         // Models sometimes "verify" a finished goal by waiting forever.
         let waiting = plan.steps.iter().all(|st| st["action"] == "wait");
         self.idle_batches = if waiting { self.idle_batches + 1 } else { 0 };
@@ -3033,10 +2949,7 @@ impl Task<'_> {
         if waiting {
             return Ok(Flow::Next);
         }
-        // Steps you approve yourself may repeat.
-        if plan.needs_ok {
-            self.repeats.fresh();
-        } else if let Some(q) = self.circles("computer", args, self.frame.digest(), since.elapsed()) {
+        if let Some(q) = self.circles("computer", args, self.frame.digest(), since.elapsed()) {
             return Ok(Flow::Ask(q));
         }
         self.stalled = if changed { 0 } else { self.stalled + 1 };
@@ -3150,18 +3063,14 @@ fn cache_share(cached: u64, prompt: u64) -> String {
     format!("{:.0}% of {prompt} prompt tokens from cache", 100.0 * cached as f64 / prompt.max(1) as f64)
 }
 
-/// A `computer` batch as the user is asked about it.
+/// A `computer` batch: the steps to run, or why it can't.
 pub(crate) struct Plan {
     pub(crate) steps: Vec<Value>,
-    /// Steps after a view change never reach approval or execution.
+    /// Steps after a view change: never run.
     dropped: usize,
-    /// Lasting effects: what the model declared, plus a risky word under a click.
-    pub(crate) effects: Vec<String>,
-    /// The approval policy wants the user's OK.
-    pub(crate) needs_ok: bool,
     /// One short line per step.
     pub(crate) summary: Vec<String>,
-    /// Why the batch can't run: nothing in it is done or approved.
+    /// Why the batch can't run: nothing in it is done.
     pub(crate) invalid: Option<String>,
 }
 
@@ -3183,28 +3092,18 @@ impl Plan {
         self.steps.iter().map(did).collect()
     }
 
-    pub(crate) fn new(args: &Value, marks: &[Mark], frame: &Frame, ctx: &Ctx, policy: ApprovalPolicy) -> Self {
+    pub(crate) fn new(args: &Value, marks: &[Mark], ctx: &Ctx) -> Self {
         let mut steps = args["steps"].as_array().cloned().unwrap_or_default();
         let mut dropped = 0;
-        // A switch always stops the batch, even if it fails. Never seek approval
-        // for actions that cannot run. Keep counting them toward the batch limit.
+        // A switch always stops the batch, even if it fails. What comes after
+        // it still counts toward the batch limit.
         if let Some(i) = steps.iter().position(|st| matches!(st["action"].as_str(), Some("zoom" | "open_app" | "display" | "window"))) {
             dropped = steps.len() - i - 1;
             steps.truncate(i + 1);
-            if steps[i]["action"] == "zoom" {
-                steps[i]["effect"] = "none".into();
-            }
         }
         let invalid = check_steps(&steps, steps.len() + dropped, ctx).err();
-        let effects = effects_of(&steps, marks, frame, ctx);
-        let needs_ok = invalid.is_none() && needs_ok(&steps, &effects, policy);
         let summary = steps.iter().map(|st| ctx.window_summary(st).unwrap_or_else(|| step_summary(st, marks))).collect();
-        Self { steps, dropped, effects, needs_ok, summary, invalid }
-    }
-
-    /// Whether `policy` wants this batch approved.
-    pub(crate) fn needs_ok_under(&self, policy: ApprovalPolicy) -> bool {
-        needs_ok(&self.steps, &self.effects, policy)
+        Self { steps, dropped, summary, invalid }
     }
 
     fn report_zoom(&self, log: &mut Vec<String>) {
@@ -3212,53 +3111,6 @@ impl Plan {
             log.push(format!("   (zoom ends the batch. Remaining {} step(s) skipped)", self.dropped));
         }
     }
-
-    /// The approval question, `place` like " in Slack".
-    pub(crate) fn question(&self, place: &str, note: &str) -> String {
-        format!("Run these desktop actions{place}?\n{}{}\n{note}", self.summary.join("\n"), approval_effects(&self.effects))
-    }
-}
-
-/// The lasting effects of a batch: what the model declared, plus a risky
-/// word under any click it plans (the text there, OCR mark or AX label).
-fn effects_of(steps: &[Value], marks: &[Mark], frame: &Frame, ctx: &Ctx) -> Vec<String> {
-    let mut effects: Vec<String> = steps
-        .iter()
-        .map(|st| st["effect"].as_str().unwrap_or("none").to_string())
-        .filter(|e| e != "none")
-        .collect();
-    for st in steps {
-        if !matches!(st["action"].as_str(), Some("click" | "double_click")) {
-            continue;
-        }
-        let aim = Aim::new(st, marks, frame);
-        let (x, y) = aim.at();
-        let under = aim.mark.or_else(|| marks.iter().find(|m| m.contains(x, y, 6.0)).cloned()).map(|m| m.text).or_else(|| {
-            let (gx, gy) = screen::to_global(frame.bounds, x, y);
-            ax::pressable_at(ctx.app_at(gx, gy).ok()?, gx, gy).and_then(|(_, n)| n.label().map(str::to_string))
-        });
-        if let Some(under) = under
-            && let Some(w) = risky_word(&under)
-        {
-            effects.push(format!("inferred:{w} ({:?})", short(&under)));
-        }
-    }
-    effects
-}
-
-/// Whether `policy` wants these steps approved: a close-up alone never.
-fn needs_ok(steps: &[Value], effects: &[String], policy: ApprovalPolicy) -> bool {
-    steps.iter().any(|st| st["action"] != "zoom") && policy.requires_approval(effects)
-}
-
-fn approval_effects(effects: &[String]) -> String {
-    if effects.is_empty() {
-        return String::new();
-    }
-    let labels = effects.iter().map(|effect| {
-        effect.strip_prefix("inferred:").map_or_else(|| effect.clone(), |label| format!("{label}, inferred from the click target"))
-    }).collect::<Vec<_>>();
-    format!("\nPotential effects · {}", labels.join(" · "))
 }
 
 /// How long a `wait` step waits.
@@ -4178,7 +4030,7 @@ pub(crate) mod tests {
     }
 
     /// Lab 50: one branch per step shape, every key required (decoders that
-    /// fix the order of optional keys garbled `x2` and `effect`); lab 31: a
+    /// fix the order of optional keys garbled `x2`); lab 31: a
     /// scroll always has `dy`.
     #[test]
     fn steps_have_a_branch_per_shape_with_every_key_required() {
@@ -4194,7 +4046,6 @@ pub(crate) mod tests {
             assert_eq!(branches.len(), 14);
             for b in branches {
                 let props = &b["properties"];
-                assert_eq!(props["effect"], json!({"type":"string","enum":EFFECTS}));
                 if props["text"].is_object() {
                     let help = props["text"]["description"].as_str().unwrap_or("");
                     let hold = props["seconds"].is_object() || props["line_break"].is_object();
@@ -4203,7 +4054,7 @@ pub(crate) mod tests {
                 }
                 let keys: Vec<&str> = b["properties"].as_object().unwrap().keys().map(String::as_str).collect();
                 assert_eq!(b["required"], json!(keys), "all required, in the order listed");
-                assert_eq!((keys[0], keys[keys.len() - 1]), ("action", "effect"));
+                assert_eq!(keys[0], "action");
                 let actions = b["properties"]["action"]["enum"].as_array().unwrap();
                 if actions.iter().any(|a| a == "scroll") {
                     assert!(keys.contains(&"dy"));
@@ -4215,7 +4066,7 @@ pub(crate) mod tests {
                 .map(|b| b["properties"].as_object().unwrap().keys().map(String::as_str).collect())
                 .collect();
             assert_eq!(drags.len(), 4);
-            assert!(drags.contains(&vec!["action", "x", "y", "x2", "y2", "effect"]));
+            assert!(drags.contains(&vec!["action", "x", "y", "x2", "y2"]));
             let holds = branches.iter().filter(|b| b["properties"]["action"]["enum"] == json!(["key"])).count();
             assert_eq!(holds, 1, "a key with seconds is a hold");
         }
@@ -4226,9 +4077,9 @@ pub(crate) mod tests {
     fn key_steps_hold_for_their_seconds() {
         let (ctx, _) = zoom_fixture();
         let step = |v: Value| check_steps(&[v], 1, &ctx);
-        assert!(step(json!({"action":"key","text":"w","effect":"none"})).is_ok());
-        assert!(step(json!({"action":"key","text":"w","seconds":1.5,"effect":"none"})).is_ok());
-        assert!(step(json!({"action":"key","seconds":1.5,"effect":"none"})).unwrap_err().contains("key needs text or text+seconds"));
+        assert!(step(json!({"action":"key","text":"w"})).is_ok());
+        assert!(step(json!({"action":"key","text":"w","seconds":1.5})).is_ok());
+        assert!(step(json!({"action":"key","seconds":1.5})).unwrap_err().contains("key needs text or text+seconds"));
         let hold = |v: Value| key_hold(&v).as_secs_f64();
         assert_eq!(hold(json!({"text":"w"})), 0.0);
         assert_eq!(hold(json!({"text":"w","seconds":1.5})), 1.5);
@@ -4244,12 +4095,12 @@ pub(crate) mod tests {
     fn typed_line_breaks_can_be_soft() {
         let (ctx, _) = zoom_fixture();
         let step = |v: Value| check_steps(&[v], 1, &ctx);
-        assert!(step(json!({"action":"type_text","text":"a\nb","effect":"none"})).is_ok());
-        let soft = json!({"action":"type_text","text":"a\nb","line_break":"shift+return","effect":"none"});
+        assert!(step(json!({"action":"type_text","text":"a\nb"})).is_ok());
+        let soft = json!({"action":"type_text","text":"a\nb","line_break":"shift+return"});
         assert!(step(soft.clone()).is_ok());
         assert_eq!(step_summary(&soft, &[]), "type \"a\\nb\" with shift+return");
         for bad in [json!("return"), json!(null), json!(true)] {
-            assert!(step(json!({"action":"type_text","text":"a\nb","line_break":bad,"effect":"none"})).unwrap_err().contains("line_break"));
+            assert!(step(json!({"action":"type_text","text":"a\nb","line_break":bad})).unwrap_err().contains("line_break"));
         }
     }
 
@@ -4281,7 +4132,6 @@ pub(crate) mod tests {
         assert_eq!(find_mark(&marks, "1").unwrap().id, "t1", "a bare number is a text id");
         assert!(find_mark(&marks, "a1").is_none());
         assert_eq!(marks[0].center(), (20.0, 15.0));
-        assert!(marks[0].contains(8.0, 22.0, 3.0) && !marks[0].contains(5.0, 15.0, 3.0));
         assert_eq!(norm("Don't  Save!"), "dontsave");
     }
 
@@ -4382,28 +4232,28 @@ pub(crate) mod tests {
         let ctx = Ctx {
             already_settled: None, sample: None, ahead: None, last_step: false, unswitched: false, wait_from: None, lease: None, ghost: None, home: None, pid: 1, win: WindowInfo { bounds, ..no_window(1) },
             display: None, pinned: None, hidden: vec![], switched: false, brought: false, stay: false, zoom: None, zoom_exit: None,
-            opts: Options { allow_cursor: false, approval_policy: ApprovalPolicy::Every, code: None, scope: Scope::Window, guard: Default::default() },
+            opts: Options { allow_cursor: false, code: None, scope: Scope::Window, guard: Default::default() },
             tiers: [0; 3], ambient: false, console: Arc::new(Terminal { home: None }),
         };
         (ctx, frame)
     }
 
-    /// Lab 50: a mangled key (`"x2 "`, `"effect "`) is refused by name,
-    /// before anything runs; a drag repeats one that did nothing only with
-    /// the same end.
+    /// Lab 50: a mangled key (`"x2 "`) is refused by name, before anything
+    /// runs; the `effect` of an old conversation isn't. A drag repeats one
+    /// that did nothing only with the same end.
     #[test]
     fn steps_with_unknown_keys_and_repeated_drags() {
         let (mut ctx, frame) = zoom_fixture();
-        let mangled = check_steps(&[json!({"action":"type_text","text":"hi","effect ":"send"})], 1, &ctx).unwrap_err();
-        assert!(mangled.starts_with("ERROR step 1: unknown key \"effect \"") && mangled.contains("effect, line_break, seconds, target"), "{mangled}");
-        let drag = json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360,"effect":"none"});
-        assert!(check_steps(&[drag], 1, &ctx).unwrap_err().contains("\"x2 \""));
+        let drag = json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360});
+        let mangled = check_steps(&[drag], 1, &ctx).unwrap_err();
+        assert!(mangled.starts_with("ERROR step 1: unknown key \"x2 \"") && mangled.contains("dy, line_break, seconds, target"), "{mangled}");
+        assert!(check_steps(&[json!({"action":"key","text":"return","effect":"send"})], 1, &ctx).is_ok());
         let mut dead = DeadSpots::new();
         let mut run = |st: Value, dead: &mut DeadSpots| {
             let aim = Aim::new(&st, &[], &frame);
             ctx.step(&st, &aim, &frame, dead).unwrap().1
         };
-        let apex = |x2| json!({"action":"drag","x":500,"y":220,"x2":x2,"y2":360,"effect":"none"});
+        let apex = |x2| json!({"action":"drag","x":500,"y":220,"x2":x2,"y2":360});
         let (start, end) = (Aim::new(&apex(320), &[], &frame).at(), Aim::new(&apex(320), &[], &frame).to());
         dead.push(("drag".into(), start, end));
         assert!(run(apex(320), &mut dead).starts_with("BLOCKED"));
@@ -4483,47 +4333,44 @@ pub(crate) mod tests {
         assert!(aim.moved_except(&seen, &n2, false, &moving));
     }
 
-    /// The whole batch is checked before its first step: a step without an
-    /// effect would otherwise skip approval as "none" (opensky 0dd125d).
+    /// The whole batch is checked before its first step (opensky 0dd125d).
     #[test]
     fn malformed_batches_are_refused_whole() {
-        let (mut ctx, frame) = zoom_fixture();
-        let ok = json!({"action":"click","target":"t3","effect":"none"});
-        assert!(check_steps(&[ok.clone(), json!({"action":"key","text":"return","effect":"send"})], 2, &ctx).is_ok());
+        let (mut ctx, _) = zoom_fixture();
+        let ok = json!({"action":"click","target":"t3"});
+        assert!(check_steps(&[ok.clone(), json!({"action":"key","text":"return"})], 2, &ctx).is_ok());
         let err = |steps: &[Value]| check_steps(steps, steps.len(), &ctx).unwrap_err();
         assert!(err(&[]).contains("no steps"));
         assert!(err(&vec![ok.clone(); 7]).contains("7 steps"));
-        let later = err(&[ok.clone(), json!({"action":"key","text":"return"})]);
-        assert!(later.starts_with("ERROR step 2: no effect") && later.contains("nothing in this batch was done"), "{later}");
-        assert!(err(&[json!({"action":"click","target":"t3","effect":"maybe"})]).contains("\"maybe\""));
-        assert!(err(&[json!({"action":"fly","effect":"none"})]).contains("unknown action"));
-        assert!(err(&[json!({"action":"click","target":null,"effect":"none"})]).contains("click needs target or x+y"));
-        assert!(err(&[json!({"action":"click","x":"10","y":5,"effect":"none"})]).contains("needs"));
-        assert!(err(&[json!({"action":"scroll","x":1,"y":2,"effect":"none"})]).contains("scroll needs target+dy or x+y+dy"));
-        let zero = json!({"action":"scroll","target":"t1","dy":0,"effect":"none"});
+        let later = err(&[ok.clone(), json!({"action":"key"})]);
+        assert!(later.starts_with("ERROR step 2: key needs") && later.contains("nothing in this batch was done"), "{later}");
+        assert!(err(&[json!({"action":"fly"})]).contains("unknown action"));
+        assert!(err(&[json!({"action":"click","target":null})]).contains("click needs target or x+y"));
+        assert!(err(&[json!({"action":"click","x":"10","y":5})]).contains("needs"));
+        assert!(err(&[json!({"action":"scroll","x":1,"y":2})]).contains("scroll needs target+dy or x+y+dy"));
+        let zero = json!({"action":"scroll","target":"t1","dy":0});
         assert!(err(&[ok.clone(), zero]).contains("step 2: scroll needs nonzero dy"));
         for seconds in [json!("1"), Value::Null, json!(0), json!(-1)] {
-            let hold = json!({"action":"key","text":"w","seconds":seconds,"effect":"none"});
+            let hold = json!({"action":"key","text":"w","seconds":seconds});
             assert!(err(&[ok.clone(), hold]).contains("step 2: key seconds"));
         }
         assert!(err(&[json!("click")]).contains("not an object"));
-        assert!(err(&[json!({"action":"zoom","x":10,"effect":"none"})]).contains("all of x, y, x2, y2"));
-        assert!(err(&[json!({"action":"zoom","x":"1","y":"2","x2":"3","y2":"4","effect":"none"})]).contains("all of x, y, x2, y2"));
-        assert!(err(&[json!({"action":"display","text":"2","effect":"none"})]).contains("unknown action"), "window mode");
-        let open = json!({"action":"open_app","text":"Notes","effect":"none"});
-        assert!(check_steps(&[json!({"action":"zoom","effect":"none"})], 1, &ctx).is_ok() && check_steps(std::slice::from_ref(&open), 1, &ctx).is_ok());
+        assert!(err(&[json!({"action":"zoom","x":10})]).contains("all of x, y, x2, y2"));
+        assert!(err(&[json!({"action":"zoom","x":"1","y":"2","x2":"3","y2":"4"})]).contains("all of x, y, x2, y2"));
+        assert!(err(&[json!({"action":"display","text":"2"})]).contains("unknown action"), "window mode");
+        let open = json!({"action":"open_app","text":"Notes"});
+        assert!(check_steps(&[json!({"action":"zoom"})], 1, &ctx).is_ok() && check_steps(std::slice::from_ref(&open), 1, &ctx).is_ok());
         ctx.ambient = true;
         assert!(check_steps(&[open], 1, &ctx).unwrap_err().contains("unknown action"), "always-on has no open_app");
-        let plan = Plan::new(&json!({"steps":[ok, {"action":"key","text":"return"}]}), &[], &frame, &ctx, ApprovalPolicy::Every);
-        assert!(plan.invalid.is_some() && !plan.needs_ok);
+        assert!(Plan::new(&json!({"steps":[ok, {"action":"key"}]}), &[], &ctx).invalid.is_some());
     }
 
     /// `window` is there only in always-on Auto window, and an id that names
-    /// no open window is refused before anything runs or is approved.
+    /// no open window is refused before anything runs.
     #[test]
     fn window_steps_need_auto_window_and_an_open_window() {
         let (mut ctx, _) = zoom_fixture();
-        let step = |id: &str| [json!({"action":"window","text":id,"effect":"none"})];
+        let step = |id: &str| [json!({"action":"window","text":id})];
         for (scope, ambient) in [(Scope::Window, true), (Scope::Displays, true), (Scope::Auto, false)] {
             (ctx.opts.scope, ctx.ambient) = (scope, ambient);
             assert!(check_steps(&step("w0"), 1, &ctx).unwrap_err().contains("unknown action"), "{scope:?}");
@@ -4589,46 +4436,21 @@ pub(crate) mod tests {
         assert!(!ctx.zoomed() && ctx.switched && ctx.zoom_exit.unwrap().contains("resize"));
     }
 
+    /// What comes after a change of view was aimed at the one before.
     #[test]
-    fn view_switches_exclude_unreachable_steps_from_approval() {
-        let (mut ctx, frame) = zoom_fixture();
+    fn a_change_of_view_ends_the_batch() {
+        let (mut ctx, _) = zoom_fixture();
         ctx.opts.scope = Scope::Displays;
-        for (action, text) in [("open_app", "Notes"), ("display", "2")] {
-            let switch = json!({"action":action, "text":text, "effect":"none"});
-            let send = json!({"action":"key","text":"return","effect":"send"});
-            let args = json!({"steps":[switch,send]});
-            let plan = Plan::new(&args, &[], &frame, &ctx, ApprovalPolicy::Effects);
-            assert!(plan.invalid.is_none() && plan.effects.is_empty() && !plan.needs_ok);
-            assert_eq!(plan.steps, std::slice::from_ref(&switch));
-            assert_eq!((plan.summary.len(), plan.dropped), (1, 1));
-            let args = json!({"steps":[send,switch,send]});
-            let plan = Plan::new(&args, &[], &frame, &ctx, ApprovalPolicy::Effects);
-            assert!(plan.needs_ok);
-            assert_eq!(plan.effects, ["send"]);
-            let args = json!({"steps":vec![switch; 7]});
-            assert!(Plan::new(&args, &[], &frame, &ctx, ApprovalPolicy::Every).invalid.unwrap().contains("7 steps"));
-        }
-    }
-
-    #[test]
-    fn zoom_ends_the_batch_without_approval_for_dropped_steps() {
-        let (ctx, frame) = zoom_fixture();
-        let zoom = json!({"action":"zoom","effect":"delete"});
-        for policy in [ApprovalPolicy::Every, ApprovalPolicy::Effects, ApprovalPolicy::Never] {
-            let plan = Plan::new(&json!({"steps":[zoom]}), &[], &frame, &ctx, policy);
-            assert!(!plan.needs_ok && plan.effects.is_empty());
-            let args = json!({"steps":[zoom,{"action":"click","effect":"send"},{"action":"wait"}]});
-            let plan = Plan::new(&args, &[], &frame, &ctx, policy);
-            assert!(!plan.needs_ok && plan.effects.is_empty());
-            assert_eq!(plan.summary, ["zoom out"]);
+        let send = json!({"action":"key","text":"return"});
+        for switch in [json!({"action":"open_app","text":"Notes"}), json!({"action":"display","text":"2"}), json!({"action":"zoom"})] {
+            let plan = Plan::new(&json!({"steps":[send,switch,send,{"action":"wait"}]}), &[], &ctx);
+            assert!(plan.invalid.is_none());
+            assert_eq!(plan.steps, [send.clone(), switch.clone()]);
+            assert_eq!((plan.summary.len(), plan.dropped), (2, 2));
             let mut log = vec![];
-            assert_eq!(plan.steps, [json!({"action":"zoom","effect":"none"})]);
             plan.report_zoom(&mut log);
-            assert!(log[0].contains("zoom") && log[0].contains("Remaining 2 step(s) skipped"));
-            let args = json!({"steps":[{"action":"key","text":"return","effect":"send"},zoom]});
-            let plan = Plan::new(&args, &[], &frame, &ctx, policy);
-            assert_eq!(plan.needs_ok, policy != ApprovalPolicy::Never);
-            assert_eq!(plan.effects, ["send"]);
+            assert!(log[0].contains("Remaining 2 step(s) skipped"));
+            assert!(Plan::new(&json!({"steps":vec![switch; 7]}), &[], &ctx).invalid.unwrap().contains("7 steps"));
         }
     }
 

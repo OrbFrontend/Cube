@@ -1817,7 +1817,7 @@ impl Worker {
     /// A `computer` call, by the rules `Engine::act` has.
     fn act(&mut self, number: usize, args: &Value, shot: Shot) -> Result<(), End> {
         let Shot { turn, frame: planned, whole, seen, started } = shot;
-        let plan = Plan::new(args, &seen.marks, &planned, &self.ctx, self.cfg.approval_policy);
+        let plan = Plan::new(args, &seen.marks, &self.ctx);
         let note = args["note"].as_str().unwrap_or("").trim().to_string();
         let steps = plan.summary.join(" → ");
         let (me, base) = (self.agent.clone(), json!({"turn": number, "model": self.client.model, "window": self.ctx.win.title, "note": note}));
@@ -1833,10 +1833,7 @@ impl Worker {
         self.failures = 0;
         let did = plan.did(&seen.marks, &planned);
         let window = self.ctx.win.id;
-        // Steps you approve yourself may repeat.
-        if !plan.needs_ok
-            && let Some(n) = self.screen.repeats.too_often(window, &did, Instant::now())
-        {
+        if let Some(n) = self.screen.repeats.too_often(window, &did, Instant::now()) {
             entry(json!({"steps": plan.steps, "repeated": n}));
             self.log(Kind::Yield, format!("Skipped {steps} (done {n} times already)"));
             self.transcript.note(agent::looped(n));
@@ -1847,27 +1844,8 @@ impl Worker {
             return Ok(());
         }
         self.screen.looping = false;
-        let answer = if plan.needs_ok {
-            self.ctx.release_cursor();
-            self.doing(Doing::Approval);
-            self.hub.ask(Some(&self.agent), ApprovalScope::ActionBatch, &plan.question(&format!(" in {}", self.ctx.window_name(&self.ctx.win)), &note), &|| false)
-        } else {
-            Some('y')
-        };
-        entry(json!({"steps": plan.steps, "effects": plan.effects, "approval_needed": plan.needs_ok, "approved": answer == Some('y')}));
-        match answer {
-            Some('y') => {}
-            None => {
-                self.unapproved(&steps);
-                return Ok(());
-            }
-            _ => {
-                self.log(Kind::Yield, format!("Skipped desktop actions · {steps}"));
-                crate::ambient::not_approved(&mut self.transcript, answer, &steps);
-                return Ok(());
-            }
-        }
-        let (acting, fresh) = match self.ready(turn, &planned, whole.as_ref(), &plan, &note) {
+        entry(json!({"steps": plan.steps}));
+        let (acting, fresh) = match self.ready(turn, &planned, whole.as_ref(), &note) {
             Ok(ready) => ready,
             Err(why) => {
                 self.screen.changed = true;
@@ -1939,12 +1917,7 @@ impl Worker {
             return Ok(());
         }
         self.screen.waited = 0;
-        // Steps you approve yourself may repeat.
-        if plan.needs_ok {
-            self.screen.repeats.fresh();
-        } else {
-            self.circles(COMPUTER, args, frame.digest(), since.elapsed())?;
-        }
+        self.circles(COMPUTER, args, frame.digest(), since.elapsed())?;
         self.screen.stalled = if changed { 0 } else { self.screen.stalled + 1 };
         if self.screen.stalled == agent::NUDGE_AFTER && !frame.maybe_old {
             self.transcript.note(format!("{}. If you are stuck, report with `{DONE}`.", agent::NOTHING_CHANGED));
@@ -1958,11 +1931,9 @@ impl Worker {
     /// What has to hold right before a batch: it still has the computer, no
     /// other Cube acts, you are away from the mouse, the settings allow it
     /// and the screen is as it was. Err says what doesn't.
-    fn ready(&mut self, turn: u64, planned: &Frame, whole: Option<&Frame>, plan: &Plan, note: &str) -> Result<(Acting, crate::ambient::Fresh), String> {
+    fn ready(&mut self, turn: u64, planned: &Frame, whole: Option<&Frame>, note: &str) -> Result<(Acting, crate::ambient::Fresh), String> {
         let who = self.who();
-        // Answering an approval means switching to Cube: its window comes
-        // back once you are done there.
-        let patience = Duration::from_secs(if plan.needs_ok { 20 } else { 10 });
+        let patience = Duration::from_secs(10);
         let since = Instant::now();
         loop {
             if self.over() {
@@ -1979,11 +1950,8 @@ impl Worker {
             if quiet && there {
                 break;
             }
-            if quiet && !plan.needs_ok {
+            if quiet {
                 return Err("another window is in front.".into());
-            }
-            if quiet && !agent::bring_window(&self.ctx.win.clone()) {
-                return Err("your window didn't come back to the front.".into());
             }
             if since.elapsed() > patience {
                 return Err(if there { "timed out waiting for idle input." } else { "another window is in front." }.into());
@@ -1994,9 +1962,6 @@ impl Worker {
         self.refresh();
         if !self.may_act() {
             return Err(NOT_ON_SCREEN.into());
-        }
-        if !plan.needs_ok && plan.needs_ok_under(self.cfg.approval_policy) {
-            return Err("the user changed when desktop actions need approval.".into());
         }
         let acting = Acting::take(&who, note, || !self.over() && !self.hub.pause.is_on()).map_err(|by| format!("{by}."))?;
         // It may have been taken while another Cube acted.
@@ -2156,7 +2121,7 @@ impl Worker {
         if self.over() || self.hub.pause.is_on() {
             self.transcript.note("Not done: Cube was paused, or you were stopped, before the user answered.");
         } else {
-            crate::ambient::not_approved(&mut self.transcript, None, what);
+            crate::ambient::not_approved(&mut self.transcript, what);
         }
     }
 
@@ -2254,7 +2219,6 @@ fn client(hub: &Hub, agent: &Arc<Agent>, cfg: &Config, route: &str) -> Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::ApprovalPolicy;
     use crate::ambient::{Handle, Link, Session, Start, State, channel};
     use crate::fake::{Answer, Fake, told, until};
 
@@ -2281,7 +2245,7 @@ mod tests {
         let mut c = fake.config("m");
         c.set_tool(tools::NAME, true);
         c.set_tool(TOOL, true);
-        c.approval_policy = ApprovalPolicy::Never;
+        c.ask_commands = false;
         c.budget_per_hour = 0.0;
         c
     }
@@ -2430,11 +2394,10 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn approvals_come_one_at_a_time_and_reach_who_asked() {
         let fake = Fake::new(|r| match turn(r) {
-            0 => Answer::Call(tools::NAME, json!({"command": format!("echo ran-{}", who(r))})),
+            0 => Answer::Call(tools::NAME, json!({"command": format!("echo ran-{}", who(r)), "needs": ["network *"]})),
             _ => done(2, "over"),
         });
-        let mut c = cfg(&fake);
-        c.approval_policy = ApprovalPolicy::Every;
+        let c = Config { ask_commands: true, ..cfg(&fake) };
         let (dir, h, link) = cube("approvals", &c);
         // Your question hides them, and their time doesn't run.
         h.shared.lock().state = State::Question("Which one?".into());
@@ -2721,7 +2684,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
         let home = dir.canonicalize().unwrap().join("home");
-        let mut access = Access { works_in: Some(home.join("project")), policy: agent::ApprovalPolicy::Effects, ..Access::default() };
+        let mut access = Access { works_in: Some(home.join("project")), ..Access::default() };
         access.places.home = Some(home.clone());
         access.places.closed = vec![];
         let args = json!({"name": "a", "task": "tidy up"});
@@ -2732,9 +2695,6 @@ mod tests {
         let q = asks(START, "other", &access).unwrap().unwrap();
         assert!(q.folder == home.join("other") && q.text.contains("Let agent a work in this folder?") && q.text.contains("other") && q.text.ends_with("tidy up"), "{}", q.text);
         assert!(asks(START, "", &access).is_err(), "home is too much");
-        access.policy = agent::ApprovalPolicy::Never;
-        assert!(asks(START, "other", &access).is_err(), "nothing can be asked");
-        access.policy = agent::ApprovalPolicy::Effects;
         access.levels.set(crate::access::Privilege::Read, crate::access::Level::Block);
         assert!(asks(START, "other", &access).is_err());
         let _ = std::fs::remove_dir_all(dir);

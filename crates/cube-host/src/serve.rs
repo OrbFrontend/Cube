@@ -128,12 +128,11 @@ fn status(s: &Shared) -> Value {
     };
     let approval = s.pending.as_ref().map(|a| {
         let scope = match a.scope {
-            ambient::ApprovalScope::ActionBatch => "actions",
             ambient::ApprovalScope::ShellCommand => "shell",
             ambient::ApprovalScope::Access => "access",
             ambient::ApprovalScope::Network => "network",
         };
-        let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
+        let choices: Vec<Value> = ambient::CHOICES.iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
         json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices, "agent": a.agent})
     });
     let agents: Vec<Value> = s.agents.iter().map(|a| {
@@ -599,10 +598,9 @@ mod tests {
         let mut peer = Peer { id: 1, pid: None, name: "Pet".into() };
         let answer = |id, choice: &str| handle(&json!({"type": "answer", "id": id, "choice": choice}).to_string(), &mut Peer { id: 1, pid: None, name: "Pet".into() }, &r);
         assert_eq!(answer(5, "y"), Err("approval 5 isn't open".into()), "none is open yet: never kept for the next");
-        r.cube.shared.lock().pending = Some(ambient::Approval { id: 5, scope: ambient::ApprovalScope::ActionBatch, question: "Send?".into(), agent: None });
+        r.cube.shared.lock().pending = Some(ambient::Approval { id: 5, scope: ambient::ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
         assert_eq!(answer(4, "y"), Err("approval 4 isn't open".into()));
-        assert_eq!(answer(5, "stop"), Err("the choice must be one of 'y', 'n'".into()));
-        assert_eq!(answer(5, "s"), Err("the choice must be one of 'y', 'n'".into()), "s is for shell commands only");
+        assert_eq!(answer(5, "stop"), Err("the choice must be one of 'y', 's', 'n'".into()));
         answer(5, " Y ").unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(5, 'y'))));
         handle(r#"{"type":"say","text":"  hello  "}"#, &mut peer, &r).unwrap();

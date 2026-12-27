@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
 use crate::access::Need;
-use crate::access::{Access, Level, Places, Privilege, private};
-use crate::agent::ApprovalPolicy;
+use crate::access::{Access, Level, Levels, Places, Privilege, private};
 use crate::ambient::ApprovalScope;
 use crate::tools::{NotShown, Tools, no_bwrap};
 
@@ -86,7 +85,7 @@ impl World {
             cube: None,
             vars: vars.into_iter().map(|(k, v)| (k.into(), v)).collect(),
         };
-        let access = Access { policy: ApprovalPolicy::Effects, works_in: Some(project), session: Some(home.join(".config/cube/sessions/s")), keys: vec!["decoy-model-key".into()], places, ..Access::default() };
+        let access = Access { asks_each: false, works_in: Some(project), session: Some(home.join(".config/cube/sessions/s")), keys: vec!["decoy-model-key".into()], places, ..Access::default() };
         Some(Self { dir, home, access })
     }
 
@@ -118,6 +117,12 @@ impl Drop for World {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn all(level: Level) -> Levels {
+    let mut l = Levels::default();
+    Privilege::ALL.into_iter().for_each(|p| l.set(p, level));
+    l
 }
 
 /// Run a call that must not ask, and what the model reads.
@@ -376,12 +381,12 @@ fn a_need_that_cannot_be_met_is_not_asked_about() {
 }
 
 #[test]
-fn with_approval_off_a_need_is_refused() {
+fn on_block_a_need_is_refused_and_nothing_asks() {
     let Some(w) = World::new("off") else { return };
-    let mut t = w.tools_with(Access { policy: ApprovalPolicy::Never, ..w.access.clone() });
+    let mut t = w.tools_with(Access { levels: all(Level::Block), ..w.access.clone() });
     assert!(sh(&mut t, "echo hi").contains("\nhi\n"), "inside its limits it runs");
     let out = run(&mut t, json!({"command": "touch ran", "needs": ["read ~/Documents"]}));
-    assert!(out.starts_with("Not run: Approval is off.") && !w.project().join("ran").exists(), "{out}");
+    assert!(out.starts_with("Not run: ") && out.contains("set “Read personal files” to Block") && !w.project().join("ran").exists(), "{out}");
     let out = sh(&mut t, "cat ~/Documents/letter.txt");
     assert!(!out.contains("dear") && out.starts_with("exit 1\nIt ran in Cube's sandbox.\n"), "{out}");
     assert!(matches!(t.view(&json!({"path": "~/Documents/a.png"}), &|_, q| panic!("{q}")), Err(NotShown::Failed(_))));
@@ -456,7 +461,7 @@ fn a_failed_command_says_it_was_limited() {
         let out = sh(&mut t, cmd);
         assert_eq!(cube(&out), says, "{cmd}: {out}");
     }
-    let mut off = w.tools_with(Access { policy: ApprovalPolicy::Never, ..w.access.clone() });
+    let mut off = w.tools_with(Access { levels: all(Level::Block), ..w.access.clone() });
     assert_eq!(cube(&sh(&mut off, "false")), "It ran in Cube's sandbox.");
     let (out, _) = asked(&mut t, json!({"command": "false", "needs": ["everything"]}), 'y');
     assert_eq!(cube(&out), "", "nothing was closed to it: {out}");
@@ -792,7 +797,7 @@ fn the_desktop_is_open_but_for_cube() {
     };
     let dir = std::env::current_exe().unwrap().with_file_name(format!("cube-sandbox-bus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("project")).unwrap();
-    let mut t = Tools::later(dir.join("work"), false).with(Access { policy: ApprovalPolicy::Effects, works_in: Some(dir.join("project")), ..Access::default() }).starting_in(Some(dir.join("project")));
+    let mut t = Tools::later(dir.join("work"), false).with(Access { asks_each: false, works_in: Some(dir.join("project")), ..Access::default() }).starting_in(Some(dir.join("project")));
     let probe = format!("[ -S {0}/bus ] && echo bus; ls {0}/cube && echo cube; [ -e {1}/config.json ] && echo settings; true", run.display(), places.closed[0].display());
     let has = |out: String, line: &str| out.lines().any(|l| l == line);
     assert!(!has(sh(&mut t, &probe), "bus"));
@@ -808,7 +813,7 @@ fn the_desktop_is_open_but_for_cube() {
 #[ignore = "shows what your computer has"]
 fn ordinary_work() {
     let dir = std::env::current_exe().unwrap().with_file_name(format!("cube-sandbox-work-{}", std::process::id()));
-    let access = Access { policy: ApprovalPolicy::Effects, works_in: crate::tools::launched(), ..Access::default() };
+    let access = Access { asks_each: false, works_in: crate::tools::launched(), ..Access::default() };
     let mut t = Tools::later(dir.join("work"), false).with(access).starting_in(crate::tools::launched());
     for cmd in ["git status --short | wc -l; git log -1 --format=%h", &format!("CARGO_TARGET_DIR={TMP}/target cargo test --offline -q -p cube-dirs 2>&1 | tail -5"), "python3 -c 'print(6 * 7)'; node -e 'console.log(1)'; which rustc", "ls ~/Documents 2>&1 | sed 's/.*: //'", "man -P cat true | head -3"] {
         println!("{cmd}\n{}\n", run(&mut t, json!({"command": cmd, "timeout_s": 300})));

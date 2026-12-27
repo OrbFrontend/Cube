@@ -656,33 +656,22 @@ pub struct Approval {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalScope {
-    ActionBatch,
-    /// A command, or an image to show the model.
+    /// A command, or an image to show the model, where nothing limits commands.
     ShellCommand,
-    /// The same, which needs more than is open to it.
+    /// A command, an image or an agent's folder that needs more than is open.
     Access,
     /// A host that a command which is running wants to reach. Its answer goes
     /// to the hub, whoever's command it is: the engine is waiting for that.
     Network,
 }
 
-impl ApprovalScope {
-    pub fn choices(self) -> &'static [(char, &'static str)] {
-        match self {
-            Self::ActionBatch => &[('y', "Allow once"), ('n', "Decline")],
-            Self::ShellCommand | Self::Access | Self::Network => &[('y', "Allow once"), ('s', "Allow all shell requests this session"), ('n', "Decline")],
-        }
-    }
+/// The answers to an approval: the key, and what it does.
+pub const CHOICES: [(char, &str); 3] = [('y', "Allow once"), ('s', "Allow all shell requests this session"), ('n', "Decline")];
 
-    /// `choice` as one of the keys, in any case; None if it isn't one.
-    pub fn key(self, choice: char) -> Option<char> {
-        let c = choice.to_ascii_lowercase();
-        self.choices().iter().any(|&(k, _)| k == c).then_some(c)
-    }
-
-    pub fn terminal_choices(self) -> String {
-        self.choices().iter().map(|(key, label)| format!("[{key}] {label}")).collect::<Vec<_>>().join("  ")
-    }
+/// `choice` as one of the keys, in any case; None if it isn't one.
+pub fn choice_key(choice: char) -> Option<char> {
+    let c = choice.to_ascii_lowercase();
+    CHOICES.iter().any(|&(k, _)| k == c).then_some(c)
 }
 
 /// Why Cube stays in its folder (`Handle::work_in`).
@@ -931,8 +920,8 @@ impl Handle {
     pub fn answer(&self, id: u64, choice: char) -> Result<(), String> {
         let open = self.shared.lock().pending.clone().filter(|a| a.id == id);
         let Approval { scope, agent, .. } = open.ok_or_else(|| format!("approval {id} isn't open"))?;
-        let key = scope.key(choice).ok_or_else(|| {
-            let keys: Vec<String> = scope.choices().iter().map(|(k, _)| format!("{k:?}")).collect();
+        let key = choice_key(choice).ok_or_else(|| {
+            let keys: Vec<String> = CHOICES.iter().map(|(k, _)| format!("{k:?}")).collect();
             format!("the choice must be one of {}", keys.join(", "))
         })?;
         self.agents.you_wrote();
@@ -1443,7 +1432,7 @@ impl Link {
                 }
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Answer(to, c)) if to == id => break Some(scope.key(c).unwrap_or('n')),
+                Ok(Cmd::Answer(to, c)) if to == id => break Some(choice_key(c).unwrap_or('n')),
                 // For one that has closed.
                 Ok(Cmd::Answer(..)) => {}
                 Ok(c @ Cmd::Quit) => {
@@ -2187,7 +2176,7 @@ pub(crate) fn options(cfg: &Config, work: &std::path::Path, hub: &Arc<Hub>, agen
         let access = Access { session: access::session_of(work), ask_host: Some(hub.asks_hosts(agent)), ..cfg.access(hub.granted()) };
         crate::tools::Tools::later(work.into(), false).with(access).starting_in(crate::tools::launched())
     });
-    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+    agent::Options { allow_cursor: cfg.allow_cursor, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 /// The folder for shell commands' temporary files: the session's, or one of
@@ -4237,7 +4226,7 @@ impl Engine<'_> {
                     self.unread_result = true;
                 } else if result.is_none() && unanswered.get() {
                     self.transcript.note(summary);
-                    self.not_approved(None, "the shell command");
+                    self.not_approved("the shell command");
                 } else {
                     let digest = result.as_ref().map(|r| r.digest());
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
@@ -4321,7 +4310,7 @@ impl Engine<'_> {
                 self.transcript.note(PAUSED_BEFORE);
                 self.unread_result = true;
             } else {
-                self.not_approved(None, &format!("showing you {path}"));
+                self.not_approved(&format!("showing you {path}"));
             }
             return;
         }
@@ -4463,26 +4452,13 @@ impl Engine<'_> {
                 }
             };
             let name = self.ctx.window_name(&win);
-            let needs_ok = self.cfg.approval_policy.requires_approval(&[]);
-            let answer = if needs_ok { self.link.ask(ApprovalScope::ActionBatch, &format!("Bring this window to the front?\n{name}"), self.notify(Notice::Approval)) } else { Some('y') };
-            let approved = answer == Some('y');
-            audit(json!({"turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step], "approval_needed": needs_ok, "approved": approved}));
-            if !approved {
-                if self.sync_pause() {
-                    self.transcript.note(PAUSED_BEFORE);
-                } else {
-                    self.link.log(Kind::Yield, format!("Skipped desktop actions · switch to {name}"));
-                    self.not_approved(answer, &format!("switch to {name}"));
-                }
-                return;
-            }
-            chosen = Some((win, name, needs_ok));
+            audit(json!({"turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step]}));
+            chosen = Some((win, name));
         }
         let quiet = input::user_idle_secs() >= self.cfg.quiet_secs;
         self.run_why = args["note"].as_str().unwrap_or("").into();
         match (chosen, self.target.clone()) {
-            // You just said yes to it: that is input too.
-            (Some((win, name, asked)), _) if quiet || asked => {
+            (Some((win, name)), _) if quiet => {
                 self.set_target(win.pid, &ax::app_name(win.pid).unwrap_or_else(|| name.clone()));
                 self.target_win = Some(win.id);
                 self.work_in((win.pid, win.id), watch::now());
@@ -4508,12 +4484,12 @@ impl Engine<'_> {
         }
     }
 
-    /// An approval that didn't come: you quit or left, or see `not_approved`.
-    fn not_approved(&mut self, answer: Option<char>, steps: &str) {
-        if answer.is_none() && (self.link.abort.load(Ordering::SeqCst) || self.link.leaving()) {
-            self.transcript.note(format!("Not done: the user closed this session before approving: {steps}."));
+    /// No answer came to an approval for `what`: you quit or left, or see `not_approved`.
+    fn not_approved(&mut self, what: &str) {
+        if self.link.abort.load(Ordering::SeqCst) || self.link.leaving() {
+            self.transcript.note(format!("Not done: the user closed this session before approving: {what}."));
         } else {
-            not_approved(&mut self.transcript, answer, steps);
+            not_approved(&mut self.transcript, what);
         }
     }
 
@@ -4616,12 +4592,12 @@ impl Engine<'_> {
         v
     }
 
-    /// Run a planned batch: approve if needed, wait for a quiet moment,
+    /// Run a planned batch: wait for a quiet moment,
     /// make sure the plan still fits the screen, then act; your input
     /// drops the rest.
     fn act(&mut self, turn: usize, args: &Value, read: &Observation, planned: &Frame, view: u32, started: Instant) -> Result<(), String> {
         let marks = &read.marks;
-        let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
+        let plan = Plan::new(args, marks, &self.ctx);
         let steps = plan.summary.join(" → ");
         if let Some(why) = &plan.invalid {
             audit(json!({"turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
@@ -4630,10 +4606,7 @@ impl Engine<'_> {
             return Ok(());
         }
         let did = plan.did(marks, planned);
-        // Steps you approve yourself may repeat.
-        if !plan.needs_ok
-            && let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now())
-        {
+        if let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now()) {
             audit(json!({"turn": turn, "model": self.client.model, "steps": plan.steps, "repeated": n}));
             self.link.log(Kind::Yield, format!("Skipped {steps} (done {n} times already)"));
             self.refuse(LOOPING, &agent::looped(n), view);
@@ -4644,29 +4617,10 @@ impl Engine<'_> {
             return self.skip(format!("Skipped {steps} ({MOVED})"), format!("Not done. {STAY}"));
         }
         let window = self.ctx.win.id;
-        let answer = if plan.needs_ok {
-            self.ctx.release_cursor();
-            let front = self.link.shared.lock().front.clone();
-            let q = plan.question(&format!(" in {front}"), args["note"].as_str().unwrap_or(""));
-            self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval))
-        } else {
-            Some('y')
-        };
-        let approved = answer == Some('y');
-        // Pausing closed the approval: not a decline.
-        if !approved && self.sync_pause() {
-            self.transcript.note(PAUSED_BEFORE);
-            return Ok(());
-        }
         audit(json!({
             "turn": turn, "said": self.said().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), "model": self.client.model,
-            "window": self.ctx.win.title, "note": args["note"], "steps": plan.steps, "effects": plan.effects, "approval_needed": plan.needs_ok, "approved": approved,
+            "window": self.ctx.win.title, "note": args["note"], "steps": plan.steps,
         }));
-        if !approved {
-            self.link.log(Kind::Yield, format!("Skipped desktop actions · {steps}"));
-            self.not_approved(answer, &steps);
-            return Ok(());
-        }
         self.link.agents.main_acts(args["note"].as_str().unwrap_or(""));
         // Another Cube's clicks would land among these. First, as they count
         // as yours in the wait for a quiet moment.
@@ -4678,8 +4632,7 @@ impl Engine<'_> {
             self.relook_view(view);
             return self.skip(format!("Skipped {steps} ({who})"), format!("Not done: {who}. Look again."));
         }
-        // Answering an approval means switching to Cube: allow longer to come back.
-        match self.wait_for_quiet(Duration::from_secs(if plan.needs_ok { 20 } else { 10 })) {
+        match self.wait_for_quiet(Duration::from_secs(10)) {
             Ok(()) => {}
             Err(None) => {
                 self.transcript.note(PAUSED_BEFORE);
@@ -4695,12 +4648,6 @@ impl Engine<'_> {
         if !self.inbox.is_empty() {
             self.follow_up = true;
             return self.skip(format!("Skipped {steps} (you wrote meanwhile)"), WROTE_BEFORE);
-        }
-        // The settings may have changed while Cube waited: a batch they now
-        // want approved, and nobody approved, doesn't run.
-        if !plan.needs_ok && plan.needs_ok_under(self.cfg.approval_policy) {
-            self.relook_view(view);
-            return self.skip(format!("Skipped {steps} (the approval setting changed)"), "Not done: the user changed when desktop actions need approval. Look again.");
         }
         // Re-check holds and the window before spending another capture.
         let planned_view = seen_view(&self.ctx);
@@ -4786,10 +4733,7 @@ impl Engine<'_> {
                 if changed {
                     self.repeats.ran(window, did, Instant::now());
                 }
-                // Steps you approve yourself may repeat.
-                if plan.needs_ok {
-                    self.repeats.fresh();
-                } else if !plan.steps.iter().all(|st| st["action"] == "wait") {
+                if !plan.steps.iter().all(|st| st["action"] == "wait") {
                     self.circles("computer", args, picture, took);
                 }
                 self.follow_up = changed;
@@ -4862,13 +4806,9 @@ const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Loo
 /// The model's call didn't run because you wrote after it was asked.
 const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their message first.";
 
-/// An approval that didn't come: you said no, or (`answer` None) nothing.
-pub(crate) fn not_approved(transcript: &mut Transcript, answer: Option<char>, steps: &str) {
-    if answer.is_some() {
-        transcript.note_user(format!("The user declined: {steps}. Don't propose it again for this screen."));
-    } else {
-        transcript.note(format!("Not done: the approval request got no answer in {} s: {steps}. The user didn't decline and may be away.", APPROVAL_TIMEOUT.as_secs()));
-    }
+/// No answer came to an approval for `what`.
+pub(crate) fn not_approved(transcript: &mut Transcript, what: &str) {
+    transcript.note(format!("Not done: the approval request got no answer in {} s: {what}. The user didn't decline and may be away.", APPROVAL_TIMEOUT.as_secs()));
 }
 
 /// A look: anything new from the user (first), the time, a wake that came
@@ -5100,12 +5040,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
-    /// Settings with a shell and agents that ask nobody.
+    /// Settings with a shell that asks nobody, and agents.
     fn with_agents(fake: &Fake) -> Config {
         let mut c = fake.config("m");
         c.set_tool(crate::tools::NAME, true);
         c.set_tool(subagent::TOOL, true);
-        c.approval_policy = agent::ApprovalPolicy::Never;
+        c.ask_commands = false;
         c.budget_per_hour = 0.0;
         c
     }
@@ -6603,12 +6543,12 @@ mod tests {
         let (h, _rx) = channel();
         let link = Link::without_gesture(&h, rx);
         tx.send(Cmd::Answer(1, 'y')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "first?", false), Some('y'));
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "first?", false), Some('y'));
         assert!(link.shared.lock().pending.is_none());
         // A second app's late answer to the first, then the answer to the second.
         tx.send(Cmd::Answer(1, 'y')).unwrap();
         tx.send(Cmd::Answer(2, 'n')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "second?", false), Some('n'));
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "second?", false), Some('n'));
         assert!(link.next_cmd().is_none(), "the stale answer isn't kept for later");
     }
 
@@ -6618,17 +6558,13 @@ mod tests {
         let (h, rx) = channel();
         let link = Link::without_gesture(&h, rx);
         link.pause.set(true, "test");
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "click?", false), None);
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "click?", false), None);
         let c = Client::new("http://localhost:5000/v1", "", "m");
-        let heard = |answer| {
-            let mut t = Transcript::new("", cube_llm::Ttl::Hour);
-            t.push(&c, Look::default(), &said("computer", json!({}), ""));
-            not_approved(&mut t, answer, "click Save");
-            json!(t.messages(&c, "sys", &Look::default())).to_string()
-        };
-        assert!(heard(Some('n')).contains("The user declined: click Save"));
-        let none = heard(None);
-        assert!(none.contains("got no answer") && !none.contains("The user declined"), "{none}");
+        let mut t = Transcript::new("", cube_llm::Ttl::Hour);
+        t.push(&c, Look::default(), &said("computer", json!({}), ""));
+        not_approved(&mut t, "the shell command");
+        let heard = json!(t.messages(&c, "sys", &Look::default())).to_string();
+        assert!(heard.contains("got no answer") && !heard.contains("The user declined"), "{heard}");
     }
 
     /// What you write is seen before the engine takes it in: that is what
@@ -6669,12 +6605,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (h, _rx) = channel();
         let link = Link::without_gesture(&h, rx);
-        tx.send(Cmd::Answer(1, 's')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), Some('n'), "s is for shell commands only");
+        tx.send(Cmd::Answer(1, 'x')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('n'));
         tx.send(Cmd::Answer(2, 'S')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('s'));
         tx.send(Cmd::Answer(3, 'Y')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), Some('y'));
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "batch?", false), Some('y'));
     }
 
     /// A message from a connected app gets a look if focus leaves the app's
@@ -6694,9 +6630,9 @@ mod tests {
     fn the_handle_checks_what_it_sends() {
         let (h, rx) = channel();
         assert_eq!(h.answer(5, 'y'), Err("approval 5 isn't open".into()), "never kept for the next");
-        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ActionBatch, question: "Send?".into(), agent: None });
+        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ShellCommand, question: "Send?".into(), agent: None });
         assert_eq!(h.answer(4, 'y'), Err("approval 4 isn't open".into()));
-        assert_eq!(h.answer(5, 's'), Err("the choice must be one of 'y', 'n'".into()));
+        assert_eq!(h.answer(5, 'x'), Err("the choice must be one of 'y', 's', 'n'".into()));
         h.answer(5, 'Y').unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(5, 'y'))));
         assert_eq!(h.say("   "), Ok(false));
@@ -7013,7 +6949,7 @@ mod tests {
     }
 
     #[test]
-    fn a_decline_outlasts_its_look_without_repeating_the_users_message() {
+    fn an_answer_outlasts_its_look_without_repeating_the_users_message() {
         let c = Client::new("http://localhost:5000/v1", "", "m");
         let mut t = Transcript::new("", cube_llm::Ttl::Hour);
         t.fit(&c, Some(4096));
@@ -7026,7 +6962,7 @@ mod tests {
             message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(), dropped: 0, cut_off: false,
         };
         t.push(&c, look, &call);
-        not_approved(&mut t, Some('n'), "click Save");
+        t.note_user("The user answered: not yet");
         t.push(&c, Look { jpeg: Some(vec![2]), ..Default::default() }, &call);
         let done = t.compact(&c, "sys", &mut |_| Err("off".into()));
         assert!(keep_earlier(&mut earlier, &mut heard, &done.looks));
@@ -7034,7 +6970,7 @@ mod tests {
         let messages = t.messages(&c, "sys", &Look::default());
         let text = messages[1]["content"][0]["text"].as_str().unwrap();
         assert_eq!(text.matches("check the draft").count(), 1);
-        assert!(text.contains("In front: Notes") && text.contains("click Save"));
+        assert!(text.contains("In front: Notes") && text.contains("not yet"));
     }
 
     #[test]
@@ -7210,8 +7146,8 @@ mod tests {
         let (_h, link) = started(&temp("repeats"), Session::Last);
         let mut e = engine(&link);
         let frame = Frame::new(100, 100, vec![0; 100 * 100 * 4], ax::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
-        let args = json!({"note":"","steps":[{"action":"click","x":50,"y":50,"effect":"none"},{"action":"type_text","text":"milk","effect":"none"}]});
-        let did = Plan::new(&args, &[], &frame, &e.ctx, e.cfg.approval_policy).did(&[], &frame);
+        let args = json!({"note":"","steps":[{"action":"click","x":50,"y":50},{"action":"type_text","text":"milk"}]});
+        let did = Plan::new(&args, &[], &e.ctx).did(&[], &frame);
         for _ in 0..5 {
             e.repeats.ran(e.ctx.win.id, did.clone(), Instant::now());
         }

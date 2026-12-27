@@ -81,16 +81,13 @@ pub struct Config {
     /// Older configs: the shell tool's switch.
     #[serde(rename = "code_tools", skip_serializing)]
     pub legacy_shell: Option<bool>,
-    /// Approval policy for action batches and shell commands.
-    #[serde(rename = "ask_before")]
-    pub approval_policy: crate::agent::ApprovalPolicy,
+    /// Ask before each shell command where nothing can limit them (Windows).
+    /// Elsewhere `shell_access` says what is asked about.
+    pub ask_commands: bool,
     /// What shell commands may do: a level for each privilege (`access`).
     pub shell_access: crate::access::Levels,
     /// What is open to them besides.
     pub shell_also: crate::access::Also,
-    /// Older configs: `true` meant ask before every action.
-    #[serde(rename = "ask_every_action", skip_serializing)]
-    pub legacy_ask_every: Option<bool>,
     /// Older configs: standing instructions, now the first thing you said.
     #[serde(rename = "brief", skip_serializing)]
     pub legacy_brief: Option<String>,
@@ -149,10 +146,9 @@ impl Default for Config {
             legacy_whole_screen: None,
             tools: BTreeMap::new(),
             legacy_shell: None,
-            approval_policy: Default::default(),
+            ask_commands: true,
             shell_access: Default::default(),
             shell_also: Default::default(),
-            legacy_ask_every: None,
             legacy_brief: None,
             quiet_secs: 1.5,
             min_look_secs: 3.0,
@@ -444,7 +440,7 @@ impl Config {
         crate::access::Access {
             levels: self.shell_access.clone(),
             also: self.shell_also.clone(),
-            policy: self.approval_policy,
+            asks_each: self.ask_commands && crate::access::limited().is_err(),
             granted,
             works_in: crate::tools::launched(),
             keys: self.api_keys.values().cloned().chain(in_use).chain([self.speech_key.clone()]).filter(|k| !k.trim().is_empty()).collect(),
@@ -454,7 +450,7 @@ impl Config {
 
     /// Whether commands may do the same with `other`.
     pub fn same_access(&self, other: &Self) -> bool {
-        self.approval_policy == other.approval_policy && self.shell_access == other.shell_access && self.shell_also == other.shell_also
+        self.ask_commands == other.ask_commands && self.shell_access == other.shell_access && self.shell_also == other.shell_also
     }
 
     /// What a provider can refuse: the endpoint, the key and the model.
@@ -544,9 +540,6 @@ impl Config {
         }
         if c.legacy_whole_screen.take() == Some(true) {
             c.scope = crate::agent::Scope::Displays;
-        }
-        if c.legacy_ask_every.take() == Some(true) {
-            c.approval_policy = crate::agent::ApprovalPolicy::Every;
         }
         Some(c)
     }
@@ -821,7 +814,6 @@ fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::ApprovalPolicy;
 
     #[test]
     fn request_options_per_endpoint_and_model() {
@@ -839,18 +831,14 @@ mod tests {
         assert!(c.request_options.is_empty());
     }
 
+    /// Where nothing limits commands, Cube asks before each until you say otherwise.
     #[test]
-    fn ask_before_reads_old_and_new_configs() {
-        assert_eq!(Config::parse(br#"{"ask_every_action": true}"#).unwrap().approval_policy, ApprovalPolicy::Every);
-        assert_eq!(Config::parse(br#"{"ask_every_action": false}"#).unwrap().approval_policy, ApprovalPolicy::Effects);
-        assert_eq!(Config::parse(br#"{"ask_before": "never"}"#).unwrap().approval_policy, ApprovalPolicy::Never);
-        let c = Config { approval_policy: ApprovalPolicy::Never, ..Config::default() };
-        let json = serde_json::to_string(&c).unwrap();
-        assert!(json.contains(r#""ask_before":"never""#) && !json.contains("ask_every_action"));
-        assert_eq!(Config::parse(json.as_bytes()).unwrap(), c);
-        assert!(!ApprovalPolicy::Never.requires_approval(&["send".into()]));
-        assert!(ApprovalPolicy::Effects.requires_approval(&["send".into()]) && !ApprovalPolicy::Effects.requires_approval(&[]));
-        assert!(ApprovalPolicy::Every.requires_approval(&[]));
+    fn commands_without_limits_ask_first() {
+        let asks = |json: &[u8]| Config::parse(json).unwrap().access(Default::default()).asks_always();
+        let unlimited = crate::access::limited().is_err();
+        assert_eq!(asks(b"{}"), unlimited);
+        assert_eq!(asks(br#"{"ask_before": "never"}"#), unlimited, "an older Cube's setting, for more than commands");
+        assert!(!asks(br#"{"ask_commands": false}"#));
     }
 
     #[test]

@@ -26,8 +26,6 @@ use serde_json::Value;
 
 pub use platform::sandbox::Privilege;
 
-use crate::agent::ApprovalPolicy;
-
 /// Where nothing can be put in another's place, a command finds a file at its
 /// own path or not at all (`Draft::without_mounts`, lab 81).
 const MAC: bool = cfg!(target_os = "macos");
@@ -214,14 +212,6 @@ pub enum Need {
     Everything,
 }
 
-/// Before a command runs.
-#[derive(Debug, PartialEq)]
-pub enum Verdict {
-    Run,
-    /// These need your OK.
-    Ask(Vec<Need>),
-}
-
 /// A question of the proxy's while a command runs: the text, and whether its
 /// answer is still wanted. None: no answer.
 pub type AskHost = Arc<dyn Fn(&str, &dyn Fn() -> bool) -> Option<char> + Send + Sync>;
@@ -269,7 +259,8 @@ impl Places {
 pub struct Access {
     pub levels: Levels,
     pub also: Also,
-    pub policy: ApprovalPolicy,
+    /// Ask before each command, whatever it needs: for where nothing limits them.
+    pub asks_each: bool,
     /// Session-wide shell approval, shared by Cube and its agents.
     pub granted: Arc<AtomicBool>,
     /// Where Cube works, which decides the work folder. A command's `cd`
@@ -288,7 +279,7 @@ impl Default for Access {
         Self {
             levels: Levels::default(),
             also: Also::default(),
-            policy: ApprovalPolicy::Every,
+            asks_each: true,
             granted: Arc::default(),
             works_in: None,
             session: None,
@@ -473,15 +464,9 @@ impl Access {
         limited().is_err() || Privilege::ALL.into_iter().all(|p| self.open(p))
     }
 
-    /// Whether a command inside its limits still asks.
+    /// Whether a command asks that needs nothing more.
     pub fn asks_always(&self) -> bool {
-        let asks = match self.policy {
-            ApprovalPolicy::Every => true,
-            ApprovalPolicy::Never => false,
-            // Nothing holds it to what it said.
-            ApprovalPolicy::Effects => limited().is_err(),
-        };
-        asks && !self.is_granted()
+        self.asks_each && !self.is_granted()
     }
 
     /// The folder commands may change: the repository around where Cube works,
@@ -679,20 +664,10 @@ impl Access {
         }
     }
 
-    /// What to do about `needs` (`Access::needs`) before the command runs.
-    pub fn verdict(&self, needs: Vec<Need>) -> Result<Verdict, String> {
-        if needs.is_empty() || self.unlimited() {
-            return Ok(Verdict::Run);
-        }
-        let asks: Vec<Need> = needs.into_iter().filter(|n| self.takes(n).iter().any(|p| !self.open(*p))).collect();
-        if asks.is_empty() {
-            return Ok(Verdict::Run);
-        }
-        if self.policy == ApprovalPolicy::Never {
-            let what: Vec<String> = asks.iter().map(said).collect();
-            return Err(format!("Approval is off. This command needs permission for {}. The user can grant it in Settings › Shell access.", what.join(", ")));
-        }
-        Ok(Verdict::Ask(asks))
+    /// Which of `needs` (`Access::needs`) take your OK before the command runs.
+    pub fn to_ask(&self, mut needs: Vec<Need>) -> Vec<Need> {
+        needs.retain(|n| !self.unlimited() && self.takes(n).iter().any(|p| !self.open(*p)));
+        needs
     }
 
     /// What to ask you before an agent works in `folder`. Err: it can't be asked.
@@ -700,9 +675,9 @@ impl Access {
         if let Some(p) = [Privilege::Read, Privilege::Write].into_iter().find(|p| self.level(*p) == Level::Block) {
             return Err(format!("The user set “{}” to Block. The folder {} is outside the work folder.", label(p), folder.display()));
         }
-        match self.verdict(vec![Need::Write(folder.into(), false)])? {
-            Verdict::Ask(needs) => Ok(shown(&needs)),
-            Verdict::Run => Err("it is open already".into()),
+        match self.to_ask(vec![Need::Write(folder.into(), false)]) {
+            needs if needs.is_empty() => Err("it is open already".into()),
+            needs => Ok(shown(&needs)),
         }
     }
 
@@ -920,7 +895,7 @@ impl Access {
 
     fn net(&self, needs: &[Need]) -> Net {
         let hosts = needs.iter().any(|n| matches!(n, Need::Network(Some(_)))) || !self.also.hosts.is_empty();
-        let asks = self.level(Privilege::Network) == Level::Ask && self.policy != ApprovalPolicy::Never && self.ask_host.is_some();
+        let asks = self.level(Privilege::Network) == Level::Ask && self.ask_host.is_some();
         if self.open(Privilege::Network) || needs.contains(&Need::Network(None)) {
             Net::On
         } else if hosts || asks {
@@ -1137,7 +1112,7 @@ impl Access {
 
     /// `needs` for the tool's schema: only what can be asked for now.
     pub fn needs_help(&self) -> Option<String> {
-        if limited().is_err() || self.policy == ApprovalPolicy::Never {
+        if limited().is_err() {
             return None;
         }
         let ask = |p| self.levels.get(p) == Level::Ask;

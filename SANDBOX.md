@@ -2,13 +2,13 @@
 
 ## Summary
 
-On Linux and macOS, Cube runs shell commands in a sandbox by default. You can choose **Block**, **Ask** or **Allow** for each permission in **Settings › Shell access**. Windows runs commands with your permissions and asks before each command unless you approve the session or turn off Approval.
+On Linux and macOS, Cube runs shell commands in a sandbox by default. You can choose **Block**, **Ask** or **Allow** for each permission in **Settings › Shell access**. Windows runs commands with your permissions. There, **Shell access** has one choice: ask before each command, or don't.
 
 - By default, commands can read and edit files in the work folder, run installed programs and save temporary files. Inside a Git repository, the work folder covers the whole repository. Starting Cube in your home folder gives commands no work folder.
 - **Allow once** grants the permissions shown in the prompt for that request. **Allow all shell requests this session** grants every permission set to Ask for Cube and its background agents until the session ends.
 - When all five permissions are allowed, commands run outside the sandbox with your permissions.
 
-**Desktop actions run outside the sandbox.** Cube can use the `computer` tool to open a terminal and type commands there. See [What this doesn't stop](#what-this-doesnt-stop).
+**Desktop actions run outside the sandbox, and don't ask.** Cube can use the `computer` tool to open a terminal and type commands there. See [What this doesn't stop](#what-this-doesnt-stop).
 
 ## Before the sandbox
 
@@ -91,19 +91,9 @@ cargo add serde_yaml -p cube-core
 
 - `y` **Allow once** grants the listed permissions for this command.
 - `s` **Allow all shell requests this session** grants every permission set to Ask across all paths, commands and background agents in this session. Blocked permissions stay blocked. If none are blocked, commands run outside the sandbox. Your saved settings stay the same.
-- `n` **Decline** skips the command. If a running command asks to connect to a host, declining blocks that connection and the command can continue.
+- `n` **Decline** skips the command. If a running command asks to connect to a host, declining blocks that connection and the command can continue. No answer within two minutes does the same.
 
 A request for `everything` appears as **Full access**. Approving it runs the command outside the sandbox with your permissions. Cube offers this option only when no permission is set to Block.
-
-### How Approval affects shell commands
-
-| Approval | Command within its permissions | Command requesting extra access |
-|---|---|---|
-| Always | Ask | Ask |
-| Changes only | Run | Ask |
-| Off | Run | Deny |
-
-This table applies to Linux and macOS. On Windows, **Changes only** also asks before each shell command. On all platforms, approving the session stops further shell prompts for that session.
 
 ### When something is blocked
 
@@ -223,7 +213,7 @@ To handle (all done, but older `bwrap` versions weren't run):
 
 Start with the first column. It should avoid what broke the AppContainer (labs 22 and 56), since reads stay yours. That needs testing with PowerShell 5.1.
 
-- A privilege that can't be enforced shows as **Not limited on Windows**, never as Block or Ask. Commands therefore keep asking one by one there.
+- A privilege that can't be enforced shows as **Not limited on Windows**, never as Block or Ask. Commands therefore keep asking one by one there, unless you turn that off.
 - The permissions stay on your folders after Cube quits, so Cube has to record them and be able to remove them.
 - Folders that anyone may write to stay writable.
 
@@ -237,6 +227,8 @@ In **Settings › Shell access**, one row per privilege, each with its help and 
 "shell_access": { "write": "ask", "read": "ask", "network": "ask", "desktop": "ask", "env": "ask" },
 "shell_also": { "write": [], "read": ["~/datasets"], "hosts": ["github.com"], "env": ["JAVA_HOME"] }
 ```
+
+On Windows neither has an effect yet, and there is one row, **Run commands**: Ask or Allow (`"ask_commands": false`).
 
 - A value Cube can't read counts as Block, with a line in the log.
 - Only the TUI and the file change these. The socket gets no message for it.
@@ -285,7 +277,7 @@ Each runs a real command and checks from outside:
 
 - Every row of the first table, plus: commit in the work folder and in a worktree, a `.git` file that names `~/.ssh`, follow a link out of the project, start Cube in home.
 - For each need: it opens its own thing, and the others stay closed.
-- Approval Off with a need: refused.
+- A need that is on Block: refused, and nobody is asked.
 - After `s`: a command that needs anything runs without asking, a background agent's too; what is on Block is still refused; a new session asks again.
 - Started in home: `ls ~/Documents` says "Permission denied" ("Operation not permitted" on macOS), a write to `~/x` fails, and both work once approved.
 - A sandbox that can't start: the command doesn't run.
@@ -297,7 +289,7 @@ Then a day of ordinary work, counting prompts and blocked commands: in this repo
 
 ## What this doesn't stop
 
-- **The `computer` tool.** It acts as you, in your apps. Approval is its only guard, and "Changes only" relies on the model to declare effects, plus risky words on click targets. Cube could ask before typing into known terminal apps, but a list of apps is never complete. For real containment, run Cube in a VM or as another user.
+- **The `computer` tool.** It acts as you, in your apps, and doesn't ask first. Your click or key press and the pause key stop it. For real containment, run Cube in a VM or as another user.
 - **Code you run later.** A command can change a build script, a test, a `Makefile` or a Git hook in the project, and you run it outside. Review the diff, which doesn't show hooks.
 - **Sending data to an approved host.** `github.com` accepts uploads from anyone with an account.
 - **Your model provider.** It sees everything a command prints. Security rules redact known patterns only.
@@ -305,6 +297,7 @@ Then a day of ordinary work, counting prompts and blocked commands: in this repo
 
 ## Decided
 
-1. "Changes only" runs contained commands without asking. Latency comes first.
+1. Contained commands run without asking. Latency comes first.
 2. Reading outside the work folder asks. One option at the prompt stops all asking for that session: everywhere and everything, not per command.
-3. Git has no setting of its own: in the work folder, commits don't ask. The design must serve everyday computer use as well as code.
+3. There is no approval of desktop actions, and no setting for approvals beside the permissions. It asked when the model declared a lasting effect, or for a click on one of 22 English words. The word list didn't cover typing, keys or menus, and the model's own labels couldn't be trusted (lab 7: it paid under the label `none`). Whoever turns on `computer` wants it to act.
+4. Git has no setting of its own: in the work folder, commits don't ask. The design must serve everyday computer use as well as code.

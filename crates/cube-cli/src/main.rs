@@ -51,8 +51,6 @@ Task options
   --screen                   Capture one full display at a time
   --allow-cursor             Let Cube borrow your pointer
   --model ID                 Set the model ID
-  --approve effects|all|none Ask before changes (default), always ask, or skip prompts.
-                             With none, Cube denies shell permissions set to Ask.
   --code                     Enable shell commands
   --allow LIST               Grant shell permissions for this task, e.g. --allow read,network
                              Choose from write, read, network, desktop and env.
@@ -464,7 +462,7 @@ impl Echo {
             if let Some(a) = &s.pending {
                 self.printed.store(a.id, Ordering::SeqCst);
                 let mins = ambient::APPROVAL_TIMEOUT.as_secs() / 60;
-                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, a.scope.terminal_choices());
+                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, ambient::CHOICES.map(|(key, label)| format!("[{key}] {label}")).join("  "));
             }
             self.asked = s.pending.clone();
         }
@@ -482,12 +480,6 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     let allow_cursor = a.flag("--allow-cursor");
     let screen = a.flag("--screen");
     let save_dir = a.opt("--save")?.map(std::path::PathBuf::from);
-    let approval_policy = match a.opt("--approve")?.as_deref() {
-        None | Some("effects") => agent::ApprovalPolicy::Effects,
-        Some("all") => agent::ApprovalPolicy::Every,
-        Some("none") => agent::ApprovalPolicy::Never,
-        Some(other) => return Err(format!("--approve {other}: expected effects, all or none")),
-    };
     let code_on = a.flag("--code");
     let allow = a.opt("--allow")?;
     let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from);
@@ -529,8 +521,8 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         };
         let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
         let asks = console.clone();
-        let ask_host: access::AskHost = std::sync::Arc::new(move |q, over| asks.choose_until(q, ambient::ApprovalScope::Network.choices(), over));
-        let access = access::Access { levels, policy: approval_policy, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(std::sync::Arc::default()) };
+        let ask_host: access::AskHost = std::sync::Arc::new(move |q, over| asks.choose_until(q, &ambient::CHOICES, over));
+        let access = access::Access { levels, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(std::sync::Arc::default()) };
         Some(tools::Tools::new(scratch, false)?.with(access).starting_in(start))
     } else {
         None
@@ -539,7 +531,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
     }
-    let opts = agent::Options { allow_cursor, approval_policy, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
+    let opts = agent::Options { allow_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {
@@ -977,9 +969,9 @@ mod tests {
         let news = echo.news(&s);
         assert_eq!(news.lines().count(), 500, "only what's still in the log");
         assert!(news.lines().next().unwrap().ends_with(" 100") && !news.contains(" one"));
-        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send?".into(), agent: None });
+        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
         let asked = echo.news(&s);
-        assert!(asked.contains("Click Send?\n[y] Allow once  [n] Decline\nRequest expires after 2 min"), "{asked}");
+        assert!(asked.contains("Run ls?\n[y] Allow once  [s] Allow all shell requests this session  [n] Decline\nRequest expires after 2 min"), "{asked}");
         assert_eq!(echo.news(&s), "");
         s.pending = None;
         s.state = State::Question("Which one?".into());
