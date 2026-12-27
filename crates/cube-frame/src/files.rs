@@ -14,9 +14,6 @@ pub struct Touched {
     pub deleted: Vec<PathBuf>,
     /// Opened for reading. Not the system's own files.
     pub read: Vec<PathBuf>,
-    /// What it tried to open or change and couldn't: paths as the command sees
-    /// them, and whether it was to change them.
-    pub refused: Vec<(PathBuf, bool)>,
     /// Files past the most a command is followed for: in none of the lists.
     pub missed: usize,
 }

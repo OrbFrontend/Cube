@@ -2477,7 +2477,7 @@ impl Engine<'_> {
             self.save();
             self.link.agents.save_or_not();
         }
-        let news = !cfg.same_access(&self.cfg) || cfg.unlimited_before && cfg.tool_on(crate::tools::NAME);
+        let news = !cfg.same_access(&self.cfg);
         self.cfg = cfg;
         if news {
             self.report_access();
@@ -4595,24 +4595,10 @@ impl Engine<'_> {
         }
     }
 
-    /// Settings of the shell's that couldn't be read, and once, that commands
-    /// are held to them now.
+    /// Settings of the shell's that couldn't be read.
     fn report_access(&mut self) {
         for note in self.cfg.shell_access.notes.iter().chain(&self.cfg.shell_also.notes) {
             self.link.log_status(Kind::Error, format!("Shell access · {note}"));
-        }
-        if !self.cfg.unlimited_before || !self.cfg.tool_on(crate::tools::NAME) || access::limited().is_err() {
-            return;
-        }
-        let more = if self.cfg.approval_policy == agent::ApprovalPolicy::Never {
-            "Approval is off, so Cube denies requests for extra access."
-        } else {
-            "Cube asks before granting extra access, such as a network connection."
-        };
-        self.link.log_status(Kind::Info, format!("Shell commands now run in a sandbox by default. They can edit files in the work folder. {more} Review permissions in Settings › Shell access."));
-        self.cfg.unlimited_before = false;
-        if let Err(e) = self.cfg.save(&self.cfg) {
-            self.link.log_status(Kind::Error, format!("Could not save the settings: {e}"));
         }
     }
 

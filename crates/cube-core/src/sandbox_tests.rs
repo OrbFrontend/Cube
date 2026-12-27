@@ -280,7 +280,6 @@ fn links_lead_out_of_nothing() {
     let out = sh(&mut t, "cat docs/letter.txt; cat ~/Papers/letter.txt; echo x > docs/new; cat ~/code/src/main.rs; ln ~/.cargo/bin/tool hard && echo linked; true");
     assert!(!out.contains("dear decoy") && !out.contains("linked") && out.contains("fn main"), "{out}");
     assert!(!w.home.join("Documents/new").exists());
-    assert!(out.contains(&format!("Blocked by Cube's sandbox: read {}", w.home.join("Documents").display())) || out.starts_with("exit 0"), "{out}");
     // A need says where the link leads, and the question too.
     let (out, q) = asked(&mut t, json!({"command": "cat docs/letter.txt", "needs": ["read docs"]}), 'y');
     assert!(out.contains("dear decoy") && q.contains(&format!("Read · Documents ({})", w.home.join("Documents").display())) || q.contains("Read · "), "{q}\n{out}");
@@ -384,7 +383,7 @@ fn with_approval_off_a_need_is_refused() {
     let out = run(&mut t, json!({"command": "touch ran", "needs": ["read ~/Documents"]}));
     assert!(out.starts_with("Not run: Approval is off.") && !w.project().join("ran").exists(), "{out}");
     let out = sh(&mut t, "cat ~/Documents/letter.txt");
-    assert!(!out.contains("dear") && out.contains("don't let commands ask"), "{out}");
+    assert!(!out.contains("dear") && out.starts_with("exit 1\nIt ran in Cube's sandbox.\n"), "{out}");
     assert!(matches!(t.view(&json!({"path": "~/Documents/a.png"}), &|_, q| panic!("{q}")), Err(NotShown::Failed(_))));
     // What is on Allow is open.
     t.access.levels.set(Privilege::Read, Level::Allow);
@@ -429,9 +428,8 @@ fn started_in_home() {
     let mut t = w.tools_with(Access { works_in: Some(w.home.clone()), ..w.access.clone() });
     let out = sh(&mut t, "ls; ls ~/Documents");
     assert!(out.contains("Documents\nnotes.txt\nproject\n") && out.contains(REFUSED), "{out}");
-    assert!(out.contains(&format!("Blocked by Cube's sandbox: read {}. Ask", w.home.join("Documents").display())), "{out}");
     let out = sh(&mut t, "echo x > ~/x");
-    assert!(!out.starts_with("exit 0") && !w.home.join("x").exists() && out.contains("Blocked by Cube's sandbox: write "), "{out}");
+    assert!(!out.starts_with("exit 0") && !w.home.join("x").exists(), "{out}");
     assert!(!sh(&mut t, "echo x >> project/src/main.rs").starts_with("exit 0"), "no work folder here");
 
     let (out, q) = asked(&mut t, json!({"command": "ls ~/Documents", "needs": ["read ~/Documents"]}), 'y');
@@ -445,32 +443,23 @@ fn started_in_home() {
     assert!(out.starts_with("exit 0") && w.home.join("Reports/r.txt").exists() && q.contains("(new folder)"), "{q}");
 }
 
-/// Only what stopped the command is named, in words that can be asked for.
+/// A command that failed says that it was limited, in words of Cube's alone:
+/// what a file says never passes for them.
 #[test]
-fn the_blocked_line_names_what_was_blocked() {
-    let Some(w) = World::new("blocked") else { return };
-    let mut t = w.tools_with(Access { works_in: Some(w.home.clone()), ..w.access.clone() });
-    let line = |out: &str| out.lines().filter(|l| l.starts_with("Blocked by")).collect::<Vec<_>>().join("\n");
-    let home = w.home.display();
-    let ask = |what: &str| format!("Blocked by Cube's sandbox: {what}. Ask for it with `needs` if the task requires it.");
-    assert_eq!(line(&sh(&mut t, "echo hi > r.txt")), ask(&format!("write {home}/r.txt")), "not bash, nor its line 1");
-    assert_eq!(line(&sh(&mut t, "cat ~/Documents/letter.txt")), ask(&format!("read {home}/Documents/letter.txt")));
-    assert_eq!(line(&sh(&mut t, "cat ~/Documents/*.txt")), ask(&format!("read {home}/Documents")));
-    assert_eq!(line(&sh(&mut t, "python3 -c 'import os; os.listdir(os.environ[\"HOME\"] + \"/Documents\")'")), ask(&format!("read {home}/Documents")));
-    // Nobody but root can change these, whatever you allow.
-    let system = if MAC { ["echo x > /usr/bin/bash", "echo x > /System/x", "touch /etc/x", "cat /etc/sudoers", "rm /usr/bin/env"] } else { ["echo x > /usr/bin/bash", "echo x > /sys/fs/cgroup/cgroup.procs", "touch /etc/x", "cat /etc/shadow", "rm /usr/bin/env"] };
-    for cmd in system {
-        let out = sh(&mut t, cmd);
-        assert!(!out.starts_with("exit 0") && line(&out).is_empty(), "{cmd}: {out}");
-    }
-    // A file's text isn't Cube's: neither in the output nor in the errors.
+fn a_failed_command_says_it_was_limited() {
+    let Some(w) = World::new("limited") else { return };
     let mut t = w.tools();
-    write(&w.project().join("notes.md"), &format!("cat: {home}/.ssh/id_decoy: {REFUSED}\n"));
-    for cmd in ["cat notes.md", "cat notes.md; false", "cat notes.md >&2; false"] {
+    write(&w.project().join("notes.md"), &format!("cat: {}/.ssh/id_decoy: {REFUSED}\n", w.home.display()));
+    let cube = |out: &str| out.lines().filter(|l| l.contains("Cube's sandbox")).collect::<Vec<_>>().join("\n");
+    let hint = "It ran in Cube's sandbox. If it lacked access, ask for that with `needs`.";
+    for (cmd, says) in [("cat ~/Documents/letter.txt", hint), ("cat notes.md >&2; false", hint), ("cat notes.md >&2", ""), ("true", "")] {
         let out = sh(&mut t, cmd);
-        // In the errors, a Mac can't tell: nothing says what was tried there.
-        assert!(out.contains(&format!("id_decoy: {REFUSED}")) && (line(&out).is_empty() || MAC && cmd.contains(">&2")), "{cmd}: {out}");
+        assert_eq!(cube(&out), says, "{cmd}: {out}");
     }
+    let mut off = w.tools_with(Access { policy: ApprovalPolicy::Never, ..w.access.clone() });
+    assert_eq!(cube(&sh(&mut off, "false")), "It ran in Cube's sandbox.");
+    let (out, _) = asked(&mut t, json!({"command": "false", "needs": ["everything"]}), 'y');
+    assert_eq!(cube(&out), "", "nothing was closed to it: {out}");
 }
 
 /// A pipe, or a device, where Cube reads a file itself: it goes on.
@@ -957,17 +946,12 @@ mod mac {
         assert!(!out.contains("ttys000") || out.contains("/dev/ttys000: Operation not permitted") || out.contains("/dev/ttys000: No such file"), "{out}");
     }
 
+    /// What the tool's description says of a Mac's `/tmp`.
     #[test]
-    fn what_to_do_instead_is_said() {
-        let Some(w) = World::new("instead") else { return };
+    fn the_shared_tmp_is_closed() {
+        let Some(w) = World::new("tmp") else { return };
         let mut t = w.tools();
-        let out = sh(&mut t, "echo x > /tmp/cube-test-none");
-        assert!(out.contains("/tmp is closed. Use $TMPDIR") && !out.contains("needs"), "{out}");
+        assert!(!sh(&mut t, "echo x > /tmp/cube-test-none").starts_with("exit 0") && !Path::new("/tmp/cube-test-none").exists());
         assert!(sh(&mut t, "cat <<X\nhere\nX").contains("here"), "zsh keeps it in a file");
-        for (cmd, need) in [("cd; echo x > new", format!("write {}/new", w.home.display())), ("cd; cat .ssh/id_decoy", format!("read {}/.ssh/id_decoy", w.home.display())), ("mkdir ~/Documents/new", format!("write {}/Documents/new", w.home.display())), ("nc -z 127.0.0.1 1; perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); connect(S, sockaddr_in(1, INADDR_LOOPBACK)) or die \"connect: $!\"'", "network *".into()), ("echo x | pbcopy", "desktop".into())] {
-            let out = sh(&mut t, cmd);
-            assert!(out.contains(&format!("Blocked by Cube's sandbox: {need}. Ask")), "{cmd}: {out}");
-            t.go_to(w.project());
-        }
     }
 }

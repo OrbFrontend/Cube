@@ -34,8 +34,6 @@ use cube_frame::sandbox::{Place, Plan};
 
 /// Files followed for one command: this many read, and as many again changed.
 const MOST: usize = 10_000;
-/// Attempts that failed, kept for one command.
-const REFUSED: usize = 200;
 /// The largest file whose lines are compared, and all of one command's.
 const TEXT: u64 = 1 << 20;
 const TEXTS: u64 = 16 << 20;
@@ -391,7 +389,6 @@ struct Seen {
 struct Log {
     /// The command's sandbox, if it has one.
     plan: Option<Arc<Plan>>,
-    refused: BTreeMap<PathBuf, bool>,
     seen: BTreeMap<PathBuf, Seen>,
     /// Bytes of old text held.
     held: u64,
@@ -405,15 +402,10 @@ impl Log {
             return;
         }
         let path = match &self.plan {
-            Some(plan) => match plan.find(path, follow) {
-                (_, Place::Open { at, write }) if write || how == Use::Read => at,
-                (path, Place::Open { .. } | Place::Shut) => {
-                    if self.refused.len() < REFUSED {
-                        *self.refused.entry(path).or_default() |= how != Use::Read;
-                    }
-                    return;
-                }
-                (_, Place::Own) => return,
+            Some(plan) => match plan.find(path, follow).1 {
+                Place::Open { at, write } if write || how == Use::Read => at,
+                // It fails, or is the sandbox's own.
+                _ => return,
             },
             None => {
                 let path = clean(path);
@@ -452,7 +444,7 @@ impl Log {
 
     /// Compare the files with what they were. Once the command has ended.
     fn touched(self) -> Touched {
-        let mut t = Touched { missed: self.missed, refused: self.refused.into_iter().collect(), ..Touched::default() };
+        let mut t = Touched { missed: self.missed, ..Touched::default() };
         let folder = |p: PathBuf, s: &Option<Stamp>| if s.as_ref().is_some_and(|s| s.dir) { p.join("") } else { p };
         for (path, seen) in self.seen {
             let Some(before) = seen.written else {

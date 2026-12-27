@@ -212,7 +212,7 @@ fn git(root: &Path, plan: Option<&Plan>) -> Option<Command> {
 }
 
 /// Whether `cmd` has the file's name in it, as a word of its own.
-pub(crate) fn names(cmd: &str, path: &Path) -> bool {
+fn names(cmd: &str, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
     cmd.match_indices(name).any(|(i, _)| !cmd[..i].ends_with(part) && !cmd[i + name.len()..].starts_with(part))

@@ -88,9 +88,6 @@ pub struct Config {
     pub shell_access: crate::access::Levels,
     /// What is open to them besides.
     pub shell_also: crate::access::Also,
-    /// Saved by a Cube that didn't limit commands: you are told once.
-    #[serde(skip)]
-    pub unlimited_before: bool,
     /// Older configs: `true` meant ask before every action.
     #[serde(rename = "ask_every_action", skip_serializing)]
     pub legacy_ask_every: Option<bool>,
@@ -155,7 +152,6 @@ impl Default for Config {
             approval_policy: Default::default(),
             shell_access: Default::default(),
             shell_also: Default::default(),
-            unlimited_before: false,
             legacy_ask_every: None,
             legacy_brief: None,
             quiet_secs: 1.5,
@@ -534,9 +530,7 @@ impl Config {
     }
 
     pub(crate) fn parse(json: &[u8]) -> Option<Self> {
-        let all: Value = serde_json::from_slice(json).ok()?;
-        let unlimited_before = all.as_object()?.get("shell_access").is_none();
-        let mut c = Self { unlimited_before, ..serde_json::from_value(all).ok()? };
+        let mut c: Self = serde_json::from_slice(json).ok()?;
         if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
             let e = c.endpoint();
             c.api_keys.entry(e).or_insert(k);
@@ -1039,7 +1033,7 @@ mod tests {
         // Older configs: the shell switch, unless tools already say.
         assert!(Config::parse(br#"{"code_tools": true}"#).unwrap().tool_on(crate::tools::NAME));
         assert!(!Config::parse(br#"{"code_tools": true, "tools": {"shell": false}}"#).unwrap().tool_on(crate::tools::NAME));
-        assert_eq!(Config::parse(br#"{"code_tools": false}"#).unwrap(), Config { unlimited_before: true, ..Config::default() });
+        assert_eq!(Config::parse(br#"{"code_tools": false}"#).unwrap(), Config::default());
     }
 
     #[test]

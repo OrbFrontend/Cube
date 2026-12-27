@@ -659,19 +659,17 @@ impl Ready {
             }
             open
         });
-        let mut refused = None;
         if let Some(touched) = ran.touched.take() {
             // Not the command's own: the note it left for Cube.
             let touched = touched.map(|mut t| {
                 t.created.retain(|p| *p != self.told);
-                refused = Some(std::mem::take(&mut t.refused));
                 self.as_seen(t)
             });
             let work = self.limits.as_ref().map(|a| a.work_folder().unwrap_or_default());
             let held = work.as_deref().zip(self.base.as_ref().or(self.plan.as_deref()));
             ran.files = Some(Files::new(touched, cmd, ran.ended_in.as_deref().unwrap_or(&self.folder), held));
         }
-        if let Some(line) = self.blocked(&ran, refused.as_deref()) {
+        if let Some(line) = self.limited(&ran) {
             ran.add(&line);
         }
         ran.started_in = Some(self.folder.clone());
@@ -698,142 +696,32 @@ impl Ready {
         t
     }
 
-    /// What the sandbox kept from the command, for the model: else it would
-    /// take it for a fault of the file's, and try `sudo` or `chmod`. `refused`:
-    /// the paths it tried, None where Cube can't tell. Programs try a lot that
-    /// they don't need, so in a command that failed, what its errors speak of
-    /// counts, or what is yours to see. Its output doesn't: that may be a
-    /// file's text, which would speak to the model in Cube's voice.
-    fn blocked(&self, ran: &Ran, refused: Option<&[(PathBuf, bool)]>) -> Option<String> {
-        let (plan, access) = (self.plan.as_deref()?, self.limits.as_ref()?);
-        let (_, err) = ran.output.as_ref()?;
-        let failed = !ran.status.starts_with("exit 0");
-        let said = [&err.head, &err.tail];
-        let has = |words: &[&str]| said.iter().any(|t| words.iter().any(|w| t.contains(w)));
-        let mut found: Vec<(Privilege, String)> = vec![];
-        let mut add = |p: Privilege, need: String| {
-            if !found.iter().any(|(_, n)| *n == need) {
-                found.push((p, need));
-            }
-        };
-        let mut own = vec![];
-        let mut path = |p: &Path, write: bool| {
-            if access.places.closed.iter().any(|c| p.starts_with(c)) {
-                own.push(p.display().to_string());
-            } else if !access::is_yours(p, write) {
-                // Your OK would change nothing.
-            } else if write {
-                add(Privilege::Write, format!("write {}", p.display()));
-            } else {
-                add(Privilege::Read, format!("read {}", p.display()));
-            }
-        };
-        // Paths in complaints. `refused` has none that a program only listed or
-        // looked for before it opened it. Those count if they are folders, or
-        // if the command names them: any text can end up in the errors. Where
-        // Cube can't tell what was tried, they are all there is to go by.
-        let tried = |p: &Path, write: bool| match refused {
-            Some(all) => all.iter().any(|(q, w)| q == p && (*w || !write)) || !write && p.is_dir() || crate::files::names(&self.cmd, p),
-            None => true,
-        };
-        // A file that isn't there: the closed folder it would be in.
-        let there = |p: &Path| p.ancestors().find(|d| d.exists()).filter(|d| plan.at(d) == Place::Shut).map(Path::to_path_buf);
-        let complaints = said.iter().flat_map(|t| t.lines()).filter(|l| l.len() < 4096 && COMPLAINTS.iter().any(|w| l.contains(w)));
-        let (home, mut shared_tmp) = (self.home(), false);
-        for line in complaints.take(50) {
-            let changes = line.contains(COMPLAINTS[1]) || ["cannot create", "cannot touch", "cannot remove", "cannot move", "can't create"].iter().any(|w| line.contains(w));
-            // Where Cube can't tell what was tried, a path may also be from where
-            // it went: `cd sub && cat x`.
-            let went = ran.ended_in.as_deref().filter(|f| cfg!(target_os = "macos") && *f != self.folder);
-            let froms = std::iter::once(&*self.folder).chain(went);
-            for (word, from) in froms.flat_map(|from| paths_in(line).into_iter().map(move |w| (w, from))) {
-                let (p, place) = plan.find(&from.join(word), true);
-                if line.contains(NOT_PERMITTED) {
-                    // The same words for all: whether it was to be changed is a
-                    // guess. What can be read, or isn't there, wasn't read.
-                    let write = match place {
-                        Place::Open { write, .. } => !write,
-                        Place::Own | Place::Shut => std::fs::symlink_metadata(&p).is_err() || changing(line, &self.cmd, word),
-                    };
-                    let p = access::as_yours(&p, &self.private, &home).unwrap_or(p);
-                    if matches!(place, Place::Open { write: true, .. }) || word.contains(' ') && !p.parent().is_some_and(Path::is_dir) {
-                        continue;
-                    }
-                    if write && ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].iter().any(|t| p.starts_with(t)) {
-                        shared_tmp = true;
-                    } else if let Some(p) = if write { Some(p) } else { there(&p) } {
-                        path(&p, write);
-                    }
-                    continue;
-                }
-                // `open /a/b` is no name with a space in it.
-                if word.contains(' ') && !p.parent().is_some_and(Path::is_dir) {
-                    continue;
-                }
-                let write = match place {
-                    Place::Shut => changes,
-                    // `Own`: directly in home, which is there but closed.
-                    Place::Open { write: false, .. } | Place::Own if line.contains(COMPLAINTS[1]) => true,
-                    _ => continue,
-                };
-                if tried(&p, write) && let Some(p) = if write { Some(p) } else { there(&p) } {
-                    path(&p, write);
-                }
-            }
-        }
-        for (p, write) in refused.unwrap_or_default() {
-            let named = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| said.iter().any(|t| t.contains(n)));
-            let own = p.strip_prefix(&home).unwrap_or(p).iter().any(|n| n.as_encoded_bytes().starts_with(b"."));
-            if failed
-                && (named || !own && !p.starts_with("/run") && !p.starts_with("/var"))
-                && let Some(p) = if *write { Some(p.clone()) } else { there(p) }
-            {
-                path(&p, *write);
-            }
-        }
+    /// What the model hears of the sandbox: the hosts Cube's proxy refused, and
+    /// that a command which failed was held to it. What else it lacked is for
+    /// the model to read in the errors. Cube guessed at it from them, and could
+    /// be made to say what a file's text says.
+    fn limited(&self, ran: &Ran) -> Option<String> {
+        let access = self.limits.as_ref()?;
+        ran.output.as_ref()?;
+        let asks = access.needs_help().is_some();
         let (hosts, asked) = self.gate.as_ref().map(|g| g.refused()).unwrap_or_default();
-        let mut line = String::new();
-        if asked && !hosts.is_empty() {
-            line = format!("The user didn't allow this command to reach {}.", hosts.join(", "));
-        } else {
-            hosts.iter().for_each(|h| add(Privilege::Network, format!("network {h}")));
+        let mut lines = vec![];
+        if !hosts.is_empty() {
+            let more = hosts.len().saturating_sub(5);
+            let named = hosts[..hosts.len() - more].join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() };
+            lines.push(if asked {
+                format!("The user didn't allow this command to reach {named}.")
+            } else if asks && access.levels.get(Privilege::Network) == Level::Ask {
+                format!("Blocked by Cube's sandbox: network {named}. Ask for it with `needs` if the task requires it.")
+            } else {
+                format!("Blocked by Cube's sandbox: network {named}. The user's settings don't let commands ask for it.")
+            });
         }
-        let trouble = self.gate.as_ref().map(|g| g.trouble()).unwrap_or_default();
-        const UNREACHED: [&str; 7] = ["ould not resolve host", "ame or service not known", "odename nor servname provided", "emporary failure in name resolution", "etwork is unreachable", "ENOTFOUND", "EAI_AGAIN"];
-        if plan.net != platform::sandbox::Net::On {
-            if hosts.is_empty() && failed && has(&UNREACHED) {
-                add(Privilege::Network, "network HOST (or `network *` for programs that ignore proxy variables)".into());
-            } else if failed && cfg!(target_os = "macos") && said.iter().flat_map(|t| t.lines()).any(refused_locally) {
-                add(Privilege::Network, "network *".into());
-            }
+        lines.extend(self.gate.iter().flat_map(|g| g.trouble()).map(|why| format!("Cube's proxy for this command: {why}.")));
+        if lines.is_empty() && ran.status.starts_with("exit ") && !ran.status.starts_with("exit 0") {
+            lines.push(if asks { "It ran in Cube's sandbox. If it lacked access, ask for that with `needs`." } else { "It ran in Cube's sandbox." }.into());
         }
-        const NO_DESKTOP: [&str; 8] = ["annot open display", "an't open display", "ailed to connect to bus", "ailed to connect to user scope bus", "ould not connect to display", "annot autolaunch D-Bus", "docker.sock", "authentication agent"];
-        if !plan.desktop && (failed && has(&NO_DESKTOP) || cfg!(target_os = "macos") && takes_desktop(&self.cmd, failed || !err.is_empty())) {
-            add(Privilege::Desktop, "desktop".into());
-        }
-        let (off, open): (Vec<_>, Vec<_>) = found.into_iter().partition(|(p, _)| access.levels.get(*p) == Level::Block || access.policy == crate::agent::ApprovalPolicy::Never);
-        let list = |all: Vec<(Privilege, String)>| {
-            let more = all.len().saturating_sub(5);
-            let named: Vec<String> = all.into_iter().take(5).map(|(_, n)| visible(&n).replace('\n', "\\n")).collect();
-            named.join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() }
-        };
-        let mut say = |s: String| line = if line.is_empty() { s } else { format!("{line}\n{s}") };
-        for why in trouble {
-            say(format!("Cube's proxy for this command: {why}."));
-        }
-        if shared_tmp {
-            say("Blocked by Cube's sandbox: /tmp is closed. Use $TMPDIR instead.".into());
-        }
-        if !open.is_empty() {
-            say(format!("Blocked by Cube's sandbox: {}. Ask for it with `needs` if the task requires it.", list(open)));
-        }
-        if let Some(p) = own.first() {
-            say(format!("Blocked by Cube's sandbox: {} is Cube's own and always closed.", visible(p).replace('\n', "\\n")));
-        }
-        if !off.is_empty() {
-            say(format!("Blocked by Cube's sandbox: {}. The user's settings don't let commands ask for it.", list(off)));
-        }
-        Some(line).filter(|l| !l.is_empty())
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// The start of the command, for a log line.
@@ -904,53 +792,6 @@ impl Ready {
         command.env_remove("BASH_ENV").env_remove("ENV");
         Ok(Launch { command, plan: self.plan.clone(), network: boxed.door.zip(self.gate.clone()), named: self.named })
     }
-}
-
-/// What may be paths in a complaint: `ls: cannot open directory '/a b': …`,
-/// `cat: x.txt: …`, `/usr/bin/bash: line 1: r.txt: …`, `[Errno 13] …: '/a'`.
-fn paths_in(line: &str) -> Vec<&str> {
-    let ends = |c: char| matches!(c, '\'' | '"' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '‘' | '’');
-    let quoted = ['\'', '"', '`'].into_iter().flat_map(|q| line.split(q).skip(1).step_by(2));
-    let mut parts: Vec<&str> = line.split(": ").collect();
-    // The program that complains, and where in its script.
-    if parts.len() > 2 && !parts[0].contains(' ') {
-        parts.remove(0);
-    }
-    parts.retain(|p| !p.strip_prefix("line ").unwrap_or(p).bytes().all(|b| b.is_ascii_digit()));
-    // Words of the message itself aren't paths.
-    let words = parts.iter().flat_map(|p| p.split_whitespace()).filter(|w| w.contains(['/', '.']));
-    let all = quoted.chain(parts.iter().copied().filter(|p| !p.contains('\'') && !COMPLAINTS.iter().any(|c| p.contains(c)))).chain(words);
-    all.map(|w| w.trim_matches(ends)).filter(|w| !w.is_empty() && w.len() < 1024).collect()
-}
-
-/// How programs say that a path was refused, without the capital.
-const COMPLAINTS: [&str; 5] = ["ermission denied", "ead-only file system", "o such file", NOT_PERMITTED, "o matches found"];
-
-/// What a Mac says of anything its sandbox refuses.
-const NOT_PERMITTED: &str = "peration not permitted";
-
-/// Whether the command was to change what `line` complains about, `word`: going
-/// by the program that complains, or a `>` before the path in the command.
-fn changing(line: &str, cmd: &str, word: &str) -> bool {
-    let program = line.split(':').next().unwrap_or("").rsplit('/').next().unwrap_or("");
-    let name = word.rsplit('/').next().unwrap_or(word);
-    let into = |part: &str| part.trim_start_matches(['>', '|', '&', ' ']).split([';', '|', '&', '\n', ' ']).next().is_some_and(|to| !name.is_empty() && to.trim_matches(['"', '\'', ')']).ends_with(name));
-    ["touch", "mkdir", "rm", "rmdir", "mv", "ln", "tee", "chmod", "chflags", "truncate", "install", "unlink"].contains(&program) || cmd.split('>').skip(1).any(into)
-}
-
-/// Whether `line` says that an address on this computer was refused, which on a
-/// Mac has the words of a file's.
-fn refused_locally(line: &str) -> bool {
-    (line.contains(NOT_PERMITTED) || line.contains("EPERM")) && ["onnect", "bind", "listen", "127.0.0.1", "::1", "localhost"].iter().any(|w| line.contains(w))
-}
-
-/// Whether `cmd` runs a program of a Mac's that is no use without the desktop.
-/// Most don't say what is missing, some not even that anything is.
-fn takes_desktop(cmd: &str, failed: bool) -> bool {
-    let starts = cmd.split([';', '|', '&', '\n', '(', '`']).filter_map(|part| part.split_whitespace().next());
-    starts.map(|p| p.rsplit('/').next().unwrap_or(p)).any(|p| {
-        ["pbpaste", "pbcopy", "mdfind", "lsappinfo"].contains(&p) || failed && ["osascript", "open", "defaults", "security", "screencapture", "ssh-add", "docker", "shortcuts", "launchctl"].contains(&p)
-    })
 }
 
 #[cfg(unix)]
@@ -1607,14 +1448,14 @@ mod process_tests {
 
     pub(super) fn normal() {
         let (out, _) = shell_command("echo hi; echo err >&2; exit 7", 10.0, "normal");
-        assert_eq!(out, "exit 7\nstdout:\nhi\n\nstderr:\nerr\n");
+        assert_eq!(out, "exit 7\nIt ran in Cube's sandbox. If it lacked access, ask for that with `needs`.\nstdout:\nhi\n\nstderr:\nerr\n");
     }
 
     /// The end of a long output is where the error is, and a command that
     /// prints without end is held in bounded memory.
     pub(super) fn long_output() {
         let (out, _) = shell_command("seq 1 20000; echo 'error: last line' >&2; exit 1", 10.0, "long");
-        assert!(out.starts_with("exit 1\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
+        assert!(out.starts_with("exit 1\n") && out.contains("\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
         assert!(out.contains("\n20000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
         assert!(out.len() < SHOWN + 300, "{}", out.len());
         let (out, _) = shell_command("yes", 1.0, "endless");

@@ -109,11 +109,11 @@ This table applies to Linux and macOS. On Windows, **Changes only** also asks be
 
 The model has to know that it was the sandbox, or it will try `sudo` or `chmod`:
 
-- **Network**: the proxy knows which hosts it refused.
-- **Files, Linux**: the record of touched files (`cube-linux/src/files.rs`) already sees each path a command opens, so attempts outside the limits can be named. It sees no reads that stop at `stat` (`cat` on Ubuntu 26.04 looks before it opens), and no folder that is only listed. So a path in the command's errors counts too, if it is a folder or the command itself names it. The output never counts: `cat` prints whatever a file says, and Cube would repeat it in its own voice. What your OK couldn't change, such as `/usr/bin/bash`, isn't named. The record doesn't exist before Linux 5.19; there, the errors are all there is.
-- **Files, macOS**: only the errors, as nothing records what a command tried. "Operation not permitted" is said of reading and writing alike, so which it was is a guess: from the program that complains, a `>` before the path, or that the file isn't there. A refused `/tmp` path is answered with `$TMPDIR`. Of programs that need the desktop, such as `pbpaste` and `osascript`, the name is enough: some say nothing at all.
+- The tool description says what is closed, and what programs say of it.
+- A command that failed in the sandbox gets one line that says so.
+- Hosts are named, as the proxy knows which ones it refused: `Blocked by Cube's sandbox: network github.com. Ask for it with needs if the task requires it.`
 
-The result gets a line such as `Blocked by Cube's sandbox: network github.com. Ask for it with needs if the task requires it.` Nothing reruns by itself.
+Nothing reruns by itself. Cube used to name the paths and services as well, from the words in a command's errors. That was a guess, more so on macOS, and a file's text could end up as Cube's own words.
 
 ## The rules in detail
 
@@ -161,7 +161,7 @@ The data of a worktree or a submodule is in another folder, which is open too if
 A sandbox that makes Cube slower gets turned off. In order of what they cost:
 
 1. **Waiting for you.** Commands inside their limits never ask. One question covers all of a command's needs.
-2. **Extra model calls.** The tool description says what is open, so the first command can already name its needs. A blocked command says what to ask for, so one more call is enough. Unnamed hosts are asked about while the connection waits.
+2. **Extra model calls.** The tool description says what is open, so the first command can already name its needs. A blocked host is named in the result, so one more call is enough. Unnamed hosts are asked about while the connection waits.
 3. **Start-up.** The prototype adds about 15 ms to each command. Measure what each argument costs, and keep what commands have in common. Target: at most 10 ms over today, at the median. **Met** for commands that change nothing in the project: about 9 ms over the same code without a sandbox, of which 1 ms is the plan. **Not met** for those that do: 14 ms, as the git that Cube then asks what is ignored has a sandbox of its own. The plan is made for each command, since what is in your folders changes; what is kept is the empty folders and names that it mounts everything on. And Cube used to notice the end of a command up to 20 ms late: without that, a command in the sandbox now takes less time than one without did before.
 
 ## Per OS
@@ -243,7 +243,6 @@ In **Settings › Shell access**, one row per privilege, each with its help and 
 - A project can't widen its own access: nothing is read from the repository.
 - `cube agent --code` gets `--allow network,read`. Without it, needs are asked in the terminal.
 - `s` at a prompt changes nothing here.
-- **Existing users get the new defaults**, with one line in the log saying so. For those with Approval Off this is a real change: needs are refused until they choose Allow.
 
 ## Code
 
@@ -252,7 +251,7 @@ In **Settings › Shell access**, one row per privilege, each with its help and 
 | `cube-core/src/access.rs` (new) | Levels, needs, the work folder's bounds, path mapping, `may_read`, `may_write`. No OS code |
 | `cube-platform/src/contract.rs` | `sandbox::limits()`: for each privilege, enforced or why not. `sandbox::command(&Plan)` |
 | `cube-linux`, `cube-mac`, `cube-windows`: `sandbox.rs` (new) | Turn a `Plan` into a process. `sandbox_args` and `profile` move out of `tools.rs` |
-| `cube-core/src/tools.rs` | `needs`, `why`, the approval text, the "blocked" line, `view_image` through `access` |
+| `cube-core/src/tools.rs` | `needs`, `why`, the approval text, what a result says of the sandbox, `view_image` through `access` |
 | `cube-core/src/ambient.rs`, `examples/README.md` | An approval scope for access, with its choices. New choices for an existing field, so `PROTOCOL` stays |
 | `cube-core/src/subagent.rs` | Agents share the session's settings and its `s`; `folder` is checked |
 | `cube-core/src/proxy.rs` (new) | The network proxy |
@@ -267,7 +266,6 @@ The tool description states facts only ("Can change files in /path. No network."
 - **Sockets under an opened folder are closed one by one.** Reading a folder must not mean talking to the services in it. One that starts to listen while a command runs isn't covered.
 - **After `s`, `/tmp` is the computer's**, as nothing is limited any more. The model is told where its earlier files are.
 - **A background agent's folder** outside the work folder is asked about before the agent starts, and is then its work folder. After a restart of Cube it isn't any more, and the agent is told.
-- **The result says "Blocked by" only when it matters**: programs try many paths that they do without. So only a command's errors count, and what the record saw refused if it failed.
 - **What is mounted is what was looked at.** Another command could swap a folder for a link between Cube's check and the mount. So the work folder and approved paths are opened first, checked, and mounted by descriptor (`--bind-fd`, bubblewrap 0.10). Before 0.10 they are checked right before the start, and that moment stays.
 - **Of `/sys`** only what describes the computer is there: a dozen kernel mounts lie in the rest.
 

@@ -1638,25 +1638,6 @@ pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
     open_file(at)
 }
 
-/// Whether approving it would let a command read or change `p`: not what you
-/// can't yourself, and never the system.
-pub(crate) fn is_yours(p: &Path, write: bool) -> bool {
-    let system = |p: &Path| SYSTEM.iter().chain(&["/bin", "/sbin", "/lib", "/lib64", "/boot", "/proc", "/dev", "/sys"]).any(|s| p.starts_with(s) && *s != "/opt");
-    if write && system(p) {
-        return false;
-    }
-    let there = if write { p.ancestors().find(|d| d.exists()) } else { Some(p) };
-    #[cfg(unix)]
-    let may = |p: &Path| {
-        let how = if write { libc::W_OK } else { libc::R_OK };
-        // SAFETY: a C string that outlives the call.
-        std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), how) } == 0)
-    };
-    #[cfg(not(unix))]
-    let may = |p: &Path| p.exists();
-    there.is_some_and(may)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1673,7 +1654,7 @@ mod tests {
         for all in ["\"allow\"", "null", "[]"] {
             assert!(parse(&format!(r#"{{"shell_access": {all}}}"#)).shell_access.all(Level::Block), "{all}");
         }
-        assert!(parse("{}").shell_access.all(Level::Ask) && parse("{}").unlimited_before);
+        assert!(parse("{}").shell_access.all(Level::Ask));
         let mut l = Levels::default();
         l.set(Privilege::Network, Level::Allow);
         let json = serde_json::to_value(&l).unwrap();
