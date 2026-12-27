@@ -670,7 +670,7 @@ pub enum ApprovalScope {
 }
 
 /// The answers to an approval: the key, and what it does.
-pub const CHOICES: [(char, &str); 3] = [('y', "Allow once"), ('s', "Allow all shell requests this session"), ('n', "Decline")];
+pub const CHOICES: [(char, &str); 3] = [('y', "Allow once"), ('s', "Allow all this session"), ('n', "Decline")];
 
 /// `choice` as one of the keys, in any case; None if it isn't one.
 pub fn choice_key(choice: char) -> Option<char> {

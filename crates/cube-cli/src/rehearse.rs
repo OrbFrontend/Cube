@@ -172,12 +172,12 @@ impl Rehearsal {
     /// Two background agents: one acts while the other waits for the
     /// computer, then both end.
     fn agents(&mut self) {
-        let agent = |name: &str, task: &str, doing| Shown { name: name.into(), task: task.into(), doing, since: clock::now_ms(), turns: 4, cost: 0.02 };
+        let agent = |name: &str, task: &str, doing| Shown { name: name.into(), task: task.into(), doing, since: clock::now_ms(), turns: 4, cost: 0.02, context: Some((12_400, 128_000)) };
         {
             let mut s = self.cube.shared.lock();
             s.agents = vec![agent("mail-search", "Find the invoices in Mail", Doing::Acting), agent("price-check", "Compare three prices", Doing::Waiting("the computer".into()))];
             s.computer = Some(Computer { agent: Some("mail-search".into()), why: "reading the invoice list".into(), since: ambient::clock(), waiting: vec!["price-check".into()] });
-            s.push_log(Entry::new(ambient::clock(), Kind::Agent, "mail-search has the computer · reading the invoice list"));
+            s.push_log(Entry { agent: Some("mail-search".into()), ..Entry::new(ambient::clock(), Kind::Info, "has the computer · reading the invoice list") });
         }
         // Clicks go through the app while an agent acts too.
         self.play(State::Acting, "two background agents, one on the computer", 3);

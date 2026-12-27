@@ -1010,7 +1010,7 @@ mod tests {
         assert!(news.lines().next().unwrap().ends_with(" 100") && !news.contains(" one"));
         s.pending = Some(Approval { id: 1, scope: ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
         let asked = echo.news(&s);
-        assert!(asked.contains("Run ls?\n[y] Allow once  [s] Allow all shell requests this session  [n] Decline\nRequest expires after 2 min"), "{asked}");
+        assert!(asked.contains("Run ls?\n[y] Allow once  [s] Allow all this session  [n] Decline\nRequest expires after 2 min"), "{asked}");
         assert_eq!(echo.news(&s), "");
         s.pending = None;
         s.state = State::Question("Which one?".into());

@@ -7,7 +7,7 @@ December 2026. These notes accompany labs 80–82. For current instructions, see
 Cube runs shell commands in a sandbox by default. You can choose **Block**, **Ask** or **Allow** for each permission in **Settings › Shell access**. On Windows, two of the five can't be limited without an administrator: **Network** and **Desktop and services** say **Not limited on Windows**. There, Cube also asks before each command, unless you set **Run commands** to **Allow**.
 
 - By default, commands can read and edit files in the work folder, run installed programs and save temporary files. Inside a Git repository, the work folder covers the whole repository. Starting Cube in your home folder gives commands no work folder.
-- **Allow once** grants the permissions shown in the prompt for that request. **Allow all shell requests this session** grants every permission set to Ask for Cube and its background agents until the session ends.
+- **Allow once** grants the permissions shown in the prompt for that request. **Allow all this session** grants every permission set to Ask for Cube and its background agents until the session ends.
 - When every permission that your system can limit is allowed, commands run outside the sandbox with your permissions.
 
 **Desktop actions run outside the sandbox, and don't ask.** Cube can use the `computer` tool to open a terminal and type commands there. See [What this doesn't stop](#what-this-doesnt-stop).
@@ -92,7 +92,7 @@ cargo add serde_yaml -p cube-core
 ```
 
 - `y` **Allow once** grants the listed permissions for this command.
-- `s` **Allow all shell requests this session** grants every permission set to Ask across all paths, commands and background agents in this session. Blocked permissions stay blocked. If none are blocked, commands run outside the sandbox. Your saved settings stay the same.
+- `s` **Allow all this session** grants every permission set to Ask across all paths, commands and background agents in this session. Blocked permissions stay blocked. If none are blocked, commands run outside the sandbox. Your saved settings stay the same.
 - `n` **Decline** skips the command. If a running command asks to connect to a host, declining blocks that connection and the command can continue. No answer within two minutes does the same.
 
 A request for `everything` appears as **Full access**. Approving it runs the command outside the sandbox with your permissions. Cube offers this option only when no permission is set to Block.

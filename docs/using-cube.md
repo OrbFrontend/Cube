@@ -48,6 +48,6 @@ You can ask Cube to divide a job among up to four background agents. For example
 1. Press **Tab** and open **Tools**. Turn on **agents** with **Enter**.
 2. Give the agents something they can use. Enable [shell](shell-access.md) for files and commands. For desktop work, enable **computer** and choose **Auto window** or **Displays** under **Capture scope**. With **Active window**, only the main Cube can use the screen.
 3. Return to chat and describe what to delegate. Shell commands can run at the same time. Agents take turns on the desktop, with you and then the main Cube getting priority.
-4. Type `/agents` to see their progress. Select an agent and press **Enter** for its log or **Ctrl+D** to stop it. Cube reports the results in chat.
+4. Type `/agents` to see what each one is doing, how full its context is, and its turns and cost. The main **Activity** panel shows only when agents start, finish, send a message or hit an error. Select an agent and press **Enter** for its log or **Ctrl+D** to stop it. Cube reports the results in chat.
 
 Quitting or switching sessions stops the agents. They share the session’s shell approvals and make their own [model requests](models.md#manage-costs).

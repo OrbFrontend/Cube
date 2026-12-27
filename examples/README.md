@@ -66,7 +66,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 
 ```json
 {"id": 4, "scope": "shell", "question": "Run this shell command?\nls",
- "choices": [{"key": "y", "label": "Allow once"}, {"key": "s", "label": "Allow all shell requests this session"}, {"key": "n", "label": "Decline"}], "agent": null}
+ "choices": [{"key": "y", "label": "Allow once"}, {"key": "s", "label": "Allow all this session"}, {"key": "n", "label": "Decline"}], "agent": null}
 ```
 
 `agent` names the background agent that asks, or is null for Cube itself. The question names it too. Requests come one at a time: the next has another `id`, so ignore a click or key that comes right after it appears.
@@ -92,7 +92,7 @@ Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` 
 
 The `scope` field identifies what needs approval. Use `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, and `network` when a running command is waiting to connect to a host.
 
-`s` (**Allow all shell requests this session**) grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
+`s` (**Allow all this session**) grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
 
 **`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
 
@@ -104,7 +104,7 @@ The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice 
 
 A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
 
-`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `agent` (a background agent started, ended, sent a message, or got or gave back the computer), `info`, `error`. An entry about what a background agent did has its name as `agent`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
+`kind`: `reply` (Cube talking to the user: its messages, its questions, and any text the model wrote outside its tools), `ended` (why the model ended the conversation), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, or an image file the model opened), `skip`, `hold`, `pause`, `agent` (a background agent started, ended, or sent a message), `info` (also a background agent that got or gave back the computer), `error`. An entry about what a background agent did has its name as `agent`. After a shell command (Linux): `edits` (what it changed in the project it worked in) and `files` (the other files it changed or read).
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 

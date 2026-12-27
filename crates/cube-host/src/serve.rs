@@ -629,7 +629,7 @@ mod tests {
         assert_eq!((v["state"].as_str(), v["protocol"].as_u64()), (Some("approval"), Some(PROTOCOL as u64)));
         assert_eq!(v["approval"]["id"], 9);
         assert_eq!(v["approval"]["scope"], "shell");
-        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow all shell requests this session"}));
+        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow all this session"}));
     }
 
     /// Apps see the background agents, who has the computer, and which agent
@@ -639,7 +639,7 @@ mod tests {
         use cube_core::subagent::{Computer, Shown};
         let mut s = Shared::default();
         assert_eq!((&status(&s)["agents"], &status(&s)["computer"]), (&json!([]), &Value::Null));
-        let shown = |name: &str, doing| Shown { name: name.into(), task: "read it".into(), doing, since: 0, turns: 3, cost: 0.25 };
+        let shown = |name: &str, doing| Shown { name: name.into(), task: "read it".into(), doing, since: 0, turns: 3, cost: 0.25, context: None };
         s.agents = vec![shown("mail", Doing::Acting), shown("price", Doing::Waiting("the computer".into())), shown("log", Doing::Ended(Status::Failed))];
         s.computer = Some(Computer { agent: Some("mail".into()), why: "reading the list".into(), since: "14:05:01".into(), waiting: vec!["price".into()] });
         s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Agent mail: run ls?".into(), agent: Some("mail".into()) });

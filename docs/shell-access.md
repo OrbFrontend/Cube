@@ -34,7 +34,7 @@ On macOS and Linux, commands within the default permissions run without a prompt
 | --- | --- | --- |
 | **y** | **Allow once** | Grant the access shown for this request. |
 | **n** | **Decline** | Skip the command. If it’s already running and asks about a host, block that connection. The command can continue. |
-| **s** | **Allow all shell requests this session** | Grant **every** permission set to **Ask** for all commands and background agents until the session ends. Blocked permissions stay blocked. Saved settings stay the same. |
+| **s** | **Allow all this session** | Grant **every** permission set to **Ask** for all commands and background agents until the session ends. Blocked permissions stay blocked. Saved settings stay the same. |
 
 In always-on mode, unanswered requests expire after two minutes. Start a new session with `/clear` to end a session-wide grant.
 

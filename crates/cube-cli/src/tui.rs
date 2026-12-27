@@ -47,7 +47,7 @@ use crate::commands::{self, COMMANDS, Command, Parsed};
 use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
-use cube_core::subagent::Doing as Working;
+use cube_core::subagent::{Doing as Working, Status};
 use cube_core::access::{self, Level, Privilege};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, RESERVED, ToolChoice};
@@ -1462,6 +1462,14 @@ fn entry_text(e: &ambient::Entry) -> Cow<'_, str> {
         Some(name) if e.kind != Kind::Agent => format!("{name} · {}", e.text).into(),
         _ => e.text.as_str().into(),
     }
+}
+
+/// The activity log's entries with their numbers (see `Shared::log_dropped`).
+/// What a background agent does along the way is only in its own log: here it
+/// starts, ends, writes or has an error.
+fn activity_entries(s: &Shared) -> Vec<(u64, &ambient::Entry)> {
+    let shown = |e: &ambient::Entry| e.agent.is_none() || matches!(e.kind, Kind::Agent | Kind::Error);
+    (s.log_dropped()..).zip(s.log()).filter(|(_, e)| shown(e)).collect()
 }
 
 /// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
@@ -3249,20 +3257,20 @@ impl App {
     /// opens. Past the newest, everything is one line again.
     fn expand_next(&mut self, older: bool) {
         let s = self.shared.lock();
-        let at = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).map(|i| i as usize).filter(|&i| i < s.log().len());
+        let log = activity_entries(&s);
+        let at = self.expanded.and_then(|id| log.iter().position(|e| e.0 == id));
         let v = self.log_view.get_mut();
         let width = v.width;
-        let hit = |&(_, e): &(usize, &ambient::Entry)| expands(e, width);
-        let all = s.log().iter().enumerate();
+        let hit = |&i: &usize| expands(log[i].1, width);
         // Scrolled up, the first to open is the newest on screen.
-        let end = if v.hold.is_some() { v.first.0.saturating_sub(s.log_dropped()) as usize + v.rows } else { s.log().len() };
+        let end = if v.hold.is_some() { log.partition_point(|e| e.0 < v.first.0) + v.rows } else { log.len() };
         let next = match (at, older) {
-            (None, true) => all.take(end).rev().find(hit),
+            (None, true) => (0..end.min(log.len())).rev().find(hit),
             (None, false) => None,
-            (Some(i), true) => all.take(i).rev().find(hit).or(Some((i, &s.log()[i]))),
-            (Some(i), false) => all.skip(i + 1).find(hit),
+            (Some(i), true) => (0..i).rev().find(hit).or(Some(i)),
+            (Some(i), false) => (i + 1..log.len()).find(hit),
         };
-        self.expanded = next.map(|(i, _)| s.log_dropped() + i as u64);
+        self.expanded = next.map(|i| log[i].0);
         v.reveal = true;
         if self.expanded.is_none() {
             v.hold = None;
@@ -3730,8 +3738,7 @@ impl App {
         if let Some((at, check)) = &s.wake {
             items.push(("Wakes", if check.is_empty() { at.clone() } else { format!("{at} · {check}") }, Style::new()));
         }
-        let k = |n: u64| format!("{}k", (n + 500) / 1000);
-        let context = s.context.map_or("0".into(), |(used, most)| format!("{} / {}", k(used), k(most)));
+        let context = s.context.map_or("0".into(), context_shown);
         let session = format!("Looks {} · Commands {} · Times acted {} · Context {context}", s.looks, s.commands, s.action_batches);
         items.push(("Session", session, Style::new()));
         items
@@ -3741,29 +3748,30 @@ impl App {
     /// the open one, which is wrapped in full. The title says what is below.
     /// Each line comes with what a click on it does, if anything.
     fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Row>, Vec<Option<Hit>>) {
-        let n = s.log().len();
-        let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).map(|i| i as usize).filter(|&i| i < n);
-        let tall = open.map_or(1, |o| entry_lines(&s.log()[o], true, width).len());
+        let log = activity_entries(s);
+        let n = log.len();
+        let open = self.expanded.and_then(|id| log.iter().position(|e| e.0 == id));
+        let tall = open.map_or(1, |o| entry_lines(log[o].1, true, width).len());
         // Where entry `i` starts, counting lines from the oldest.
         let line = |i: usize| if open.is_some_and(|o| o < i) { i + tall - 1 } else { i };
         let max = line(n).saturating_sub(rows);
         let reveal = |top: usize| open.map_or(top, |o| top.max((line(o) + tall).saturating_sub(rows)).min(line(o)));
         let mut v = self.log_view.get();
         let top = v.hold.map_or(max, |(id, row)| {
-            let i = (id.saturating_sub(s.log_dropped()) as usize).min(n);
+            let i = log.partition_point(|e| e.0 < id);
             (line(i) as isize - row).clamp(0, max as isize) as usize
         });
         let top = if v.reveal { reveal(top) } else { top };
         let end = top + rows;
         let (mut lines, mut hits) = (vec![], vec![]);
         for i in (0..n).filter(|&i| line(i + 1) > top && line(i) < end) {
-            let (id, row) = (s.log_dropped() + i as u64, line(i) as isize - top as isize);
+            let (id, row) = (log[i].0, line(i) as isize - top as isize);
             if lines.is_empty() {
                 v.first = (id, row);
             }
             // An open one closes, even if the window grew until it fits.
-            let hit = (open == Some(i) || expands(&s.log()[i], width)).then_some(Hit::Entry(id, row));
-            let entry = entry_lines(&s.log()[i], open == Some(i), width);
+            let hit = (open == Some(i) || expands(log[i].1, width)).then_some(Hit::Entry(id, row));
+            let entry = entry_lines(log[i].1, open == Some(i), width);
             lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
             hits.resize(lines.len(), hit);
         }
@@ -4290,9 +4298,12 @@ impl App {
     fn draw_agents(&self, f: &mut Frame, area: Rect, p: &AgentList, log: Vec<ambient::Entry>, s: &Shared) {
         let width = area.width.saturating_sub(4) as usize;
         if let Some(name) = &p.open {
-            let label = s.agents.iter().find(|a| a.name == *name).map(|a| format!(" · {}", a.doing.label())).unwrap_or_default();
-            // Its name is in the title.
-            let mut rows: Vec<Row> = log.into_iter().flat_map(|e| entry_lines(&ambient::Entry { agent: None, ..e }, true, width)).collect();
+            let label = s.agents.iter().find(|a| a.name == *name).map(|a| {
+                let context = a.context.map(|c| format!(" · Context {}", context_shown(c))).unwrap_or_default();
+                format!(" · {}{context}", a.doing.label())
+            });
+            let label = label.unwrap_or_default();
+            let mut rows: Vec<Row> = log.into_iter().flat_map(|e| agent_entry(e, width)).collect();
             if rows.is_empty() {
                 rows.push(Line::styled("Nothing yet.", Style::new().dark_gray()).into());
             }
@@ -4329,16 +4340,41 @@ impl App {
         rows.extend(doing);
         let [list, about] = Layout::vertical([Constraint::Min(3), Constraint::Length(rows.len() as u16 + 2)]).areas(area);
         let inner = panel("").inner(list);
-        let room = inner.height as usize;
+        // The headings go first in a short window.
+        let headed = inner.height > 1;
+        let room = inner.height as usize - headed as usize;
         let top = (at + 1).saturating_sub(room);
-        let names = s.agents.iter().map(|a| a.name.width()).max().unwrap_or(0);
+        let names = s.agents.iter().map(|a| a.name.width()).max().unwrap_or(0).max("Agent".len());
+        // After its name and state, the most useful first.
+        let columns: [(&str, Vec<String>); 4] = [
+            ("Context", s.agents.iter().map(|a| a.context.map_or("–".into(), context_shown)).collect()),
+            ("Turns", s.agents.iter().map(|a| a.turns.to_string()).collect()),
+            ("Cost", s.agents.iter().map(|a| format!("${:.3}", a.cost)).collect()),
+            ("Since", s.agents.iter().map(|a| clock::time(a.since)).collect()),
+        ];
+        let widths = columns.each_ref().map(|(h, cells)| cells.iter().map(|c| c.width()).max().unwrap_or(0).max(h.len()));
+        // The state gets what they leave. In a narrow window the last ones go.
+        let states = s.agents.iter().map(|a| a.doing.label().width()).max().unwrap_or(0).max("State".len());
+        let left = |n: usize| (inner.width as usize).saturating_sub(2 + names + 2 + widths[..n].iter().map(|w| w + 2).sum::<usize>());
+        let shown = (0..=columns.len()).rev().find(|&n| left(n) >= states.min(16)).unwrap_or(0);
+        let state = states.min(left(shown));
+        let cells = |cell: &dyn Fn(usize) -> String| (0..shown).map(|n| format!("  {:>w$}", cell(n), w = widths[n])).collect::<String>();
+        let dim = Style::new().dark_gray();
         let mut lines = vec![];
+        if headed {
+            lines.push(Line::styled(format!("  {:<names$}  {:<state$}{}", "Agent", "State", cells(&|n| columns[n].0.into())), dim).into());
+        }
         for (i, a) in s.agents.iter().enumerate().skip(top).take(room) {
-            self.hit(Rect { y: inner.y + (i - top) as u16, height: 1, ..inner }.intersection(inner), Hit::Agent(i));
-            let style = if i == at { Style::new().cyan().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            let turns = if a.turns == 1 { "1 turn".into() } else { format!("{} turns", a.turns) };
-            let text = format!("{:<names$}  {} · since {} · {turns} · ${:.3}", a.name, a.doing.label(), clock::time(a.since), a.cost);
-            lines.push(Line::from(Span::styled(ellipsize(&text, inner.width as usize), style)).into());
+            self.hit(Rect { y: inner.y + lines.len() as u16, height: 1, ..inner }.intersection(inner), Hit::Agent(i));
+            let (mark, style) = if i == at { ("▸", Style::new().cyan().bold()) } else { (" ", Style::new()) };
+            let label = ellipsize(&a.doing.label(), state);
+            let gap = " ".repeat(state.saturating_sub(label.width()));
+            let line = vec![
+                Span::styled(format!("{mark} {:<names$}  ", a.name), style),
+                Span::styled(label, agent_style(&a.doing)),
+                Span::styled(gap + &cells(&|n| columns[n].1[i].clone()), dim),
+            ];
+            lines.push(Line::from(line).into());
         }
         let total: f64 = s.agents.iter().map(|a| a.cost).sum();
         self.boxed(f, list, &format!("Agents · {} at work · ${total:.3}", s.agents.iter().filter(|a| !a.doing.ended()).count()), lines);
@@ -4521,6 +4557,23 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
 /// One activity entry: a line, or when `open`, its full text wrapped
 /// under the tag. A collapsed line that doesn't fit ends in "…".
 fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
+    let tag = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
+    entry_rows(e, open, tag, width)
+}
+
+/// An entry in the log of a background agent, where all are in full: no tag
+/// stands out as the open one, and its model calls stay in the background.
+fn agent_entry(e: ambient::Entry, width: usize) -> Vec<Row> {
+    // Its name is in the title.
+    let e = ambient::Entry { agent: None, ..e };
+    let dim = Style::new().dark_gray();
+    match e.kind {
+        Kind::Look => entry_rows(&e, true, dim, width).into_iter().map(|r| r.style(dim)).collect(),
+        kind => entry_rows(&e, true, kind_style(kind), width),
+    }
+}
+
+fn entry_rows(e: &ambient::Entry, open: bool, tag_style: Style, width: usize) -> Vec<Row> {
     let step = format!("  {}", cube_core::os::STEP);
     let tag = match e.kind {
         Kind::Step | Kind::Files => &step,
@@ -4531,7 +4584,6 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
         Kind::User => Style::new().green(),
         _ => Style::new(),
     };
-    let tag_style = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
     let room = entry_room(width);
     // Only the model writes Markdown: the rest shows as it is.
     let prose = matches!(e.kind, Kind::Tell | Kind::End);
@@ -4554,6 +4606,24 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
             head.iter().rev().fold(row, |row, span| Row { indent: 0, ..row.after(span.clone()) })
         })
         .collect()
+}
+
+/// Tokens a conversation takes, and how many it may.
+fn context_shown((used, most): (u64, u64)) -> String {
+    let k = |n: u64| format!("{}k", (n + 500) / 1000);
+    format!("{} / {}", k(used), k(most))
+}
+
+fn agent_style(doing: &Working) -> Style {
+    match doing {
+        Working::Thinking => Style::new().magenta(),
+        Working::Running(_) | Working::Acting | Working::Ended(Status::Failed) => Style::new().light_red(),
+        Working::Waiting(_) | Working::Held(..) => Style::new().blue(),
+        Working::Approval => Style::new().light_yellow(),
+        Working::Paused => Style::new().yellow(),
+        Working::Ended(Status::Finished) => Style::new().green(),
+        Working::Ended(_) => Style::new().dark_gray(),
+    }
 }
 
 fn capitalized(text: &str) -> String {
@@ -4983,7 +5053,7 @@ mod tests {
         press_keys(&mut a, [KeyCode::PageDown; 20]);
         let end = render(&a);
         let narrow = sized(&a, 60, 24);
-        assert!(narrow.contains("Allow all shell requests this session") && narrow.contains("Decline"), "{narrow}");
+        assert!(narrow.contains("Allow all this session") && narrow.contains("Decline"), "{narrow}");
         assert!(end.contains("echo line 80") && end.contains("of 81") && end.contains("this session"), "{end}");
         settle(&a);
         a.key(KeyEvent::from(KeyCode::Char('s')));
@@ -5566,8 +5636,8 @@ mod tests {
     }
 
     fn with_agents(a: &mut App) {
-        use cube_core::subagent::{Computer, Shown, Status};
-        let shown = |name: &str, task: &str, doing| Shown { name: name.into(), task: task.into(), doing, since: 0, turns: 3, cost: 0.0125 };
+        use cube_core::subagent::{Computer, Shown};
+        let shown = |name: &str, task: &str, doing| Shown { name: name.into(), task: task.into(), doing, since: 0, turns: 3, cost: 0.0125, context: Some((12_400, 128_000)) };
         let mut s = a.shared.lock();
         s.agents = vec![
             shown("mail-search", "Find the invoices\nand list them", Working::Acting),
@@ -5611,7 +5681,7 @@ mod tests {
         with_agents(&mut a);
         run(&mut a);
         let out = render(&a);
-        assert!(out.contains("Agents · 2 at work · $0.0") && out.contains("log-reader   finished · since ") && out.contains("and list them"), "{out}");
+        assert!(out.contains("Agents · 2 at work · $0.0") && out.contains("▸ mail-search  using the computer") && out.contains("  log-reader   finished ") && out.contains("12k / 128k") && out.contains("and list them"), "{out}");
         press_keys(&mut a, [KeyCode::Down, KeyCode::Down, KeyCode::Down]);
         assert!(render(&a).contains("let it go on where it left off"));
         ctrl(&mut a, 'd');
@@ -5621,7 +5691,7 @@ mod tests {
         assert!(render(&a).contains("Compare three prices"));
         tap(&mut a, "price-check");
         let out = render(&a);
-        assert!(out.contains("price-check · waiting for the computer") && out.contains("Nothing yet."), "{out}");
+        assert!(out.contains("price-check · waiting for the computer · Context 12k / 128k") && out.contains("Nothing yet."), "{out}");
         // The core has none by that name here: it says so.
         ctrl(&mut a, 'd');
         assert!(render(&a).contains("no agent \"price-check\" is running"), "{}", render(&a));
@@ -5638,6 +5708,37 @@ mod tests {
         let line = |kind| entry_lines(&e(kind), false, 100)[0].line.to_string();
         assert!(line(Kind::Act).ends_with(" mail · mail has the computer"), "{}", line(Kind::Act));
         assert!(!line(Kind::Agent).contains("mail · "), "{}", line(Kind::Agent));
+    }
+
+    /// What an agent does along the way is in its own log, not in the main
+    /// one, and opening entries passes over it.
+    #[test]
+    fn activity_leaves_out_what_agents_do() {
+        let mut a = app(Screen::Home);
+        let first = a.shared.lock().log_end();
+        for (agent, kind, text) in [(None, Kind::Tell, "I handed it off"), (Some("mail"), Kind::Agent, "mail started"), (Some("mail"), Kind::Shell, "rg invoice"), (Some("mail"), Kind::Info, "has the computer"), (Some("mail"), Kind::Error, "disk full")] {
+            a.shared.lock().push_log(ambient::Entry { agent: agent.map(str::to_string), more: Some("more".into()), ..ambient::Entry::new("15:00:00", kind, text) });
+        }
+        let out = render(&a);
+        assert!(out.contains("I handed it off") && out.contains("mail started") && out.contains("mail · disk full"), "{out}");
+        assert!(!out.contains("rg invoice") && !out.contains("has the computer"), "{out}");
+        for id in [4, 1, 0] {
+            press(&mut a, KeyCode::Up);
+            assert_eq!(a.expanded, Some(first + id));
+            assert!(!render(&a).contains("rg invoice"));
+        }
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.expanded, Some(first + 1));
+    }
+
+    /// Every entry of an agent's log is in full, so no tag is marked as open.
+    #[test]
+    fn an_agents_log_marks_no_tag() {
+        for kind in [Kind::Look, Kind::Shell, Kind::Agent] {
+            let rows = agent_entry(ambient::Entry { agent: Some("mail".into()), ..ambient::Entry::new("14:00:00", kind, "ls") }, 80);
+            let marked = |s: &Span| s.style.add_modifier.contains(Modifier::REVERSED);
+            assert!(!rows[0].line.spans.iter().any(marked) && !rows[0].line.to_string().contains("mail"));
+        }
     }
 
     /// Requests of several agents follow each other: a key meant for the one
@@ -5911,7 +6012,7 @@ mod tests {
         // An approval takes clicks only on its buttons, after a moment.
         a.shared.lock().pending =
             Some(Approval { id: 7, scope: ambient::ApprovalScope::ShellCommand, question: "Run this shell command?\nls".into(), agent: None });
-        let allow = spot(&a, " s  Allow all shell");
+        let allow = spot(&a, " s  Allow all this");
         tap(&mut a, "Model");
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel != 0), "covered rows ignore clicks");
         click(&mut a, allow);

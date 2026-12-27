@@ -152,6 +152,9 @@ pub struct Shown {
     pub since: u64,
     pub turns: usize,
     pub cost: f64,
+    /// Tokens its conversation takes, and how many it may, as `Shared::context`.
+    /// None before its first call.
+    pub context: Option<(u64, u64)>,
 }
 
 /// Who has the computer and who waits for it, as frontends show it.
@@ -190,6 +193,8 @@ struct Book {
     stop: Option<(String, bool)>,
     log: VecDeque<Entry>,
     doing: Doing,
+    /// See `Shown::context`.
+    context: Option<(u64, u64)>,
 }
 
 impl Agent {
@@ -432,7 +437,7 @@ impl Hub {
     fn publish(&self) {
         let rows: Vec<Shown> = self.all().iter().map(|a| {
             let b = a.book();
-            Shown { name: a.name.clone(), task: b.meta.task.clone(), doing: b.doing.clone(), since: b.meta.since, turns: b.state.turns, cost: b.state.cost }
+            Shown { name: a.name.clone(), task: b.meta.task.clone(), doing: b.doing.clone(), since: b.meta.since, turns: b.state.turns, cost: b.state.cost, context: b.context }
         }).collect();
         let mut s = self.shared.lock();
         if s.agents != rows {
@@ -467,15 +472,15 @@ impl Hub {
             (done, had, has, shown)
         };
         let said = match (&had, &has) {
-            (_, Some((n, why))) if had.as_ref() != Some(n) => Some((n.clone(), format!("{n} has the computer{}", if why.is_empty() { String::new() } else { format!(" · {why}") }))),
-            (Some(n), None) => Some((n.clone(), format!("{n} no longer has the computer"))),
+            (_, Some((n, why))) if had.as_ref() != Some(n) => Some((n.clone(), format!("has the computer{}", if why.is_empty() { String::new() } else { format!(" · {why}") }))),
+            (Some(n), None) => Some((n.clone(), "no longer has the computer".to_string())),
             _ => None,
         };
         if let Some((n, text)) = said {
-            let e = Entry::new(clock::time(clock::now_ms()), Kind::Agent, text);
+            let e = Entry::new(clock::time(clock::now_ms()), Kind::Info, text);
             match self.find(&n) {
                 Some(a) => self.log(&a, e),
-                None => self.shared.lock().push_log(e),
+                None => self.shared.lock().push_log(Entry { agent: Some(n), ..e }),
             }
         }
         let mut s = self.shared.lock();
@@ -748,7 +753,7 @@ impl Hub {
             };
             let mut transcript = Transcript::new("", Ttl::Short);
             transcript.keep_changes();
-            let book = Book { meta, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), doing: Doing::Thinking };
+            let book = Book { meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), doing: Doing::Thinking };
             let agent = Arc::new(Agent { n, name: name.into(), lent, stopping: AtomicBool::new(false), book: Mutex::new(book) });
             r.agents.push(agent.clone());
             agent
@@ -910,7 +915,8 @@ fn revive(l: LoadedAgent) -> Arc<Agent> {
     // Its screenshots and images are gone.
     transcript.load_images(|_| None);
     let name = meta.name.clone();
-    let mut book = Book { doing: Doing::Ended(meta.status), meta, state, store, parked: None, run: 0, stop: None, log: log.into() };
+    let context = (state.turns > 0).then(|| (transcript.tokens(), transcript.context()));
+    let mut book = Book { doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into() };
     let during = transcript.unfinished().map(str::to_string);
     if during.is_some() {
         transcript.note(STOPPED_DURING);
@@ -1253,7 +1259,11 @@ impl Worker {
 
     /// Save what changed: before a call runs, and after it.
     fn save(&mut self, whole: bool) {
+        let context = (self.transcript.tokens(), self.transcript.context());
         let mut b = self.agent.book();
+        if b.state.turns > 0 {
+            b.context = Some(context);
+        }
         b.state.folder = self.ctx.opts.code.as_ref().and_then(|t| t.left_in()).map(|f| f.to_string_lossy().into_owned());
         let Book { state, store, .. } = &mut *b;
         store.save(&mut self.transcript, state, whole);
@@ -2341,6 +2351,7 @@ mod tests {
         let log = h.shared.lock().log().iter().map(|e| (e.agent.clone(), e.text.clone())).collect::<Vec<_>>();
         assert!(log.iter().any(|(a, t)| a.as_deref() == Some("greeter") && t.contains("echo hello")), "{log:?}");
         assert!(h.agent_log("greeter").iter().any(|e| e.kind == Kind::Look), "its turns are only in its own");
+        assert!(h.shared.lock().agents[0].context.is_some_and(|(used, most)| 0 < used && used < most));
         assert_eq!(h.shared.lock().agents[0].doing, Doing::Ended(Status::Finished));
         over(dir, h, link);
     }
@@ -2601,8 +2612,8 @@ mod tests {
         held.store(true, Ordering::SeqCst);
         result(&link, "a", Status::Failed);
         until("b has it", || hub.on_screen().is_some_and(|(name, _)| name == "b"));
-        let log: Vec<String> = h.shared.lock().log().iter().map(|e| e.text.clone()).collect();
-        assert!(log.contains(&"a has the computer · reading a list".to_string()) && log.contains(&"b has the computer · prices".to_string()), "{log:?}");
+        let log: Vec<String> = h.shared.lock().log().iter().map(|e| format!("{}: {}", e.agent.as_deref().unwrap_or(""), e.text)).collect();
+        assert!(log.contains(&"a: has the computer · reading a list".to_string()) && log.contains(&"b: has the computer · prices".to_string()), "{log:?}");
         // The main agent takes it, and gives it back.
         hub.main_acts("you asked for a song");
         assert_eq!((hub.on_screen(), h.shared.lock().computer.clone().unwrap().agent), (None, None));
