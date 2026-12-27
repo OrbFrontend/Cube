@@ -10,8 +10,10 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use platform::files::Touched;
+use platform::sandbox::Plan;
 use serde_json::{Value, json};
 
 use crate::tools::visible;
@@ -74,12 +76,16 @@ type Item = (PathBuf, Option<(usize, usize)>);
 
 impl Files {
     /// `touched` by `cmd`, with paths as seen from `folder`, where it worked.
-    pub fn new(touched: Result<Touched, String>, cmd: &str, folder: &Path) -> Self {
+    /// `held`: the work folder of a command that was held to a plan, and the
+    /// plan of one without needs. That folder is then the only repository to
+    /// ask git about, and git is held to the plan. None: git is asked about the
+    /// repository around `folder`.
+    pub fn new(touched: Result<Touched, String>, cmd: &str, folder: &Path, held: Option<(&Path, &Plan)>) -> Self {
         let home = std::env::home_dir().filter(|h| h.parent().is_some());
-        Self::of(touched, cmd, folder, home.as_deref())
+        Self::of(touched, cmd, folder, home.as_deref(), held)
     }
 
-    fn of(touched: Result<Touched, String>, cmd: &str, folder: &Path, home: Option<&Path>) -> Self {
+    fn of(touched: Result<Touched, String>, cmd: &str, folder: &Path, home: Option<&Path>, held: Option<(&Path, &Plan)>) -> Self {
         let t = match touched {
             Ok(t) => t,
             Err(why) => {
@@ -88,7 +94,8 @@ impl Files {
             }
         };
         let changes = t.changed.iter().map(|(p, _)| p).chain(&t.created).chain(&t.deleted);
-        let project = Project::of(folder, &changes.filter(|p| !is_quiet(p, home)).collect::<Vec<_>>());
+        let project = Project::of(folder, &changes.filter(|p| !is_quiet(p, home)).collect::<Vec<_>>(), held);
+        let instructions = t.created.iter().any(|p| p.file_name().is_some_and(|n| n == "AGENTS.md") && project.has(p));
         let short = |p: &Path| short(p, folder, home);
         let bare = |paths: Vec<PathBuf>| paths.into_iter().map(|p| (p, None)).collect::<Vec<Item>>();
         let (mut edits, mut rest, mut log) = (Draft::default(), Draft::default(), serde_json::Map::new());
@@ -109,6 +116,9 @@ impl Files {
             log.insert(what.into(), json!(paths));
             edits.add(what, ours, None, &short);
             rest.add(what, others, read.then_some(cmd), &short);
+        }
+        if instructions {
+            edits.parts.push("a new AGENTS.md is followed in later sessions".into());
         }
         if quiet_changes > 0 {
             rest.parts.push(format!("{quiet_changes} changed in .git and caches"));
@@ -133,14 +143,15 @@ struct Project<'a> {
 
 impl<'a> Project<'a> {
     /// The one `folder` is in, of which `changes` may be a part.
-    fn of(folder: &'a Path, changes: &[&PathBuf]) -> Self {
+    fn of(folder: &'a Path, changes: &[&PathBuf], held: Option<(&Path, &Plan)>) -> Self {
         let alone = Self { root: folder, ignored: HashSet::new() };
-        let Some(root) = folder.ancestors().find(|d| d.join(".git").exists()) else { return alone };
+        let known = |d: &&Path| held.map_or_else(|| d.join(".git").exists(), |(w, _)| *d == w && d.join(".git").exists());
+        let Some(root) = folder.ancestors().find(known) else { return alone };
         let inside: Vec<&Path> = changes.iter().map(|p| p.as_path()).filter(|p| p.starts_with(root)).collect();
         if inside.is_empty() {
             return alone;
         }
-        let ignored = ignored(root, &[&[folder], &inside[..]].concat()).unwrap_or_default();
+        let ignored = ignored(root, &[&[folder], &inside[..]].concat(), held.map(|h| h.1)).unwrap_or_default();
         if ignored.contains(folder.as_os_str().as_encoded_bytes()) { alone } else { Self { root, ignored } }
     }
 
@@ -149,22 +160,55 @@ impl<'a> Project<'a> {
     }
 }
 
+/// How long git may take to say what it ignores.
+const GIT: Duration = Duration::from_secs(1);
+
 /// Those of `paths` that the repository at `root` tells git to ignore. None
-/// where git isn't installed.
-fn ignored(root: &Path, paths: &[&Path]) -> Option<HashSet<Vec<u8>>> {
-    let mut git = Command::new("git");
-    git.arg("-C").arg(root).args(["check-ignore", "--no-index", "--stdin", "-z"]);
-    let mut git = git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let (mut to, mut from, mut out) = (git.stdin.take()?, git.stdout.take()?, vec![]);
+/// where git isn't installed, or doesn't answer: what it reads there, its
+/// settings too, may be a command's, and a pipe named `.gitignore` never ends.
+fn ignored(root: &Path, paths: &[&Path], plan: Option<&Plan>) -> Option<HashSet<Vec<u8>>> {
+    let mut git = git(root, plan)?;
+    git.env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut git, 0);
+    let mut child = git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let (mut to, from) = (child.stdin.take()?, child.stdout.take()?);
     let asked = paths.iter().flat_map(|p| [p.as_os_str().as_encoded_bytes(), b"\0"]).collect::<Vec<_>>().concat();
-    // At once: it answers while it reads, and either pipe can fill up.
-    std::thread::scope(|s| {
-        s.spawn(move || to.write_all(&asked));
-        from.read_to_end(&mut out)
-    })
-    .ok()?;
-    let _ = git.wait();
-    Some(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+    // At once: it answers while it reads, and either pipe can fill up. On
+    // threads of their own, as a program that git left behind can hold them.
+    let most = 2 * asked.len() as u64;
+    std::thread::spawn(move || to.write_all(&asked));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = vec![];
+        let read = from.take(most).read_to_end(&mut out);
+        let _ = tx.send(read.map(|_| out));
+    });
+    let out = rx.recv_timeout(GIT);
+    #[cfg(target_os = "linux")]
+    crate::tools::stop_namespace(child.id() as i32);
+    // SAFETY: a plain call. The group is the child's own, which wasn't waited for.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Some(out.ok()?.ok()?.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
+/// `git check-ignore`, held to `plan` where there is one.
+fn git(root: &Path, plan: Option<&Plan>) -> Option<Command> {
+    const ASK: [&str; 7] = ["git", "-c", "core.fsmonitor=false", "check-ignore", "--no-index", "--stdin", "-z"];
+    #[cfg(target_os = "linux")]
+    if let Some(plan) = plan {
+        let plan = crate::access::for_git(plan, root);
+        return platform::sandbox::command(Some(&plan), &ASK.map(Into::into), root).ok().map(|b| b.command);
+    }
+    let _ = plan;
+    let mut git = Command::new(ASK[0]);
+    git.args(&ASK[1..]).current_dir(root);
+    Some(git)
 }
 
 /// Whether `cmd` has the file's name in it, as a word of its own.
@@ -266,7 +310,7 @@ mod tests {
     }
 
     fn files(t: Touched) -> Files {
-        Files::of(Ok(t), "cd ~/work; cat a.rs $(ls x*)", Path::new("/h/me/work"), Some(Path::new("/h/me")))
+        Files::of(Ok(t), "cd ~/work; cat a.rs $(ls x*)", Path::new("/h/me/work"), Some(Path::new("/h/me")), None)
     }
 
     fn line(s: &Option<Shown>) -> &str {
@@ -346,7 +390,7 @@ mod tests {
         std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
         let build = || (0..60).map(|i| repo.join(format!("target/x/{i}"))).chain(["/elsewhere/t".into()]);
         let touched = || Touched { changed: vec![(repo.join("zoo.md"), Some((3, 1)))], created: build().chain([repo.join("src/new.rs")]).collect(), ..Touched::default() };
-        let seen = |from: &str| Files::of(Ok(touched()), "make", &repo.join(from), None);
+        let seen = |from: &str| Files::of(Ok(touched()), "make", &repo.join(from), None, None);
         let f = seen("");
         assert_eq!((line(&f.edits), line(&f.rest)), ("changed zoo.md +3 -1 · created src/new.rs", "created /elsewhere/t, 60 in target/x/"));
         assert_eq!(f.log["created"][0], json!(repo.join("src/new.rs")), "kept in the audit log");

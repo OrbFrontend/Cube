@@ -81,12 +81,13 @@ pub struct Config {
     /// Older configs: the shell tool's switch.
     #[serde(rename = "code_tools", skip_serializing)]
     pub legacy_shell: Option<bool>,
-    /// Approval policy for action batches and shell commands.
-    #[serde(rename = "ask_before")]
-    pub approval_policy: crate::agent::ApprovalPolicy,
-    /// Older configs: `true` meant ask before every action.
-    #[serde(rename = "ask_every_action", skip_serializing)]
-    pub legacy_ask_every: Option<bool>,
+    /// Ask before each shell command where not all they do can be limited
+    /// (Windows). Elsewhere `shell_access` alone says what is asked about.
+    pub ask_commands: bool,
+    /// What shell commands may do: a level for each privilege (`access`).
+    pub shell_access: crate::access::Levels,
+    /// What is open to them besides.
+    pub shell_also: crate::access::Also,
     /// Older configs: standing instructions, now the first thing you said.
     #[serde(rename = "brief", skip_serializing)]
     pub legacy_brief: Option<String>,
@@ -145,8 +146,9 @@ impl Default for Config {
             legacy_whole_screen: None,
             tools: BTreeMap::new(),
             legacy_shell: None,
-            approval_policy: Default::default(),
-            legacy_ask_every: None,
+            ask_commands: true,
+            shell_access: Default::default(),
+            shell_also: Default::default(),
             legacy_brief: None,
             quiet_secs: 1.5,
             min_look_secs: 3.0,
@@ -431,6 +433,26 @@ impl Config {
         c
     }
 
+    /// What shell commands may do with these settings. `granted`: what you
+    /// allowed for the session.
+    pub fn access(&self, granted: std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::access::Access {
+        let in_use = [Role::Cube, Role::Agents].map(|r| self.key_of(r).0);
+        crate::access::Access {
+            levels: self.shell_access.clone(),
+            also: self.shell_also.clone(),
+            asks_each: self.ask_commands && !crate::access::all_limited(),
+            granted,
+            works_in: crate::tools::launched(),
+            keys: self.api_keys.values().cloned().chain(in_use).chain([self.speech_key.clone()]).filter(|k| !k.trim().is_empty()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Whether commands may do the same with `other`.
+    pub fn same_access(&self, other: &Self) -> bool {
+        self.ask_commands == other.ask_commands && self.shell_access == other.shell_access && self.shell_also == other.shell_also
+    }
+
     /// What a provider can refuse: the endpoint, the key and the model.
     pub(crate) fn line(&self, role: Role) -> (String, String, String) {
         (self.endpoint_of(role), self.key_of(role).0, self.model_of(role))
@@ -503,7 +525,7 @@ impl Config {
         std::fs::read(path()).ok().and_then(|b| Self::parse(&b)).unwrap_or_default()
     }
 
-    fn parse(json: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(json: &[u8]) -> Option<Self> {
         let mut c: Self = serde_json::from_slice(json).ok()?;
         if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
             let e = c.endpoint();
@@ -518,9 +540,6 @@ impl Config {
         }
         if c.legacy_whole_screen.take() == Some(true) {
             c.scope = crate::agent::Scope::Displays;
-        }
-        if c.legacy_ask_every.take() == Some(true) {
-            c.approval_policy = crate::agent::ApprovalPolicy::Every;
         }
         Some(c)
     }
@@ -795,7 +814,6 @@ fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::ApprovalPolicy;
 
     #[test]
     fn request_options_per_endpoint_and_model() {
@@ -813,18 +831,14 @@ mod tests {
         assert!(c.request_options.is_empty());
     }
 
+    /// Where not all is limited, Cube asks before each command until you say otherwise.
     #[test]
-    fn ask_before_reads_old_and_new_configs() {
-        assert_eq!(Config::parse(br#"{"ask_every_action": true}"#).unwrap().approval_policy, ApprovalPolicy::Every);
-        assert_eq!(Config::parse(br#"{"ask_every_action": false}"#).unwrap().approval_policy, ApprovalPolicy::Effects);
-        assert_eq!(Config::parse(br#"{"ask_before": "never"}"#).unwrap().approval_policy, ApprovalPolicy::Never);
-        let c = Config { approval_policy: ApprovalPolicy::Never, ..Config::default() };
-        let json = serde_json::to_string(&c).unwrap();
-        assert!(json.contains(r#""ask_before":"never""#) && !json.contains("ask_every_action"));
-        assert_eq!(Config::parse(json.as_bytes()).unwrap(), c);
-        assert!(!ApprovalPolicy::Never.requires_approval(&["send".into()]));
-        assert!(ApprovalPolicy::Effects.requires_approval(&["send".into()]) && !ApprovalPolicy::Effects.requires_approval(&[]));
-        assert!(ApprovalPolicy::Every.requires_approval(&[]));
+    fn commands_without_limits_ask_first() {
+        let asks = |json: &[u8]| Config::parse(json).unwrap().access(Default::default()).asks_always();
+        let some = !crate::access::all_limited();
+        assert_eq!(asks(b"{}"), some);
+        assert_eq!(asks(br#"{"ask_before": "never"}"#), some, "an older Cube's setting, for more than commands");
+        assert!(!asks(br#"{"ask_commands": false}"#));
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub fn run() -> Result<(), String> {
     r.play(State::Watching, "a reply", 4);
     r.faces();
 
-    r.cube.shared.lock().pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send in Mail? (a rehearsal: nothing happens)".into(), agent: None });
+    r.cube.shared.lock().pending = Some(Approval { id: 1, scope: ApprovalScope::ShellCommand, question: "Run this shell command?\ncargo test (a rehearsal: nothing happens)".into(), agent: None });
     r.start(State::Approval, "an approval · answer it on the pet, and leave the pointer there");
     let answer = r.wait(PATIENCE, |c| matches!(c, Cmd::Answer(1, _)));
     r.cube.shared.lock().pending = None;

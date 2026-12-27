@@ -16,6 +16,7 @@ mod update;
 mod voice;
 
 use cube_core::config::Role;
+use cube_core::access::{self, Privilege};
 use cube_core::{agent, ambient, clock, config, sessions, tools};
 #[cfg(not(target_os = "macos"))]
 use cube_core::os;
@@ -50,9 +51,9 @@ Task options
   --screen                   Capture one full display at a time
   --allow-cursor             Let Cube borrow your pointer
   --model ID                 Set the model ID
-  --approve effects|all|none Approve flagged batches (default), every batch, or run automatically.
-                             none also allows enabled shell commands.
   --code                     Enable shell commands
+  --allow LIST               Grant shell permissions for this task, e.g. --allow read,network
+                             Choose from write, read, network, desktop and env.
   --workdir DIR              Start shell commands in DIR, not the current directory
   --steps N                  Limit model turns (default 15)
   --save DIR                 Save task screenshots
@@ -127,7 +128,12 @@ const START: &str = "  1. Run cube setup to check what Cube can reach.";
 const PLATFORM_USAGE: &str = r#"
 
 Windows setup
-  cube setup                 Check accessibility, capture, input, and the shell"#;
+  cube setup                 Check accessibility, capture, input, and the shell
+  cube permissions           List the files and folders whose permissions have entries
+                             of Cube's, which open them to its shell commands only
+  cube permissions --remove [PATH...]
+                             Take the entries off, off all of them or off PATH.
+                             Do this before you delete Cube."#;
 
 #[cfg(target_os = "macos")]
 const START: &str = "  1. Allow your terminal app in System Settings › Privacy & Security under\n     Accessibility, Screen Recording and Input Monitoring.";
@@ -300,6 +306,8 @@ fn run() -> Result<(), String> {
         }
         #[cfg(not(target_os = "macos"))]
         "setup" => a.done().and_then(|_| setup()),
+        #[cfg(windows)]
+        "permissions" => permissions(a),
         #[cfg(target_os = "linux")]
         "grant-capture" => a.done().and_then(|_| grant_capture()),
         #[cfg(target_os = "linux")]
@@ -461,7 +469,7 @@ impl Echo {
             if let Some(a) = &s.pending {
                 self.printed.store(a.id, Ordering::SeqCst);
                 let mins = ambient::APPROVAL_TIMEOUT.as_secs() / 60;
-                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, a.scope.terminal_choices());
+                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, ambient::CHOICES.map(|(key, label)| format!("[{key}] {label}")).join("  "));
             }
             self.asked = s.pending.clone();
         }
@@ -479,13 +487,8 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     let allow_cursor = a.flag("--allow-cursor");
     let screen = a.flag("--screen");
     let save_dir = a.opt("--save")?.map(std::path::PathBuf::from);
-    let approval_policy = match a.opt("--approve")?.as_deref() {
-        None | Some("effects") => agent::ApprovalPolicy::Effects,
-        Some("all") => agent::ApprovalPolicy::Every,
-        Some("none") => agent::ApprovalPolicy::Never,
-        Some(other) => return Err(format!("--approve {other}: expected effects, all or none")),
-    };
     let code_on = a.flag("--code");
+    let allow = a.opt("--allow")?;
     let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from);
     let model = a.opt("--model")?;
     let max_turns = a.num("--steps")?.unwrap_or(15);
@@ -502,13 +505,32 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     if let Some(e) = cfg.not_ready() {
         return Err(e);
     }
+    let mut levels = cfg.shell_access.clone();
+    if let Some(list) = &allow {
+        if !code_on {
+            return Err("Use --code to enable shell commands before using --allow.".into());
+        }
+        for name in list.split(',').map(str::trim) {
+            let Some(p) = Privilege::ALL.into_iter().find(|p| access::name(*p) == name) else {
+                return Err(format!("--allow {name}: expected {}", Privilege::ALL.map(access::name).join(", ")));
+            };
+            levels.set(p, access::Level::Allow);
+        }
+    }
+    for note in levels.notes.iter().chain(&cfg.shell_also.notes).filter(|_| code_on) {
+        eprintln!("Shell access · {note}");
+    }
+    let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
     let code = if code_on {
         let start = match workdir {
             Some(d) => Some(std::fs::create_dir_all(&d).and_then(|()| std::path::absolute(&d)).map_err(|e| format!("--workdir {}: {e}", d.display()))?),
             None => tools::launched(),
         };
         let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
-        Some(tools::Tools::new(scratch, approval_policy == agent::ApprovalPolicy::Never)?.starting_in(start))
+        let asks = console.clone();
+        let ask_host: access::AskHost = std::sync::Arc::new(move |q, over| asks.choose_until(q, &ambient::CHOICES, over));
+        let access = access::Access { levels, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(std::sync::Arc::default()) };
+        Some(tools::Tools::new(scratch, false)?.with(access).starting_in(start))
     } else {
         None
     };
@@ -516,8 +538,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
     }
-    let opts = agent::Options { allow_cursor, approval_policy, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
-    let console = std::sync::Arc::new(agent::Terminal { home: agent::home_pid() });
+    let opts = agent::Options { allow_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: std::sync::Arc::new(guard) };
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {
@@ -691,6 +712,38 @@ fn ocr(a: Args) -> Result<(), String> {
     }
     eprintln!("{} marks in {} ms", marks.len(), t.elapsed().as_millis());
     Ok(())
+}
+
+/// What Cube added to the permissions of files and folders, listed or taken off.
+#[cfg(windows)]
+fn permissions(mut a: Args) -> Result<(), String> {
+    let remove = a.flag("--remove");
+    a.no_options()?;
+    let own = config::dir();
+    if !remove {
+        a.done()?;
+        let all = access::opened(&own);
+        all.iter().for_each(|p| println!("{}", p.display()));
+        if all.is_empty() {
+            println!("Cube has not changed the permissions of any files or folders.");
+        }
+        return Ok(());
+    }
+    let named = a.rest.iter().map(|p| platform::sandbox::canonical(p.as_ref()).or_else(|_| std::path::absolute(p)).map_err(|e| format!("{p}: {e}")));
+    let named = named.collect::<Result<Vec<_>, _>>()?;
+    let done = access::restore(&own, &if named.is_empty() { access::opened(&own) } else { named }, &|| false);
+    let mut failed = 0;
+    for (p, result) in &done {
+        match result {
+            Ok(true) => println!("{} {}", os::YES, p.display()),
+            Ok(false) => println!("- {} isn't there any more. If you moved it, name its new place after --remove", p.display()),
+            Err(e) => {
+                failed += 1;
+                println!("{} {e}", os::NO);
+            }
+        }
+    }
+    if failed > 0 { Err(format!("{failed} of {} could not be done", done.len())) } else { Ok(()) }
 }
 
 /// `cube setup`: switch on what Cube needs (KDE may show dialogs).
@@ -955,9 +1008,9 @@ mod tests {
         let news = echo.news(&s);
         assert_eq!(news.lines().count(), 500, "only what's still in the log");
         assert!(news.lines().next().unwrap().ends_with(" 100") && !news.contains(" one"));
-        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ActionBatch, question: "Click Send?".into(), agent: None });
+        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
         let asked = echo.news(&s);
-        assert!(asked.contains("Click Send?\n[y] Allow once  [n] Decline\nRequest expires after 2 min"), "{asked}");
+        assert!(asked.contains("Run ls?\n[y] Allow once  [s] Allow all shell requests this session  [n] Decline\nRequest expires after 2 min"), "{asked}");
         assert_eq!(echo.news(&s), "");
         s.pending = None;
         s.state = State::Question("Which one?".into());

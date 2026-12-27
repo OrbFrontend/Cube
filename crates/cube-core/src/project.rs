@@ -20,14 +20,23 @@ pub(crate) struct Project {
     pub notes: Vec<String>,
 }
 
-/// The instructions for `folder`, blacked out by the security rules.
-pub(crate) fn read(folder: &Path, guard: &Guard) -> Project {
+/// The instructions for `folder`, blacked out by the security rules. A file
+/// that is a link came with the project, and could lead to anything of yours:
+/// `may_read` says whether that is open.
+pub(crate) fn read(folder: &Path, guard: &Guard, may_read: &dyn Fn(&Path) -> bool) -> Project {
     let mut notes = vec![];
     let mut text = String::new();
     let mut left = MAX;
     for f in &files(folder) {
         let shown = crate::tools::visible(&f.to_string_lossy());
-        match contents(f, &mut left) {
+        let at = f.canonicalize().unwrap_or_else(|_| f.clone());
+        #[cfg(windows)]
+        let at = platform::shell::plain_path(&at);
+        if at != *f && !may_read(&at) {
+            notes.push(format!("Not following {shown}: it leads to {}, which is closed to commands", crate::tools::visible(&at.to_string_lossy())));
+            continue;
+        }
+        match contents(&at, &mut left) {
             Ok(t) if t.is_empty() => {}
             Ok(t) => {
                 text.push_str(&format!("\n--- {shown}\n{}\n", guard.scrub(&t).0));
@@ -46,7 +55,7 @@ pub(crate) fn read(folder: &Path, guard: &Guard) -> Project {
 
 /// The instruction files for `folder`, the closest last. Without a repository
 /// only its own: the folders above may be anyone's.
-fn files(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn files(folder: &Path) -> Vec<PathBuf> {
     let Ok(folder) = folder.canonicalize() else { return vec![] };
     #[cfg(windows)]
     let folder = platform::shell::plain_path(&folder);
@@ -60,7 +69,7 @@ fn files(folder: &Path) -> Vec<PathBuf> {
 /// A file's text, of which at most `left` bytes, and what that leaves.
 fn contents(file: &Path, left: &mut usize) -> std::io::Result<String> {
     let mut bytes = vec![];
-    std::fs::File::open(file)?.take(*left as u64 + 1).read_to_end(&mut bytes)?;
+    crate::access::open_there(file)?.take(*left as u64 + 1).read_to_end(&mut bytes)?;
     let cut = bytes.len() > *left;
     bytes.truncate(*left);
     // Not in the middle of a character.
@@ -107,7 +116,7 @@ mod tests {
     }
 
     fn read_in(folder: &Path) -> Project {
-        read(folder, &Guard::new(&crate::config::Config::default().rules()))
+        read(folder, &Guard::new(&crate::config::Config::default().rules()), &|_| false)
     }
 
     #[test]
@@ -140,5 +149,18 @@ mod tests {
         assert_eq!(read.text.matches("[Cut here").count(), 2, "both say so");
         std::fs::write(p.repo.join(FILE), "the key is sk-0123456789abcdefghijklmn").unwrap();
         assert!(read_in(&p.repo).text.contains("the key is [redacted]"));
+    }
+
+    /// One that is a link could show the model any file of yours.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_followed_only_to_what_is_open() {
+        let p = Place::new("link");
+        std::fs::write(p.dir.join("secret"), "the secret").unwrap();
+        std::os::unix::fs::symlink(p.dir.join("secret"), p.repo.join(FILE)).unwrap();
+        let closed = read_in(&p.repo);
+        assert!(closed.text.is_empty() && closed.notes[0].starts_with("Not following"), "{:?}", closed.notes);
+        let open = read(&p.repo, &Guard::new(&crate::config::Config::default().rules()), &|at| at == p.dir.join("secret"));
+        assert!(open.text.contains("the secret"));
     }
 }

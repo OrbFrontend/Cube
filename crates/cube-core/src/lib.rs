@@ -4,6 +4,7 @@
 //! that the engine, at the `ambient::Link` end, reads. A task reports and
 //! asks through an `agent::Console`.
 
+pub mod access;
 mod ahead;
 pub mod agent;
 pub mod ambient;
@@ -18,7 +19,14 @@ mod holds;
 pub mod images;
 pub mod os;
 mod project;
+// Windows can't make a command go through it.
+#[cfg_attr(windows, allow(dead_code))]
+mod proxy;
 mod repeats;
+#[cfg(all(test, unix))]
+mod sandbox_tests;
+#[cfg(all(test, windows))]
+mod sandbox_tests_windows;
 pub mod security;
 pub mod sessions;
 pub mod subagent;

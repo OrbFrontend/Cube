@@ -1,6 +1,6 @@
-//! The shell tool on Windows: Windows PowerShell, run as the user, so a
-//! command reads and writes whatever the user can. It used to run in an
-//! AppContainer (lab 20) that could write only in the work dir; models were
+//! The shell tool on Windows: Windows PowerShell, run as the user and held to
+//! a `Plan` (`sandbox`). It used to run in an AppContainer (lab 20) that could
+//! write only in the work dir, without a way to ask for more: models were
 //! asked to write elsewhere and couldn't (lab 56).
 //! A job object holds the whole process tree, so a timeout (or Cube quitting)
 //! ends every process the command started.
@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,19 +16,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+    JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
 use cube_frame::output::{self, Text, settle_lines};
+pub use cube_frame::sandbox::plain as plain_path;
 
+use crate::sandbox::{self, Limited, Plan};
 use crate::win::wide;
 
 #[derive(Debug)]
@@ -118,12 +124,13 @@ fn command_line(script: &str) -> String {
 struct ScriptFile(PathBuf);
 
 impl ScriptFile {
-    fn new(script: &str) -> std::io::Result<Self> {
+    /// `dir`: a temporary folder that the command can read.
+    fn new(script: &str, dir: &Path) -> std::io::Result<Self> {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let name = format!("cube-command-{}-{since}-{}.ps1", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        // The user's own temporary folder. Never through a file already there.
-        let path = std::env::temp_dir().join(name);
+        // Never through a file already there.
+        let path = dir.join(name);
         let mut f = File::create_new(&path)?;
         let file = Self(path);
         // PowerShell takes its exit code from the last statement, which is
@@ -147,13 +154,13 @@ impl Drop for ScriptFile {
 /// What to start for `cmd`, and the file to keep until it has ended if the
 /// command is too long for the line: base64 of UTF-16 makes it 2.7 times as
 /// long, so about 12,000 characters fill it.
-fn launch(cmd: &str) -> Result<(String, Option<ScriptFile>), String> {
+fn launch(cmd: &str, dir: &Path) -> Result<(String, Option<ScriptFile>), String> {
     let script = format!("{PRELUDE}{cmd}");
     let line = command_line(&script);
     if line.encode_utf16().count() < LINE_MAX {
         return Ok((line, None));
     }
-    let file = ScriptFile::new(&script).map_err(|e| format!("Could not write the command to a file, as its length needs: {e}"))?;
+    let file = ScriptFile::new(&script, dir).map_err(|e| format!("Could not write the command to a file, as its length needs: {e}"))?;
     Ok((command_line(&file.command()), Some(file)))
 }
 
@@ -219,21 +226,51 @@ fn unescape_clixml(s: &str) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// `C:\dir` for `\\?\C:\dir`, the verbatim form `canonicalize` gives: as a
-/// current directory, cmd falls back to the Windows folder.
-pub fn plain_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => p.to_path_buf(),
+/// End all that is in `job`. A process that was told to end can still run for
+/// a moment, and what it is held to mustn't go before it does.
+fn end(job: HANDLE) {
+    // SAFETY: `job` is open, and the struct is the one the class has.
+    unsafe {
+        let _ = TerminateJobObject(job, 1);
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            let mut now = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let asked = QueryInformationJobObject(Some(job), JobObjectBasicAccountingInformation, (&raw mut now).cast(), size_of_val(&now) as u32, None);
+            if asked.is_err() || now.ActiveProcesses == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
-/// Run a PowerShell command in `workdir` until it ends, the timeout passes
-/// or `halt` holds.
-pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
+/// What a limited command's processes can't do to your desktop, whichever
+/// they are on.
+const APART: JOB_OBJECT_UILIMIT = JOB_OBJECT_UILIMIT(
+    JOB_OBJECT_UILIMIT_HANDLES.0
+        | JOB_OBJECT_UILIMIT_READCLIPBOARD.0
+        | JOB_OBJECT_UILIMIT_WRITECLIPBOARD.0
+        | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS.0
+        | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS.0
+        | JOB_OBJECT_UILIMIT_GLOBALATOMS.0
+        | JOB_OBJECT_UILIMIT_DESKTOP.0
+        | JOB_OBJECT_UILIMIT_EXITWINDOWS.0,
+);
+
+/// Run a PowerShell command in `workdir`, held to `plan`, until it ends, the
+/// timeout passes or `halt` holds. Without a plan it is held to nothing. The
+/// first one in a folder with a lot in it starts late (`grants`): that isn't
+/// part of its time. Err: it didn't run.
+pub fn run(plan: Option<&Plan>, cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool) -> Result<Output, String> {
     let workdir = &plain_path(workdir);
-    let (line, _script) = launch(cmd)?;
+    let temp = plan.and_then(|p| p.env.iter().find(|(k, _)| k.eq_ignore_ascii_case("TEMP"))).map_or_else(std::env::temp_dir, |(_, v)| v.into());
+    let (line, _script) = launch(cmd, &temp)?;
+    // Until the end: it goes after the job, whichever way this returns.
+    let held = match plan.map(|p| sandbox::hold(p, halt)).transpose()? {
+        Some(None) => return Ok(Output { code: None, halted: true, stdout: Text::default(), stderr: Text::default() }),
+        held => held.flatten(),
+    };
+    let limited: Option<&Limited> = held.as_ref().and_then(|h| h.limited.as_ref());
     // One job for the whole tree: a timeout ends every process it started.
     let job = unsafe { CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("job: {e}"))? };
     let (out_r, out_w) = pipe()?;
@@ -255,20 +292,20 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
         si.StartupInfo.hStdError = err_w;
         si.lpAttributeList = attrs;
         let mut line = wide(&line);
+        let line = Some(PWSTR(line.as_mut_ptr()));
         let dir = wide(&workdir.to_string_lossy());
+        let dir = PCWSTR(dir.as_ptr());
+        let mut desktop = limited.map(|l| l.desktop.name.clone());
+        if let Some(name) = &mut desktop {
+            si.StartupInfo.lpDesktop = PWSTR(name.as_mut_ptr());
+        }
+        let env = held.as_ref().map(|h| h.env.as_ptr().cast::<c_void>());
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED;
         let mut pi = PROCESS_INFORMATION::default();
-        let r = CreateProcessW(
-            None,
-            Some(PWSTR(line.as_mut_ptr())),
-            None,
-            None,
-            true,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            None,
-            PCWSTR(dir.as_ptr()),
-            &si.StartupInfo,
-            &mut pi,
-        );
+        let r = match limited {
+            Some(l) => CreateProcessAsUserW(Some(HANDLE(l.token.as_raw_handle())), None, line, None, None, true, flags, env, dir, &si.StartupInfo, &mut pi),
+            None => CreateProcessW(None, line, None, None, true, flags, env, dir, &si.StartupInfo, &mut pi),
+        };
         DeleteProcThreadAttributeList(attrs);
         // The child has its own copies now; closing ours lets the pipes end with it.
         let _ = CloseHandle(out_w);
@@ -285,13 +322,15 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
         let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim as *const _ as *const c_void, size_of_val(&lim) as u32);
+        let apart = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: APART };
+        let kept_apart = if limited.is_some() { SetInformationJobObject(job, JobObjectBasicUIRestrictions, (&raw const apart).cast(), size_of_val(&apart) as u32) } else { Ok(()) };
         // Outside the job nothing could stop it: it hasn't run yet, so don't let it.
-        if let Err(e) = AssignProcessToJobObject(job, started.hProcess) {
+        if let Err(e) = kept_apart.and_then(|()| AssignProcessToJobObject(job, started.hProcess)) {
             let _ = TerminateProcess(started.hProcess, 1);
             for h in [started.hThread, started.hProcess, job] {
                 let _ = CloseHandle(h);
             }
-            return Err(format!("Could not put the command in a job, so it was not run: {e}"));
+            return Err(format!("Could not put the command in a job: {e}"));
         }
         ResumeThread(started.hThread);
         // Waited in slices, so a halt stops it as soon as a timeout would.
@@ -310,7 +349,8 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
                 break None;
             }
         };
-        // Closing the job ends anything the command left running.
+        // With anything the command left running.
+        end(job);
         let _ = CloseHandle(job);
         let _ = CloseHandle(started.hThread);
         let _ = CloseHandle(started.hProcess);
@@ -319,18 +359,31 @@ pub fn run(cmd: &str, workdir: &Path, timeout: Duration, halt: &dyn Fn() -> bool
     Ok(Output { code, halted, stdout: to.join().unwrap_or_default().map(settle_lines), stderr: plain(te.join().unwrap_or_default()).map(settle_lines) })
 }
 
-/// For `cube setup`: Windows PowerShell starts and writes in a work dir.
-pub fn check() -> Result<(), String> {
-    let dir = std::env::temp_dir().join(format!("cube-shell-check-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let r = run("Set-Content probe.txt ok; Get-Content probe.txt", &dir, Duration::from_secs(30), &|| false);
+/// For `cube setup`: Windows PowerShell starts and writes in a work dir, and
+/// in the sandbox only there.
+pub fn check(limited: bool) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("cube-shell-check-{}-{limited}", std::process::id()));
+    std::fs::create_dir_all(dir.join("work")).map_err(|e| e.to_string())?;
+    let r = sandbox::canonical(&dir).map_err(|e| e.to_string()).and_then(|dir| {
+        let work = dir.join("work");
+        let temp = |k: &std::ffi::OsString| ["TEMP", "TMP"].iter().any(|t| k.eq_ignore_ascii_case(t));
+        let env = std::env::vars_os().filter(|(k, _)| !temp(k)).chain([("TEMP".into(), work.clone().into())]).collect();
+        let mut plan = Plan { rest: sandbox::Rest::Public, net: sandbox::Net::On, env, ..Plan::default() };
+        plan.points.insert(work.clone(), sandbox::Point::Real { at: work.clone(), write: true });
+        plan.held.insert(work.clone());
+        // By whole paths: PowerShell doesn't start in a folder it can't see the way to.
+        let at = |name: &str| dir.join(name).display().to_string().replace('\'', "''");
+        let cmd = format!("Set-Content '{0}' ok; Get-Content '{0}'; Set-Content '{1}' no -ErrorAction SilentlyContinue; exit 0", at("work\\probe.txt"), at("outside.txt"));
+        run(limited.then_some(&plan), &cmd, &work, Duration::from_secs(30), &|| false)
+    });
+    let outside = dir.join("outside.txt").exists();
     let _ = std::fs::remove_dir_all(&dir);
     let o = r?;
-    if o.code == Some(0) && o.stdout.head.trim() == "ok" {
-        return Ok(());
+    if o.code != Some(0) || o.stdout.head.trim() != "ok" {
+        let why = o.stderr.head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        return Err(format!("Windows PowerShell failed (exit {:?}): {why}", o.code));
     }
-    let why = o.stderr.head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    Err(format!("Windows PowerShell failed (exit {:?}): {why}", o.code))
+    if limited && outside { Err("A limited command changed a file outside its folder.".into()) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -363,7 +416,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         let cmd = format!("Set-Content f.txt hi; Get-Content f.txt; (Get-Location).Path; cmd /c cd; Set-Content -LiteralPath '{}' there; Write-Error 'boom'", outside.display());
-        let o = run(&cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
+        let o = run(None, &cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
         let wrote = std::fs::read_to_string(&outside);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
@@ -381,7 +434,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cube-shell-halt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let start = Instant::now();
-        let o = run("Start-Sleep 60; 'after'", &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
+        let o = run(None, "Start-Sleep 60; 'after'", &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert!(o.code.is_none() && o.halted && !o.stdout.head.contains("after"), "{o:?}");
@@ -401,14 +454,14 @@ mod tests {
     fn a_long_command_runs_from_a_file() {
         let dir = std::env::temp_dir().join(format!("cube-shell-long-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let sh = |cmd: &str| run(cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
+        let sh = |cmd: &str| run(None, cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
         let text = "caf\u{e9} \u{2713} ".repeat(5_000);
-        let (line, file) = launch(&format!("'{text}'")).unwrap();
+        let (line, file) = launch(&format!("'{text}'"), &std::env::temp_dir()).unwrap();
         let path = file.as_ref().unwrap().0.clone();
         assert!(line.len() < 1_000 && path.exists());
         drop(file);
         assert!(!path.exists());
-        assert!(launch("'short'").unwrap().1.is_none());
+        assert!(launch("'short'", &std::env::temp_dir()).unwrap().1.is_none());
 
         let end = |tail: &str| format!("$t = '{text}'\n{tail}");
         let o = sh(&end("$t.Length; (Get-Location).Path; $t.Substring(0, 6)"));
@@ -420,11 +473,11 @@ mod tests {
         let o = sh(&end("if ("));
         assert!(o.code == Some(1) && !o.stderr.head.is_empty(), "a parse error: {o:?}");
         let start = Instant::now();
-        let o = run(&end("Start-Sleep 60"), &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
+        let o = run(None, &end("Start-Sleep 60"), &dir, Duration::from_secs(90), &|| start.elapsed() > Duration::from_secs(3)).unwrap();
         assert!(o.halted && o.code.is_none(), "{o:?}");
         // The longest command that still fits a line runs, as does the next one.
         let sized = |n: usize| format!("'ok' #{}", "x".repeat(n));
-        let first = (10_000..13_000).find(|n| launch(&sized(*n)).unwrap().1.is_some()).unwrap();
+        let first = (10_000..13_000).find(|n| launch(&sized(*n), &std::env::temp_dir()).unwrap().1.is_some()).unwrap();
         for n in [first - 1, first] {
             let o = sh(&sized(n));
             assert!(o.code == Some(0) && o.stdout.head.trim() == "ok", "{n}: {o:?}");
@@ -452,7 +505,7 @@ Add-Content append '\u{2713}'
 $p = Join-Path (Get-Location) exact; [IO.File]::WriteAllText($p, [IO.File]::ReadAllText($p).Replace('z', '\u{17e}'))
 '\u{2713}' > redirected
 (Get-Content env:CUBE_NOT_SET -ErrorAction SilentlyContinue); (Get-Content env:SystemRoot).Length -gt 0; (Get-Content -Encoding Byte read).Count";
-        let o = run(cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
+        let o = run(None, cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
         let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
         let files = ["edit", "append", "exact", "redirected"].map(read);
         let _ = std::fs::remove_dir_all(&dir);

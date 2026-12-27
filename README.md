@@ -29,9 +29,9 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 2. **Always-on mode**: Cube watches quietly, helps when it's useful, and waits while you're busy
 3. **Talk to it anytime**: type a message in the terminal, or press Ctrl+T and speak. Ctrl+V pastes an image into your message, and so does dropping an image file on the terminal. Cube can say its replies out loud. Type `/` to choose a command: `/compact`, `/clear`, `/cd`, `/rewind`, `/agents`, `/resume`, `/model` or `/help`. Before your first message, `/cd` changes the folder Cube works in: type part of a folder's name to find it. After a reply, the empty message box suggests your next message: press → to use it, or turn **Suggest messages** off in Settings
 4. **Window or screen**: work in the window in front, let Cube switch between your open windows (**Auto window** in Settings; it stops switching when you go to another window yourself, until you write again), or look at a whole display
-5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, risky actions ask first, and security rules black out secrets such as private keys and API tokens before the model sees the screen
-6. **Shell commands**: Cube can run commands too. When enabled, most LLMs usually try this first before touching computer use. On Linux, the activity log shows which files each command changed and read. With it on, Cube can also open image files, which go to your model provider as they are: security rules don't redact them. It also follows the `AGENTS.md` of the project you start it in, from the repository's root down to that folder
-7. **Background agents**: turn on `agents` in Settings › Tools, and Cube can hand tasks to up to four agents that work on their own while it goes on with you. They run shell commands side by side, and take turns on the computer if **Capture scope** is Auto window or Displays. You, then Cube itself, always go first. `/agents` shows what each did and stops one. They use Cube's model, or an endpoint and model of their own (Settings › Subagent model). They cost extra model calls, and use at most 80% of your hourly budget
+5. **You stay in control**: a click or key press stops its actions, a pause key stops Cube, and security rules black out secrets such as private keys and API tokens before the model sees the screen
+6. **Shell commands**: Enable `shell` in **Settings › Tools** to let Cube run commands, open images and follow project instructions in `AGENTS.md`. Images go to your model provider without redaction. On Linux, the activity log lists the files each command read or changed. See [Shell access](#shell-access) for permissions.
+7. **Background agents**: turn on `agents` in Settings › Tools, and Cube can hand tasks to up to four agents that work on their own while it goes on with you. They run shell commands side by side, and take turns on the computer if **Capture scope** is Auto window or Displays. You, then Cube itself, always go first. `/agents` to list the session's agents.
 8. **Ghost cursor**: on macOS and Windows you see where Cube is pointing without losing your own cursor
 9. **Your own frontend**: a desktop pet, a voice assistant or a script can watch and steer Cube over a local socket ([example](examples/README.md)). [`examples/pet`](examples/pet/README.md) is a desktop pet your coding agent can restyle
 10. **Local OCR and speech recognition**: reading the screen and hearing you happen on your machine
@@ -44,9 +44,10 @@ After each action Cube checks whether the screen changed. If nothing happened, i
 4. Measure before building: every change starts as a dated experiment in [lab/](lab/README.md) with numbers
 
 ## Safety
-1. YOLO. Even the shell tool doesn't have a sandbox, it can access the network and read/edit all your files, anywhere.
-2. Don't leave it alone on a machine with data you can't afford to lose.
-3. If you can't be arsed to use a VM, run Cube under a different user account.
+1. The shell has granular sandboxing.
+2. The computer use is free-range, no asking for approvals so watch out.
+3. Don't leave it alone on a machine with data you can't afford to lose.
+4. If you can't be arsed to use a VM, run Cube under a different user account.
 
 ## Requirements
 

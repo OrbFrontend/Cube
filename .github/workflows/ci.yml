@@ -24,6 +24,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The shell's sandbox. With CI set, its tests fail without bubblewrap
+      # instead of passing unrun. Ubuntu 24.04 keeps programs from making user
+      # namespaces, which it needs.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --version && bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 

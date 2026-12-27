@@ -391,6 +391,7 @@ name = "cube-core"
 version = "0.0.0"
 dependencies = [
  "cube-dirs",
+ "cube-http",
  "cube-llm",
  "cube-platform",
  "libc",
@@ -471,6 +472,7 @@ dependencies = [
  "block2",
  "cube-frame",
  "cube-ocr",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-application-services",

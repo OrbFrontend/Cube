@@ -8,6 +8,7 @@ pub mod left;
 pub use cube_ocr as ocr;
 pub use cube_frame::{files, output};
 pub mod overlay;
+pub mod sandbox;
 pub mod screen;
 pub mod session;
 pub mod watch;

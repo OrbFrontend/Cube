@@ -95,6 +95,7 @@ use platform::screen::{self, Frame};
 use platform::{ax, input, overlay, session, watch};
 use serde_json::{Value, json};
 
+use crate::access::{self, Access};
 use crate::sessions::{self, Loaded, Store};
 use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
@@ -655,27 +656,22 @@ pub struct Approval {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalScope {
-    ActionBatch,
+    /// A command, or an image to show the model, where nothing limits commands.
     ShellCommand,
+    /// A command, an image or an agent's folder that needs more than is open.
+    Access,
+    /// A host that a command which is running wants to reach. Its answer goes
+    /// to the hub, whoever's command it is: the engine is waiting for that.
+    Network,
 }
 
-impl ApprovalScope {
-    pub fn choices(self) -> &'static [(char, &'static str)] {
-        match self {
-            Self::ActionBatch => &[('y', "Allow once"), ('n', "Decline")],
-            Self::ShellCommand => &[('y', "Allow once"), ('s', "Allow shell for this session"), ('n', "Decline")],
-        }
-    }
+/// The answers to an approval: the key, and what it does.
+pub const CHOICES: [(char, &str); 3] = [('y', "Allow once"), ('s', "Allow all shell requests this session"), ('n', "Decline")];
 
-    /// `choice` as one of the keys, in any case; None if it isn't one.
-    pub fn key(self, choice: char) -> Option<char> {
-        let c = choice.to_ascii_lowercase();
-        self.choices().iter().any(|&(k, _)| k == c).then_some(c)
-    }
-
-    pub fn terminal_choices(self) -> String {
-        self.choices().iter().map(|(key, label)| format!("[{key}] {label}")).collect::<Vec<_>>().join("  ")
-    }
+/// `choice` as one of the keys, in any case; None if it isn't one.
+pub fn choice_key(choice: char) -> Option<char> {
+    let c = choice.to_ascii_lowercase();
+    CHOICES.iter().any(|&(k, _)| k == c).then_some(c)
 }
 
 /// Why Cube stays in its folder (`Handle::work_in`).
@@ -924,12 +920,12 @@ impl Handle {
     pub fn answer(&self, id: u64, choice: char) -> Result<(), String> {
         let open = self.shared.lock().pending.clone().filter(|a| a.id == id);
         let Approval { scope, agent, .. } = open.ok_or_else(|| format!("approval {id} isn't open"))?;
-        let key = scope.key(choice).ok_or_else(|| {
-            let keys: Vec<String> = scope.choices().iter().map(|(k, _)| format!("{k:?}")).collect();
+        let key = choice_key(choice).ok_or_else(|| {
+            let keys: Vec<String> = CHOICES.iter().map(|(k, _)| format!("{k:?}")).collect();
             format!("the choice must be one of {}", keys.join(", "))
         })?;
         self.agents.you_wrote();
-        if agent.is_some() {
+        if agent.is_some() || scope == ApprovalScope::Network {
             self.agents.answer(id, key);
             return Ok(());
         }
@@ -1436,7 +1432,7 @@ impl Link {
                 }
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Answer(to, c)) if to == id => break Some(scope.key(c).unwrap_or('n')),
+                Ok(Cmd::Answer(to, c)) if to == id => break Some(choice_key(c).unwrap_or('n')),
                 // For one that has closed.
                 Ok(Cmd::Answer(..)) => {}
                 Ok(c @ Cmd::Quit) => {
@@ -1594,8 +1590,8 @@ fn prose_to_show(call: &cube_llm::ToolCall) -> Option<&str> {
 /// The schemas of the tools in `on` (names from `config::TOOLS`), in that
 /// list's order; `computer` has `window` only in Auto window, and what is
 /// said to the user takes one of the character's expressions, if it has any.
-/// `work` is the shell's folder for temporary files.
-fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path) -> Value {
+/// `work` is the shell's folder for temporary files, `access` what it may do.
+fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access) -> Value {
     let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name) && *name != subagent::TOOL).map(|&(name, _)| match name {
         "computer" => agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto)),
         "ask" => agent::ask_tool(),
@@ -1606,7 +1602,7 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
         "end" => json!({"type":"function","function":{"name":"end","description":"Stop looking until the user writes again.",
             "parameters":{"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1,
                 "description":"Tell the user why no further looks are needed."}}}}}),
-        crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work),
+        crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work, access),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
     if on.contains(&crate::tools::NAME) {
@@ -2141,6 +2137,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     e.paused = link.pause.is_on();
     e.paused_at = e.paused.then(|| (clock(), link.pause.how()));
     e.report_rules();
+    e.report_access();
     e.report_scope();
     if e.paused {
         let how = link.pause.how();
@@ -2173,10 +2170,13 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
 }
 
 /// The settings' options. Shell commands start where the user started Cube,
-/// and have `work` for temporary files.
-pub(crate) fn options(cfg: &Config, work: &std::path::Path) -> agent::Options {
-    let code = cfg.tool_on(crate::tools::NAME).then(|| crate::tools::Tools::later(work.into(), cfg.approval_policy == agent::ApprovalPolicy::Never).starting_in(crate::tools::launched()));
-    agent::Options { allow_cursor: cfg.allow_cursor, approval_policy: cfg.approval_policy, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+/// and have `work` for temporary files. `agent`: whose they are, if not Cube's.
+pub(crate) fn options(cfg: &Config, work: &std::path::Path, hub: &Arc<Hub>, agent: Option<&Arc<subagent::Agent>>) -> agent::Options {
+    let code = cfg.tool_on(crate::tools::NAME).then(|| {
+        let access = Access { session: access::session_of(work), ask_host: Some(hub.asks_hosts(agent)), ..cfg.access(hub.granted()) };
+        crate::tools::Tools::later(work.into(), false).with(access).starting_in(crate::tools::launched())
+    });
+    agent::Options { allow_cursor: cfg.allow_cursor, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 /// The folder for shell commands' temporary files: the session's, or one of
@@ -2188,7 +2188,7 @@ fn work_dir(link: &Link) -> PathBuf {
 impl<'a> Engine<'a> {
     fn new(cfg: Config, link: &'a Link, client: Client, home: Option<i32>) -> Self {
         let work = work_dir(link);
-        let ctx = Ctx::new(home, options(&cfg, &work), true, Arc::new(agent::Terminal { home }));
+        let ctx = Ctx::new(home, options(&cfg, &work, &link.agents, None), true, Arc::new(agent::Terminal { home }));
         Self {
             cfg,
             link,
@@ -2362,7 +2362,7 @@ impl Engine<'_> {
         // Rewound to its start, a session has nothing said, but a past.
         let new = self.transcript.is_empty() && self.said().is_empty() && self.state().folder.is_none();
         if self.link.move_to(folder, new) {
-            self.ctx.opts = options(&self.cfg, &self.work);
+            self.ctx.opts = options(&self.cfg, &self.work, &self.link.agents, None);
             self.project = None;
             self.set_head();
         }
@@ -2376,8 +2376,12 @@ impl Engine<'_> {
             self.quit = true;
             return;
         }
-        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || cfg.approval_policy != self.cfg.approval_policy || cfg.scope != self.cfg.scope;
-        let opts = changed.then(|| options(&cfg, &self.work));
+        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || !cfg.same_access(&self.cfg) || cfg.scope != self.cfg.scope;
+        if !cfg.same_access(&self.cfg) {
+            // Your new choice counts, not what you allowed under the old one.
+            self.link.agents.ask_again();
+        }
+        let opts = changed.then(|| options(&cfg, &self.work, &self.link.agents, None));
         if [Role::Cube, Role::Agents].iter().any(|r| cfg.line(*r) != self.cfg.line(*r)) {
             // What was refused may not be now.
             self.link.holds.clear();
@@ -2462,7 +2466,11 @@ impl Engine<'_> {
             self.save();
             self.link.agents.save_or_not();
         }
+        let news = !cfg.same_access(&self.cfg);
         self.cfg = cfg;
+        if news {
+            self.report_access();
+        }
         self.link.log(Kind::Info, "settings applied");
     }
 
@@ -2470,10 +2478,11 @@ impl Engine<'_> {
     /// they have written: before the first look that needs them.
     fn read_project(&mut self, folder: &std::path::Path) {
         let written = !(self.inbox.is_empty() && self.heard.is_empty() && self.earlier.is_empty());
-        if self.project.is_some() || self.ctx.opts.code.is_none() || !written {
+        let Some(shell) = &self.ctx.opts.code else { return };
+        if self.project.is_some() || !written {
             return;
         }
-        let read = crate::project::read(folder, &self.ctx.opts.guard);
+        let read = crate::project::read(folder, &self.ctx.opts.guard, &|p| shell.access.may_read(p, &self.work));
         for note in read.notes {
             self.link.log(Kind::Info, note);
         }
@@ -2799,7 +2808,8 @@ impl Engine<'_> {
         self.wake = state.wake.map(|w| Wake { late: w.due < now_ms(), due: w.due, check: w.check });
         // Its own folder, and no approval from another session.
         self.work = work_dir(self.link);
-        self.ctx.opts = options(&self.cfg, &self.work);
+        self.link.agents.ask_again();
+        self.ctx.opts = options(&self.cfg, &self.work, &self.link.agents, None);
         self.folder = state.folder.map(PathBuf::from);
         if let Some(t) = &mut self.ctx.opts.code
             && let Some(folder) = self.folder.take()
@@ -3027,7 +3037,7 @@ impl Engine<'_> {
     /// The system prompt and tools, by the settings as they are.
     fn wording(&self) -> (String, Value) {
         let (on, scope, who) = (self.tools_on(), self.scope(), self.character.as_ref());
-        (system_prompt(&on, scope, who), tools(&on, scope, who, &self.work))
+        (system_prompt(&on, scope, who), tools(&on, scope, who, &self.work, &self.ctx.opts.code.as_ref().map(|t| t.access.clone()).unwrap_or_default()))
     }
 
     /// The turns of these looks are in the summary now: keep what the user
@@ -4189,8 +4199,8 @@ impl Engine<'_> {
                 let link = self.link;
                 let notify = self.notify(Notice::Approval);
                 let unanswered = std::cell::Cell::new(false);
-                let approved = self.ctx.prepare_shell().approve(&call.args, &|q: &str| {
-                    link.ask(ApprovalScope::ShellCommand, q, notify).unwrap_or_else(|| {
+                let approved = self.ctx.prepare_shell().approve(&call.args, &|scope, q: &str| {
+                    link.ask(scope, q, notify).unwrap_or_else(|| {
                         unanswered.set(true);
                         'n'
                     })
@@ -4216,7 +4226,7 @@ impl Engine<'_> {
                     self.unread_result = true;
                 } else if result.is_none() && unanswered.get() {
                     self.transcript.note(summary);
-                    self.not_approved(None, "the shell command");
+                    self.not_approved("the shell command");
                 } else {
                     let digest = result.as_ref().map(|r| r.digest());
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
@@ -4229,7 +4239,10 @@ impl Engine<'_> {
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(&call.args, shot, view),
             name if subagent::ours(name) => {
                 let folder = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
-                let said = self.link.agents.call(name, &call.args, folder.as_deref());
+                let said = match self.lend(name, &call.args) {
+                    Ok(lent) => self.link.agents.call(name, &call.args, folder.as_deref(), lent),
+                    Err(why) => format!("Not done: {why}"),
+                };
                 audit(json!({"tool": name, "args": call.args, "summary": said}));
                 self.transcript.note(&*said);
                 // The screen doesn't show it: it goes on at once.
@@ -4242,6 +4255,23 @@ impl Engine<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The folder a new agent is to work in, if that isn't open to it and you
+    /// say it may be. Err: it may not.
+    fn lend(&mut self, name: &str, args: &Value) -> Result<Option<PathBuf>, String> {
+        let Some(shell) = &self.ctx.opts.code else { return Ok(None) };
+        let named = args["folder"].as_str().unwrap_or("").trim();
+        let Some(question) = subagent::folder_question(name, args, &shell.folder().join(named), &shell.access)? else { return Ok(None) };
+        self.ctx.release_cursor();
+        let notify = self.notify(Notice::Approval);
+        match self.link.ask(ApprovalScope::Access, &question.text, notify) {
+            Some('y') => {}
+            Some('s') => self.link.agents.granted().store(true, Ordering::SeqCst),
+            Some(_) => return Err("the user didn't allow that folder. Don't ask for it again".into()),
+            None => return Err("the request for that folder got no answer".into()),
+        }
+        Ok(Some(question.folder))
     }
 
     /// Output doesn't change the screen: without a turn of its own, the model
@@ -4264,8 +4294,8 @@ impl Engine<'_> {
         let link = self.link;
         let notify = self.notify(Notice::Approval);
         let unanswered = std::cell::Cell::new(false);
-        let viewed = self.ctx.prepare_shell().view(args, &|q: &str| {
-            link.ask(ApprovalScope::ShellCommand, q, notify).unwrap_or_else(|| {
+        let viewed = self.ctx.prepare_shell().view(args, &|scope, q: &str| {
+            link.ask(scope, q, notify).unwrap_or_else(|| {
                 unanswered.set(true);
                 'n'
             })
@@ -4280,7 +4310,7 @@ impl Engine<'_> {
                 self.transcript.note(PAUSED_BEFORE);
                 self.unread_result = true;
             } else {
-                self.not_approved(None, &format!("showing you {path}"));
+                self.not_approved(&format!("showing you {path}"));
             }
             return;
         }
@@ -4422,26 +4452,13 @@ impl Engine<'_> {
                 }
             };
             let name = self.ctx.window_name(&win);
-            let needs_ok = self.cfg.approval_policy.requires_approval(&[]);
-            let answer = if needs_ok { self.link.ask(ApprovalScope::ActionBatch, &format!("Bring this window to the front?\n{name}"), self.notify(Notice::Approval)) } else { Some('y') };
-            let approved = answer == Some('y');
-            audit(json!({"turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step], "approval_needed": needs_ok, "approved": approved}));
-            if !approved {
-                if self.sync_pause() {
-                    self.transcript.note(PAUSED_BEFORE);
-                } else {
-                    self.link.log(Kind::Yield, format!("Skipped desktop actions · switch to {name}"));
-                    self.not_approved(answer, &format!("switch to {name}"));
-                }
-                return;
-            }
-            chosen = Some((win, name, needs_ok));
+            audit(json!({"turn": turn, "model": self.client.model, "window": name, "note": args["note"], "steps": [step]}));
+            chosen = Some((win, name));
         }
         let quiet = input::user_idle_secs() >= self.cfg.quiet_secs;
         self.run_why = args["note"].as_str().unwrap_or("").into();
         match (chosen, self.target.clone()) {
-            // You just said yes to it: that is input too.
-            (Some((win, name, asked)), _) if quiet || asked => {
+            (Some((win, name)), _) if quiet => {
                 self.set_target(win.pid, &ax::app_name(win.pid).unwrap_or_else(|| name.clone()));
                 self.target_win = Some(win.id);
                 self.work_in((win.pid, win.id), watch::now());
@@ -4467,12 +4484,12 @@ impl Engine<'_> {
         }
     }
 
-    /// An approval that didn't come: you quit or left, or see `not_approved`.
-    fn not_approved(&mut self, answer: Option<char>, steps: &str) {
-        if answer.is_none() && (self.link.abort.load(Ordering::SeqCst) || self.link.leaving()) {
-            self.transcript.note(format!("Not done: the user closed this session before approving: {steps}."));
+    /// No answer came to an approval for `what`: you quit or left, or see `not_approved`.
+    fn not_approved(&mut self, what: &str) {
+        if self.link.abort.load(Ordering::SeqCst) || self.link.leaving() {
+            self.transcript.note(format!("Not done: the user closed this session before approving: {what}."));
         } else {
-            not_approved(&mut self.transcript, answer, steps);
+            not_approved(&mut self.transcript, what);
         }
     }
 
@@ -4554,6 +4571,13 @@ impl Engine<'_> {
         }
     }
 
+    /// Settings of the shell's that couldn't be read.
+    fn report_access(&mut self) {
+        for note in self.cfg.shell_access.notes.iter().chain(&self.cfg.shell_also.notes) {
+            self.link.log_status(Kind::Error, format!("Shell access · {note}"));
+        }
+    }
+
     /// Auto window needs a desktop that lets programs raise windows.
     fn report_scope(&self) {
         if self.cfg.scope == Scope::Auto && !ax::raises_windows() {
@@ -4568,12 +4592,12 @@ impl Engine<'_> {
         v
     }
 
-    /// Run a planned batch: approve if needed, wait for a quiet moment,
+    /// Run a planned batch: wait for a quiet moment,
     /// make sure the plan still fits the screen, then act; your input
     /// drops the rest.
     fn act(&mut self, turn: usize, args: &Value, read: &Observation, planned: &Frame, view: u32, started: Instant) -> Result<(), String> {
         let marks = &read.marks;
-        let plan = Plan::new(args, marks, planned, &self.ctx, self.cfg.approval_policy);
+        let plan = Plan::new(args, marks, &self.ctx);
         let steps = plan.summary.join(" → ");
         if let Some(why) = &plan.invalid {
             audit(json!({"turn": turn, "model": self.client.model, "steps": args["steps"], "invalid": why}));
@@ -4582,10 +4606,7 @@ impl Engine<'_> {
             return Ok(());
         }
         let did = plan.did(marks, planned);
-        // Steps you approve yourself may repeat.
-        if !plan.needs_ok
-            && let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now())
-        {
+        if let Some(n) = self.repeats.too_often(self.ctx.win.id, &did, Instant::now()) {
             audit(json!({"turn": turn, "model": self.client.model, "steps": plan.steps, "repeated": n}));
             self.link.log(Kind::Yield, format!("Skipped {steps} (done {n} times already)"));
             self.refuse(LOOPING, &agent::looped(n), view);
@@ -4596,29 +4617,10 @@ impl Engine<'_> {
             return self.skip(format!("Skipped {steps} ({MOVED})"), format!("Not done. {STAY}"));
         }
         let window = self.ctx.win.id;
-        let answer = if plan.needs_ok {
-            self.ctx.release_cursor();
-            let front = self.link.shared.lock().front.clone();
-            let q = plan.question(&format!(" in {front}"), args["note"].as_str().unwrap_or(""));
-            self.link.ask(ApprovalScope::ActionBatch, &q, self.notify(Notice::Approval))
-        } else {
-            Some('y')
-        };
-        let approved = answer == Some('y');
-        // Pausing closed the approval: not a decline.
-        if !approved && self.sync_pause() {
-            self.transcript.note(PAUSED_BEFORE);
-            return Ok(());
-        }
         audit(json!({
             "turn": turn, "said": self.said().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), "model": self.client.model,
-            "window": self.ctx.win.title, "note": args["note"], "steps": plan.steps, "effects": plan.effects, "approval_needed": plan.needs_ok, "approved": approved,
+            "window": self.ctx.win.title, "note": args["note"], "steps": plan.steps,
         }));
-        if !approved {
-            self.link.log(Kind::Yield, format!("Skipped desktop actions · {steps}"));
-            self.not_approved(answer, &steps);
-            return Ok(());
-        }
         self.link.agents.main_acts(args["note"].as_str().unwrap_or(""));
         // Another Cube's clicks would land among these. First, as they count
         // as yours in the wait for a quiet moment.
@@ -4630,8 +4632,7 @@ impl Engine<'_> {
             self.relook_view(view);
             return self.skip(format!("Skipped {steps} ({who})"), format!("Not done: {who}. Look again."));
         }
-        // Answering an approval means switching to Cube: allow longer to come back.
-        match self.wait_for_quiet(Duration::from_secs(if plan.needs_ok { 20 } else { 10 })) {
+        match self.wait_for_quiet(Duration::from_secs(10)) {
             Ok(()) => {}
             Err(None) => {
                 self.transcript.note(PAUSED_BEFORE);
@@ -4647,12 +4648,6 @@ impl Engine<'_> {
         if !self.inbox.is_empty() {
             self.follow_up = true;
             return self.skip(format!("Skipped {steps} (you wrote meanwhile)"), WROTE_BEFORE);
-        }
-        // The settings may have changed while Cube waited: a batch they now
-        // want approved, and nobody approved, doesn't run.
-        if !plan.needs_ok && plan.needs_ok_under(self.cfg.approval_policy) {
-            self.relook_view(view);
-            return self.skip(format!("Skipped {steps} (the approval setting changed)"), "Not done: the user changed when desktop actions need approval. Look again.");
         }
         // Re-check holds and the window before spending another capture.
         let planned_view = seen_view(&self.ctx);
@@ -4738,10 +4733,7 @@ impl Engine<'_> {
                 if changed {
                     self.repeats.ran(window, did, Instant::now());
                 }
-                // Steps you approve yourself may repeat.
-                if plan.needs_ok {
-                    self.repeats.fresh();
-                } else if !plan.steps.iter().all(|st| st["action"] == "wait") {
+                if !plan.steps.iter().all(|st| st["action"] == "wait") {
                     self.circles("computer", args, picture, took);
                 }
                 self.follow_up = changed;
@@ -4814,13 +4806,9 @@ const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Loo
 /// The model's call didn't run because you wrote after it was asked.
 const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their message first.";
 
-/// An approval that didn't come: you said no, or (`answer` None) nothing.
-pub(crate) fn not_approved(transcript: &mut Transcript, answer: Option<char>, steps: &str) {
-    if answer.is_some() {
-        transcript.note_user(format!("The user declined: {steps}. Don't propose it again for this screen."));
-    } else {
-        transcript.note(format!("Not done: the approval request got no answer in {} s: {steps}. The user didn't decline and may be away.", APPROVAL_TIMEOUT.as_secs()));
-    }
+/// No answer came to an approval for `what`.
+pub(crate) fn not_approved(transcript: &mut Transcript, what: &str) {
+    transcript.note(format!("Not done: the approval request got no answer in {} s: {what}. The user didn't decline and may be away.", APPROVAL_TIMEOUT.as_secs()));
 }
 
 /// A look: anything new from the user (first), the time, a wake that came
@@ -5052,12 +5040,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
-    /// Settings with a shell and agents that ask nobody.
+    /// Settings with a shell that asks nobody, and agents.
     fn with_agents(fake: &Fake) -> Config {
         let mut c = fake.config("m");
         c.set_tool(crate::tools::NAME, true);
         c.set_tool(subagent::TOOL, true);
-        c.approval_policy = agent::ApprovalPolicy::Never;
+        c.ask_commands = false;
         c.budget_per_hour = 0.0;
         c
     }
@@ -5193,6 +5181,41 @@ mod tests {
         to
     }
 
+    /// A host that a command waits for: Cube's own and an agent's come to
+    /// you, and the answer goes back while the engine is busy.
+    #[test]
+    fn a_host_is_asked_about_through_the_hub() {
+        let root = temp("asks-host");
+        let (h, link) = started(&root, Session::New);
+        link.pause.set(false, "test");
+        let ask = link.agents.asks_hosts(None);
+        let (hub, answers) = (link.agents.clone(), h.clone());
+        let you = std::thread::spawn(move || {
+            fake::until("it is asked", || answers.shared.lock().pending.is_some());
+            let a = answers.shared.lock().pending.clone().unwrap();
+            assert!(a.scope == ApprovalScope::Network && a.agent.is_none() && a.question == "Network · a.org");
+            answers.answer(a.id, 's').unwrap();
+        });
+        assert_eq!(ask("Network · a.org", &|| false), Some('s'));
+        you.join().unwrap();
+        // Nobody waits for it any more.
+        assert_eq!(ask("Network · b.org", &|| true), None);
+        assert!(h.shared.lock().pending.is_none());
+        // Shell approval lasts for one session.
+        let before = hub.granted();
+        before.store(true, Ordering::SeqCst);
+        hub.ask_again();
+        assert!(!hub.granted().load(Ordering::SeqCst) && before.load(Ordering::SeqCst));
+        drop((h, link));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// With commands that may write outside their folder.
+    fn anywhere(mut cfg: Config) -> Config {
+        access::Privilege::ALL.into_iter().for_each(|p| cfg.shell_access.set(p, access::Level::Allow));
+        cfg
+    }
+
     /// Whatever an agent was at when Cube crashed, the main agent hears of it
     /// once, nothing runs again by itself, and the agent can go on.
     #[test]
@@ -5214,17 +5237,18 @@ mod tests {
             _ => Answer::Call("idle", json!({})),
         });
         link.pause.set(false, "test");
-        e.apply(with_agents(&fake));
+        e.apply(anywhere(with_agents(&fake)));
         h.say("start them").unwrap();
         e.handle_cmds();
         reads(&mut e, "idle");
         e.transcript.finish();
         e.save();
         for name in ["finish", "command", "call"] {
-            link.agents.call("start_agent", &json!({"name": name, "task": format!("the task: {name}")}), None);
+            link.agents.call("start_agent", &json!({"name": name, "task": format!("the task: {name}")}), None, None);
         }
         fake::until("each is where it should be", || {
-            marks.exists() && !link.agents.unread().is_empty() && matches!(doing(&h, "command"), subagent::Doing::Running(_)) && fake.asked().len() >= 3
+            // PowerShell makes the file before it writes to it.
+            std::fs::read(&marks).is_ok_and(|m| m.contains(&b'x')) && !link.agents.unread().is_empty() && matches!(doing(&h, "command"), subagent::Doing::Running(_)) && fake.asked().len() >= 3
         });
         let copy = crashed(&root, "agents-crashed");
         // The first Cube is gone, and with it its command.
@@ -5254,8 +5278,8 @@ mod tests {
         }
         // It goes on, knowing that its command may have run.
         link.pause.set(false, "test");
-        e.apply(with_agents(&fake));
-        link.agents.call("message", &json!({"to": "command", "text": "go on now"}), None);
+        e.apply(anywhere(with_agents(&fake)));
+        link.agents.call("message", &json!({"to": "command", "text": "go on now"}), None, None);
         fake::until("it ends", || doing(&h, "command") == subagent::Doing::Ended(subagent::Status::Finished));
         let told = fake::told(fake.asked().last().unwrap());
         assert!(told.contains(STOPPED_DURING) && told.contains("): go on now"), "{told}");
@@ -5286,7 +5310,7 @@ mod tests {
         e.save();
         let begin = |link: &Link, name: &str| {
             let sent = fake.asked().len();
-            let said = link.agents.call("start_agent", &json!({"name": name, "task": "wait"}), None);
+            let said = link.agents.call("start_agent", &json!({"name": name, "task": "wait"}), None, None);
             assert!(said.starts_with("Started"), "{said}");
             fake::until("it asks", || fake.asked().len() > sent);
         };
@@ -5553,7 +5577,7 @@ mod tests {
         let mut cfg = e.cfg.clone();
         cfg.set_tool(crate::tools::NAME, true);
         cfg.api_keys.insert(cfg.endpoint(), "k".into());
-        e.apply(cfg);
+        e.apply(anywhere(cfg));
         e.publish_folder();
         assert_eq!(h.shared.lock().folder, Some(gone.clone()));
         let version = h.shared.version();
@@ -5561,7 +5585,7 @@ mod tests {
         assert_eq!(h.shared.version(), version, "no change, no redraw");
         let shell = e.ctx.opts.code.as_mut().unwrap();
         assert_eq!(shell.folder(), gone);
-        let Err(why) = shell.approve(&json!({"command": "ls"}), &|_| 'y') else { panic!("the folder is gone") };
+        let Err(why) = shell.approve(&json!({"command": "ls"}), &|_, _| 'y') else { panic!("the folder is gone") };
         assert!(why.0.contains("working directory is gone"), "{}", why.0);
         assert!(e.work.is_dir());
         drop(e);
@@ -5584,7 +5608,7 @@ mod tests {
         let (h, link) = started(&root, Session::New);
         let mut e = engine(&link);
         e.cfg.set_tool(crate::tools::NAME, true);
-        e.ctx.opts = options(&e.cfg, &e.work);
+        e.ctx.opts = options(&e.cfg, &e.work, &e.link.agents, None);
         let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
         let made = |name: &str| {
             let dir = root.with_file_name(name);
@@ -5629,7 +5653,7 @@ mod tests {
         let (h, link) = started(&root, Session::New);
         let mut e = engine(&link);
         e.cfg.set_tool(crate::tools::NAME, true);
-        e.ctx.opts = options(&e.cfg, &e.work);
+        e.ctx.opts = options(&e.cfg, &e.work, &e.link.agents, None);
         let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
         let here = std::env::current_dir().unwrap();
         assert_eq!((folder(&e), e.state().folder), (here.clone(), None), "nothing ran: reopened elsewhere, it starts there");
@@ -6520,12 +6544,12 @@ mod tests {
         let (h, _rx) = channel();
         let link = Link::without_gesture(&h, rx);
         tx.send(Cmd::Answer(1, 'y')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "first?", false), Some('y'));
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "first?", false), Some('y'));
         assert!(link.shared.lock().pending.is_none());
         // A second app's late answer to the first, then the answer to the second.
         tx.send(Cmd::Answer(1, 'y')).unwrap();
         tx.send(Cmd::Answer(2, 'n')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "second?", false), Some('n'));
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "second?", false), Some('n'));
         assert!(link.next_cmd().is_none(), "the stale answer isn't kept for later");
     }
 
@@ -6535,17 +6559,13 @@ mod tests {
         let (h, rx) = channel();
         let link = Link::without_gesture(&h, rx);
         link.pause.set(true, "test");
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "click?", false), None);
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "click?", false), None);
         let c = Client::new("http://localhost:5000/v1", "", "m");
-        let heard = |answer| {
-            let mut t = Transcript::new("", cube_llm::Ttl::Hour);
-            t.push(&c, Look::default(), &said("computer", json!({}), ""));
-            not_approved(&mut t, answer, "click Save");
-            json!(t.messages(&c, "sys", &Look::default())).to_string()
-        };
-        assert!(heard(Some('n')).contains("The user declined: click Save"));
-        let none = heard(None);
-        assert!(none.contains("got no answer") && !none.contains("The user declined"), "{none}");
+        let mut t = Transcript::new("", cube_llm::Ttl::Hour);
+        t.push(&c, Look::default(), &said("computer", json!({}), ""));
+        not_approved(&mut t, "the shell command");
+        let heard = json!(t.messages(&c, "sys", &Look::default())).to_string();
+        assert!(heard.contains("got no answer") && !heard.contains("The user declined"), "{heard}");
     }
 
     /// What you write is seen before the engine takes it in: that is what
@@ -6586,12 +6606,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (h, _rx) = channel();
         let link = Link::without_gesture(&h, rx);
-        tx.send(Cmd::Answer(1, 's')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), Some('n'), "s is for shell commands only");
+        tx.send(Cmd::Answer(1, 'x')).unwrap();
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('n'));
         tx.send(Cmd::Answer(2, 'S')).unwrap();
         assert_eq!(link.ask(ApprovalScope::ShellCommand, "ls?", false), Some('s'));
         tx.send(Cmd::Answer(3, 'Y')).unwrap();
-        assert_eq!(link.ask(ApprovalScope::ActionBatch, "batch?", false), Some('y'));
+        assert_eq!(link.ask(ApprovalScope::ShellCommand, "batch?", false), Some('y'));
     }
 
     /// A message from a connected app gets a look if focus leaves the app's
@@ -6611,9 +6631,9 @@ mod tests {
     fn the_handle_checks_what_it_sends() {
         let (h, rx) = channel();
         assert_eq!(h.answer(5, 'y'), Err("approval 5 isn't open".into()), "never kept for the next");
-        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ActionBatch, question: "Send?".into(), agent: None });
+        h.shared.lock().pending = Some(Approval { id: 5, scope: ApprovalScope::ShellCommand, question: "Send?".into(), agent: None });
         assert_eq!(h.answer(4, 'y'), Err("approval 4 isn't open".into()));
-        assert_eq!(h.answer(5, 's'), Err("the choice must be one of 'y', 'n'".into()));
+        assert_eq!(h.answer(5, 'x'), Err("the choice must be one of 'y', 's', 'n'".into()));
         h.answer(5, 'Y').unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(5, 'y'))));
         assert_eq!(h.say("   "), Ok(false));
@@ -6799,10 +6819,10 @@ mod tests {
     #[test]
     fn expressions_come_from_the_pets_list() {
         let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        let plain = tools(&on, Scope::Window, None, "/scratch".as_ref());
+        let plain = tools(&on, Scope::Window, None, "/scratch".as_ref(), &Access::default());
         let rex = a_character("Rex", &["glad", "Sad"]);
-        assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[])), "/scratch".as_ref()), plain);
-        for (with, without) in tools(&on, Scope::Window, Some(&rex), "/scratch".as_ref()).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
+        assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[])), "/scratch".as_ref(), &Access::default()), plain);
+        for (with, without) in tools(&on, Scope::Window, Some(&rex), "/scratch".as_ref(), &Access::default()).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
             let f = &with["function"];
             if matches!(f["name"].as_str(), Some("tell" | "ask")) {
                 assert_eq!(f["parameters"]["properties"]["expression"]["enum"], json!(["glad", "Sad"]));
@@ -6930,7 +6950,7 @@ mod tests {
     }
 
     #[test]
-    fn a_decline_outlasts_its_look_without_repeating_the_users_message() {
+    fn an_answer_outlasts_its_look_without_repeating_the_users_message() {
         let c = Client::new("http://localhost:5000/v1", "", "m");
         let mut t = Transcript::new("", cube_llm::Ttl::Hour);
         t.fit(&c, Some(4096));
@@ -6943,7 +6963,7 @@ mod tests {
             message: json!({"role":"assistant"}), reasoning: String::new(), text: String::new(), dropped: 0, cut_off: false,
         };
         t.push(&c, look, &call);
-        not_approved(&mut t, Some('n'), "click Save");
+        t.note_user("The user answered: not yet");
         t.push(&c, Look { jpeg: Some(vec![2]), ..Default::default() }, &call);
         let done = t.compact(&c, "sys", &mut |_| Err("off".into()));
         assert!(keep_earlier(&mut earlier, &mut heard, &done.looks));
@@ -6951,7 +6971,7 @@ mod tests {
         let messages = t.messages(&c, "sys", &Look::default());
         let text = messages[1]["content"][0]["text"].as_str().unwrap();
         assert_eq!(text.matches("check the draft").count(), 1);
-        assert!(text.contains("In front: Notes") && text.contains("click Save"));
+        assert!(text.contains("In front: Notes") && text.contains("not yet"));
     }
 
     #[test]
@@ -7043,7 +7063,7 @@ mod tests {
             assert!(!desktop.contains(agent::ASK));
             assert_eq!(desktop.contains("Use window"), scope == Scope::Auto);
             assert!(desktop.contains("On computer,") && desktop.contains("replaces the previous"));
-            let schema = tools(&["computer"], scope, None, "/scratch".as_ref()).to_string();
+            let schema = tools(&["computer"], scope, None, "/scratch".as_ref(), &Access::default()).to_string();
             assert_eq!(schema.contains("window ID"), scope == Scope::Auto);
             assert!(!schema.contains("app name") && !schema.contains("display number"));
         }
@@ -7056,7 +7076,7 @@ mod tests {
         let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(&["shell"]).text, same_look_of("", false).text];
         for scope in Scope::ALL {
             sent.push(system_prompt(&on, scope, None));
-            sent.push(tools(&on, scope, None, "/scratch".as_ref()).to_string());
+            sent.push(tools(&on, scope, None, "/scratch".as_ref(), &Access::default()).to_string());
         }
         for s in sent {
             for word in ["computer tool", "Use computer", "On computer", "esktop action", "click", "typing", "Pointer", "pixels", "zoom", " ids", "IDs", "switch"] {
@@ -7078,7 +7098,7 @@ mod tests {
 
     #[test]
     fn ambient_tools_have_no_open_app() {
-        let t = tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref());
+        let t = tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref(), &Access::default());
         let s = t.to_string();
         assert!(!s.contains("open_app"));
         let actions = agent::tests::step_actions(&t);
@@ -7093,13 +7113,13 @@ mod tests {
         assert_eq!(t[4]["function"]["parameters"]["required"], json!(["reason"]), "ending always says why");
         assert!(!s.contains("\"done\"") && !s.contains("\"shell\"") && !s.contains(crate::tools::VIEW));
         assert_eq!(t[1], agent::ask_tool());
-        assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref()).to_string());
+        assert_eq!(s, tools(&Config::default().tools_on(), Scope::Window, None, "/scratch".as_ref(), &Access::default()).to_string());
     }
 
     /// The schema has exactly the tools that are on, in `TOOLS` order.
     #[test]
     fn ambient_tools_are_those_turned_on() {
-        let names = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref()).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |on: &[&str]| tools(on, Scope::Window, None, "/scratch".as_ref(), &Access::default()).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let mut all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
         let given = names(&all);
         assert_eq!(all.pop(), Some(subagent::TOOL), "it stands for three");
@@ -7127,8 +7147,8 @@ mod tests {
         let (_h, link) = started(&temp("repeats"), Session::Last);
         let mut e = engine(&link);
         let frame = Frame::new(100, 100, vec![0; 100 * 100 * 4], ax::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
-        let args = json!({"note":"","steps":[{"action":"click","x":50,"y":50,"effect":"none"},{"action":"type_text","text":"milk","effect":"none"}]});
-        let did = Plan::new(&args, &[], &frame, &e.ctx, e.cfg.approval_policy).did(&[], &frame);
+        let args = json!({"note":"","steps":[{"action":"click","x":50,"y":50},{"action":"type_text","text":"milk"}]});
+        let did = Plan::new(&args, &[], &e.ctx).did(&[], &frame);
         for _ in 0..5 {
             e.repeats.ran(e.ctx.win.id, did.clone(), Instant::now());
         }
@@ -7193,7 +7213,7 @@ mod tests {
     #[test]
     fn auto_window_offers_other_windows() {
         let on = Config::default().tools_on();
-        let actions = |scope| agent::tests::step_actions(&tools(&on, scope, None, "/scratch".as_ref()));
+        let actions = |scope| agent::tests::step_actions(&tools(&on, scope, None, "/scratch".as_ref(), &Access::default()));
         assert!(actions(Scope::Auto).iter().any(|a| a == "window"));
         for scope in [Scope::Window, Scope::Displays] {
             assert!(!actions(scope).iter().any(|a| a == "window"));
@@ -7269,7 +7289,7 @@ mod tests {
         let model = std::env::var("CUBE_MODEL").unwrap_or(saved["model"].as_str().unwrap().into());
         let client = Client::new(&endpoint, &std::env::var("CUBE_API_KEY").unwrap_or_default(), &model);
         for _ in 0..std::env::var("CUBE_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
-            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"], Scope::Displays, None, "/scratch".as_ref())).unwrap();
+            let call = client.one_tool_call(&messages, &tools(&["computer", "ask", "idle", "tell", "end"], Scope::Displays, None, "/scratch".as_ref(), &Access::default())).unwrap();
             println!("tool: {}\nargs: {}\nshown as reply: {:?}", call.name, call.args, prose_to_show(&call));
         }
     }
