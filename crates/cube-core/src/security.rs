@@ -4,7 +4,10 @@
 //! nothing until the text is gone) or stops (ends the run, pauses
 //! always-on mode). Text is what OCR and the accessibility tree read, so a
 //! rule catches what they catch: small or stylized text can slip through.
-//! In text the model reads (window titles, shell output), every rule redacts.
+//! In text the model reads (window titles, shell output), every rule redacts,
+//! and in what you write it hides (`secrets`).
+
+use std::ops::Range;
 
 use platform::ax::Rect;
 use platform::screen::Frame;
@@ -72,15 +75,17 @@ pub struct Builtin {
 
 /// A token's prefix is matched exactly; what follows as any run of
 /// non-space, as OCR reads 0 as O or @, and l, I and 1 for one another.
-pub const BUILTIN: [Builtin; 8] = [
+pub const BUILTIN: [Builtin; 9] = [
     Builtin { id: "private_key", name: "Private key", pattern: r"(?i)BEGIN[A-Z ]*PRIVATE\s*KEY", until: r"(?i)END[A-Z ]*PRIVATE\s*KEY" },
     Builtin { id: "aws", name: "AWS access key", pattern: r"\b(?:AKIA|ASIA)[0-9A-Z@]{16}", until: "" },
     Builtin { id: "github", name: "GitHub token", pattern: r"\b(?:gh[pousr]_|github_pat_)\S{30,}", until: "" },
     Builtin { id: "sk", name: "API key (sk-…)", pattern: r"\bsk-\S{20,}", until: "" },
-    Builtin { id: "slack", name: "Slack token", pattern: r"\bxox[abposr]-\S{10,}", until: "" },
+    Builtin { id: "slack", name: "Slack token", pattern: r"\b(?:xox[abeposr]|xapp)-\S{10,}", until: "" },
     Builtin { id: "google", name: "Google API key", pattern: r"\bA[Il1|]za\S{30,}", until: "" },
     Builtin { id: "stripe", name: "Stripe key", pattern: r"\b[rs]k_(?:live|test)_\S{20,}", until: "" },
     Builtin { id: "jwt", name: "JSON Web Token", pattern: r"\beyJ\S{10,}\.\S{10,}\.\S{10,}", until: "" },
+    // GitLab, npm, Hugging Face, xAI, Groq, Perplexity, PyPI, DigitalOcean, Shopify, Linear, Notion, Figma, SendGrid, Telegram.
+    Builtin { id: "services", name: "Service token", pattern: r"\b(?:(?:npm_|hf_|ntn_)[0-9A-Za-z@]{30,}|(?:glpat-|xai-|gsk_|pplx-|pypi-Ag|do[opr]_v1_|shp(?:at|ca|pa|ss)_|lin_api_|figd_)\S{20,}|SG\.\S{16,}\.\S{30,}|\d{8,10}:AA\S{30,})", until: "" },
 ];
 
 /// Why a pattern can't be used, if it can't.
@@ -165,7 +170,35 @@ impl Guard {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && !crate::secrets::any()
+    }
+
+    /// Where the rules match in what you write, and their names. Not as `scrub`
+    /// has it: what is hidden is used again, so it is just the token.
+    pub(crate) fn find(&self, text: &str) -> Vec<(Range<usize>, String)> {
+        let mut out = vec![];
+        for r in &self.rules {
+            let ours = BUILTIN.iter().any(|b| b.pattern == r.pattern.as_str());
+            let mut from = 0;
+            while let Some(m) = r.pattern.find_at(text, from) {
+                let (mut start, mut end) = (m.start(), m.end());
+                if let Some(u) = &r.until {
+                    end = u.find_at(text, end).map_or(text.len(), |e| e.end());
+                    // A key's first and last line are of no use without these.
+                    if ours {
+                        start = text[..start].trim_end_matches('-').len();
+                        end = text.len() - text[end..].trim_start_matches('-').len();
+                    }
+                } else if ours {
+                    let more = |c: char| !(c.is_ascii_alphanumeric() || "_-.=/+~:@%".contains(c));
+                    end = start + text[start..end].find(more).unwrap_or(end - start);
+                    end = start + text[start..end].trim_end_matches(['.', ':']).len();
+                }
+                from = end.max(start + 1);
+                out.push((start..end, r.name.clone()));
+            }
+        }
+        out
     }
 
     /// Match every rule against the text read on screen.
@@ -208,14 +241,21 @@ impl Guard {
                 v.boxes.push(b);
             }
         }
+        for s in seen {
+            for (r, _) in crate::secrets::known(s.text) {
+                v.hit(HIDDEN, Action::Redact);
+                v.boxes.push(pad(part(s, r.start, r.end)));
+            }
+        }
         v
     }
 
     /// Text the model reads: what any rule matches becomes [redacted]
     /// (from a rule's pattern to its `until`, or the end). Also the names
-    /// of the rules that matched.
+    /// of the rules that matched. What you wrote and Cube hid (`secrets`) is
+    /// its variable again; a part of it, or it in another encoding, [redacted].
     pub fn scrub(&self, text: &str) -> (String, Vec<String>) {
-        let mut out = text.to_string();
+        let (mut out, _) = crate::secrets::scrub(text, false);
         let mut names = vec![];
         for r in &self.rules {
             let (mut any, mut from) = (false, 0);
@@ -231,11 +271,18 @@ impl Guard {
                 names.push(r.name.clone());
             }
         }
+        let (out, parts) = crate::secrets::scrub(&out, true);
+        if parts {
+            names.push(HIDDEN.into());
+        }
         (out, names)
     }
 }
 
 pub const REDACTED: &str = "[redacted]";
+
+/// The rule for what `secrets` hides, by the name it has with the others.
+const HIDDEN: &str = "Hidden secret";
 
 /// A regex error's last line, without its "error: ".
 fn first_line(s: &str) -> &str {
@@ -456,7 +503,7 @@ mod tests {
     #[test]
     fn broken_rules_are_reported_not_dropped_silently() {
         let g = Guard::new(&[Rule { name: "Mine".into(), pattern: "(".into(), ..Default::default() }, Rule { name: "Empty".into(), ..Default::default() }]);
-        assert!(g.is_empty());
+        assert!(g.rules.is_empty());
         assert_eq!(g.errors.len(), 2);
         assert!(g.errors[0].starts_with("Mine: ") && g.errors[1] == "Empty: the pattern is empty");
         assert!(pattern_error("(").is_some() && pattern_error("abc").is_none() && pattern_error(" ").is_some());

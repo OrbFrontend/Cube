@@ -90,7 +90,7 @@ Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` 
 
 `character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
 
-The `scope` field identifies what needs approval. Use `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, and `network` when a running command is waiting to connect to a host.
+The `scope` field identifies what needs approval. Use `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, `network` when a running command is waiting to connect to a host, and `secret` for a command that uses a key or password you pasted. `secret` has no `s` choice, so build buttons from `choices`.
 
 `s` (**Allow all this session**) grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
 

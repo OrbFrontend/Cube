@@ -14,6 +14,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | --- | --- |
 | Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. |
 | Attach an image | Press **Ctrl+V** or **Alt+V**, drop an image file on the terminal, or paste its path. Check the image for private details before sending. |
+| Include a key or password | Paste it. Cube hides it from the model and asks you before a command uses it. See [Paste keys and passwords](privacy.md#paste-keys-and-passwords). |
 | Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
 | Answer a question | Type the answer and press **Enter**. Press **Esc** to cancel the question. |
 | See more of a message | Click the entry to expand it. **Ctrl+O** copies the open entry. **PgUp** and **PgDn** scroll the activity log. |

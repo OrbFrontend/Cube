@@ -466,7 +466,7 @@ impl Echo {
             if let Some(a) = &s.pending {
                 self.printed.store(a.id, Ordering::SeqCst);
                 let mins = ambient::APPROVAL_TIMEOUT.as_secs() / 60;
-                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, ambient::CHOICES.map(|(key, label)| format!("[{key}] {label}")).join("  "));
+                out += &format!("\n{}\n{}\nRequest expires after {mins} min\n", a.question, a.scope.choices().iter().map(|(key, label)| format!("[{key}] {label}")).collect::<Vec<_>>().join("  "));
             }
             self.asked = s.pending.clone();
         }
@@ -531,6 +531,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     } else {
         None
     };
+    cube_core::secrets::use_rules(&cfg.rules());
     let guard = cube_core::security::Guard::new(&cfg.rules());
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");

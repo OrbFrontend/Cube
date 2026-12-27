@@ -131,8 +131,9 @@ fn status(s: &Shared) -> Value {
             ambient::ApprovalScope::ShellCommand => "shell",
             ambient::ApprovalScope::Access => "access",
             ambient::ApprovalScope::Network => "network",
+            ambient::ApprovalScope::Secret => "secret",
         };
-        let choices: Vec<Value> = ambient::CHOICES.iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
+        let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
         json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices, "agent": a.agent})
     });
     let agents: Vec<Value> = s.agents.iter().map(|a| {

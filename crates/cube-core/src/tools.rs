@@ -68,6 +68,7 @@ use crate::access::{self, Access, Level, Need, Privilege};
 use crate::ambient::ApprovalScope;
 use crate::files::Files;
 use crate::proxy::Gate;
+use crate::secrets::Secret;
 
 pub struct Tools {
     /// For temporary files, the model's and Cube's own. Commands start here
@@ -341,6 +342,7 @@ impl Tools {
     pub fn approve(&mut self, args: &Value, ask: &Ask) -> Result<Ready, Box<(String, Option<Ran>)>> {
         let not_run = |summary: &str, why: String| Box::new((format!("Shell → not run, {summary}"), Some(Ran::said(why))));
         let (cmd, timeout) = read_args(args).map_err(|e| not_run("unusable arguments", e))?;
+        let secrets = crate::secrets::named(cmd).map_err(|e| not_run("a secret is gone", format!("Not run: {e}")))?;
         // Also when only what goes next to it is gone.
         self.make_workdir().map_err(|e| not_run("no working directory", format!("Not run. {e}")))?;
         let closed = |e: String| not_run("Cube couldn’t start the sandbox", format!("Not run: {e}"));
@@ -363,7 +365,11 @@ impl Tools {
             format!("Working directory: {}{limit}\n\n{}", visible_path(&self.folder), visible(cmd))
         };
         let extra = self.access.to_ask(needs.clone(), base.as_ref());
-        let question = if !extra.is_empty() {
+        let question = if !secrets.is_empty() {
+            // With all else it needs: it is one decision, and for this command only.
+            let more = if extra.is_empty() { String::new() } else { format!("{}\nModel’s reason: {}\n", access::shown(&extra), why(args)) };
+            Some((ApprovalScope::Secret, format!("Let this command use your hidden secrets?\nSecrets: {}\nIt can save them or send them anywhere it can connect to.\n{more}{about}", crate::secrets::shown(&secrets))))
+        } else if !extra.is_empty() {
             // What it needs comes first: that is the decision.
             Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{}\nModel’s reason: {}\n{about}", access::shown(&extra), why(args))))
         } else if self.access.asks_always() {
@@ -374,7 +380,7 @@ impl Tools {
         if let Some((scope, q)) = question {
             match ask(scope, &q) {
                 'y' => {}
-                's' => {
+                's' if scope != ApprovalScope::Secret => {
                     self.access.grant();
                     if base.is_some() {
                         note = Some(note.map_or(String::new(), |n| n + "\n") + GRANTED);
@@ -406,7 +412,7 @@ impl Tools {
                 note = Some(note.map_or(String::new(), |n| n + "\n") + &moved);
             }
         }
-        Ok(self.ready(cmd, timeout, note, base, plan, &needs))
+        Ok(Ready { secrets, ..self.ready(cmd, timeout, note, base, plan, &needs) })
     }
 
     /// The image file a `view_image` call names, approved as a command that
@@ -486,7 +492,7 @@ impl Tools {
         #[cfg(unix)]
         let named = needs.iter().any(|n| matches!(n, Need::Network(_)));
         Ready {
-            cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note, gate,
+            cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note, gate, secrets: vec![],
             #[cfg(unix)]
             named,
             limits: plan.is_some().then(|| self.access.clone()),
@@ -508,6 +514,8 @@ pub struct Ready {
     told: PathBuf,
     /// What the model should know about its arguments.
     note: Option<String>,
+    /// The variables you allowed it, besides those of `plan`.
+    secrets: Vec<Arc<Secret>>,
     /// What it is held to; None: nothing.
     plan: Option<Arc<Plan>>,
     /// What the next one is, unless it asks for more.
@@ -719,7 +727,15 @@ impl Ready {
             self.command(&told).map(|c| run(c, timeout, halt))
         };
         #[cfg(windows)]
-        let ran = platform::shell::run(self.plan.as_deref(), &told, &self.folder, Duration::from_secs_f64(timeout), halt)
+        let with = (!self.secrets.is_empty()).then(|| {
+            // Without a plan: one that limits nothing, for its variables.
+            let all = || Plan { rest: platform::sandbox::Rest::Write, env: std::env::vars_os().collect(), ..Plan::default() };
+            let mut plan = self.plan.as_deref().cloned().unwrap_or_else(all);
+            plan.env.extend(self.secrets.iter().map(|s| s.variable()).map(|(k, v)| (k.into(), v.into())));
+            plan
+        });
+        #[cfg(windows)]
+        let ran = platform::shell::run(with.as_ref().or(self.plan.as_deref()), &told, &self.folder, Duration::from_secs_f64(timeout), halt)
             .map(|o| Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr));
         ran.map_or_else(|e| Ran::said(format!("Not run: {e}")), |ran| self.ended(cmd, ran))
     }
@@ -730,7 +746,8 @@ impl Ready {
         // Every macOS since 10.15 ships zsh. -f skips rc files except
         // /etc/zshenv, which can't be skipped and is absent by default.
         let start = ["/bin/zsh", "-f", "-c", cmd].map(Into::into);
-        let boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
+        let mut boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
+        boxed.command.envs(self.secrets.iter().map(|s| s.variable()));
         Ok(Launch { command: boxed.command, network: boxed.door.zip(self.gate.clone()), named: self.named })
     }
 
@@ -757,7 +774,8 @@ impl Ready {
         let start = [sh.into(), "-c".into(), init.into(), sh.into(), "-c".into(), cmd.into()];
         let boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
         let mut command = boxed.command;
-        command.env_remove("BASH_ENV").env_remove("ENV");
+        // In its environment, not its arguments: those every user can read.
+        command.env_remove("BASH_ENV").env_remove("ENV").envs(self.secrets.iter().map(|s| s.variable()));
         Ok(Launch { command, plan: self.plan.clone(), network: boxed.door.zip(self.gate.clone()), named: self.named })
     }
 }
@@ -1658,6 +1676,53 @@ mod tests {
         assert!(out.starts_with("Not run") && out.contains(&moved(&work)) && !work.join("elsewhere.txt").exists(), "{out}");
         let (out, _) = sh(&mut t, "echo hi > elsewhere.txt");
         assert!(out.starts_with("exit 0") && work.join("elsewhere.txt").exists(), "{out}");
+    }
+
+    /// A command has a secret only when it names it and you allow that, each
+    /// time, whatever is allowed for the session.
+    #[test]
+    fn a_secret_is_asked_for_each_time() {
+        if no_bwrap() {
+            return;
+        }
+        let key = format!("ghp_{}", crate::secrets::tests::made_up(200, 36));
+        let hidden = crate::secrets::hide(&key).1.remove(0);
+        let (var, all) = if cfg!(windows) { (format!("$env:{}", hidden.name), "Get-ChildItem env: | Out-String -Width 200") } else { (format!("${}", hidden.name), "env") };
+        for granted in [false, true] {
+            let (_dir, mut t) = Tools::in_temp(&format!("cube-secret-{granted}"), granted);
+            t.access.asks_each = false;
+            assert!(cfg!(windows) || t.access.unlimited() == granted, "in the sandbox, and out of it");
+            let asked = std::cell::RefCell::new(vec![]);
+            let sh = |t: &mut Tools, cmd: &str, says: char| {
+                let ask = |scope: ApprovalScope, q: &str| {
+                    assert!(scope == ApprovalScope::Secret && scope.key('s').is_none());
+                    asked.borrow_mut().push(q.to_string());
+                    says
+                };
+                t.call(&json!({"command": cmd}), &ask, &|| false).1.map(|r| r.show(Some(t), str::to_string))
+            };
+            let length = if cfg!(windows) { format!("{var}.Length") } else { format!("printf %s \"{var}\" | wc -c") };
+            for no in ['n', 's'] {
+                assert!(sh(&mut t, &length, no).is_none(), "declined");
+            }
+            for _ in 0..2 {
+                let out = sh(&mut t, &length, 'y').unwrap();
+                assert!(out.contains("40"), "{out}");
+            }
+            assert_eq!(asked.borrow().len(), 4, "every time");
+            assert!(asked.borrow().iter().all(|q| q.contains("GitHub token") && q.contains(&hidden.name) && q.contains(&var) && !q.contains(&key)));
+            // Unnamed, it isn't there, and nobody is asked.
+            let out = sh(&mut t, all, 'n').unwrap();
+            assert!(!out.contains(&hidden.name) && !out.contains(&key), "{out}");
+            assert_eq!(asked.borrow().len(), 4);
+            // What it prints, and where it goes, is hidden from the model.
+            let ran = t.call(&json!({"command": format!("mkdir \"{var}\"; cd \"{var}\"; echo \"is {var}\"")}), &|_, _| 'y', &|| false).1.unwrap();
+            let said = crate::agent::shell_lines(&crate::security::Guard::new(&[]), "Shell".into(), ran, Some(&mut t)).join("\n");
+            assert!(said.contains(&format!("is {var}")) && said.contains("The next command starts in") && !said.contains(&key), "{said}");
+            // Gone, it doesn't run with nothing in its place.
+            let gone = if cfg!(windows) { "echo $env:CUBE_SECRET_OLD_2222" } else { "echo $CUBE_SECRET_OLD_2222" };
+            assert!(sh(&mut t, gone, 'y').unwrap().contains("has no value"));
+        }
     }
 
     /// The first command starts where Cube was told to, and the model hears

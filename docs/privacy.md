@@ -47,7 +47,30 @@ In **Settings › Security**, highlight a rule and use **←** or **→** to cho
 
 To add a rule, choose **+ Add a rule**. Enter a name, then a regular expression such as `(?i)confidential`. Press **Enter** after each field. Leave **Until** blank for one match, or enter an ending pattern to cover multiple lines. Choose the action for your new rule.
 
-Cube also masks matches from enabled rules in window titles and shell output sent to the model. Small or stylized text can slip through. **Images you attach or ask Cube to open from disk go to the model without redaction.** Check them yourself before sharing.
+Cube also masks matches from enabled rules in window titles and shell output sent to the model, and [hides them in your messages](#paste-keys-and-passwords). Small or stylized text can slip through. **Images you attach or ask Cube to open from disk go to the model without redaction.** Check them yourself before sharing.
+
+## Paste keys and passwords
+
+When you paste or type a secret in a message, Cube replaces it with a name such as `$CUBE_SECRET_GITHUB_TOKEN_7F3K` before saving or sending the message. The model and the saved session get the name. This is automatic, and also covers answers to Cube’s questions, drafts, `/compact` instructions, session names and `cube agent` goals.
+
+Cube hides:
+
+- Text matching a rule in **Settings › Security** that isn’t **Off**, including your own rules. The built-in rules cover private keys and tokens from common services.
+- Values that the text around them identifies, such as `DB_PASSWORD=…`, `Authorization: Bearer …`, `postgres://user:…@host` or “my password is …”.
+- Long random-looking text. Commit hashes, UUIDs and other hexadecimal text stay visible unless a word such as `token` or `password` introduces them.
+
+**Check the message before you send it.** After a paste, the message box shows what was hidden. Press **Ctrl+Z** once to show the text again and send it as it is. A secret you type is hidden when you press **Enter**.
+
+If a command needs the secret, Cube asks you first and shows the command. **Allow once** gives the value to that command only. Cube asks every time, even after **Allow all this session** or with every permission on **Allow**. Cube then removes the value from the output the model reads, including parts of it and common encodings such as Base64.
+
+Know the limits:
+
+- **A command you allow can do anything with the secret**, including saving it to a file or sending it to a website. Read the command before you press **y**.
+- Detection can miss a secret, especially a short password with nothing around it that identifies it. Write it as `password="…"`, with quotes, so Cube recognizes it. It needs at least four characters.
+- Cube keeps the values in memory until it quits. After a restart, paste the secret again. A command that uses an old name won’t run.
+- Pasted images aren’t checked. Cube can’t type a hidden secret into an app for you.
+- A goal passed to `cube agent` can stay in your terminal’s own history.
+- Sessions saved by earlier versions can still contain secrets. Delete those sessions with `/resume` and replace the keys.
 
 ## Manage saved data
 

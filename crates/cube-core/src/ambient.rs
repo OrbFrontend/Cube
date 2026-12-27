@@ -113,6 +113,7 @@ use crate::config::{Config, Role};
 use crate::desk::{Acting, Who};
 use crate::holds::Holds;
 use crate::images::{self, Pasted};
+use crate::secrets;
 use crate::repeats::{Circles, Repeats};
 use crate::subagent::{self, AgentLog, Hub};
 
@@ -732,15 +733,26 @@ pub enum ApprovalScope {
     /// A host that a command which is running wants to reach. Its answer goes
     /// to the hub, whoever's command it is: the engine is waiting for that.
     Network,
+    /// A command that names what `secrets` hid, and all else it needs. Each one
+    /// asks, whatever you allowed for the session.
+    Secret,
 }
 
 /// The answers to an approval: the key, and what it does.
 pub const CHOICES: [(char, &str); 3] = [('y', "Allow once"), ('s', "Allow all this session"), ('n', "Decline")];
 
-/// `choice` as one of the keys, in any case; None if it isn't one.
-pub fn choice_key(choice: char) -> Option<char> {
-    let c = choice.to_ascii_lowercase();
-    CHOICES.iter().any(|&(k, _)| k == c).then_some(c)
+impl ApprovalScope {
+    /// The answers it takes.
+    pub fn choices(self) -> &'static [(char, &'static str)] {
+        const ONCE: [(char, &str); 2] = [CHOICES[0], CHOICES[2]];
+        if self == Self::Secret { &ONCE } else { &CHOICES }
+    }
+
+    /// `choice` as one of its keys, in any case; None if it isn't one.
+    pub fn key(self, choice: char) -> Option<char> {
+        let c = choice.to_ascii_lowercase();
+        self.choices().iter().any(|&(k, _)| k == c).then_some(c)
+    }
 }
 
 /// Why Cube stays in its folder (`Handle::work_in`).
@@ -889,10 +901,12 @@ impl Handle {
         self.tx.send(cmd).map_err(|_| "Cube has stopped".to_string())
     }
 
-    /// Put those of `images` that `text` mentions in the session at once, so
+    /// What you wrote, before anything else has it: its secrets hidden
+    /// (`secrets`), and those of `images` that it mentions put in the session, so
     /// a crash doesn't lose them; the text has their numbers there. On the way
     /// to another session they go with the message instead (`Engine::hear`).
     fn keep(&self, text: &str, images: &[Pasted]) -> (String, Vec<Pasted>) {
+        let text = &secrets::hide(text).0;
         let numbers = images::mentioned(text);
         let images: Vec<_> = images.iter().filter(|(n, _)| numbers.contains(n)).cloned().collect();
         let s = self.shared.lock();
@@ -1011,8 +1025,8 @@ impl Handle {
     pub fn answer(&self, id: u64, choice: char) -> Result<(), String> {
         let open = self.shared.lock().pending.clone().filter(|a| a.id == id);
         let Approval { scope, agent, .. } = open.ok_or_else(|| format!("approval {id} isn't open"))?;
-        let key = choice_key(choice).ok_or_else(|| {
-            let keys: Vec<String> = CHOICES.iter().map(|(k, _)| format!("{k:?}")).collect();
+        let key = scope.key(choice).ok_or_else(|| {
+            let keys: Vec<String> = scope.choices().iter().map(|(k, _)| format!("{k:?}")).collect();
             format!("the choice must be one of {}", keys.join(", "))
         })?;
         self.agents.you_wrote();
@@ -1039,7 +1053,7 @@ impl Handle {
     /// Summarize the conversation now, not once it is too long; with `focus`,
     /// keeping that in particular. The log says what came of it.
     pub fn compact(&self, focus: Option<&str>) -> Result<(), String> {
-        self.send(Cmd::Compact(focus.map(str::to_string)))
+        self.send(Cmd::Compact(focus.map(|f| secrets::hide(f).0)))
     }
 
     /// Work in `folder` (`folders::resolve`), as if Cube had been started
@@ -1110,6 +1124,7 @@ impl Handle {
         if title.trim().is_empty() {
             return Err("a session needs a title".into());
         }
+        let title = &secrets::hide(title).0;
         let root = {
             let s = self.shared.lock();
             let mut store = s.store();
@@ -1530,7 +1545,7 @@ impl Link {
                 }
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Answer(to, c)) if to == id => break Some(choice_key(c).unwrap_or('n')),
+                Ok(Cmd::Answer(to, c)) if to == id => break Some(scope.key(c).unwrap_or('n')),
                 // For one that has closed.
                 Ok(Cmd::Answer(..)) => {}
                 Ok(c @ Cmd::Quit) => {
@@ -1589,6 +1604,7 @@ impl Link {
 /// user says meanwhile waits for the engine, as `Handle::say` showed it
 /// would. Returns once the user quits or every `Handle` is gone.
 pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
+    secrets::use_rules(&cfg.rules());
     link.open(&cfg, start);
     let mut shown = String::new();
     while let Err(e) = run_engine(cfg.clone(), link, start.paused) {
@@ -2552,6 +2568,7 @@ impl Engine<'_> {
             self.ctx.opts = o;
         }
         if cfg.rules() != self.cfg.rules() {
+            secrets::use_rules(&cfg.rules());
             self.ctx.opts.guard = Arc::new(crate::security::Guard::new(&cfg.rules()));
             self.report_rules();
         }
@@ -4969,7 +4986,8 @@ pub(crate) fn shell_log(entry: Value, summary: &str, mut ran: Option<&mut crate:
     let shown = summary.strip_prefix("Shell ").unwrap_or(summary);
     let mut out = vec![Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) }];
     let files = files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]);
-    out.extend(files.filter_map(|(kind, shown)| shown.map(|s| Entry { more: s.list, ..Entry::new(clock(), kind, s.line) })));
+    let clean = |s: String| secrets::scrub(&s, true).0;
+    out.extend(files.filter_map(|(kind, shown)| shown.map(|s| Entry { more: s.list.map(clean), ..Entry::new(clock(), kind, clean(s.line)) })));
     out
 }
 
@@ -6585,6 +6603,44 @@ mod tests {
         h.shared.lock().state = State::Question("Which app?".into());
         h.input("Notes").unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Reply(t, _)) if t == "Notes"), "with a question open, input answers it");
+    }
+
+    /// However you write it, a secret goes no further than `Handle`: not to
+    /// the engine, the log or the disk.
+    #[test]
+    fn a_secret_you_write_is_hidden_before_anything_has_it() {
+        let root = std::env::temp_dir().join(format!("cube-hide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (h, rx) = channel();
+        *h.shared.lock().store() = Store::new(&root, true);
+        let key = |n| format!("ghp_{}", secrets::tests::made_up(n, 36));
+        let keys: Vec<String> = (100..107).map(key).collect();
+        h.say(&format!("deploy with {}", keys[0])).unwrap();
+        h.run(&format!("now with {}", keys[1])).unwrap();
+        h.shared.lock().state = State::Question("Which one?".into());
+        h.input(&keys[2]).unwrap();
+        h.compact(Some(&keys[3])).unwrap();
+        h.keep_draft(&format!("or {}", keys[4]), &[], true);
+        let id = h.shared.lock().store().id().to_string();
+        h.rename_session(&id, &keys[5]).unwrap();
+        let sent: Vec<String> = rx.try_iter().map(|c| match c {
+            Cmd::Say(t, ..) | Cmd::Run(Some(t), ..) | Cmd::Reply(t, _) | Cmd::Compact(Some(t)) => t,
+            _ => panic!("something else"),
+        }).collect();
+        assert!(sent.len() == 4 && sent.iter().all(|t| t.contains("CUBE_SECRET_GITHUB_TOKEN_")), "{sent:?}");
+        let shown: String = h.shared.lock().log().iter().map(|e| e.text.clone()).collect();
+        let (mut saved, mut left) = (String::new(), vec![root.clone()]);
+        while let Some(p) = left.pop() {
+            match std::fs::read_dir(&p) {
+                Ok(d) => left.extend(d.flatten().map(|e| e.path())),
+                Err(_) => saved += &String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default()),
+            }
+        }
+        assert!(shown.contains("CUBE_SECRET_") && saved.contains("CUBE_SECRET_"), "{shown}\n{saved}");
+        for k in &keys {
+            assert!(!sent.concat().contains(k) && !shown.contains(k) && !saved.contains(k));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A run carries what you wrote, or with nothing typed runs what you

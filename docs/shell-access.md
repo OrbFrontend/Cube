@@ -36,6 +36,8 @@ On macOS and Linux, commands within the default permissions run without a prompt
 | **n** | **Decline** | Skip the command. If it’s already running and asks about a host, block that connection. The command can continue. |
 | **s** | **Allow all this session** | Grant **every** permission set to **Ask** for all commands and background agents until the session ends. Blocked permissions stay blocked. Saved settings stay the same. |
 
+If a command uses a [key or password you pasted](privacy.md#paste-keys-and-passwords), the request names it and offers only **y** and **n**. Cube asks each time, whatever you allowed for the session.
+
 In always-on mode, unanswered requests expire after two minutes. Start a new session with `/clear` to end a session-wide grant.
 
 **Full access** runs a command outside the sandbox with your permissions. Even **Allow once** does this if the request says **Full access**. Commands also run outside the sandbox when every permission Cube can limit is allowed. With the default settings, pressing **s** has that effect for the session.

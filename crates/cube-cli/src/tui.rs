@@ -51,6 +51,7 @@ use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
 use cube_core::subagent::{AgentLog, Doing as Working, Status};
 use cube_core::access::{self, Level, Privilege};
+use cube_core::secrets::{self, Hidden};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
 use cube_llm::options::{Options, RESERVED, ToolChoice};
 use cube_llm::route::{PRESETS, Protocol};
@@ -240,7 +241,7 @@ impl Editor {
         let before = (self.text.clone(), self.at);
         let typing = std::mem::take(&mut self.typing);
         match k.code {
-            KeyCode::Char('z' | '7' | '_' | '/') if ctrl && !alt => {
+            _ if Self::undoes(&k) => {
                 if let Some((text, at)) = self.undo.pop() {
                     (self.text, self.at) = (text, at);
                 }
@@ -291,9 +292,24 @@ impl Editor {
         self.at = self.text.len();
         self.typing = false;
     }
+    /// Pasted text with its secrets hidden, `hidden`: undo shows it as it was.
+    fn paste_hiding(&mut self, s: &str, hidden: &str) {
+        let from = self.at;
+        self.paste(s);
+        if hidden != s && self.at > from {
+            self.remember((self.text.clone(), self.at));
+            self.text.drain(from..self.at);
+            self.at = from;
+            self.put(&on_one_line(hidden));
+        }
+    }
+    /// Whether `k` undoes an edit.
+    fn undoes(k: &KeyEvent) -> bool {
+        k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT) && matches!(k.code, KeyCode::Char('z' | '7' | '_' | '/'))
+    }
     /// Pasted text, on one line.
     fn paste(&mut self, s: &str) {
-        let flat: Vec<char> = s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+        let flat = on_one_line(s);
         if !flat.is_empty() {
             self.remember((self.text.clone(), self.at));
             self.put(&flat);
@@ -414,6 +430,10 @@ impl Editor {
         });
         (lines.collect(), row)
     }
+}
+
+fn on_one_line(s: &str) -> Vec<char> {
+    s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -898,6 +918,8 @@ struct App {
     reply: Editor,
     /// The images pasted into either, by the number in their marker there.
     pasted: Vec<Pasted>,
+    /// What was hidden in the text you are writing.
+    hidden: Vec<Hidden>,
     /// The question `reply` was typed for.
     reply_for: Option<String>,
     /// What waits for your yes or no before it is done.
@@ -1977,7 +1999,7 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2370,7 +2392,12 @@ impl App {
                 }
                 code => match scroll_step(code, self.asked.get_mut().rows) {
                     Some(by) => _ = self.asked.get_mut().scroll(by),
-                    None => self.reply.key(k),
+                    None => {
+                        self.reply.key(k);
+                        if Editor::undoes(&k) {
+                            secrets::take_back(&self.reply.value(), &self.hidden);
+                        }
+                    }
                 },
             }
             return true;
@@ -2382,7 +2409,7 @@ impl App {
             match k.code {
                 // Typed before you could read it.
                 KeyCode::Char(_) | KeyCode::Esc if !settled => {}
-                KeyCode::Char(c) if alone(&k) && ambient::choice_key(c).is_some() => _ = self.cube.answer(q.id, c),
+                KeyCode::Char(c) if alone(&k) && q.scope.key(c).is_some() => _ = self.cube.answer(q.id, c),
                 KeyCode::Esc => _ = self.cube.answer(q.id, 'n'),
                 // Only what has been drawn scrolls.
                 code => {
@@ -2678,7 +2705,7 @@ impl App {
         let (question, pending) = (self.reply_for.is_some(), s.pending.is_some());
         drop(s);
         if question {
-            return self.reply.paste(text);
+            return self.paste_message(text, true);
         }
         if pending {
             return;
@@ -2689,13 +2716,39 @@ impl App {
                 p.sel = Some(0);
             }
             Screen::Settings { .. } if let Some(Panel { edit: Some(ed), .. }) = &mut self.panel => ed.paste(text),
-            Screen::Home => self.input.paste(text),
+            Screen::Home => self.paste_message(text, false),
             Screen::Sessions(SessionPicker { rename: Some(ed), .. }) => ed.paste(text),
             Screen::Sessions(p) => {
                 p.filter.paste(text);
                 p.sel = 0;
             }
             _ => {}
+        }
+    }
+
+    /// Paste into the message, or the answer to a question, with the secrets in
+    /// it hidden. That happens again as it is sent (`Handle::keep`): here you
+    /// see it, and can undo it. Before the text is put on one line, as a
+    /// private key is none without its lines.
+    fn paste_message(&mut self, text: &str, reply: bool) {
+        let ed = if reply { &mut self.reply } else { &mut self.input };
+        let (pasted, mut hidden) = secrets::hide(text);
+        ed.paste_hiding(text, &pasted);
+        // `password=` was there already.
+        let (whole, more) = secrets::hide(&ed.value());
+        if !more.is_empty() {
+            ed.set(&whole);
+            hidden.extend(more);
+        }
+        self.say_hidden(&hidden, "Press Ctrl+Z to show it again and send it as it is.");
+        self.hidden.extend(hidden);
+    }
+
+    fn say_hidden(&mut self, hidden: &[Hidden], then: &str) {
+        if !hidden.is_empty() {
+            let mut what: Vec<&str> = hidden.iter().map(|h| h.what.as_str()).collect();
+            what.dedup();
+            self.flash = green(format!("Hidden from the model and the saved session: {}. {then}", what.join(", ")));
         }
     }
 
@@ -2857,6 +2910,8 @@ impl App {
             return self.flash = yellow("Ctrl+R needs the computer tool. Turn it on in Settings › Tools.");
         }
         let now = now && acts;
+        // Sending does it; here to say so.
+        let (_, hidden) = secrets::hide(&text);
         let sent = match commands::parse(&text) {
             Parsed::Message if now => self.cube.run_with(&text, &self.pasted),
             Parsed::Message => self.cube.say_with(&text, &self.pasted),
@@ -2867,6 +2922,7 @@ impl App {
             Ok(true) => {
                 self.written();
                 self.log_view.get_mut().hold = None;
+                self.say_hidden(&hidden, "Cube asks you before a command uses it.");
             }
             Ok(false) if now => self.flash = yellow("Nothing to act on yet. Write what Cube should do."),
             Ok(false) => {}
@@ -2877,6 +2933,7 @@ impl App {
     /// What you wrote is where it belongs: start on the next message.
     fn written(&mut self) {
         self.input = Editor::default();
+        self.hidden.clear();
         self.forget_images();
     }
 
@@ -3095,7 +3152,12 @@ impl App {
                 if self.loses_session() { self.ask(Doubt::NewSession { typed: false }) } else { self.new_session() }
             }
             KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.open_sessions(),
-            _ => self.input.key(k),
+            _ => {
+                self.input.key(k);
+                if Editor::undoes(&k) {
+                    secrets::take_back(&self.input.value(), &self.hidden);
+                }
+            }
         }
     }
 
@@ -3663,7 +3725,7 @@ impl App {
         };
         let note = format!("Request expires after {} min", ambient::APPROVAL_TIMEOUT.as_secs() / 60);
         // The approval is modal: nothing under it takes clicks.
-        self.draw_modal(f, body, "Approval required", lines, &ambient::CHOICES, Some(note), pane, Hit::Answer);
+        self.draw_modal(f, body, "Approval required", lines, q.scope.choices(), Some(note), pane, Hit::Answer);
     }
 
     /// The confirmation, unless something newer waits for your answer.
@@ -7369,6 +7431,46 @@ mod tests {
         press(&mut a, KeyCode::Tab);
         a.paste("ignored");
         assert_eq!(a.input.value(), "look at this");
+    }
+
+    #[test]
+    fn a_pasted_secret_is_hidden_and_can_be_shown_again() {
+        // Unlike any in the other tests: what is hidden is so for all of them.
+        let key = |c: char| format!("ghp_{}", format!("{c}7Rk2Vx9Lq4Tz").repeat(3));
+        let (mut a, rx) = app_with(Screen::Home);
+        let undo = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        type_text(&mut a, "deploy with ");
+        a.paste(&key('b'));
+        assert!(a.input.value().starts_with("deploy with $") && a.input.value().contains("CUBE_SECRET_GITHUB_TOKEN_"));
+        shows(&render(&a), &["GitHub token", "Ctrl+Z"], &["ghp_"]);
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t.contains("CUBE_SECRET_") && !t.contains("ghp_")));
+
+        // Typed, it is hidden as it is sent.
+        type_text(&mut a, &key('c'));
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t.contains("CUBE_SECRET_") && !t.contains("ghp_")));
+        shows(&render(&a), &["Cube asks you before a command uses it"], &["ghp_"]);
+
+        // Undo shows it, and then it is sent as it is.
+        a.paste(&key('d'));
+        a.key(undo);
+        assert_eq!(a.input.value(), key('d'));
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == key('d')));
+        // Undone with the paste, it is a secret still.
+        a.paste(&key('e'));
+        a.key(undo);
+        a.key(undo);
+        assert!(a.input.value().is_empty());
+        a.paste(&key('e'));
+        assert!(a.input.value().contains("CUBE_SECRET_"));
+
+        // What was there already says what it is.
+        a.input = Editor::default();
+        type_text(&mut a, "password: ");
+        a.paste("xk4vq9");
+        assert!(a.input.value().contains("CUBE_SECRET_PASSWORD_"), "{}", a.input.value());
     }
 
     fn press(a: &mut App, code: KeyCode) {

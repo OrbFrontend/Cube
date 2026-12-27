@@ -27,6 +27,7 @@ mod repeats;
 mod sandbox_tests;
 #[cfg(all(test, windows))]
 mod sandbox_tests_windows;
+pub mod secrets;
 pub mod security;
 pub mod sessions;
 pub mod subagent;

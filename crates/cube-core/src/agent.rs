@@ -420,9 +420,10 @@ pub(crate) fn shell_lines(guard: &crate::security::Guard, summary: String, ran: 
         }
         s
     });
-    let mut lines = vec![summary, output];
+    // Around the output, too: where the command ended may be named after one.
+    let mut lines = vec![summary, crate::secrets::scrub(&output, true).0];
     if !hit.is_empty() {
-        lines.push(format!("[redacted] marks output hidden by the user's security rules ({}). Leave it hidden.", hit.join(", ")));
+        lines.push(format!("[redacted] marks what Cube hid in the output ({}).", hit.join(", ")));
     }
     lines
 }
@@ -446,6 +447,7 @@ pub(crate) fn audit_shell(mut entry: Value, ran: Option<&mut crate::tools::Ran>)
 /// Append one JSON line to the local audit log (audit.jsonl in `config::dir()`,
 /// capped by `config::open_log`).
 pub(crate) fn audit(entry: Value) {
+    let entry = crate::secrets::clean(entry);
     if let Some(mut f) = crate::config::open_log("audit.jsonl") {
         let _ = write_line(&mut f, &entry);
     }
@@ -1174,7 +1176,7 @@ pub(crate) fn gate(guard: &crate::security::Guard, frame: &Frame, seen: &Observa
         Some(Action::Redact) => Gate::Send(
             crate::security::black_out(frame, &v.boxes),
             format!(
-                "\nBlack boxes cover text hidden by the user's security rules ({}). Leave it hidden: don't zoom into, select, copy or otherwise reveal it.",
+                "\nBlack boxes cover text that Cube hid ({}). Leave it hidden: don't zoom into, select, copy or otherwise reveal it.",
                 v.names(Action::Redact)
             ),
         ),
@@ -2454,6 +2456,8 @@ enum Flow {
 /// Run a task to its end, reporting and asking on `console` (`Terminal`
 /// for one started in a terminal: `Terminal { home: home_pid() }`).
 pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Options, client: Client, console: Arc<dyn Console>) -> Result<(), String> {
+    // Before the audit log and the model have it.
+    let goal = &*crate::secrets::hide(goal).0;
     let home = home_pid();
     let _back = BackHome(home);
     if let Err(e) = crate::config::make_private() {
@@ -2550,8 +2554,8 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
 /// How a task's shell call asks you. Answering is your own input, not a
 /// takeover (`quiet`); what you do once the command runs still is.
 fn approval<'a>(console: &'a dyn Console, quiet: &'a std::cell::Cell<u64>) -> impl Fn(crate::ambient::ApprovalScope, &str) -> char + 'a {
-    |_, q: &str| {
-        let choice = console.choose(q, &crate::ambient::CHOICES);
+    |scope, q: &str| {
+        let choice = console.choose(q, scope.choices());
         quiet.set(platform::watch::now());
         choice
     }
@@ -2967,7 +2971,7 @@ impl Task<'_> {
     /// is the result of the call that led to it. False: the task is over.
     fn ask(&mut self, question: &str, own: bool) -> Result<bool, String> {
         self.ctx.release_cursor();
-        let Some(answer) = self.ctx.console.answer(question) else {
+        let Some(answer) = self.ctx.console.answer(question).map(|a| crate::secrets::hide(&a).0) else {
             if self.stalled >= STUCK_AFTER {
                 say!(self.ctx.console, "Task ended · no visible progress for {} turns and no way to ask for help", self.stalled);
                 self.give_up(format!("stuck for {} turns, no one to ask", self.stalled));
