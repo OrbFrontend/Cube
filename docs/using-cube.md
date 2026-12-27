@@ -33,7 +33,7 @@ Cube only looks at your screen during a desktop task or while it watches somethi
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| **Idle time before desktop actions** | 1.5 s | How long you have to stop typing or using the mouse before Cube acts. If you don’t within 10 seconds, it drops the steps it had planned. It normally waits as long before it looks, too. |
+| **Idle time before desktop actions** | 1.5 s | How long you have to stop typing or using the mouse before Cube acts. If you don’t within 10 seconds, it drops the steps it had planned. A message you send meanwhile drops them at once, and Cube answers it. If Cube wants to go back to an app while you’re busy in its window, it waits the same way, then brings the app to the front. It normally waits as long before it looks, too. |
 | **Look interval while you’re busy** | 30 s | If you don’t stop, Cube can still look this often. It still waits for you to stop before it acts. Press **←** until it says **When you pause** to turn these looks off. |
 | **Minimum time between looks** | 3 s | The shortest time between two looks. If this is longer than the interval above, it counts for both, and Settings shows it for both. |
 

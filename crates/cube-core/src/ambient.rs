@@ -2192,8 +2192,22 @@ impl Place {
 enum Run {
     /// Bring the target forward, if Cube's own window is in front before then.
     Switch(Instant),
+    /// The same, but not before you're still: the model asked for the screen
+    /// while you were busy in Cube's own window.
+    WhenStill(Instant),
     /// Switched, or couldn't: look once you're in an app.
     Look,
+}
+
+/// What becomes of a run that waits until you're still, `by` then at the latest.
+fn once_still(by: Instant, now: Instant, still: bool) -> Option<Run> {
+    if now > by {
+        None
+    } else if still {
+        Some(Run::Switch(by))
+    } else {
+        Some(Run::WhenStill(by))
+    }
 }
 
 /// How long after you ask for a run Cube may still bring the app forward:
@@ -3726,6 +3740,26 @@ impl Engine<'_> {
             if own && !self.tools_on().contains(&"computer") && self.run.take().is_some() && self.no_desktop {
                 self.link.log(Kind::Error, e.clone());
             }
+            // The model asked for the screen while you were busy here.
+            if own && let Some(Run::WhenStill(by)) = self.run {
+                self.run = once_still(by, Instant::now(), input::user_idle_secs() >= self.cfg.quiet_secs);
+                match self.run {
+                    Some(Run::WhenStill(_)) => {
+                        self.link.set_state(State::Yielding(IfBusy::DropsSteps));
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        if let Some(place) = self.place {
+                            self.work_in(place.window, watch::now());
+                        }
+                    }
+                    // You stayed busy: the look comes once you're back in the app.
+                    None => {
+                        self.link.log(Kind::Yield, "Not switching: you were busy in Cube’s window. Go to the app, and Cube looks there.");
+                        self.relook();
+                    }
+                }
+            }
             // A run: back to the app you were in, where the look comes at once.
             if own && let Some(Run::Switch(by)) = self.run {
                 self.run = Some(Run::Look);
@@ -4655,6 +4689,19 @@ impl Engine<'_> {
                 self.transcript.note("Not run: there was no screenshot, and the user is busy in the front app. Cube looks once they pause.");
                 self.relook();
             }
+            (chosen, Some((_, app))) => {
+                let name = match chosen {
+                    Some((win, name)) => {
+                        self.set_target(win.pid, &ax::app_name(win.pid).unwrap_or_else(|| name.clone()));
+                        self.target_win = Some(win.id);
+                        name
+                    }
+                    None => app,
+                };
+                self.run = Some(Run::WhenStill(by));
+                self.link.log(Kind::Yield, format!("The model takes the screen once you’re still, switching to {name}"));
+                self.transcript.note(format!("Not run yet: the user is busy in Cube's window. Cube brings {name} to the front once they pause, or you see it once they go to it. Any other steps were not run."));
+            }
             _ => {
                 self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
                 self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks once the user is back in an app.");
@@ -4955,7 +5002,8 @@ impl Engine<'_> {
     }
 
     /// Wait until you're back in the app the plan is for and still for a
-    /// moment. Err: why the plan is dropped (None: paused or quitting meanwhile).
+    /// moment, or you wrote (`inbox`). Err: why the plan is dropped (None:
+    /// paused or quitting meanwhile).
     fn wait_for_quiet(&mut self, patience: Duration) -> Result<(), Option<&'static str>> {
         let pid = self.ctx.pid;
         let app = ax::app_name(pid).unwrap_or_default();
@@ -4964,6 +5012,11 @@ impl Engine<'_> {
             self.handle_cmds();
             if self.sync_pause() || self.quit {
                 return Err(None);
+            }
+            // What you wrote is read now: it drops the plan, so there is
+            // nothing left to wait for.
+            if !self.inbox.is_empty() {
+                return Ok(());
             }
             let back = ax::frontmost_pid().ok() == Some(pid);
             if back && input::user_idle_secs() >= self.cfg.quiet_secs {
@@ -6131,6 +6184,39 @@ mod tests {
         // A look that isn't there.
         takes(&mut e, h.rewind(7));
         assert!(texts(&h).last().unwrap().contains("Couldn’t go back") && said_texts(&e).len() == 3 && !link.leaving());
+    }
+
+    /// A plan waits for you to come back to its app, what you write doesn't.
+    #[test]
+    fn a_message_ends_the_wait_for_the_app() {
+        let root = Temp::new("ambient-wait-ends");
+        let (h, link) = started_with(&no_model(), &root, Session::New, false);
+        let mut e = engine(&link);
+        // No app of that number is ever in front.
+        e.ctx.pid = i32::MAX;
+        let waited = e.wait_for_quiet(Duration::from_millis(200));
+        assert_eq!(waited, Err(Some("timed out waiting for the target app")));
+        h.say("why that one?").unwrap();
+        let t = Instant::now();
+        assert_eq!(e.wait_for_quiet(Duration::from_secs(10)), Ok(()));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(e.inbox.len(), 1, "it is still to be read");
+    }
+
+    /// The model asks for the screen while you're busy in Cube's window: it
+    /// gets it once you're still, unless that takes too long or you write.
+    #[test]
+    fn a_switch_waits_until_you_are_still() {
+        let now = Instant::now();
+        let by = now + SWITCH_WITHIN;
+        assert_eq!(once_still(by, now, false), Some(Run::WhenStill(by)));
+        assert_eq!(once_still(by, now, true), Some(Run::Switch(by)));
+        let late = by + Duration::from_millis(1);
+        assert_eq!((once_still(by, late, true), once_still(by, late, false)), (None, None));
+        cube!(root, _h, link, e, "still", Last);
+        e.run = Some(Run::WhenStill(by));
+        e.hear("wait".into(), 1, vec![]);
+        assert_eq!(e.run, None);
     }
 
     /// Without the screen, Cube's own window in front holds nothing back:
