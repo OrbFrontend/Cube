@@ -4698,6 +4698,9 @@ mod tests {
         assert_eq!(drawn(&before, &frame("日", &mut wide)), [0, 2]);
     }
 
+    /// An endpoint that is sent no fields but those you set.
+    const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+
     fn app(screen: Screen) -> App {
         app_with(screen).0
     }
@@ -4785,7 +4788,9 @@ mod tests {
         }
         shared.lock().said = vec![("14:01:50".into(), "In my game, when a dialogue choice appears, pick the kindest option.".into())];
         let voice = Voice::idle(cube.clone());
-        let mut a = App { screen, ..App::new(cube, voice, Config::default(), String::new()) };
+        let mut cfg = Config::default();
+        cfg.set_model(Role::Cube, "anthropic/claude-haiku-5.5");
+        let mut a = App { screen, ..App::new(cube, voice, cfg, String::new()) };
         // The same setup list whatever this machine allows.
         a.perms.ax = false;
         (a, rx)
@@ -5669,7 +5674,7 @@ mod tests {
         assert!(line(&a).contains("▸ Subagent model") && line(&a).contains("Same as Cube’s"), "{}", render(&a));
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 110, 44);
-        assert!(open.contains("‹ Same as Cube’s · OpenRouter ›") && open.contains("Same as Cube’s · anthropic/claude") && open.contains("Temperature"), "{open}");
+        assert!(open.contains("‹ Same as Cube’s · llama.cpp ›") && open.contains("Same as Cube’s · anthropic/claude") && open.contains("Temperature"), "{open}");
         // Looking at the URL doesn't pin it.
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Enter]);
         assert!(!typing(&a) && a.cfg.agents_follow());
@@ -5684,16 +5689,17 @@ mod tests {
         press_keys(&mut a, [KeyCode::Down, KeyCode::Right]);
         assert_eq!((a.cfg.options_of(Role::Agents).temperature, a.cfg.options().temperature), (Some(0.0), None));
         press(&mut a, KeyCode::Esc);
-        assert!(line(&a).contains("small-model · OpenRouter · temperature 0"), "{}", line(&a));
+        assert!(line(&a).contains("small-model · llama.cpp · temperature 0"), "{}", line(&a));
         // An endpoint of their own, with its own key and model.
+        a.cfg.added_endpoints = vec!["http://gpu-box:9000/v1".into()];
         open_part(&mut a, Role::Agents, Part::Endpoint);
         press_keys(&mut a, [KeyCode::Right, KeyCode::Right]);
-        assert_eq!((a.cfg.endpoint_of(Role::Agents).as_str(), a.cfg.endpoint().as_str()), (PRESETS[1].url, PRESETS[0].url));
+        assert_eq!((a.cfg.endpoint_of(Role::Agents).as_str(), a.cfg.endpoint().as_str()), ("http://gpu-box:9000/v1", PRESETS[0].url));
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
         type_text(&mut a, "sk-agents");
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
         assert_eq!((a.cfg.key_of(Role::Agents).0.as_str(), a.cfg.api_key().0.as_str()), ("sk-agents", "k"));
-        assert!(line(&a).contains(&format!("{} · Anthropic", PRESETS[1].model)), "{}", line(&a));
+        assert!(line(&a).contains("No model chosen for http://gpu-box:9000/v1"), "{}", line(&a));
         // Del goes back to all of Cube's.
         press(&mut a, KeyCode::Delete);
         assert!(a.cfg.agents_follow() && line(&a).contains("Same as Cube’s"));
@@ -6041,7 +6047,7 @@ mod tests {
             let at = out.lines().position(|l| heads.iter().all(|h| l.contains(h))).unwrap_or_else(|| panic!("{heads:?}:\n{out}"));
             assert!(rows.iter().all(|r| out.lines().nth(at + 1).unwrap().contains(r)), "{rows:?}:\n{out}");
         }
-        assert!(out.contains("OpenRouter") && out.contains("Same as Cube’s"), "{out}");
+        assert!(out.contains("llama.cpp") && out.contains("Same as Cube’s"), "{out}");
         assert!(out.contains(&format!("{} Ready", cube_core::os::YES)) && !out.contains(cube_core::os::PERM_AX), "{out}");
         let at = spot_in(&a, "Safety", size);
         click(&mut a, at);
@@ -6099,6 +6105,7 @@ mod tests {
     #[test]
     fn request_options_scroll_in_a_short_window() {
         let mut a = app(settings(Field::Model(Role::Cube)));
+        a.cfg.set_endpoint(Role::Cube, OPENROUTER);
         let list = sized(&a, 116, 23);
         press(&mut a, KeyCode::Enter);
         let open = sized(&a, 116, 23);
@@ -6659,7 +6666,7 @@ mod tests {
         let (x, y) = spot(&a, "v1 ›");
         click(&mut a, (x + 3, y));
         assert_eq!(a.cfg.endpoint(), PRESETS[0].url);
-        let left = spot(&a, "‹ OpenRouter");
+        let left = spot(&a, "‹ llama.cpp");
         click(&mut a, left);
         assert_eq!(a.cfg.endpoint(), url);
         // A key stays hidden, and so does a filter's start once it's long.
@@ -6973,41 +6980,38 @@ mod tests {
         let (mut a, rx) = app_with(Screen::Home);
         open_part(&mut a, Role::Cube, Part::Endpoint);
         a.cfg.endpoint = PRESETS[0].url.into();
-        for _ in 0..3 {
+        let added = ["http://a:9000/v1", "http://b:9000/v1"];
+        a.cfg.added_endpoints = added.map(String::from).to_vec();
+        for _ in 0..2 {
             press(&mut a, KeyCode::Right);
             a.settle();
         }
-        assert_eq!(a.cfg.endpoint, PRESETS[3].url);
+        assert_eq!(a.cfg.endpoint, added[1]);
         assert!(rx.try_recv().is_err(), "nothing sent while on the row");
         press(&mut a, KeyCode::Down);
         a.settle();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[3].url));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == added[1]));
         assert!(rx.try_recv().is_err(), "once");
         // Closing the panel from the row sends it too.
         press_keys(&mut a, [KeyCode::Up, KeyCode::Left, KeyCode::Esc]);
         a.settle();
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == PRESETS[2].url));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.endpoint == added[0]));
     }
 
     #[test]
     fn endpoint_steps_through_presets_and_takes_any_url() {
+        use cube_llm::route::KNOWN;
         let mut a = at_part(Role::Cube, Part::Endpoint);
         a.cfg.endpoint = PRESETS[0].url.into();
-        assert!(render(&a).contains("‹ OpenRouter · https://openrouter.ai/api/v1 ›"));
-        press(&mut a, KeyCode::Right);
-        assert_eq!(a.cfg.endpoint, "https://api.anthropic.com/v1/messages");
-        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains(PRESETS[1].model)), "its own model");
-        press(&mut a, KeyCode::Right);
-        if std::env::var_os("CUBE_MODEL").is_none() {
-            assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")), "OpenAI has no usual model");
-        }
-        press_keys(&mut a, [KeyCode::Left, KeyCode::Left, KeyCode::Left]);
-        assert_eq!(a.cfg.endpoint, PRESETS[PRESETS.len() - 1].url);
+        assert!(render(&a).contains("‹ llama.cpp · http://localhost:8080/v1 ›"));
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Char('u')]);
         a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_text(&mut a, "http://gpu-box:9000/v1/");
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
+        if std::env::var_os("CUBE_MODEL").is_none() {
+            assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Choose a model")), "no usual model");
+        }
         assert!(render(&a).contains("‹ http://gpu-box:9000/v1/ ›"));
         // What you typed stays among the providers, after them.
         press(&mut a, KeyCode::Right);
@@ -7033,6 +7037,15 @@ mod tests {
         press(&mut a, KeyCode::Delete);
         assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/"]);
         assert_eq!(a.cfg.endpoint, "http://gpu-box:9000/v1/");
+        // A provider that isn't offered has its usual model once typed.
+        press(&mut a, KeyCode::Enter);
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut a, KNOWN[0].url);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.endpoint, KNOWN[0].url);
+        if std::env::var_os("CUBE_MODEL").is_none() {
+            assert_eq!(a.cfg.model(), KNOWN[0].model);
+        }
     }
 
     #[test]
@@ -7086,6 +7099,7 @@ mod tests {
     #[test]
     fn request_options_open_under_the_model() {
         let mut a = at_part(Role::Cube, Part::Opt(Opt::Temperature));
+        a.cfg.set_endpoint(Role::Cube, OPENROUTER);
         a.cfg.set_key(Role::Cube, "k");
         let tall = |a: &App| sized(a, 110, 44);
         let open = tall(&a);
@@ -7144,7 +7158,7 @@ mod tests {
         // Del takes it back out; the row sums up what you set.
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Esc]);
         assert!(a.model_panel.is_none());
-        assert!(model_line(&a.cfg, Role::Cube).contains(" · OpenRouter · temperature 0 · Top P 0.9 · tool choice required"));
+        assert!(model_line(&a.cfg, Role::Cube).contains(" · https://openrouter.ai/api/v1 · temperature 0 · Top P 0.9 · tool choice required"));
         // Another model has its own.
         let mut cfg = a.cfg.clone();
         cfg.set_model(Role::Cube, "openai/gpt-5.2");

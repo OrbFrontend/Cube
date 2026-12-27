@@ -1,0 +1,209 @@
+//! Fields Cube sends by itself that a strict server refuses by name: left out,
+//! and the request sent again. Learned from the refusal, since no list of what
+//! each provider takes stays right. What you set in Request options is never
+//! left out: its refusal is shown. Ported from Orb's `endpoint_profiles.py`.
+
+use crate::REASONING_FIELDS;
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+
+/// The fields `Options::fields` adds that a request can do without, a nested
+/// one before its parent: an error that spells the whole path means that one.
+const OWN: [&str; 5] = ["chat_template_kwargs.preserve_thinking", "chat_template_kwargs.clear_thinking", "chat_template_kwargs", "stream_options", "thinking"];
+
+/// How a provider says it doesn't take a field. Parts of words, so that a code
+/// such as `unsupported_parameter` counts.
+const REFUSALS: [&str; 9] =
+    ["unsupported", "not support", "not allowed", "not permitted", "extra inputs", "additional properties", "unexpected", "unknown", "unrecognized"];
+
+/// How far from those words a field can be and still be the one they are
+/// about: some errors go on to list every field that is accepted.
+const NEAR: usize = 48;
+
+/// What a chat/completions server refused.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Refused {
+    /// Of `OWN`.
+    fields: BTreeSet<&'static str>,
+    /// Of `REASONING_FIELDS`, on earlier replies.
+    replayed: BTreeSet<&'static str>,
+}
+
+impl Refused {
+    pub fn add(&mut self, other: Refused) {
+        self.fields.extend(other.fields);
+        self.replayed.extend(other.replayed);
+    }
+
+    /// Take the refused fields out, but for those `yours` sets.
+    pub fn strip(&self, fields: &mut Map<String, Value>, yours: &Map<String, Value>) {
+        for name in self.fields.iter().filter(|n| !yours.contains_key(top(n))) {
+            match name.split_once('.') {
+                None => _ = fields.remove(*name),
+                Some((parent, key)) => {
+                    let Some(o) = fields.get_mut(parent).and_then(Value::as_object_mut) else { continue };
+                    o.remove(key);
+                    if o.is_empty() {
+                        fields.remove(parent);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether earlier replies go without some of their reasoning.
+    pub fn any_replayed(&self) -> bool {
+        !self.replayed.is_empty()
+    }
+
+    pub fn strip_replayed(&self, messages: &mut [Value]) {
+        for o in messages.iter_mut().filter_map(Value::as_object_mut) {
+            o.retain(|k, _| !self.replayed.contains(k.as_str()));
+        }
+    }
+
+    /// Learn from an error what to leave out of a request that had `fields`
+    /// and `messages`. The names, or None if it refuses nothing Cube can leave
+    /// out. Each is something the request still had, so this comes to an end.
+    pub fn learn(&mut self, status: u16, text: &str, fields: &Map<String, Value>, yours: &Map<String, Value>, messages: &[Value]) -> Option<String> {
+        if !matches!(status, 400 | 422) {
+            return None;
+        }
+        let low = text.to_lowercase();
+        let said: Vec<(usize, usize)> = REFUSALS.iter().flat_map(|r| low.match_indices(r).map(|(i, r)| (i, i + r.len()))).collect();
+        if said.is_empty() {
+            return None;
+        }
+        // Reasoning on earlier replies: the error has to point at the messages.
+        if low.contains("messages") {
+            let sent = |f: &str| !self.replayed.contains(f) && messages.iter().any(|m| m.get(f).is_some());
+            let found: Vec<&str> = REASONING_FIELDS.into_iter().filter(|f| sent(f) && !places(&low, f, true).is_empty()).collect();
+            if !found.is_empty() {
+                self.replayed.extend(&found);
+                return Some(format!("{} on earlier replies", found.join(", ")));
+            }
+        }
+        let own: Vec<&str> = OWN.into_iter().filter(|n| !yours.contains_key(top(n)) && has(fields, n)).collect();
+        let params = params(text);
+        let gap = |name: &str| {
+            let apart = |(a, b): (usize, usize)| said.iter().map(move |&(from, to)| from.saturating_sub(b).max(a.saturating_sub(to))).min();
+            places(&low, name, false).into_iter().filter_map(apart).min()
+        };
+        let name = own.iter().copied().find(|n| params.iter().any(|p| p == n)).or_else(|| {
+            let near = own.iter().filter_map(|n| gap(n).filter(|g| *g <= NEAR).map(|g| (g, *n)));
+            // The first of those as near.
+            near.min_by_key(|(g, _)| *g).map(|(_, n)| n)
+        })?;
+        self.fields.insert(name);
+        Some(name.into())
+    }
+}
+
+/// The request field a name is in.
+fn top(name: &str) -> &str {
+    name.split_once('.').map_or(name, |(parent, _)| parent)
+}
+
+fn has(fields: &Map<String, Value>, name: &str) -> bool {
+    match name.split_once('.') {
+        None => fields.contains_key(name),
+        Some((parent, key)) => fields.get(parent).is_some_and(|p| p.get(key).is_some()),
+    }
+}
+
+/// Where `text` has a field's name as a word of its own. After a dot it is
+/// part of something else (`messages.1.thinking`), unless `inside` allows
+/// that. A nested one is found by its last name, with the path if that is there.
+fn places(text: &str, name: &str, inside: bool) -> Vec<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (parent, key) = name.split_once('.').map_or((None, name), |(p, k)| (Some(p), k));
+    let whole = |&(i, _): &(usize, &str)| {
+        let before = text[..i].chars().next_back();
+        !before.is_some_and(|c| word(c) || (c == '.' && !inside && parent.is_none())) && !text[i + key.len()..].chars().next().is_some_and(word)
+    };
+    let from = |i: usize| {
+        let head = text[..i].trim_end_matches(|c| !word(c));
+        parent.filter(|p| head.ends_with(p) && i - head.len() <= 6).map_or(i, |p| head.len() - p.len())
+    };
+    text.match_indices(key).filter(whole).map(|(i, _)| (from(i), i + key.len())).collect()
+}
+
+/// The fields an OpenAI-shaped error names outright (`error.param`).
+fn params(text: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    let errors = v.as_array().cloned().unwrap_or_else(|| vec![v]);
+    errors.iter().filter_map(|e| e["error"]["param"].as_str()).map(str::to_lowercase).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn sent() -> Map<String, Value> {
+        map(json!({"stream_options":{"include_usage":true},"chat_template_kwargs":{"preserve_thinking":true,"clear_thinking":false},"temperature":0.2}))
+    }
+
+    fn learned(status: u16, text: &str) -> Option<String> {
+        let messages = [json!({"role":"assistant","content":"","reasoning":"A dialog."})];
+        Refused::default().learn(status, text, &sent(), &Map::new(), &messages)
+    }
+
+    #[test]
+    fn the_field_a_refusal_names_is_found() {
+        for (text, name) in [
+            (r#"{"error":{"message":"property 'chat_template_kwargs' is unsupported","type":"invalid_request_error"}}"#, "chat_template_kwargs"),
+            (r#"{"detail":[{"type":"extra_forbidden","loc":["body","chat_template_kwargs"],"msg":"Extra inputs are not permitted","input":{"preserve_thinking":true,"clear_thinking":false}}]}"#, "chat_template_kwargs"),
+            (r#"{"error":{"message":"Invalid request: not supported here","param":"stream_options"}}"#, "stream_options"),
+            // The accepted ones are listed after it.
+            ("unknown field `chat_template_kwargs`, expected one of `model`, `messages`, `temperature`, `top_p`, `max_tokens`, `stream_options`", "chat_template_kwargs"),
+            ("Unknown argument chat_template_kwargs.preserve_thinking", "chat_template_kwargs.preserve_thinking"),
+            ("'messages.2' : for 'role:assistant' the following must be satisfied[('messages.2' : property 'reasoning' is unsupported)]", "reasoning on earlier replies"),
+        ] {
+            assert_eq!(learned(400, text).as_deref(), Some(name), "{text}");
+        }
+    }
+
+    #[test]
+    fn other_errors_leave_the_request_as_it_is() {
+        for (status, text) in [
+            (400, "Unsupported parameter: 'temperature' is not supported with this model."),
+            (400, "The model 'x' is unknown"),
+            (400, "stream_options must be an object"),
+            (500, "chat_template_kwargs is unsupported"),
+            // Reasoning, but not on a message.
+            (400, "'reasoning' is not supported"),
+        ] {
+            assert_eq!(learned(status, text), None, "{text}");
+        }
+        // What you set yourself is yours to change.
+        let yours = map(json!({"chat_template_kwargs":{"enable_thinking":false}}));
+        let mut fields = sent();
+        fields.extend(yours.clone());
+        let mut r = Refused::default();
+        assert_eq!(r.learn(400, "chat_template_kwargs is unsupported", &fields, &yours, &[]), None);
+        r.fields.insert("chat_template_kwargs");
+        let before = fields.clone();
+        r.strip(&mut fields, &yours);
+        assert_eq!(fields, before);
+    }
+
+    #[test]
+    fn refused_fields_are_left_out_one_by_one() {
+        let (mut r, mut fields, none) = (Refused::default(), sent(), Map::new());
+        for (text, left) in [
+            ("unknown field preserve_thinking", json!({"stream_options":{"include_usage":true},"chat_template_kwargs":{"clear_thinking":false},"temperature":0.2})),
+            ("unknown field clear_thinking", json!({"stream_options":{"include_usage":true},"temperature":0.2})),
+            ("unknown field stream_options", json!({"temperature":0.2})),
+        ] {
+            assert!(r.learn(422, text, &fields, &none, &[]).is_some(), "{text}");
+            r.strip(&mut fields, &none);
+            assert_eq!(Value::Object(fields.clone()), left);
+            assert_eq!(r.learn(422, text, &fields, &none, &[]), None, "no longer sent");
+        }
+    }
+}

@@ -60,10 +60,10 @@ Task options
   A goal that starts with -- goes in quotes.
 
 Model requests go to the endpoint, key and model in Settings (Tab in the TUI).
-Unset there, they use CUBE_LLM_URL (else OpenRouter), the endpoint's usual key
-variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
-or CUBE_API_KEY, and CUBE_MODEL. cube agent uses only Settings, never these
-variables; --model overrides the model for one task. Background agents can
+Unset there, they use CUBE_LLM_URL (else llama.cpp on this machine), the
+endpoint's usual key variable (OPENROUTER_API_KEY, ANTHROPIC_API_KEY,
+OPENAI_API_KEY, GEMINI_API_KEY) or CUBE_API_KEY, and CUBE_MODEL. cube agent
+uses only Settings, never these variables; --model overrides the model for one task. Background agents can
 have an endpoint and model of their own.{SETUP}
 
 Voice

@@ -4,9 +4,9 @@
 //! endpoint. `route` reads which from the configured URL's shape (probing a
 //! few same-host routes when it's ambiguous), `options` holds the fields you
 //! set for each model, `anthropic` translates the request. Ported from Orb's
-//! inference layer; see lab notes 21 and 23. A provider's refusal is never
-//! read for what to change: its words reach you, and you change the field in
-//! Settings › Model.
+//! inference layer; see lab notes 21 and 23. A refusal of a field you set is
+//! never acted on: its words reach you, and you change the field in
+//! Settings › Model. One Cube adds by itself is left out (`refused`).
 //!
 //! Conversation: `transcript` keeps a run's looks, the model's calls (with
 //! the reasoning it streamed) and their results, and builds each request
@@ -21,6 +21,7 @@ pub mod anthropic;
 mod circles;
 pub mod errors;
 pub mod options;
+mod refused;
 pub mod route;
 mod stream;
 pub mod transcript;
@@ -33,9 +34,10 @@ use std::time::{Duration, Instant};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use options::Options;
+use refused::Refused;
 use route::{Auth, Dialect, Protocol, Route};
 
 /// How long a cache entry should outlive its last use.
@@ -90,14 +92,16 @@ struct ChatBody<'a> {
     fields: serde_json::Map<String, Value>,
 }
 
-/// Seen on this endpoint for one model ("" for the whole endpoint), from
-/// status codes alone. Kept for the life of the client.
+/// Seen on this endpoint for one model ("" for the whole endpoint). Kept for
+/// the life of the client.
 #[derive(Clone, Debug, Default)]
 struct Facts {
     /// The route that last answered, so later calls skip probing.
     route: Option<Route>,
     /// The cache markers were refused: a 400/422 went away without them.
     cache_markers_refused: bool,
+    /// Fields it refused by name, and took the request without.
+    refused: Refused,
     /// The model's context in tokens, once asked: None inside if the
     /// endpoint's model list doesn't say.
     context: Option<Option<u64>>,
@@ -506,13 +510,22 @@ impl Client {
         route::candidates(&self.endpoint, learned.as_ref())
     }
 
-    /// The request body for this route, with or without cache markers.
-    /// `max_tokens` is sent where you set none.
-    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, max_tokens: Option<u64>) -> Result<Vec<u8>, String> {
+    /// Every field of a request on this route besides model, messages and
+    /// tools, without the refused ones. `max_tokens` is sent where you set none.
+    fn fields(&self, r: &Route, tools: &Value, max_tokens: Option<u64>, refused: &Refused) -> Map<String, Value> {
         let has_tools = tools.as_array().is_some_and(|t| !t.is_empty());
-        let dialect = Dialect::of(&self.endpoint);
         let o = Options { max_tokens: self.options.max_tokens.or(max_tokens), ..self.options.clone() };
-        let fields = o.fields(r.protocol, dialect, has_tools);
+        let mut fields = o.fields(r.protocol, Dialect::of(&self.endpoint), has_tools);
+        if r.protocol == Protocol::OpenAi {
+            refused.strip(&mut fields, &o.extra);
+        }
+        fields
+    }
+
+    /// The request body for this route, with or without cache markers.
+    /// `fields` are its own (`fields`), `refused` what else to leave out.
+    fn body(&self, r: &Route, messages: &[Value], tools: &Value, markers: bool, fields: Map<String, Value>, refused: &Refused) -> Result<Vec<u8>, String> {
+        let dialect = Dialect::of(&self.endpoint);
         let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
         match r.protocol {
             Protocol::OpenAi => {
@@ -520,6 +533,9 @@ impl Client {
                 let mut messages = if markers && !foreign { Cow::Borrowed(messages) } else { Cow::Owned(for_chat(messages, markers)) };
                 if dialect == Dialect::DeepSeek {
                     say_reasoning(messages.to_mut());
+                }
+                if refused.any_replayed() {
+                    refused.strip_replayed(messages.to_mut());
                 }
                 let messages = &messages;
                 serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, stream: true, fields }).map_err(encode)
@@ -586,8 +602,10 @@ impl Client {
 
     /// Send until a route answers: retry 429/5xx, swap auth once on a
     /// 401/403 where the route is ambiguous, move to the next route on a
-    /// 404/405, and as a last resort drop the cache markers. Only status codes
-    /// decide; the provider's words go into the error as they are.
+    /// 404/405, leave out a field of Cube's own that is refused by name
+    /// (`refused.rs`), and as a last resort drop the cache markers. But for that
+    /// name only status codes decide; the provider's words go into the error as
+    /// they are.
     /// Ok: the answer, its protocol and the bytes sent for it, retries included.
     /// `prose`: an answer in words, whose time says nothing about a tool call's. It
     /// changes nothing that is sent.
@@ -604,6 +622,7 @@ impl Client {
         }
         let mut markers = !self.load(&model).cache_markers_refused;
         let mut withdrawn = false;
+        let mut refused = self.load(&model).refused;
         // The configured URL's own answer: the one to show if no route works.
         let mut first: Option<String> = None;
         let mut sent = 0;
@@ -611,7 +630,8 @@ impl Client {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
                 let max_tokens = self.max_tokens(r);
-                let body = self.body(r, messages, tools, markers, max_tokens)?;
+                let fields = self.fields(r, tools, max_tokens, &refused);
+                let body = self.body(r, messages, tools, markers, fields.clone(), &refused)?;
                 let (status, text) = self.post(r, auth, body, &mut sent, prose)?;
                 let (status, text) = if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -624,6 +644,7 @@ impl Client {
                         None => {
                             self.update(&model, |f| {
                                 f.cache_markers_refused |= withdrawn;
+                                f.refused.add(refused);
                                 f.route = Some(r.clone());
                             });
                             return Ok((v, r.protocol, sent));
@@ -657,6 +678,12 @@ impl Client {
                         eprintln!("Model recovery: HTTP {status}; retrying with the model's own output limit.");
                         continue;
                     }
+                }
+                if r.protocol == Protocol::OpenAi
+                    && let Some(name) = refused.learn(status, &text, &fields, &self.options.extra, messages)
+                {
+                    eprintln!("Model recovery: HTTP {status}; retrying without {name}, which it refused.");
+                    continue;
                 }
                 // A strict schema can refuse the markers' shape: learned only
                 // if the unmarked retry is accepted.
@@ -1345,11 +1372,39 @@ mod tests {
         c.options = serde_json::from_value(json!({"reasoning":"low","tool_choice":"auto","extra":{"parallel_tool_calls":false}})).unwrap();
         c.one_tool_call(&turn(), &json!([])).unwrap();
         let seen = server.join().unwrap();
-        // The refusal isn't read: the field stays until you change it.
+        // You set it: the field stays until you change it.
         assert_eq!((seen[0].2["temperature"].clone(), seen[1].2["temperature"].clone()), (json!(0.2), json!(0.2)));
         let b = &seen[2].2;
         assert!(b.get("temperature").is_none() && b["parallel_tool_calls"] == false);
         assert_eq!((&b["tool_choice"], &b["reasoning_effort"]), (&json!("auto"), &json!("low")));
+    }
+
+    /// A strict server names one field of Cube's per refusal. All are left
+    /// out from then on, and the cache markers stay.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn leaves_out_its_own_fields_when_refused() {
+        let refusal = |name: &str| (400, json!({"error":{"message":format!("property '{name}' is unsupported")}}).to_string());
+        let replayed = (400, json!({"error":{"message":"'messages.1' : property 'reasoning' is unsupported"}}).to_string());
+        let (addr, server) = serve(vec![refusal("chat_template_kwargs"), refusal("stream_options"), replayed, (200, tool("idle")), (200, tool("idle"))]);
+        let mut c = test_client(format!("{addr}/v1/chat/completions"));
+        c.options.temperature = Some(0.2);
+        let messages = [
+            json!({"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}),
+            json!({"role":"assistant","content":"Hm.","reasoning":"A dialog."}),
+            json!({"role":"user","content":"y"}),
+        ];
+        c.one_tool_call(&messages, &json!([])).unwrap();
+        c.one_tool_call(&messages, &json!([])).unwrap();
+        let seen = server.join().unwrap();
+        assert!(seen[0].2.get("chat_template_kwargs").is_some() && seen[1].2.get("chat_template_kwargs").is_none());
+        assert!(seen[1].2.get("stream_options").is_some() && seen[2].2.get("stream_options").is_none());
+        assert_eq!(seen[2].2["messages"][1]["reasoning"], "A dialog.");
+        for (_, _, b) in &seen[3..] {
+            assert!(b.get("chat_template_kwargs").is_none() && b.get("stream_options").is_none() && b["messages"][1].get("reasoning").is_none());
+            assert_eq!(b["temperature"], 0.2);
+            assert!(b["messages"][0]["content"][0].get("cache_control").is_some());
+        }
     }
 
     #[test]
@@ -1573,7 +1628,8 @@ mod tests {
         let sent = |endpoint: &str, markers| {
             let c = Client::new(endpoint, "", "m");
             let route = route::candidates(endpoint, None).remove(0);
-            let body = c.body(&route, &messages, &json!([]), markers, None).unwrap();
+            let none = Refused::default();
+            let body = c.body(&route, &messages, &json!([]), markers, c.fields(&route, &json!([]), None, &none), &none).unwrap();
             serde_json::from_slice::<Value>(&body).unwrap()["messages"].clone()
         };
         for markers in [false, true] {
