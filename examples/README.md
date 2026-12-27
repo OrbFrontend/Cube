@@ -24,7 +24,7 @@ Messages are JSON objects, one per line, both ways. A line you send may be at mo
 
 ## What Cube sends
 
-On connect: one `status`, then the last 100 `log` entries, before anything else (a `welcome` included). Entries from before Cube was restarted, or from an older session the user opened, aren't sent: they are no news. `seq` skips their numbers. After that, a `status` whenever anything in it changes, and each new `log` entry.
+On connect: one `status`, then the last 100 `log` entries, before anything else (a `welcome` included). Entries from before Cube was restarted, or from an older session the user opened, aren't sent: they are no news. `seq` skips their numbers, and those of the model's reasoning, which only Cube itself shows. After that, a `status` whenever anything in it changes, and each new `log` entry.
 
 **`status`**: the whole picture. Re-render from it; there's nothing to merge.
 

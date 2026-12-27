@@ -18,10 +18,23 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | Answer a question | Type the answer and press **Enter**. Press **Esc** to dismiss the question. |
 | See more of a message | Click the entry to expand it. **Ctrl+O** copies the open entry. **PgUp** and **PgDn** scroll the activity log. |
 | Open settings or help | Press **Tab** for Settings or type `/help` for commands and keys. **Esc** goes back. |
+| Follow the model’s reasoning | Watch the end of **Activity** while Cube is thinking. See [Follow the model’s reasoning](#follow-the-models-reasoning). |
 | Pause or resume | Press **Esc** on the main screen or use the [desktop shortcut](privacy.md#pause-or-take-over). |
 | Quit | Press **Ctrl+C**. If Cube asks about running commands, review the list before leaving any running. |
 
 If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window**. Check [what each scope shares](privacy.md#choose-what-to-share) first.
+
+## Follow the model’s reasoning
+
+While the model works on its next step, the newest lines of its reasoning appear at the end of **Activity**, marked **thought**. When it finishes, they shrink to one line. Click that line or select it with **↑** to read all of it, and press **Ctrl+O** to copy it.
+
+Reasoning only shows in the `cube` window. Connected apps don’t receive it, and it isn’t listed again when you reopen a session. For a background agent, open its log in `/agents`.
+
+If nothing appears, the model may not be reasoning, or its provider may keep the text to itself. Try a higher **Reasoning effort** in **Settings › Model**. Many Claude models on the Anthropic endpoint leave the text out unless you ask for a summary. For those that support adaptive thinking, enter this under **Extra fields**.
+
+```json
+{"thinking": {"type": "adaptive", "display": "summarized"}}
+```
 
 ## Speak to Cube
 

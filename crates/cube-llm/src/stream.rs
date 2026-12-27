@@ -1,6 +1,6 @@
 //! A streamed reply, put together as the JSON the same request gets without
-//! `stream`, so everything after it reads one shape. Cube streams only to
-//! tell a slow reply from a dead connection (lab 73).
+//! `stream`, so everything after it reads one shape. Cube streams to tell a
+//! slow reply from a dead connection (lab 73), and to show the reasoning as it comes.
 
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result};
 
@@ -12,12 +12,12 @@ use crate::route::Protocol;
 
 /// Read a reply to its end. `begun` is called at every sign that the model
 /// is answering: a ping or a comment isn't one, since OpenRouter sends those
-/// for a provider that never answers. A server that doesn't stream answers in
-/// JSON, passed on as it came.
-pub(crate) fn read(body: impl Read, protocol: Protocol, begun: impl Fn()) -> Result<String> {
+/// for a provider that never answers. `thought` gets each piece of reasoning.
+/// A server that doesn't stream answers in JSON, passed on as it came.
+pub(crate) fn read(body: impl Read, protocol: Protocol, begun: impl Fn(), thought: impl Fn(&str)) -> Result<String> {
     match protocol {
-        Protocol::OpenAi => join(body, Chat { message: json!({"role":"assistant"}), ..Default::default() }, begun),
-        Protocol::Anthropic => join(body, Messages::default(), begun),
+        Protocol::OpenAi => join(body, Chat { message: json!({"role":"assistant"}), ..Default::default() }, begun, thought),
+        Protocol::Anthropic => join(body, Messages::default(), begun, thought),
     }
 }
 
@@ -34,8 +34,10 @@ pub(crate) fn went_in_circles(v: &Value) -> bool {
 /// A reply in the making.
 trait Parts {
     fn add(&mut self, event: &Value);
-    /// What the model thinks or says in this event.
-    fn words<'a>(&self, event: &'a Value) -> Option<&'a str>;
+    /// What the model thinks in this event.
+    fn thought<'a>(&self, event: &'a Value) -> Option<&'a str>;
+    /// What it says in it.
+    fn said<'a>(&self, event: &'a Value) -> Option<&'a str>;
     /// What it adds to a call's arguments.
     fn arguments<'a>(&self, event: &'a Value) -> Option<&'a str>;
     /// Whether the model said it is done. A server that closes early can
@@ -48,7 +50,7 @@ fn invalid(e: String) -> Error {
     Error::new(ErrorKind::InvalidData, e)
 }
 
-fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn()) -> Result<String> {
+fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn(), thought: impl Fn(&str)) -> Result<String> {
     let mut body = BufReader::new(body);
     let (mut line, mut events, mut done) = (vec![], false, false);
     let mut circles = Circles::default();
@@ -83,7 +85,11 @@ fn join(body: impl Read, mut parts: impl Parts, begun: impl Fn()) -> Result<Stri
         }
         if event["type"] != "ping" {
             begun();
-            if parts.words(&event).is_some_and(|w| circles.add(w)) || parts.arguments(&event).is_some_and(|a| circles.add_arguments(a)) {
+            let thinks = parts.thought(&event);
+            if let Some(t) = thinks {
+                thought(t);
+            }
+            if thinks.or_else(|| parts.said(&event)).is_some_and(|w| circles.add(w)) || parts.arguments(&event).is_some_and(|a| circles.add_arguments(a)) {
                 eprintln!("The model's reply went in circles: stopped reading it.");
                 // Empty, in the shape of both protocols.
                 return Ok(json!({"choices":[{"message":{"role":"assistant"}}],"content":[],"stop_reason":CIRCLES}).to_string());
@@ -161,8 +167,12 @@ impl Parts for Messages {
         }
     }
 
-    fn words<'a>(&self, e: &'a Value) -> Option<&'a str> {
-        text(&e["delta"]["thinking"]).or_else(|| text(&e["delta"]["text"]))
+    fn thought<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        text(&e["delta"]["thinking"])
+    }
+
+    fn said<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        text(&e["delta"]["text"])
     }
 
     fn arguments<'a>(&self, e: &'a Value) -> Option<&'a str> {
@@ -265,9 +275,13 @@ impl Parts for Chat {
     }
 
     /// Some servers send the reasoning under two names.
-    fn words<'a>(&self, e: &'a Value) -> Option<&'a str> {
+    fn thought<'a>(&self, e: &'a Value) -> Option<&'a str> {
         let delta = &e["choices"][0]["delta"];
-        ["reasoning_content", "reasoning", "content"].iter().find_map(|k| text(&delta[k]))
+        ["reasoning_content", "reasoning"].iter().find_map(|k| text(&delta[k]))
+    }
+
+    fn said<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        text(&e["choices"][0]["delta"]["content"])
     }
 
     fn arguments<'a>(&self, e: &'a Value) -> Option<&'a str> {
@@ -303,7 +317,7 @@ mod tests {
     }
 
     fn whole(body: &str, protocol: Protocol) -> Value {
-        serde_json::from_str(&read(body.as_bytes(), protocol, || {}).unwrap()).unwrap()
+        serde_json::from_str(&read(body.as_bytes(), protocol, || {}, |_| {}).unwrap()).unwrap()
     }
 
     fn messages(input: &[&str], stop: &str) -> Vec<Value> {
@@ -330,13 +344,32 @@ mod tests {
         assert_eq!((&got["stop_reason"], &got["usage"]), (&json!("tool_use"), &json!({"input_tokens":5,"cache_read_input_tokens":100,"output_tokens":40})));
     }
 
+    #[test]
+    fn reasoning_is_passed_on_as_it_comes() {
+        let heard = |events: &[Value], protocol| {
+            let all = std::cell::RefCell::new(vec![]);
+            read(sse(events).as_bytes(), protocol, || {}, |t| all.borrow_mut().push(t.to_string())).unwrap();
+            all.into_inner()
+        };
+        assert_eq!(heard(&messages(&["{}"], "tool_use"), Protocol::Anthropic), ["A dia", "log."]);
+        let d = |delta: Value| json!({"choices":[{"delta":delta,"finish_reason":null}]});
+        let chat = [
+            // One piece, though the server sends it under both names.
+            d(json!({"reasoning":"A dia","reasoning_content":"A dia"})),
+            d(json!({"reasoning":"log.","content":""})),
+            d(json!({"content":"Now."})),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ];
+        assert_eq!(heard(&chat, Protocol::OpenAi), ["A dia", "log."], "what it says is no reasoning");
+    }
+
     /// Half the arguments are never taken for a call without any.
     #[test]
     fn half_the_arguments_are_cut_off_or_an_error() {
         let half = ["{\"text\":\"h"];
         let got = whole(&sse(&messages(&half, "max_tokens")), Protocol::Anthropic);
         assert!(cut_off(&got) && got["content"][1]["input"] == json!({}));
-        assert!(read(sse(&messages(&half, "tool_use")).as_bytes(), Protocol::Anthropic, || {}).is_err());
+        assert!(read(sse(&messages(&half, "tool_use")).as_bytes(), Protocol::Anthropic, || {}, |_| {}).is_err());
     }
 
     #[test]
@@ -385,11 +418,11 @@ mod tests {
     fn a_reply_without_its_end_is_no_reply() {
         let events = messages(&["{}"], "tool_use");
         for n in 1..events.len() - 2 {
-            assert_eq!(read(sse(&events[..n]).as_bytes(), Protocol::Anthropic, || {}).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(read(sse(&events[..n]).as_bytes(), Protocol::Anthropic, || {}, |_| {}).unwrap_err().kind(), ErrorKind::UnexpectedEof);
         }
         let chat = sse(&[json!({"choices":[{"delta":{"content":"Hel"},"finish_reason":null}]})]);
-        assert!(read(chat.as_bytes(), Protocol::OpenAi, || {}).is_err());
-        assert!(read(&b": PROCESSING\n\n"[..], Protocol::OpenAi, || {}).is_err());
+        assert!(read(chat.as_bytes(), Protocol::OpenAi, || {}, |_| {}).is_err());
+        assert!(read(&b": PROCESSING\n\n"[..], Protocol::OpenAi, || {}, |_| {}).is_err());
     }
 
     #[test]
@@ -405,7 +438,7 @@ mod tests {
     fn a_ping_or_a_comment_is_no_beginning() {
         let begun = |body: &str| {
             let n = Cell::new(0);
-            let _ = read(body.as_bytes(), Protocol::Anthropic, || n.set(n.get() + 1));
+            let _ = read(body.as_bytes(), Protocol::Anthropic, || n.set(n.get() + 1), |_| {});
             n.get() > 0
         };
         assert!(!begun(&format!(": PROCESSING\n\n{}", sse(&[json!({"type":"ping"})]))));
@@ -416,7 +449,7 @@ mod tests {
     #[test]
     fn a_reply_that_isnt_streamed_is_passed_on() {
         for body in ["{\n  \"content\": []\n}", "\n<html>Not here</html>"] {
-            assert_eq!(read(body.as_bytes(), Protocol::Anthropic, || {}).unwrap(), body.trim_start_matches('\n'));
+            assert_eq!(read(body.as_bytes(), Protocol::Anthropic, || {}, |_| {}).unwrap(), body.trim_start_matches('\n'));
         }
     }
 }

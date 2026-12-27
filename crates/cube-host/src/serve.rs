@@ -183,8 +183,9 @@ fn status(s: &Shared) -> Value {
 
 /// Entries of a session opened again are no news: apps would say them, or
 /// act them out, as if they had just happened. Their numbers are skipped.
+/// Reasoning isn't for them either.
 fn news((_, e): &(u64, &Entry)) -> bool {
-    !e.restored
+    !e.restored && e.kind != Kind::Thought
 }
 
 fn log_line(seq: u64, e: &Entry) -> Value {
@@ -727,6 +728,7 @@ mod tests {
     fn greeted_first_and_closed_with_cube() {
         let path = a_path("greeted");
         let (r, _rx) = reach();
+        r.cube.shared.lock().push_log(Entry::new(ambient::clock(), Kind::Thought, "reasoning is for the TUI"));
         r.cube.shared.lock().push_log(Entry::new(ambient::clock(), Kind::Info, "before"));
         let serving = start(&path, r.clone()).unwrap();
         assert!(start(&path, r.clone()).is_err_and(|e| e.starts_with("Another Cube")));

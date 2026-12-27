@@ -1448,11 +1448,11 @@ const QUIT_GRACE: Duration = Duration::from_millis(1500);
 /// this long.
 const CLICK_GUARD: Duration = Duration::from_millis(600);
 
-/// Whether ↑↓ or a click opens this entry in full: replies, looks and your
-/// messages always, any other where it has more to show or its line is cut at
+/// Whether ↑↓ or a click opens this entry in full: replies, reasoning, looks
+/// and your messages always, any other where it has more to show or its line is cut at
 /// `width`.
 fn expands(e: &ambient::Entry, width: usize) -> bool {
-    e.more.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Look | Kind::Idle | Kind::User) || one_line(&entry_text(e)).width() > entry_room(width)
+    e.more.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Thought | Kind::Look | Kind::Idle | Kind::User) || one_line(&entry_text(e)).width() > entry_room(width)
 }
 
 /// An entry's text, and the background agent it is about.
@@ -1466,11 +1466,17 @@ fn entry_text(e: &ambient::Entry) -> Cow<'_, str> {
 
 /// The activity log's entries with their numbers (see `Shared::log_dropped`).
 /// What a background agent does along the way is only in its own log: here it
-/// starts, ends, writes or has an error.
+/// starts, ends, writes or has an error. What the model thinks now comes last.
 fn activity_entries(s: &Shared) -> Vec<(u64, &ambient::Entry)> {
     let shown = |e: &ambient::Entry| e.agent.is_none() || matches!(e.kind, Kind::Agent | Kind::Error);
-    (s.log_dropped()..).zip(s.log()).filter(|(_, e)| shown(e)).collect()
+    (s.log_dropped()..).zip(s.log()).filter(|(_, e)| shown(e)).chain(s.thinking.entry().map(|e| (LIVE, e))).collect()
 }
+
+/// The number of what the model thinks now: it has none in the log yet.
+const LIVE: u64 = u64::MAX;
+
+/// The rows its newest words get while it isn't open.
+const LIVE_ROWS: usize = 4;
 
 /// Clock and tag before each entry's text in the activity log: "hh:mm:ss ",
 /// the tag in seven columns, and a space.
@@ -1534,6 +1540,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         app.forget_stale_reply();
         input |= app.restore_draft();
         input |= app.tend_select();
+        input |= app.tend_thought();
         if let Some(Ok((text, set))) = copying.as_ref().map(mpsc::Receiver::try_recv) {
             copying = None;
             app.flash = Some(copied(&text, set));
@@ -1732,7 +1739,7 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
 fn kind_style(k: Kind) -> Style {
     match k {
         Kind::Info | Kind::Idle | Kind::Files => Style::new().dark_gray(),
-        Kind::Look => Style::new().magenta(),
+        Kind::Look | Kind::Thought => Style::new().magenta(),
         Kind::Act | Kind::Shell => Style::new().light_red().bold(),
         Kind::Step => Style::new().red(),
         Kind::Edit => Style::new().light_cyan().bold(),
@@ -2879,7 +2886,10 @@ impl App {
             KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit(true),
             KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 let s = self.shared.lock();
-                let open = self.expanded.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize));
+                let open = match self.expanded {
+                    Some(LIVE) => s.thinking.entry(),
+                    id => id.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize)),
+                };
                 match open {
                     Some(e) => self.copy = Some(e.more.iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
                     None => self.flash = Some(("Open an activity entry with ↑ to copy it".into(), Color::Yellow)),
@@ -3019,6 +3029,28 @@ impl App {
             self.select = None;
         }
         ends
+    }
+
+    /// The reasoning that was open while it came is in the log now: it stays
+    /// open there. True when the screen has to be drawn again.
+    fn tend_thought(&mut self) -> bool {
+        let v = self.log_view.get_mut();
+        let held = v.hold.is_some_and(|h| h.0 == LIVE);
+        if self.expanded != Some(LIVE) && !held {
+            return false;
+        }
+        let s = self.shared.lock();
+        if s.thinking.entry().is_some() {
+            return false;
+        }
+        let logged = activity_entries(&s).into_iter().rev().find(|(_, e)| e.kind == Kind::Thought).map(|(id, _)| id);
+        if self.expanded == Some(LIVE) {
+            self.expanded = logged;
+        }
+        if held {
+            v.hold = v.hold.and_then(|(_, row)| Some((logged?, row)));
+        }
+        true
     }
 
     fn mouse(&mut self, m: MouseEvent) {
@@ -3745,15 +3777,18 @@ impl App {
     }
 
     /// The log's rows on screen (see `LogView`): an entry is one line, except
-    /// the open one, which is wrapped in full. The title says what is below.
+    /// the open one, which is wrapped in full, and what the model thinks now. The title says what is below.
     /// Each line comes with what a click on it does, if anything.
     fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Row>, Vec<Option<Hit>>) {
         let log = activity_entries(s);
         let n = log.len();
         let open = self.expanded.and_then(|id| log.iter().position(|e| e.0 == id));
         let tall = open.map_or(1, |o| entry_lines(log[o].1, true, width).len());
+        // The last entry's rows, if it is still coming in and isn't open.
+        let live = log.last().filter(|e| e.0 == LIVE && open != Some(n - 1)).map(|e| live_rows(e.1, LIVE_ROWS.min(rows / 2).max(1), width));
+        let more = live.as_ref().map_or(0, |l| l.len() - 1);
         // Where entry `i` starts, counting lines from the oldest.
-        let line = |i: usize| if open.is_some_and(|o| o < i) { i + tall - 1 } else { i };
+        let line = |i: usize| i + if open.is_some_and(|o| o < i) { tall - 1 } else { 0 } + if i == n { more } else { 0 };
         let max = line(n).saturating_sub(rows);
         let reveal = |top: usize| open.map_or(top, |o| top.max((line(o) + tall).saturating_sub(rows)).min(line(o)));
         let mut v = self.log_view.get();
@@ -3771,7 +3806,10 @@ impl App {
             }
             // An open one closes, even if the window grew until it fits.
             let hit = (open == Some(i) || expands(log[i].1, width)).then_some(Hit::Entry(id, row));
-            let entry = entry_lines(log[i].1, open == Some(i), width);
+            let entry = match &live {
+                Some(rows) if i + 1 == n => rows.clone(),
+                _ => entry_lines(log[i].1, open == Some(i), width),
+            };
             lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
             hits.resize(lines.len(), hit);
         }
@@ -4562,31 +4600,21 @@ fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
 }
 
 /// An entry in the log of a background agent, where all are in full: no tag
-/// stands out as the open one, and its model calls stay in the background.
+/// stands out as the open one, and its model calls and reasoning stay in the background.
 fn agent_entry(e: ambient::Entry, width: usize) -> Vec<Row> {
     // Its name is in the title.
     let e = ambient::Entry { agent: None, ..e };
     let dim = Style::new().dark_gray();
     match e.kind {
-        Kind::Look => entry_rows(&e, true, dim, width).into_iter().map(|r| r.style(dim)).collect(),
+        Kind::Look | Kind::Thought => entry_rows(&e, true, dim, width).into_iter().map(|r| r.style(dim)).collect(),
         kind => entry_rows(&e, true, kind_style(kind), width),
     }
 }
 
 fn entry_rows(e: &ambient::Entry, open: bool, tag_style: Style, width: usize) -> Vec<Row> {
-    let step = format!("  {}", cube_core::os::STEP);
-    let tag = match e.kind {
-        Kind::Step | Kind::Files => &step,
-        _ => e.kind.label(),
-    };
-    let text_style = match e.kind {
-        Kind::Idle | Kind::Info | Kind::Files => Style::new().dark_gray(),
-        Kind::User => Style::new().green(),
-        _ => Style::new(),
-    };
     let room = entry_room(width);
     // Only the model writes Markdown: the rest shows as it is.
-    let prose = matches!(e.kind, Kind::Tell | Kind::End);
+    let prose = matches!(e.kind, Kind::Tell | Kind::End | Kind::Thought);
     let body: Vec<Row> = match (open, prose) {
         (true, true) => markdown::rows(&e.text, room),
         (true, false) => entry_text(e).lines().chain(e.more.iter().flat_map(|m| m.lines())).flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
@@ -4594,6 +4622,34 @@ fn entry_rows(e: &ambient::Entry, open: bool, tag_style: Style, width: usize) ->
             let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&entry_text(e)) };
             vec![(Join::Break, ellipsize(&text, room)).into()]
         }
+    };
+    tagged(e, body, tag_style)
+}
+
+/// What the model thinks now: the last rows of it, at most `most`.
+fn live_rows(e: &ambient::Entry, most: usize, width: usize) -> Vec<Row> {
+    let mut body: Vec<Row> = vec![];
+    for l in e.text.lines().rev().filter(|l| !l.trim().is_empty()) {
+        body.splice(0..0, wrap_rows(l, entry_room(width)).into_iter().map(Row::from));
+        if body.len() >= most {
+            break;
+        }
+    }
+    body.drain(..body.len().saturating_sub(most));
+    tagged(e, body, kind_style(e.kind))
+}
+
+/// `body` with the entry's clock and tag before its first row.
+fn tagged(e: &ambient::Entry, body: Vec<Row>, tag_style: Style) -> Vec<Row> {
+    let step = format!("  {}", cube_core::os::STEP);
+    let tag = match e.kind {
+        Kind::Step | Kind::Files => &step,
+        _ => e.kind.label(),
+    };
+    let text_style = match e.kind {
+        Kind::Idle | Kind::Info | Kind::Files | Kind::Thought => Style::new().dark_gray(),
+        Kind::User => Style::new().green(),
+        _ => Style::new(),
     };
     let head = [Span::styled(format!("{} ", e.clock), Style::new().dark_gray()), Span::styled(format!("{tag:<7}"), tag_style), Span::raw(" ")];
     body.into_iter()
@@ -5734,7 +5790,7 @@ mod tests {
     /// Every entry of an agent's log is in full, so no tag is marked as open.
     #[test]
     fn an_agents_log_marks_no_tag() {
-        for kind in [Kind::Look, Kind::Shell, Kind::Agent] {
+        for kind in [Kind::Look, Kind::Thought, Kind::Shell, Kind::Agent] {
             let rows = agent_entry(ambient::Entry { agent: Some("mail".into()), ..ambient::Entry::new("14:00:00", kind, "ls") }, 80);
             let marked = |s: &Span| s.style.add_modifier.contains(Modifier::REVERSED);
             assert!(!rows[0].line.spans.iter().any(marked) && !rows[0].line.to_string().contains("mail"));
@@ -6448,6 +6504,55 @@ mod tests {
         press(&mut a, KeyCode::Esc);
         assert!(a.tool_sel.is_none() && sized(&a, 116, 30).contains("▸ Tools"));
         assert!(sized(&a, 116, 30).contains(" shell"), "the row lists what's on");
+    }
+
+    /// What the model thinks shows as it comes, its newest rows only. Opened, it
+    /// is there in full, and stays open once it is an entry like the others.
+    #[test]
+    fn reasoning_shows_as_it_comes() {
+        let mut a = app(Screen::Home);
+        let before = render(&a);
+        let think = |a: &App, text: &str| a.shared.lock().thinking.add(text);
+        think(&a, "First, the **guard**.");
+        assert!(render(&a).contains("thought First, the **guard**."));
+        for i in 1..=9 {
+            think(&a, &format!("\n\nIdea {i}."));
+        }
+        let live = render(&a);
+        assert!(live.contains("thought Idea 6.") && live.contains("Idea 9.") && !live.contains("Idea 5."), "{live}");
+        // What comes meanwhile goes above it, and isn't opened in its place.
+        press(&mut a, KeyCode::Up);
+        a.shared.lock().push_log(ambient::Entry::new("14:30:00", Kind::User, "hurry up"));
+        let open = sized(&a, 110, 50);
+        assert!(open.contains("First, the guard.") && open.contains("Idea 5."), "{open}");
+        assert!(open.find("hurry up") < open.find("First, the guard."), "{open}");
+        assert!(!a.tend_thought(), "it still comes");
+        a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        let copied = a.copy.take().unwrap();
+        assert!(copied.starts_with("First, the **guard**.") && copied.ends_with("Idea 9."));
+        // The call ended.
+        let done = |a: &App| {
+            let mut s = a.shared.lock();
+            let e = s.thinking.entry().unwrap().clone();
+            s.thinking = Default::default();
+            s.push_log(e);
+            s.push_log(ambient::Entry::new("14:30:02", Kind::Tell, "Done."));
+        };
+        done(&a);
+        assert!(a.tend_thought() && !a.tend_thought());
+        assert_eq!(a.expanded, Some(a.shared.lock().log_end() - 2));
+        assert!(sized(&a, 110, 50).contains("Idea 5."));
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Down);
+        let closed = sized(&a, 110, 50);
+        assert!(closed.contains("thought First, the guard. Idea 1.") && a.expanded.is_none(), "{closed}");
+        // Scrolled up, it moves nothing.
+        press(&mut a, KeyCode::PageUp);
+        let here = render(&a);
+        think(&a, "One\ntwo\nthree");
+        let rows = |out: &str| out.lines().filter(|l| l.contains(" 14:")).map(String::from).collect::<Vec<_>>();
+        assert_eq!(rows(&render(&a)), rows(&here));
+        assert!(!before.contains("thought"));
     }
 
     /// The activity log scrolls to its oldest entry and stays there as new

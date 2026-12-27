@@ -116,6 +116,9 @@ use crate::subagent::{self, Hub};
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Info,
+    /// What the model thought before it answered. Only for the TUI: not
+    /// saved, nor sent to apps.
+    Thought,
     Look,
     Idle,
     /// A batch of desktop actions.
@@ -144,6 +147,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Info => "info",
+            Self::Thought => "thought",
             Self::Look | Self::Idle => "look",
             Self::Act => "actions",
             Self::Step => "step",
@@ -191,6 +195,31 @@ impl Entry {
     /// An entry about this run of Cube (`status`).
     pub fn status(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
         Self { status: true, ..Self::new(clock, kind, text) }
+    }
+}
+
+/// What the model thinks while it answers, as far as it came. It becomes an
+/// activity entry once that call ends.
+#[derive(Default)]
+pub struct Thinking(Option<Entry>);
+
+impl Thinking {
+    pub fn add(&mut self, piece: &str) {
+        self.0.get_or_insert_with(|| Entry::new(clock(), Kind::Thought, "")).text.push_str(piece);
+    }
+
+    /// None while there is nothing to read.
+    pub fn entry(&self) -> Option<&Entry> {
+        self.0.as_ref().filter(|e| !e.text.trim().is_empty())
+    }
+
+    /// The call ended, or is sent again: what it thought, if anything.
+    /// `whole`: the reasoning of the reply, which not every server streams.
+    pub(crate) fn end(&mut self, whole: Option<&str>) -> Option<Entry> {
+        if let Some(w) = whole.filter(|w| !w.trim().is_empty()) {
+            self.0.get_or_insert_with(|| Entry::new(clock(), Kind::Thought, "")).text = w.into();
+        }
+        self.0.take().filter(|e| !e.text.trim().is_empty())
     }
 }
 
@@ -246,6 +275,8 @@ pub struct Shared {
     /// may act on. Empty until there is one.
     pub target: String,
     pub note: String,
+    /// What the model thinks now, while Cube waits for its call.
+    pub thinking: Thinking,
     /// The activity log: only added to, through `push_log`.
     log: VecDeque<Entry>,
     /// How many entries fell off the front of `log`: `log[i]` is entry
@@ -350,6 +381,13 @@ impl Shared {
         self.trim_log();
     }
 
+    /// The model's reasoning ended (`Thinking::end`): it goes in the log.
+    fn end_thinking(&mut self, whole: Option<&str>) {
+        if let Some(e) = self.thinking.end(whole) {
+            self.push_log(e);
+        }
+    }
+
     /// The session open. Never lock `Shared` while holding this.
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
@@ -435,6 +473,7 @@ impl Shared {
         self.log = restored.into_iter().chain(kept).collect();
         self.trim_log();
         self.note.clear();
+        self.thinking = Thinking::default();
         self.suggestion = None;
         (self.looks, self.commands, self.action_batches, self.context) = (0, 0, 0, None);
     }
@@ -1375,7 +1414,12 @@ impl Link {
     fn client(&self, cfg: &Config) -> Client {
         let (paused, wanted) = (self.pause.on.clone(), self.wanted.clone());
         let halt = move || paused.load(Ordering::SeqCst) || wanted.load(Ordering::SeqCst);
-        let mut client = cfg.client().with_abort(self.abort.clone()).with_halt(halt, LOOK_PAUSED);
+        let shared = self.shared.clone();
+        let hear = move |thought: Option<&str>| match thought {
+            Some(piece) => shared.lock().thinking.add(piece),
+            None => shared.lock().end_thinking(None),
+        };
+        let mut client = cfg.client().with_abort(self.abort.clone()).with_halt(halt, LOOK_PAUSED).with_thoughts(hear);
         // The provider that holds the session's cache is found by it again.
         client.session = self.store(|s| s.route().to_string());
         client
@@ -4018,6 +4062,12 @@ impl Engine<'_> {
         let (result, context) = self.client.call_for_look(&messages, &tools);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
+        if self.link.leaving() || self.link.wanted() {
+            // The session shown next has no part in it.
+            self.link.shared.lock().thinking = Thinking::default();
+        } else {
+            self.link.shared.lock().end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
+        }
         if result.is_ok() {
             self.sent = Some((system, tools));
         }
@@ -6756,6 +6806,29 @@ mod tests {
         assert!(link.next_cmd().is_none());
     }
 
+    /// Reasoning is shown as it comes, then once in the log, streamed or not.
+    #[test]
+    fn reasoning_ends_in_the_log() {
+        let mut s = Shared::default();
+        s.thinking.add("\n");
+        assert!(s.thinking.entry().is_none(), "nothing to read yet");
+        s.end_thinking(Some(""));
+        assert!(s.log().is_empty());
+        s.thinking.add("A dia");
+        s.thinking.add("log.");
+        assert_eq!(s.thinking.entry().unwrap().text, "A dialog.");
+        s.end_thinking(Some("A dialog."));
+        s.end_thinking(Some("Came whole."));
+        s.thinking.add("Broke o");
+        s.end_thinking(None);
+        s.end_thinking(None);
+        assert!(s.thinking.entry().is_none() && s.log().iter().all(|e| e.kind == Kind::Thought));
+        assert_eq!(s.log().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["A dialog.", "Came whole.", "Broke o"]);
+        s.thinking.add("of the session before");
+        s.show_session(vec![], s.log_end());
+        assert!(s.thinking.entry().is_none());
+    }
+
     /// Readers tell what changed by the version: every write counts, reads don't.
     #[test]
     fn the_board_counts_changes() {
@@ -7253,6 +7326,12 @@ mod tests {
         assert!(e.chat(TERMINAL_IN_FRONT).is_err());
         assert_eq!((fake.asked().len(), &e.refused), (2, &Some((RAMBLING.into(), REFUSALS))));
         assert_eq!(e.inbox.len(), 1, "what you wrote is still to be read");
+        {
+            let s = h.shared.lock();
+            let thoughts: Vec<_> = s.log().iter().filter(|e| e.kind == Kind::Thought).collect();
+            assert!(thoughts.len() == 2 && thoughts.iter().all(|e| e.text.starts_with("Wait, let me check")), "one for each try");
+            assert!(s.thinking.entry().is_none());
+        }
         let mut other = cfg.clone();
         other.set_model(Role::Cube, "another");
         e.apply(other);

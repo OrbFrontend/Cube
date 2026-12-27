@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::access::Access;
 use crate::agent::{self, BatchEnd, Completion, Ctx, DeadSpots, Gate, Interruption, MarkUse, Observation, OnInput, Plan, Scope};
-use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE};
+use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking};
 use crate::clock;
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Desk, Turn, Who};
@@ -192,6 +192,8 @@ struct Book {
     /// Why it is to stop, and whether whoever stops it tells the main agent.
     stop: Option<(String, bool)>,
     log: VecDeque<Entry>,
+    /// See `Shared::thinking`.
+    thinking: Thinking,
     doing: Doing,
     /// See `Shown::context`.
     context: Option<(u64, u64)>,
@@ -215,6 +217,14 @@ impl Agent {
     fn stop(&self, why: &str, told: bool) {
         self.book().stop.get_or_insert((why.into(), told));
         self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Its model's reasoning ended (`Thinking::end`): it goes in its own log.
+    fn end_thinking(&self, whole: Option<&str>) {
+        let thought = self.book().thinking.end(whole);
+        if let Some(e) = thought {
+            self.log(e);
+        }
     }
 
     /// In its own log, and in its history on disk.
@@ -702,7 +712,9 @@ impl Hub {
 
     /// The newest activity of an agent, oldest first.
     pub(crate) fn log_of(&self, name: &str) -> Vec<Entry> {
-        self.find(name).map(|a| a.book().log.iter().cloned().collect()).unwrap_or_default()
+        let Some(a) = self.find(name) else { return vec![] };
+        let b = a.book();
+        b.log.iter().chain(b.thinking.entry()).cloned().collect()
     }
 
     /// Carry out one of the main agent's calls (`ours`). `folder`: where its
@@ -753,7 +765,7 @@ impl Hub {
             };
             let mut transcript = Transcript::new("", Ttl::Short);
             transcript.keep_changes();
-            let book = Book { meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), doing: Doing::Thinking };
+            let book = Book { meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), thinking: Thinking::default(), doing: Doing::Thinking };
             let agent = Arc::new(Agent { n, name: name.into(), lent, stopping: AtomicBool::new(false), book: Mutex::new(book) });
             r.agents.push(agent.clone());
             agent
@@ -916,7 +928,7 @@ fn revive(l: LoadedAgent) -> Arc<Agent> {
     transcript.load_images(|_| None);
     let name = meta.name.clone();
     let context = (state.turns > 0).then(|| (transcript.tokens(), transcript.context()));
-    let mut book = Book { doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into() };
+    let mut book = Book { doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into(), thinking: Thinking::default() };
     let during = transcript.unfinished().map(str::to_string);
     if during.is_some() {
         transcript.note(STOPPED_DURING);
@@ -1685,6 +1697,8 @@ impl Worker {
         let (result, context) = self.client.call_for_look(&messages, &self.tools);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
+        self.agent.end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
+        self.hub.shared.touch();
         let timing = json!({"model_ms": t0.elapsed().as_millis()});
         agent::save_look(look, || self.transcript.record(&self.client, look), &result, &self.client.model, timing, Some((self.agent.n, &self.agent.name)));
         match result {
@@ -2221,7 +2235,15 @@ fn shell_options(cfg: &Config, work: &Path, hub: &Arc<Hub>, agent: &Arc<Agent>, 
 /// agent is stopped.
 fn client(hub: &Hub, agent: &Arc<Agent>, cfg: &Config, route: &str) -> Client {
     let (pause, me) = (hub.pause.clone(), agent.clone());
-    let mut client = cfg.client_of(Role::Agents).with_abort(hub.abort.clone()).with_halt(move || pause.is_on() || me.stopping(), "Model request stopped");
+    let (board, thinker) = (hub.shared.clone(), agent.clone());
+    let hear = move |thought: Option<&str>| {
+        match thought {
+            Some(piece) => thinker.book().thinking.add(piece),
+            None => thinker.end_thinking(None),
+        }
+        board.touch();
+    };
+    let mut client = cfg.client_of(Role::Agents).with_abort(hub.abort.clone()).with_halt(move || pause.is_on() || me.stopping(), "Model request stopped").with_thoughts(hear);
     client.session = route.into();
     client
 }
@@ -2683,6 +2705,22 @@ mod tests {
         assert!(r.contains("the same calls 12 times in a row"), "{r}");
         let told = told(fake.asked().last().unwrap());
         assert_eq!(told.matches("with the same results 5 times in a row").count(), 1, "{told}");
+        over(dir, h, link);
+    }
+
+    /// What an agent's model thinks is only in the agent's own log.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_agents_reasoning_is_in_its_log() {
+        let fake = Fake::new(|_| Answer::Rambling);
+        let (dir, h, link) = cube("thinks", &cfg(&fake));
+        start(&link, "a");
+        result(&link, "a", Status::Failed);
+        let thoughts = |log: &[Entry]| log.iter().filter(|e| e.kind == Kind::Thought).count();
+        assert_eq!(thoughts(&h.agent_log("a")), 2, "one for each try, none still coming");
+        let s = h.shared.lock();
+        assert!(s.log().iter().all(|e| e.kind != Kind::Thought) && s.thinking.entry().is_none());
+        drop(s);
         over(dir, h, link);
     }
 

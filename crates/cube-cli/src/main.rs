@@ -460,7 +460,7 @@ impl Echo {
     /// approval or a question that just opened.
     fn news(&mut self, s: &ambient::Shared) -> String {
         let mut out = String::new();
-        for (_, e) in s.entries_from(self.seen).filter(|(_, e)| !e.restored) {
+        for (_, e) in s.entries_from(self.seen).filter(|(_, e)| !e.restored && e.kind != ambient::Kind::Thought) {
             let agent = e.agent.as_ref().filter(|_| e.kind != ambient::Kind::Agent).map(|a| format!("{a} · ")).unwrap_or_default();
             out += &format!("{} {:<7} {agent}{}\n", e.clock, e.kind.label(), e.text);
         }

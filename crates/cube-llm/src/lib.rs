@@ -201,6 +201,17 @@ fn nudge(reply: &Reply) -> String {
 /// A stop flag's test, as `with_halt` takes it.
 type Halt = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Who hears the reasoning of a tool call, as `with_thoughts` takes it.
+type Thoughts = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+/// What the thread of an exchange sends back.
+enum Came {
+    /// A piece of the model's reasoning.
+    Thought(String),
+    /// How the exchange ended.
+    End(Result<(u16, String), ureq::Error>),
+}
+
 pub struct Client {
     /// The agent new requests go out on, and its generation. A stopped call
     /// shuts down the agent it used and leaves a fresh one here.
@@ -221,6 +232,7 @@ pub struct Client {
     abort: Arc<AtomicBool>,
     /// Like `abort`, with its own answer: Cube paused, the task cancelled.
     halt: Option<(Halt, String)>,
+    thoughts: Option<Thoughts>,
     /// The HTTP status the last request ended on, if it failed on one, or
     /// `NO_ANSWER` or `IN_CIRCLES` (else 0).
     failed_status: AtomicU16,
@@ -351,6 +363,7 @@ impl Client {
             facts: Default::default(),
             abort: Default::default(),
             halt: None,
+            thoughts: None,
             failed_status: AtomicU16::new(0),
         }
     }
@@ -385,6 +398,14 @@ impl Client {
         self
     }
 
+    /// Have `hear` told what the model thinks while it answers a tool call, on
+    /// the thread that made the call and never after it returned. None: a
+    /// request goes out, and what came for the one before is no part of its reply.
+    pub fn with_thoughts(mut self, hear: impl Fn(Option<&str>) + Send + Sync + 'static) -> Self {
+        self.thoughts = Some(Arc::new(hear));
+        self
+    }
+
     /// Why calls end now, if they do.
     fn stopped(&self) -> Option<&str> {
         if self.abort.load(Ordering::SeqCst) {
@@ -412,7 +433,9 @@ impl Client {
     /// wait for the provider. Stopped, nothing goes out; stopped meanwhile,
     /// its connection is closed and an answer that came is not read. The same
     /// once `give_up` says so of the time waited, which ends as a timeout.
-    fn exchange(&self, give_up: impl Fn(Duration) -> bool, send: impl FnOnce(&ureq::Agent) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
+    /// `thought` gets what `send` passes to its own, on this thread: nothing
+    /// of an exchange that was given up comes later.
+    fn exchange(&self, give_up: impl Fn(Duration) -> bool, thought: impl Fn(&str), send: impl FnOnce(&ureq::Agent, &dyn Fn(&str)) -> Result<(u16, String), ureq::Error> + Send + 'static) -> Result<Result<(u16, String), ureq::Error>, String> {
         if let Some(why) = self.stopped() {
             return Err(why.into());
         }
@@ -421,7 +444,8 @@ impl Client {
         let (generation, http) = self.http.lock().unwrap().clone();
         let used = http.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(send(&used));
+            let done = send(&used, &|t| _ = tx.send(Came::Thought(t.into())));
+            let _ = tx.send(Came::End(done));
         });
         loop {
             if let Some(why) = self.stopped() {
@@ -429,8 +453,9 @@ impl Client {
                 return Err(why.into());
             }
             match rx.recv_timeout(SLICE) {
+                Ok(Came::Thought(t)) => thought(&t),
                 // Stopped as it came: the stop wins, and the connection is done with.
-                Ok(r) => return self.stopped().map_or(Ok(r), |why| Err(why.into())),
+                Ok(Came::End(r)) => return self.stopped().map_or(Ok(r), |why| Err(why.into())),
                 Err(mpsc::RecvTimeoutError::Timeout) if give_up(start.elapsed()) => {
                     self.cut(generation, http);
                     return Ok(Err(ureq::Error::Timeout(ureq::Timeout::Global)));
@@ -564,7 +589,13 @@ impl Client {
             let begun = Arc::new(OnceLock::new());
             let (seen, limit) = (begun.clone(), patience(&took, attempt));
             let give_up = |waited| limit.is_some_and(|l| waited >= l) && begun.get().is_none();
-            let res = self.exchange(give_up, move |http| {
+            let hear = |t: Option<&str>| {
+                if let Some(thoughts) = self.thoughts.as_ref().filter(|_| !prose) {
+                    thoughts(t);
+                }
+            };
+            hear(None);
+            let res = self.exchange(give_up, |t| hear(Some(t)), move |http, thought| {
                 let mut req = http.post(&url).header("Content-Type", "application/json");
                 for (k, v) in headers {
                     req = req.header(k, v);
@@ -574,7 +605,7 @@ impl Client {
                 if status >= 400 {
                     return resp.body_mut().read_to_string().map(|t| (status, t));
                 }
-                let reply = stream::read(resp.body_mut().as_reader(), protocol, || _ = seen.set(start.elapsed()))?;
+                let reply = stream::read(resp.body_mut().as_reader(), protocol, || _ = seen.set(start.elapsed()), thought)?;
                 Ok((status, reply))
             })?;
             match res {
@@ -924,7 +955,7 @@ impl Client {
             };
             let (get, headers) = (url.clone(), self.headers(&r, r.auth));
             let (status, text) = self
-                .exchange(|_| false, move |http| {
+                .exchange(|_| false, |_| {}, move |http, _| {
                     let mut req = http.get(&get).config().timeout_global(Some(Duration::from_secs(20))).build();
                     for (k, v) in headers {
                         req = req.header(k, v);
@@ -1234,6 +1265,25 @@ mod tests {
             assert_eq!(c.load("test").took.len(), 4);
             server.join().unwrap();
         }
+    }
+
+    /// Each request starts the reasoning over, and only a tool call's is passed on.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn reasoning_is_heard_while_the_model_answers() {
+        let thinks = |t: &str| format!("data: {}\n\n", json!({"choices":[{"delta":{"reasoning_content":t}}]}));
+        let words = json!({"choices":[{"message":{"content":"Done."}}]}).to_string();
+        // The first one breaks off.
+        let (addr, server) = serve(vec![(200, thinks("Hm")), (200, thinks("A dia") + &thinks("log.") + &streamed("idle")), (200, thinks("Hm") + &streamed("idle")), (200, words)]);
+        let heard = Arc::new(Mutex::new(vec![]));
+        let to = heard.clone();
+        let c = test_client(format!("{addr}/v1")).with_thoughts(move |t| to.lock().unwrap().push(t.map(String::from)));
+        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().reasoning, "A dialog.");
+        let got = std::mem::take(&mut *heard.lock().unwrap());
+        assert_eq!(got.iter().map(Option::as_deref).collect::<Vec<_>>(), [None, Some("Hm"), None, Some("A dia"), Some("log.")]);
+        assert_eq!(c.prose(Piece::Summary, &turn(), &json!([])).unwrap().text, "Done.");
+        assert!(heard.lock().unwrap().is_empty());
+        server.join().unwrap();
     }
 
     /// A VPN program that ends leaves its proxy dead: the next try goes the
@@ -1878,7 +1928,7 @@ mod tests {
         let c = test_client("http://localhost:1/v1".into()).with_abort(abort.clone());
         let sent = Arc::new(AtomicBool::new(false));
         let s = sent.clone();
-        assert_eq!(c.exchange(|_| false, move |_| {
+        assert_eq!(c.exchange(|_| false, |_| {}, move |_, _| {
             s.store(true, Ordering::SeqCst);
             Ok((200, String::new()))
         })
