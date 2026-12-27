@@ -2435,32 +2435,29 @@ impl App {
         let mut title = "Confirm";
         let mut no = "Cancel";
         let (lines, mut buttons) = match what {
-            Doubt::DeleteRule(i) => {
-                let name = self.cfg.security_rules.get(*i).map_or("", |r| r.name.as_str());
-                (vec![format!("Delete the security rule “{name}”?"), "Cube no longer looks for the text it covers.".into()], vec![('y', "Delete")])
+            Doubt::DeleteRule(_) => {
+                (vec!["Delete this security rule?".into(), "Cube no longer looks for the text it covers.".into()], vec![('y', "Delete")])
             }
-            Doubt::DeleteEndpoint(role) => {
-                let ask = format!("Delete the endpoint “{}”?", self.cfg.endpoint_of(*role));
-                (vec![ask, "The API key, model and request options saved for it are deleted too.".into()], vec![('y', "Delete")])
+            Doubt::DeleteEndpoint(_) => {
+                (vec!["Delete this endpoint?".into(), "The API key, model and request options saved for it are deleted too.".into()], vec![('y', "Delete")])
             }
             Doubt::DeleteSession(s) => {
-                let mut lines = vec![format!("Delete the session “{}”?", title_shown(&s.title)), "Its conversation can’t be brought back.".into()];
+                let mut lines = vec!["Delete the session?".into(), "Its conversation can’t be brought back.".into()];
                 let mut buttons = vec![('y', "Delete")];
                 if s.files > 0 {
-                    lines.push(if s.files == 1 { "The file its commands left is deleted too, unless you keep it.".into() } else { format!("The {} files its commands left are deleted too, unless you keep them.", s.files) });
-                    buttons.push(('k', "Delete, keep its files"));
+                    lines.push("Its scratch files are deleted too, unless you keep them.".into());
+                    buttons.push(('k', "Delete, keep scratch files"));
                 }
                 (lines, buttons)
             }
-            Doubt::OpenSession { session, runs, loses } => {
-                let mut lines = vec![format!("Open the session “{}” here?", title_shown(&session.title))];
+            Doubt::OpenSession { runs, loses, .. } => {
+                let mut lines = vec!["Open this session here?".into()];
                 lines.extend(runs.as_ref().map(|c| format!("The command another Cube runs in it stops: {}", ellipsize(&one_line(c), 80))));
                 lines.extend(loses.then(|| UNSAVED.to_string()));
                 (lines, vec![('y', if runs.is_some() { "Stop it and open" } else { "Open" })])
             }
-            Doubt::Rewind(point) => {
-                let ask = format!("Go back to before “{}”?", ellipsize(&one_line(&point.texts.join(" · ")), 60));
-                (vec![ask, "Save sessions is off, so what came after it will be lost.".into()], vec![('y', "Go back")])
+            Doubt::Rewind(_) => {
+                (vec!["Go back?".into(), "Save sessions is off, so what came after it will be lost.".into()], vec![('y', "Go back")])
             }
             Doubt::NewSession { .. } => (vec!["Start a new session?".into(), UNSAVED.into()], vec![('y', "Start a new session")]),
             Doubt::Quit(left) => {
@@ -3118,7 +3115,7 @@ impl App {
         self.screen = Screen::Home;
     }
 
-    /// `keep`: the files its commands left are moved, not deleted.
+    /// `keep`: its scratch files are moved, not deleted.
     fn delete_session(&mut self, s: &sessions::Listed, keep: bool) {
         let title = title_shown(&s.title);
         let done = self.cube.delete_session(&s.id, keep);
@@ -3130,7 +3127,7 @@ impl App {
             all.retain(|o| o.id != s.id);
         }
         self.flash = match done {
-            Ok(Some(kept)) => green(format!("Deleted “{title}” and kept its files in {}", kept.display())),
+            Ok(Some(_)) => green(format!("Deleted “{title}” and kept its scratch files")),
             Ok(None) => green(format!("Deleted “{title}”")),
             Err(e) => red(format!("Couldn’t delete it: {e}")),
         };
@@ -5963,7 +5960,7 @@ mod tests {
         run(&mut a, "/rewind");
         assert!(render(&a).contains("will be lost"));
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
-        assert!(render(&a).contains("Go back to before “/clear”?"), "{}", render(&a));
+        assert!(render(&a).contains("Go back?"), "{}", render(&a));
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Up, KeyCode::Char('n')]);
         assert!(rx.try_recv().is_err() && a.confirm.is_none() && matches!(&a.screen, Screen::Rewind(p) if p.sel == 1), "nothing changed");
         press_keys(&mut a, [KeyCode::Enter, KeyCode::Char('y')]);
@@ -6061,13 +6058,13 @@ mod tests {
         };
         let sessions = || listing(vec![tidy(3)]);
         let point = RewindPoint { look: 1, clock: "14:01:50".into(), texts: vec!["tidy up".into()] };
-        add(settings(Field::Security), Doubt::DeleteRule(0), "Delete the security rule “Notes”?", "yn");
-        add(settings(Field::Model(Role::Cube)), Doubt::DeleteEndpoint(Role::Cube), "Delete the endpoint “http://gpu-box:9000/v1”?", "yn");
-        add(sessions(), Doubt::DeleteSession(tidy(0)), "Delete the session “Tidy the desktop”?", "yn");
-        add(sessions(), Doubt::DeleteSession(tidy(3)), "The 3 files its commands left", "ykn");
+        add(settings(Field::Security), Doubt::DeleteRule(0), "Delete this security rule?", "yn");
+        add(settings(Field::Model(Role::Cube)), Doubt::DeleteEndpoint(Role::Cube), "Delete this endpoint?", "yn");
+        add(sessions(), Doubt::DeleteSession(tidy(0)), "Delete the session?", "yn");
+        add(sessions(), Doubt::DeleteSession(tidy(3)), "Its scratch files are deleted too", "ykn");
         add(sessions(), Doubt::OpenSession { session: tidy(0), runs: Some("make -j8 all".into()), loses: true }, "stops: make -j8 all", "yn");
         add(sessions(), Doubt::OpenSession { session: tidy(0), runs: None, loses: true }, "this conversation will be lost", "yn");
-        add(Screen::Home, Doubt::Rewind(point), "Go back to before “tidy up”?", "yn");
+        add(Screen::Home, Doubt::Rewind(point), "Go back?", "yn");
         add(Screen::Home, Doubt::NewSession { typed: false }, "Start a new session?", "yn");
         add(Screen::Home, Doubt::Quit(vec!["python3 -m http.server".into()]), "Quit Cube?", "yln");
         add(Screen::Update, Doubt::Update, "to v9.0.0?", "yn");
@@ -6148,9 +6145,9 @@ mod tests {
             let id = a.cube.session().0;
             a.ask(Doubt::DeleteSession(sessions::Listed { held: true, ..listed(&id, "Tidy", 3) }));
             settle_confirm(&a);
-            if answer == "click" { tap(&mut a, "Delete, keep its files") } else { press(&mut a, KeyCode::Char(answer.chars().next().unwrap())) }
+            if answer == "click" { tap(&mut a, "Delete, keep scratch files") } else { press(&mut a, KeyCode::Char(answer.chars().next().unwrap())) }
             assert!(matches!(rx.try_recv(), Ok(Cmd::Delete { id: d, keep, .. }) if d == id && keep.is_some() == kept), "{answer}");
-            assert!(a.confirm.is_none() && a.flash.as_ref().unwrap().0.contains("kept its files") == kept, "{answer}");
+            assert!(a.confirm.is_none() && a.flash.as_ref().unwrap().0.contains("kept its scratch files") == kept, "{answer}");
         }
     }
 
@@ -6271,9 +6268,9 @@ mod tests {
         // Deleting asks, and offers to keep files only where there are some.
         open(&mut a);
         press_keys(&mut a, [KeyCode::Delete]);
-        shows(&render(&a), &["Delete the session “Watch my mail”?"], &["keep its files"]);
+        shows(&render(&a), &["Delete the session?"], &["keep scratch files"]);
         press_keys(&mut a, [KeyCode::Char('k'), KeyCode::Delete, KeyCode::Esc, KeyCode::Down, KeyCode::Delete]);
-        shows(&render(&a), &["The 3 files its commands left", " k  Delete, keep its files"], &[]);
+        shows(&render(&a), &["Its scratch files are deleted too", " k  Delete, keep scratch files"], &[]);
         press_keys(&mut a, [KeyCode::Esc]);
         ctrl(&mut a, 'r');
         type_text(&mut a, "!");
@@ -6731,7 +6728,7 @@ mod tests {
         press(&mut a, KeyCode::Enter);
         tap(&mut a, "One   ");
         press(&mut a, KeyCode::Delete);
-        assert!(render(&a).contains("Delete the security rule “One”?"));
+        assert!(render(&a).contains("Delete this security rule?"));
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Char('n')]);
         tap(&mut a, "Two   ");
         press(&mut a, KeyCode::Delete);
@@ -7514,7 +7511,7 @@ mod tests {
         assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/", "http://other:8000/v1"]);
         // It asks, and only y does it.
         press_keys(&mut a, [KeyCode::Delete, KeyCode::Char('r'), KeyCode::Delete]);
-        assert!(render(&a).contains("Delete the endpoint “http://other:8000/v1”?"));
+        assert!(render(&a).contains("Delete this endpoint?"));
         assert_eq!(a.cfg.added_endpoints.len(), 2);
         press(&mut a, KeyCode::Char('y'));
         assert_eq!(a.cfg.added_endpoints, ["http://gpu-box:9000/v1/"]);
