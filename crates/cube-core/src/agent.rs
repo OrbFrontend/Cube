@@ -602,6 +602,9 @@ pub(crate) struct Ctx {
     /// The last click changed the screen but not the toggle it was for (a
     /// dialog may ask first): not a dead spot.
     unswitched: bool,
+    /// The last pointer step reached the app. One refused before that (another
+    /// window over the target, the user busy) may be tried again as it is.
+    sent: bool,
     /// The final `wait` being run: when it started. Its first part is over.
     wait_from: Option<Instant>,
     lease: Option<Lease>,
@@ -658,6 +661,7 @@ impl Ctx {
             ahead: None,
             last_step: false,
             unswitched: false,
+            sent: false,
             wait_from: None,
             lease: None,
             ghost: None,
@@ -1716,9 +1720,9 @@ impl Ctx {
         if dead.iter().any(|(a, start, stop)| a == repeat && near_grid(*start, (x, y)) && near_grid(*stop, end)) {
             return refused(frame, REPEATED);
         }
-        self.unswitched = false;
+        (self.unswitched, self.sent) = (false, false);
         let r = if action == "drag" { self.drag(frame, (x, y), to)? } else { self.pointer(frame, action, x, y, dy)? };
-        if !r.2 && !r.1.starts_with("ERROR ") && r.1 != CURSOR_WAIT_EXPIRED && !r.0.maybe_old && !self.unswitched {
+        if !r.2 && self.sent && !r.0.maybe_old && !self.unswitched {
             dead.push((repeat.to_string(), (x, y), end));
         }
         Ok(r)
@@ -2069,8 +2073,7 @@ impl Ctx {
     }
 
     /// Take the borrowed pointer to `at` as a hand would. The action there
-    /// borrows it again and finds it in place. Err is an ERROR: the step
-    /// wasn't tried, so doing it again is no repeat (`DeadSpots`).
+    /// borrows it again and finds it in place.
     fn approach(&mut self, at: (f64, f64)) -> Result<(), String> {
         let home = self.home(self.lease_input(), input::cursor_location());
         let since = platform::watch::now();
@@ -2245,6 +2248,7 @@ impl Ctx {
             let late = matches!(&pressed, Err(e) if e.is_timeout());
             // Otherwise unsupported or invalid: deliver by coordinates instead.
             if pressed.is_ok() || late {
+                self.sent = true;
                 if !late {
                     self.tiers[0] += 1;
                 }
@@ -2322,6 +2326,7 @@ impl Ctx {
             Ok(sent) => sent,
             Err(e) => return refused(before, format!("ERROR {e}")),
         };
+        self.sent = true;
         let (mut after, mut what, mut ok) = if kind == "scroll" {
             // A bounce can move a whole pane temporarily. Measure only
             // after the usual settling pass, using its first and last frames.
@@ -2404,6 +2409,7 @@ impl Ctx {
             Ok(sent) => sent,
             Err(e) => return refused(before, format!("ERROR {e}")),
         };
+        self.sent = true;
         let near_a = screen::diff_near(before, &self.capture()?, a) > 0.02;
         let (after, what, ok) = self.observe_since(before, Some(b), sent)?;
         self.tiers[2] += 1;
@@ -2530,9 +2536,9 @@ fn type_text(pid: i32, text: &str, soft: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Pointer steps that had no visible effect, as (action, point, end) on the
-/// grid, the end being the point but for drags: refused if repeated until
-/// something works.
+/// Pointer steps that were sent (`Ctx::sent`) and had no visible effect, as
+/// (action, point, end) on the grid, the end being the point but for drags:
+/// refused if repeated until something works.
 pub(crate) type DeadSpots = Vec<(String, (f64, f64), (f64, f64))>;
 
 /// A task run: what it knows between turns.
@@ -4524,6 +4530,10 @@ pub(crate) mod tests {
         dead.push(("drag".into(), start, end));
         assert!(run(apex(320), &mut dead).starts_with("BLOCKED"));
         assert_eq!(run(apex(680), &mut dead), "Drag requires Borrow cursor", "the other roof line");
+        // Refused before anything was sent, it did nothing wrong: once what
+        // was in the way is gone (here, a setting), the same step may work.
+        assert_eq!(run(apex(680), &mut dead), "Drag requires Borrow cursor", "not BLOCKED");
+        assert_eq!(dead.len(), 1);
         dead.push(("click".into(), start, start));
         assert!(run(json!({"action":"click","x":500,"y":220}), &mut dead).starts_with("BLOCKED"));
     }
@@ -4609,7 +4619,6 @@ pub(crate) mod tests {
         assert!(up(&[page], &[dialog], &[]).0.rgba() == shot(2, &[]).rgba());
         let one = came_up(&shot(0, &[]), shot(0, &[button]), &[page], || panic!("nothing to doubt")).unwrap();
         assert!(!one.1);
-        assert!(CAME_UP.starts_with("ERROR "), "so it may be tried again");
     }
 
     /// A menu that opens whenever the pointer arrives is refused once, not
