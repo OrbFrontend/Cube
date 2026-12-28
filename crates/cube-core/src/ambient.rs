@@ -3313,7 +3313,7 @@ impl Engine<'_> {
         if on {
             self.drop_batch_frame();
             self.held_up("paused");
-            self.ctx.release_cursor();
+            self.ctx.release_cursor_now();
             self.link.set_state(State::Paused(how.clone()));
             self.link.log(Kind::Pause, format!("paused ({how})"));
             if let Some(g) = self.ctx.ghost.as_mut() {

@@ -576,6 +576,15 @@ pub fn glide(x: f64, y: f64) -> Result<(), String> {
     r
 }
 
+/// `glide`, to where the user had the pointer. Cube's work stays where it
+/// was, as with `warp`.
+pub fn glide_back(x: f64, y: f64) -> Result<(), String> {
+    let place = cast::work_place();
+    let r = glide(x, y);
+    cast::set_work_place(place);
+    r
+}
+
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.
 pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     let was = cursor_location();

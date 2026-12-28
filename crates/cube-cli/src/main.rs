@@ -649,7 +649,11 @@ fn hover(mut a: Args) -> Result<(), String> {
     let was = platform::input::hover(gx, gy)?;
     let was = if human { before } else { was };
     std::thread::sleep(Duration::from_secs(1));
-    platform::input::warp(was.0, was.1);
+    if human {
+        platform::input::glide_back(was.0, was.1)?;
+    } else {
+        platform::input::warp(was.0, was.1);
+    }
     eprintln!("hovered global {gx:.0},{gy:.0} (window {}), cursor back at {:.0},{:.0}", win.id, was.0, was.1);
     Ok(())
 }

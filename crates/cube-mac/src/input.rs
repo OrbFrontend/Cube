@@ -254,6 +254,11 @@ pub fn glide(x: f64, y: f64) -> Result<(), String> {
     r
 }
 
+/// `glide`, to where the user had the cursor.
+pub fn glide_back(x: f64, y: f64) -> Result<(), String> {
+    glide(x, y)
+}
+
 /// Move the real cursor to a global point (hover). Returns where it was, for `warp`.
 pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     let was = cursor_location();

@@ -2118,13 +2118,38 @@ impl Ctx {
         self.capture().map(Some)
     }
 
+    /// Put the borrowed pointer back where the user had it, unless they took
+    /// it: as a hand would where it came that way.
     pub(crate) fn release_cursor(&mut self) {
-        if let Some(lease) = self.lease.take()
-            && lease.still_owned(platform::watch::user_input_since(lease.since), input::cursor_location()) {
-            platform::watch::set_borrowing(true);
-            input::warp(lease.home.0, lease.home.1);
-            platform::watch::set_borrowing(false);
+        // The way's events would wake a screen that sleeps.
+        let glide = self.human() && !std::thread::panicking() && platform::session::screen_unavailable().is_none();
+        self.put_back(glide);
+    }
+
+    /// The same in one jump: nothing of Cube's should go on moving.
+    pub(crate) fn release_cursor_now(&mut self) {
+        self.put_back(false);
+    }
+
+    fn put_back(&mut self, glide: bool) {
+        let Some(lease) = self.lease.take() else { return };
+        if !lease.still_owned(platform::watch::user_input_since(lease.since), input::cursor_location()) {
+            return;
         }
+        let (x, y) = lease.home;
+        if glide {
+            let since = platform::watch::now();
+            if input::glide_back(x, y).is_err() && platform::watch::user_input_since(since) {
+                return; // they took it on the way
+            }
+            let at = input::cursor_location();
+            if (at.0 - x).hypot(at.1 - y) <= 1.0 {
+                return;
+            }
+        }
+        platform::watch::set_borrowing(true);
+        input::warp(x, y);
+        platform::watch::set_borrowing(false);
     }
 
     /// Hand back the cursor if the shell may ask for approval.
@@ -4427,6 +4452,7 @@ pub(crate) mod tests {
         assert_eq!(ctx.home(false, (10.0, 20.0)), (-25.0, 80.0));
         assert_eq!(ctx.home(true, (10.0, 20.0)), (10.0, 20.0));
         assert_eq!(ctx.home(false, (300.0, 20.0)), (300.0, 20.0));
+        ctx.lease = None; // dropping it must not move the real pointer
     }
 
     /// Settings from before, or edited by hand: Human-like is a way to borrow

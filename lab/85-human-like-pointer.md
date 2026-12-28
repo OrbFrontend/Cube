@@ -16,6 +16,7 @@ The borrowed pointer jumped: one motion event on the target, 30 ms, press. Apps 
 - **No accessibility press**: with it most clicks would never move the pointer. The element found is still used to check a toggle.
 - **A way cut short is an ERROR**, not a click that did nothing: those aren't allowed again at the same place (`DeadSpots`), and this one never happened.
 - **What came up on the way isn't clicked** (`Ctx::arrived`). One more capture on arriving, compared around the target with the test for later steps of a batch: more than 15% of a square a third of the frame wide. A lit button is 1–7%. What changes again 120 ms later moves by itself, as in a game, and is left out (lab 55). A place is refused once: a menu that opens whenever the pointer arrives would be refused for ever. Hovers are exempt, as opening things is their point, and scrolls, which do no harm. This capture is also the "before" of the click, so a highlight no longer passes for its effect.
+- **The way back is one too** (`release_cursor`). It delays what comes next, a question for example, by up to 1.2 s. On a pause it jumps, as nothing of Cube's should go on moving, and with the screen locked or asleep, which the events could wake.
 - **Held drags stay straight and even**: a bow would bend drawn lines.
 
 ## Measured
@@ -44,7 +45,6 @@ A mouse event from another process, 125 and 299 ms into a way, ended it after 26
 The article's browser findings (no pressure, wrong screen position in frames, one position per event) come from driving Chrome over CDP. Cube sends system events, so they don't apply.
 
 ## Known limits
-- The pointer goes home in one jump when Cube gives it back, as before.
 - A dialog still fading in 120 ms after the pointer arrives counts as moving by itself, and can get the click.
 - The 15% was never measured on real windows. A large card that lights up under the pointer can pass it, for one more turn.
 

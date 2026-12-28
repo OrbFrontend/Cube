@@ -56,6 +56,8 @@ Between looks, Cube checks for changes on your computer, without sending anythin
 - If a dialog or menu comes up at the target on the way, Cube doesn’t click it. It looks again first.
 - If you use the mouse or keyboard while the pointer is on its way, it stops and nothing is clicked. Cube can’t notice this on Wayland.
 
+When Cube is done, the pointer travels back to where you had it. If you pause Cube, it jumps back at once. If you used the mouse or keyboard meanwhile, it stays where it is.
+
 While Cube drags something, the pointer keeps to a straight line, so drawn lines stay straight. On Wayland desktops that don’t tell Cube where the pointer is, its first move is a jump.
 
 ## Follow the model’s reasoning
