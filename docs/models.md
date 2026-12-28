@@ -17,7 +17,20 @@ Check the endpoint before entering a key. Cube saves one key per endpoint and us
 
 Open **Model** in this panel and type to search the list. Select a model and press **Enter**. If there’s no match, enter the exact model ID your server accepts. For desktop work, choose a model that understands screenshots and can call tools. Use `/model` in chat to switch models at the current endpoint.
 
-**If a model rejects a request**, check that it accepts images and tools. If you changed request options such as **Reasoning effort** or **Max output tokens**, select each changed option and press **Del** to reset it. Cube remembers options for each model at each endpoint.
+**If a model rejects a request**, check that it accepts images and tools. If you changed request options such as **Temperature** or **Max output tokens**, select each changed option and press **Del** to reset it. Cube remembers options for each model at each endpoint.
+
+## Set the reasoning effort
+
+In **Settings › Model**, highlight **Reasoning effort** and press **←** or **→**. More effort can help with hard tasks, but replies take longer and cost more. **Provider default** leaves the choice to the provider.
+
+| Endpoint | Levels |
+| --- | --- |
+| OpenAI-compatible | none, minimal, low, medium, high, xhigh. If your provider has another level, press **Enter** and type it. |
+| Anthropic | low, medium, high, xhigh, max. |
+
+Few models support every level. If yours rejects one, Cube uses the next lower level it accepts, or the next higher if there is none. If it accepts none, Cube leaves the choice to the provider. An **info** entry in **Activity** says what Cube uses instead. Your setting stays as it is, so Cube tries it again the next time you start it. To stop that, choose the level named in the entry.
+
+Cube doesn’t adjust an effort you set under **Extra fields**. If the provider rejects it, you see the error.
 
 ## Set a different model for background agents
 

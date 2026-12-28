@@ -2953,6 +2953,9 @@ impl Task<'_> {
         let t0 = Instant::now();
         let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
         drop(messages);
+        if let Some(notice) = self.client.take_notice() {
+            say!(self.ctx.console, "turn {turn}: {notice}");
+        }
         save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, look_timing(started, t0, &seen), None);
         // Cancelled while the model thought: the answer, if one came, isn't
         // acted on, and the run stops as it would at a turn's start.

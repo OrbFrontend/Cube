@@ -4383,6 +4383,9 @@ impl Engine<'_> {
         let (result, context) = self.client.call_for_look(&messages, &tools, !self.client.options.must_call());
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
+        if let Some(notice) = self.client.take_notice() {
+            self.link.log(Kind::Info, notice);
+        }
         if self.link.leaving() || self.link.wanted() {
             // The session shown next has no part in it.
             self.link.shared.lock().thinking = Thinking::default();
@@ -5745,6 +5748,26 @@ mod tests {
         assert_eq!(texts(&h).last().unwrap(), "Hi.");
         let asked = fake::told(fake.asked().last().unwrap());
         assert_eq!((asked.matches("hello").count(), asked.matches("are you there?").count()), (1, 1));
+    }
+
+    /// A reasoning effort the model refuses: Cube goes on with a lower one and
+    /// says so, once.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_lowered_effort_is_in_the_log() {
+        cube!(root, h, link, e, "effort", Last);
+        let fake = Fake::new(|r| if r["reasoning_effort"] == "high" { Answer::Words("Hi.") } else { Answer::Unsupported("reasoning_effort 'xhigh' is not supported") });
+        let mut cfg = fake.config("m");
+        cfg.set_options(Role::Cube, cube_llm::options::Options { reasoning: Some("xhigh".into()), ..Default::default() });
+        e.apply(cfg);
+        for _ in 0..2 {
+            takes(&mut e, h.say("hello"));
+            e.chat(TERMINAL_IN_FRONT).unwrap();
+        }
+        assert_eq!(fake.asked().len(), 3);
+        let log = h.shared.lock();
+        let told = log.log().iter().filter(|e| e.kind == Kind::Info && e.text == "m doesn’t take the reasoning effort “xhigh”, so Cube uses “high”").count();
+        assert_eq!(told, 1);
     }
 
     /// Whether a request is an agent's, and its or the main agent's turn, from 0.

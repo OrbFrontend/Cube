@@ -24,7 +24,7 @@
 //! Locks: the roster, then one agent's `Book`, then `Shared`. Never the other
 //! way round. The desk's is held on its own.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -298,6 +298,8 @@ pub(crate) struct Hub {
     you: Mutex<Option<(i32, Option<u32>)>>,
     /// Your window, to bring back once no agent needs the computer.
     yours: Mutex<Option<WindowInfo>>,
+    /// What the activity log has of settings an agent's model didn't take.
+    notices: Mutex<HashSet<String>>,
     /// When you last wrote or answered: you know that something comes of it.
     wrote: Mutex<Option<Instant>>,
     /// `REPLY_WITHIN`, unless a test is in a hurry.
@@ -337,6 +339,7 @@ impl Hub {
             desk: Mutex::default(),
             you: Mutex::default(),
             yours: Mutex::default(),
+            notices: Default::default(),
             wrote: Mutex::default(),
             reply_within: Mutex::new(REPLY_WITHIN),
         })
@@ -1790,6 +1793,15 @@ impl Worker {
         leave.ended(&self.client, &result, Instant::now());
         self.agent.end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
         self.hub.shared.touch();
+        if let Some(notice) = self.client.take_notice() {
+            // The activity log has it once: from Cube where it sends the same,
+            // or from the first agent. Under an agent's name it wouldn't show.
+            let same = self.cfg.line(Role::Agents) == self.cfg.line(Role::Cube) && self.cfg.options_of(Role::Agents).reasoning == self.cfg.options().reasoning;
+            if !same && lock(&self.hub.notices).insert(notice.clone()) {
+                self.hub.shared.lock().push_log(Entry::new(now(), Kind::Info, notice.clone()));
+            }
+            self.note(Kind::Info, notice);
+        }
         let timing = json!({"model_ms": t0.elapsed().as_millis()});
         agent::save_look(look, || self.transcript.record(&self.client, look), &result, &self.client.model, timing, Some((self.agent.n, &self.agent.name)));
         match result {
@@ -3050,6 +3062,30 @@ mod tests {
         assert_eq!((since(log.of, end), since(log.of, end - 1), since(log.of + 1, end)), (0, 1, log.new.len()), "only what is new, or all of another log");
         let s = h.shared.lock();
         assert!(s.log().iter().all(|e| e.kind != Kind::Thought) && s.thinking.entry().is_none());
+    }
+
+    /// A reasoning effort their model refuses: each has it in its own log, and
+    /// the activity log once, unless Cube sends the same and says so itself.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_lowered_effort_is_told_once_for_all_agents() {
+        let fake = Fake::new(|r| if r["reasoning_effort"] == "high" { done("fine") } else { Answer::Unsupported("reasoning_effort 'xhigh' is not supported") });
+        for (model, in_activity) in [("cheap", 1), ("m", 0)] {
+            let mut c = fake.with_agents();
+            c.set_model(Role::Agents, model);
+            for role in [Role::Cube, Role::Agents] {
+                c.set_options(role, cube_llm::options::Options { reasoning: Some("xhigh".into()), ..Default::default() });
+            }
+            let (_root, h, link, _over) = cube(&format!("effort-{model}"), &c);
+            let notice = format!("{model} doesn’t take the reasoning effort “xhigh”, so Cube uses “high”");
+            let told = |log: &mut dyn Iterator<Item = &Entry>| log.filter(|e| e.kind == Kind::Info && e.agent.is_none() && e.text == notice).count();
+            for name in ["a", "b"] {
+                start(&link, name);
+                assert!(result(&link, name, Status::Finished).contains("fine"));
+                assert_eq!(told(&mut h.agent_log(name, (0, 0)).new.iter()), 1, "{name} on {model}");
+            }
+            assert_eq!(told(&mut h.shared.lock().log().iter()), in_activity, "{model}");
+        }
     }
 
     /// A folder outside Cube's own is yours to give.

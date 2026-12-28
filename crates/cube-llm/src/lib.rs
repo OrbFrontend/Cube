@@ -243,6 +243,9 @@ pub struct Client {
     /// Like `abort`, with its own answer: Cube paused, the task cancelled.
     halt: Option<(Halt, String)>,
     thoughts: Option<Thoughts>,
+    /// What to tell the user of a setting that isn't sent as it is, until it is
+    /// taken (`take_notice`), and what was told last.
+    notice: Mutex<(Option<String>, Option<String>)>,
     /// The HTTP status the last request ended on, if it failed on one, or
     /// `NO_ANSWER` or `IN_CIRCLES` (else 0).
     failed_status: AtomicU16,
@@ -409,6 +412,7 @@ impl Client {
             abort: Default::default(),
             halt: None,
             thoughts: None,
+            notice: Default::default(),
             failed_status: AtomicU16::new(0),
         }
     }
@@ -449,6 +453,27 @@ impl Client {
     pub fn with_thoughts(mut self, hear: impl Fn(Option<&str>) + Send + Sync + 'static) -> Self {
         self.thoughts = Some(Arc::new(hear));
         self
+    }
+
+    /// What the user should know of the requests since it was last asked: the
+    /// provider refused the reasoning effort they set, and got another. Told
+    /// once for each change.
+    pub fn take_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap().0.take()
+    }
+
+    /// A request with `fields` was taken: whether it had the effort that is set.
+    fn compare_effort(&self, fields: &Map<String, Value>) {
+        let set = self.options.reasoning.as_deref().map(str::trim).filter(|s| !s.is_empty() && !refused::effort_is_yours(&self.options.extra));
+        let sent = refused::sent_effort(fields, &self.options.extra);
+        let news = set.filter(|s| !sent.as_ref().is_some_and(|e| e.eq_ignore_ascii_case(s))).map(|set| {
+            let instead = sent.map_or("the provider’s default".into(), |e| format!("“{e}”"));
+            format!("{} doesn’t take the reasoning effort “{set}”, so Cube uses {instead}", self.model)
+        });
+        let mut notice = self.notice.lock().unwrap();
+        if notice.1 != news {
+            *notice = (news.clone(), news);
+        }
     }
 
     /// Why calls end now, if they do.
@@ -581,7 +606,8 @@ impl Client {
     /// tools, without the refused ones. `max_tokens` is sent where you set none.
     fn fields(&self, r: &Route, tools: &Value, max_tokens: Option<u64>, refused: &Refused) -> Map<String, Value> {
         let has_tools = tools.as_array().is_some_and(|t| !t.is_empty());
-        let o = Options { max_tokens: self.options.max_tokens.or(max_tokens), ..self.options.clone() };
+        let mut o = Options { max_tokens: self.options.max_tokens.or(max_tokens), ..self.options.clone() };
+        o.reasoning = o.reasoning.and_then(|e| refused.effort(r.protocol, &e).map(String::from));
         let mut fields = o.fields(r.protocol, Dialect::of(&self.endpoint), has_tools);
         if r.protocol == Protocol::OpenAi {
             fields.insert("stream".into(), true.into());
@@ -678,8 +704,8 @@ impl Client {
     /// Send until a route answers: retry 429/5xx, swap auth once on a
     /// 401/403 where the route is ambiguous, move to the next route on a
     /// 404/405, leave out a field of Cube's own that is refused by name
-    /// (`refused.rs`), and as a last resort drop the cache markers. But for that
-    /// name only status codes decide; the provider's words go into the error as
+    /// (`refused.rs`), lower a refused reasoning effort, and as a last resort drop
+    /// the cache markers. But for those two only status codes decide; the provider's words go into the error as
     /// they are.
     /// Ok: the answer, its protocol and the bytes sent for it, retries included.
     /// `prose`: an answer in words, whose time says nothing about a tool call's. It
@@ -715,6 +741,7 @@ impl Client {
                     // OpenRouter can answer 200 with an error object, and any
                     // stream can end in one.
                     let Some(e) = v.get("error").filter(|e| !e.is_null()) else {
+                        self.compare_effort(&fields);
                         self.update(&model, |f| {
                             f.cache_markers_refused |= withdrawn;
                             f.refused.add(refused);
@@ -752,6 +779,10 @@ impl Client {
                     && let Some(name) = refused.learn(status, &text, &fields, &self.options.extra, messages)
                 {
                     eprintln!("Model recovery: HTTP {status}; retrying without {name}, which it refused.");
+                    continue;
+                }
+                if let Some(level) = refused.learn_effort(Dialect::of(&self.endpoint), status, &text, &fields, &self.options.extra) {
+                    eprintln!("Model recovery: HTTP {status}; retrying without the reasoning effort {level}, which it refused.");
                     continue;
                 }
                 // A strict schema can refuse the markers' shape: learned only
@@ -1553,6 +1584,39 @@ mod tests {
         let b = &seen[2].2;
         assert!(b.get("temperature").is_none() && b["parallel_tool_calls"] == false);
         assert_eq!((&b["tool_choice"], &b["reasoning_effort"]), (&json!("auto"), &json!("low")));
+    }
+
+    /// Down a level for each refusal. What was taken is sent from then on, and
+    /// the user hears of it once, and again after setting the refused one anew.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_refused_effort_steps_down_and_is_told() {
+        let refusal = |level: &str| (400, json!({"error":{"message":format!("reasoning_effort '{level}' is not supported with this model")}}).to_string());
+        let taken = || (200, tool("idle"));
+        let (mut c, server) = serve("/v1/chat/completions", vec![refusal("xhigh"), refusal("high"), taken(), taken(), taken(), taken()]);
+        let set = |level: &str| Options { reasoning: Some(level.into()), ..Default::default() };
+        let told = "test doesn’t take the reasoning effort “xhigh”, so Cube uses “medium”";
+        for (level, notice) in [("xhigh", Some(told)), ("xhigh", None), ("low", None), ("xhigh", Some(told))] {
+            c.options = set(level);
+            c.one_tool_call(&turn(), &json!([])).unwrap();
+            assert_eq!(c.take_notice().as_deref(), notice, "{level}");
+        }
+        let sent: Vec<_> = server.join().unwrap().into_iter().map(|s| s.2["reasoning_effort"].clone()).collect();
+        assert_eq!(sent, ["xhigh", "high", "medium", "medium", "low", "medium"]);
+    }
+
+    /// Messages: a model without effort is asked once, not level by level.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_effort_messages_doesnt_take_is_left_out() {
+        let refusal = json!({"error":{"type":"invalid_request_error","message":"This model does not support the effort parameter."}});
+        let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}],"usage":{"input_tokens":5}});
+        let (mut c, server) = serve("/v1/messages", vec![(400, refusal.to_string()), (200, reply.to_string())]);
+        c.options = Options { reasoning: Some("max".into()), max_tokens: Some(900), ..Default::default() };
+        c.one_tool_call(&turn(), &json!([])).unwrap();
+        assert!(c.take_notice().is_some_and(|n| n.ends_with("so Cube uses the provider’s default")));
+        let seen = server.join().unwrap();
+        assert_eq!((&seen[0].2["output_config"], seen[1].2.get("output_config")), (&json!({"effort":"max"}), None));
     }
 
     /// A strict server names one field of Cube's per refusal. All are left

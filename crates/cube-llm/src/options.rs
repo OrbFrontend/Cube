@@ -1,9 +1,11 @@
 //! What a request asks of the model besides the conversation: sampling,
 //! output length, reasoning effort, tool choice and any extra fields. Set for
 //! each endpoint and model in Settings. What you didn't set
-//! isn't sent, so the provider's own default holds. Nothing here is guessed
-//! from a provider's error text: a refusal shows the provider's words, and you
-//! change the field here.
+//! isn't sent, so the provider's own default holds. A refusal shows the
+//! provider's words, and you change the field here. Only a reasoning effort it
+//! refuses is lowered by itself, and you are told (`refused.rs`).
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -34,6 +36,35 @@ impl ToolChoice {
 /// model writes, as the endpoint lists it (`Client::max_tokens`), and this only
 /// where it doesn't say.
 pub const MAX_TOKENS: u64 = 128_000;
+/// Levels of reasoning effort offered on chat/completions, least to most. More
+/// than any one model takes (Orb's list), and another can be typed.
+pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+/// All that Messages takes in `output_config.effort`. Nothing else is sent there.
+pub const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// All of them, least to most.
+const LADDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The levels to offer on a protocol.
+pub fn efforts(protocol: Protocol) -> &'static [&'static str] {
+    match protocol {
+        Protocol::OpenAi => &EFFORTS,
+        Protocol::Anthropic => &ANTHROPIC_EFFORTS,
+    }
+}
+
+/// The effort as it is sent on a protocol, to a model that refused some: the
+/// next lower level it may take, or the next higher where there is none. Never
+/// `none` for another: that would switch reasoning off. None: nothing is sent.
+pub fn effort<'a>(protocol: Protocol, set: &'a str, refused: &BTreeSet<String>) -> Option<&'a str> {
+    let set = set.trim();
+    let taken = |level: &str| !refused.contains(level) && (protocol == Protocol::OpenAi || ANTHROPIC_EFFORTS.contains(&level));
+    let Some(at) = LADDER.iter().position(|l| l.eq_ignore_ascii_case(set)) else {
+        return Some(set).filter(|s| !s.is_empty() && taken(s));
+    };
+    let lower = LADDER[..at].iter().skip(1).rev();
+    std::iter::once(&LADDER[at]).chain(lower).chain(&LADDER[at + 1..]).copied().find(|l| taken(l))
+}
+
 /// Fields that carry the conversation: extra fields never replace them.
 pub const RESERVED: [&str; 5] = ["model", "messages", "tools", "system", "stream"];
 
@@ -47,7 +78,7 @@ pub struct Options {
     /// None: not sent, but on Messages, where it's required, the model's maximum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
-    /// Effort, sent as each provider spells it (`low`, `medium`, `high`, …).
+    /// A level of `efforts`, or for chat/completions any other, as typed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "ToolChoice::is_off")]
@@ -106,7 +137,7 @@ impl Options {
         if let Some(p) = self.top_p {
             f.insert("top_p".into(), p.into());
         }
-        if let Some(effort) = self.reasoning.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        if let Some(effort) = self.reasoning.as_deref().and_then(|e| effort(protocol, e, &BTreeSet::new())) {
             match (anthropic, dialect) {
                 (true, _) => f.insert("output_config".into(), json!({"effort":effort})),
                 (false, Dialect::OpenRouter) => f.insert("reasoning".into(), json!({"effort":effort})),
@@ -248,6 +279,43 @@ mod tests {
         assert!(m.get("temperature").is_none());
         let off = Options { tool_choice: ToolChoice::Off, ..Default::default() };
         assert!(off.fields(Protocol::OpenAi, Dialect::OpenAi, true).get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn messages_gets_only_the_efforts_it_takes() {
+        let sent = |level: &str, protocol| {
+            let mut f = Options { reasoning: Some(level.into()), ..Default::default() }.fields(protocol, Dialect::OpenAi, true);
+            (f.remove("reasoning_effort"), f.remove("output_config"))
+        };
+        for level in EFFORTS.into_iter().chain(["max", "ultra"]) {
+            assert_eq!(sent(level, Protocol::OpenAi), (Some(json!(level)), None));
+            let taken = match level {
+                "none" | "minimal" => Some("low"),
+                "ultra" => None,
+                _ => Some(level),
+            };
+            assert_eq!(sent(level, Protocol::Anthropic), (None, taken.map(|l| json!({"effort":l}))), "{level}");
+        }
+        assert_eq!(sent(" Max ", Protocol::Anthropic).1, Some(json!({"effort":"max"})));
+        assert_eq!(sent(" ", Protocol::OpenAi), (None, None));
+    }
+
+    #[test]
+    fn a_refused_effort_goes_down_first() {
+        let sent = |set, refused: &[&str], protocol| effort(protocol, set, &refused.iter().map(|r| r.to_string()).collect());
+        for (set, refused, instead) in [
+            ("xhigh", &["xhigh"][..], Some("high")),
+            ("high", &["high", "medium"], Some("low")),
+            // Nothing lower but `none`, which would switch it off.
+            ("minimal", &["minimal"], Some("low")),
+            ("none", &["none"], Some("minimal")),
+            ("low", &["high"], Some("low")),
+            ("low", &LADDER, None),
+            ("ultra", &["ultra"], None),
+        ] {
+            assert_eq!(sent(set, refused, Protocol::OpenAi), instead, "{set}");
+        }
+        assert_eq!(sent("low", &["low"], Protocol::Anthropic), Some("medium"));
     }
 
     #[test]

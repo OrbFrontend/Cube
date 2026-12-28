@@ -56,7 +56,7 @@ use cube_core::subagent::{AgentLog, Doing as Working, Status};
 use cube_core::access::{self, Level, Privilege};
 use cube_core::secrets::{self, Hidden};
 use cube_core::security::{Action, BUILTIN, Rule, pattern_error};
-use cube_llm::options::{Options, RESERVED, ToolChoice};
+use cube_llm::options::{Options, RESERVED, ToolChoice, effort, efforts};
 use cube_llm::route::{PRESETS, Protocol};
 use cube_llm::transcript::CONTEXT;
 use cube_llm::Client;
@@ -687,6 +687,11 @@ fn model_line(c: &Config, role: Role) -> String {
     format!("{} at {at}{options}", c.model_of(role))
 }
 
+/// The protocol a role's endpoint speaks, by its URL.
+fn protocol_of(c: &Config, role: Role) -> Protocol {
+    cube_llm::route::deterministic(&c.endpoint_of(role)).protocol
+}
+
 /// A row in the panel of a model.
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -761,7 +766,7 @@ impl Part {
                 m if role == Role::Agents && c.own_model(role).is_none() && e == c.endpoint() => format!("{SAME_MODEL} ({m})"),
                 m => m,
             },
-            Part::Opt(opt) => opt.value(&c.options_of(role), cube_llm::route::deterministic(&e).protocol),
+            Part::Opt(opt) => opt.value(&c.options_of(role), protocol_of(c, role)),
         }
     }
 }
@@ -1385,7 +1390,7 @@ const OPTS: [(Opt, &str, &str); 8] = [
     (Opt::TopP, "Top P", "Lower values narrow the range of words the model considers."),
     (Opt::MaxTokens, "Max output tokens", "Limit the length of each reply."),
     (Opt::Context, "Soft context limit", "Lower limits summarize older activity sooner and can reduce costs."),
-    (Opt::Reasoning, "Reasoning effort", "Choose how much effort the model spends thinking."),
+    (Opt::Reasoning, "Reasoning effort", "Choose how much effort the model spends thinking. Models take different levels."),
     (Opt::ToolChoice, "Tool choice", ""),
     (Opt::KeepReasoning, "Keep reasoning", "Share earlier reasoning with the model on later turns."),
     (Opt::Extra, "Extra fields", "Add or override request fields with a JSON object like {\"top_k\": 40}. Use null to remove a field."),
@@ -1407,8 +1412,12 @@ const TEMPERATURES: [Option<f64>; 5] = [None, Some(0.0), Some(0.5), Some(0.7), S
 const TOP_PS: [Option<f64>; 4] = [None, Some(0.9), Some(0.95), Some(1.0)];
 const MAX_TOKENS: [Option<u64>; 9] = [None, Some(1024), Some(2048), Some(4096), Some(8192), Some(16384), Some(32_000), Some(64_000), Some(cube_llm::options::MAX_TOKENS)];
 const CONTEXTS: [u64; 8] = [8_000, 16_000, 32_000, 64_000, CONTEXT, 200_000, 400_000, 1_000_000];
-const EFFORTS: [Option<&str>; 4] = [None, Some("low"), Some("medium"), Some("high")];
 const TOOL_CHOICES: [ToolChoice; 3] = [ToolChoice::Off, ToolChoice::Auto, ToolChoice::Forced];
+
+/// Whether a protocol has this level of reasoning effort, as far as Cube knows.
+fn takes(protocol: Protocol, level: &str) -> bool {
+    protocol == Protocol::OpenAi || efforts(protocol).iter().any(|e| e.eq_ignore_ascii_case(level.trim()))
+}
 
 fn tool_choice_help(choice: ToolChoice) -> &'static str {
     match choice {
@@ -1459,6 +1468,10 @@ impl Opt {
             Opt::Context => tokens(o.context.unwrap_or(CONTEXT)),
             Opt::ToolChoice if o.tool_choice == ToolChoice::Auto => "Auto".into(),
             Opt::ToolChoice if o.tool_choice == ToolChoice::Forced => "Required".into(),
+            Opt::Reasoning if let Some(level) = o.reasoning.as_deref().filter(|e| !takes(protocol, e)) => match effort(protocol, level, &Default::default()) {
+                Some(sent) => format!("{level} (sent as {sent})"),
+                None => format!("{level} (not sent)"),
+            },
             Opt::KeepReasoning => if o.drop_reasoning { "Off" } else { "On" }.into(),
             Opt::Extra if o.extra.is_empty() => "None".into(),
             _ => self.set(o).unwrap_or_else(|| "Provider default".into()),
@@ -1479,7 +1492,7 @@ impl Opt {
             Opt::Extra => (!o.extra.is_empty()).then(|| serde_json::Value::Object(o.extra.clone()).to_string()),
         }
     }
-    fn adjust(self, o: &mut Options, dir: i32) {
+    fn adjust(self, o: &mut Options, protocol: Protocol, dir: i32) {
         match self {
             Opt::Temperature => o.temperature = step(&TEMPERATURES, &o.temperature, dir),
             Opt::TopP => o.top_p = step(&TOP_PS, &o.top_p, dir),
@@ -1495,14 +1508,17 @@ impl Opt {
                     o.context = (size != CONTEXT).then_some(size);
                 }
             }
-            Opt::Reasoning => o.reasoning = step(&EFFORTS, &o.reasoning.as_deref(), dir).map(String::from),
+            Opt::Reasoning => {
+                let levels: Vec<Option<&str>> = std::iter::once(None).chain(efforts(protocol).iter().copied().map(Some)).collect();
+                o.reasoning = step(&levels, &o.reasoning.as_deref(), dir).map(String::from);
+            }
             Opt::ToolChoice => o.tool_choice = step(&TOOL_CHOICES, &o.tool_choice, dir),
             Opt::KeepReasoning => o.drop_reasoning = !o.drop_reasoning,
             Opt::Extra => {}
         }
     }
     /// Read what was typed; empty is as if never set.
-    fn set_text(self, o: &mut Options, v: &str) -> Result<(), String> {
+    fn set_text(self, o: &mut Options, protocol: Protocol, v: &str) -> Result<(), String> {
         let v = v.trim();
         let number = || v.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| format!("“{v}” isn’t a number"));
         match self {
@@ -1516,7 +1532,13 @@ impl Opt {
                     .ok_or("Enter at least 8,000 tokens, like 16k or 16000")?;
                 o.context = (size != CONTEXT).then_some(size);
             }
-            Opt::Reasoning => o.reasoning = Some(v.to_string()).filter(|v| !v.is_empty()),
+            Opt::Reasoning if v.is_empty() => o.reasoning = None,
+            Opt::Reasoning => {
+                if !takes(protocol, v) {
+                    return Err(format!("Anthropic doesn’t take “{v}”. Enter one of these: {}.", efforts(protocol).join(", ")));
+                }
+                o.reasoning = effort(protocol, v, &Default::default()).map(String::from);
+            }
             // Never typed: only reset.
             Opt::ToolChoice => o.tool_choice = ToolChoice::default(),
             Opt::KeepReasoning => o.drop_reasoning = false,
@@ -2172,7 +2194,7 @@ impl App {
         let mut cfg = self.cfg.clone();
         match p.of {
             PanelOf::Model(role) => {
-                let mut o = cfg.options_of(role);
+                let (mut o, protocol) = (cfg.options_of(role), protocol_of(&cfg, role));
                 match Part::all()[sel] {
                     Part::Endpoint if enter => return p.edit = Some(Editor::new(&cfg.endpoint_of(role))),
                     Part::Endpoint if way == 0 => return self.delete_endpoint(role),
@@ -2184,10 +2206,10 @@ impl App {
                     Part::ApiKey if enter => return p.edit = Some(Editor::default()),
                     Part::Model if enter => return self.open_picker(role),
                     Part::Model if way == 0 => cfg.set_model(role, ""),
-                    Part::Opt(opt) if way == 0 => _ = opt.set_text(&mut o, ""),
+                    Part::Opt(opt) if way == 0 => _ = opt.set_text(&mut o, protocol, ""),
                     Part::Opt(opt) if enter && !matches!(opt, Opt::ToolChoice | Opt::KeepReasoning) => return p.edit = Some(Editor::new(&opt.set(&o).unwrap_or_default())),
                     Part::ApiKey | Part::Model | Part::Opt(Opt::Extra) => return,
-                    Part::Opt(opt) => opt.adjust(&mut o, way),
+                    Part::Opt(opt) => opt.adjust(&mut o, protocol, way),
                 }
                 if matches!(Part::all()[sel], Part::Opt(_)) {
                     cfg.set_options(role, o);
@@ -2241,7 +2263,7 @@ impl App {
                 Part::ApiKey => cfg.set_key(role, &text),
                 Part::Opt(opt) => {
                     let mut o = cfg.options_of(role);
-                    if let Err(e) = opt.set_text(&mut o, &text) {
+                    if let Err(e) = opt.set_text(&mut o, protocol_of(&cfg, role), &text) {
                         return self.flash = red(e);
                     }
                     cfg.set_options(role, o);
@@ -8145,7 +8167,7 @@ mod tests {
                 let mut shown = vec![];
                 loop {
                     shown.push(Opt::MaxTokens.value(&o, protocol));
-                    Opt::MaxTokens.adjust(&mut o, dir);
+                    Opt::MaxTokens.adjust(&mut o, protocol, dir);
                     if o.is_default() {
                         break;
                     }
@@ -8155,9 +8177,36 @@ mod tests {
             }
         }
         let mut o = Options::default();
-        Opt::MaxTokens.set_text(&mut o, "20k").unwrap();
+        Opt::MaxTokens.set_text(&mut o, Protocol::OpenAi, "20k").unwrap();
         assert_eq!(o.max_tokens, Some(20_000));
-        assert!(Opt::MaxTokens.set_text(&mut o, "lots").is_err());
+        assert!(Opt::MaxTokens.set_text(&mut o, Protocol::OpenAi, "lots").is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_offers_what_the_protocol_takes() {
+        for (protocol, most) in [(Protocol::OpenAi, "xhigh"), (Protocol::Anthropic, "max")] {
+            let mut o = Options::default();
+            for level in efforts(protocol) {
+                Opt::Reasoning.adjust(&mut o, protocol, 1);
+                assert_eq!(Opt::Reasoning.value(&o, protocol), *level);
+            }
+            Opt::Reasoning.adjust(&mut o, protocol, 1);
+            assert!(o.is_default());
+            Opt::Reasoning.adjust(&mut o, protocol, -1);
+            assert_eq!(o.reasoning.as_deref(), Some(most));
+            Opt::Reasoning.set_text(&mut o, protocol, "").unwrap();
+            assert!(o.is_default());
+        }
+        // Another can be typed, but not for Anthropic.
+        let mut o = Options::default();
+        Opt::Reasoning.set_text(&mut o, Protocol::OpenAi, "ultra").unwrap();
+        assert_eq!(Opt::Reasoning.value(&o, Protocol::OpenAi), "ultra");
+        assert_eq!(Opt::Reasoning.value(&o, Protocol::Anthropic), "ultra (not sent)");
+        let old = Options { reasoning: Some("minimal".into()), ..Default::default() };
+        assert_eq!(Opt::Reasoning.value(&old, Protocol::Anthropic), "minimal (sent as low)");
+        assert!(Opt::Reasoning.set_text(&mut o, Protocol::Anthropic, "minimal").unwrap_err().contains("low, medium, high, xhigh, max"));
+        Opt::Reasoning.set_text(&mut o, Protocol::Anthropic, "Max").unwrap();
+        assert_eq!(o.reasoning.as_deref(), Some("max"));
     }
 
     #[test]

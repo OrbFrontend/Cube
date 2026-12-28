@@ -1,9 +1,12 @@
 //! Fields Cube sends by itself that a strict server refuses by name: left out,
 //! and the request sent again. Learned from the refusal, since no list of what
 //! each provider takes stays right. What you set in Request options is never
-//! left out: its refusal is shown. Ported from Orb's `endpoint_profiles.py`.
+//! left out: its refusal is shown. But a reasoning effort it refuses goes down
+//! a level at a time until one is taken, and you are told. Ported from Orb's `endpoint_profiles.py`.
 
 use crate::REASONING_FIELDS;
+use crate::options::effort;
+use crate::route::{Dialect, Protocol};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -22,23 +25,76 @@ const STREAM: &str = "stream";
 const REFUSALS: [&str; 9] =
     ["unsupported", "not support", "not allowed", "not permitted", "extra inputs", "additional properties", "unexpected", "unknown", "unrecognized"];
 
+/// How it says so of a field's value.
+const BAD_VALUES: [&str; 5] = ["invalid", "valid values", "must be", "should be", "supported values"];
+
+/// How it says that it knows no such field, whatever its value.
+const NO_FIELD: [&str; 7] =
+    ["unsupported_parameter", "unsupported parameter", "extra inputs", "additional properties", "unknown field", "unknown parameter", "unrecognized request argument"];
+
+/// The fields that carry the reasoning effort, by route and dialect.
+const EFFORT: [&str; 3] = ["reasoning_effort", "reasoning", "output_config"];
+
 /// How far from those words a field can be and still be the one they are
 /// about: some errors go on to list every field that is accepted.
 const NEAR: usize = 48;
 
-/// What a chat/completions server refused.
+/// What a server refused: the fields on chat/completions, the effort on any.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Refused {
     /// Of `OWN`.
     fields: BTreeSet<&'static str>,
     /// Of `REASONING_FIELDS`, on earlier replies.
     replayed: BTreeSet<&'static str>,
+    /// Levels of reasoning effort.
+    efforts: BTreeSet<String>,
+    /// It takes no effort at all.
+    no_effort: bool,
 }
 
 impl Refused {
     pub fn add(&mut self, other: Refused) {
         self.fields.extend(other.fields);
         self.replayed.extend(other.replayed);
+        self.efforts.extend(other.efforts);
+        self.no_effort |= other.no_effort;
+    }
+
+    /// The effort to send where you `set` this one. None: leave it out.
+    pub fn effort<'a>(&self, protocol: Protocol, set: &'a str) -> Option<&'a str> {
+        effort(protocol, set, &self.efforts).filter(|_| !self.no_effort)
+    }
+
+    /// Learn from an error that the effort in `fields` is refused, and which it
+    /// was. A wrong guess ends too: each level is tried once, and what is
+    /// learned counts only once a request is taken (`Client::request`).
+    pub fn learn_effort(&mut self, dialect: Dialect, status: u16, text: &str, fields: &Map<String, Value>, yours: &Map<String, Value>) -> Option<String> {
+        let level = sent_effort(fields, yours)?;
+        if !matches!(status, 400 | 422) {
+            return None;
+        }
+        // It is about another field.
+        let params = params(text);
+        if !params.is_empty() && !params.iter().any(|p| EFFORT.contains(&top(p)) || p.contains("effort")) {
+            return None;
+        }
+        let mut low = text.to_lowercase();
+        // What follows are all the fields it does know.
+        if let Some(i) = low.find("unknown field").and_then(|i| Some(i + low[i..].find("expected")?)) {
+            low.truncate(i);
+        }
+        let says = |list: &[&str]| list.iter().any(|s| low.contains(s));
+        let about = says(&["effort", "thinking level", "thinking budget"]) || params.iter().any(|p| p.contains("effort"));
+        // Some can't stop thinking. Google says no more than this of it.
+        let always_thinks = level == "none"
+            && (says(&["reasoning", "thinking"]) && says(&["mandatory", "be disabled"]) || dialect == Dialect::Google && says(&["request contains an invalid argument"]));
+        if !always_thinks && !(about && (says(&REFUSALS) || says(&BAD_VALUES))) {
+            return None;
+        }
+        let named = !places(&low, &level.to_lowercase(), true).is_empty();
+        self.no_effort |= !always_thinks && (says(&NO_FIELD) || !named && low.contains("parameter") && !low.contains("value"));
+        self.efforts.insert(level.clone());
+        Some(level)
     }
 
     /// Take the refused fields out, but for those `yours` sets.
@@ -109,6 +165,17 @@ impl Refused {
         self.fields.insert(name);
         Some(name.into())
     }
+}
+
+/// The reasoning effort in a request's fields, unless your extra fields put it there.
+pub fn sent_effort(fields: &Map<String, Value>, yours: &Map<String, Value>) -> Option<String> {
+    let of = |name: &&str| fields.get(*name).and_then(|v| v.as_str().or(v["effort"].as_str()));
+    EFFORT.iter().filter(|n| !yours.contains_key(**n)).find_map(of).map(String::from)
+}
+
+/// Whether your extra fields decide on the effort.
+pub fn effort_is_yours(yours: &Map<String, Value>) -> bool {
+    EFFORT.iter().any(|n| yours.contains_key(*n))
 }
 
 /// The request field a name is in.
@@ -204,6 +271,43 @@ mod tests {
         let before = fields.clone();
         r.strip(&mut fields, &yours);
         assert_eq!(fields, before);
+    }
+
+    #[test]
+    fn a_refused_effort_is_recognized() {
+        let after = |level: &str, dialect, status, text: &str| {
+            let mut r = Refused::default();
+            let fields = map(json!({"reasoning_effort":level,"temperature":0.2}));
+            r.learn_effort(dialect, status, text, &fields, &Map::new()).map(|_| r.effort(Protocol::OpenAi, level).unwrap_or("left out").to_string())
+        };
+        for (level, text, instead) in [
+            ("xhigh", r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort","code":"unsupported_value"}}"#, "high"),
+            ("xhigh", r#"{"error":{"message":"Invalid value: 'xhigh'. Supported values are: 'low' and 'high'.","param":"reasoning.effort","code":"invalid_value"}}"#, "high"),
+            ("xhigh", "Thinking level XHIGH is not supported for this model.", "high"),
+            ("minimal", r#"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'"}]}"#, "low"),
+            ("none", "reasoning_effort none is not supported for this model", "minimal"),
+            ("none", "Reasoning is mandatory for this endpoint and cannot be disabled.", "minimal"),
+            // No effort at all, so the other levels aren't tried.
+            ("high", r#"{"error":{"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model.","param":"reasoning_effort","code":"unsupported_parameter"}}"#, "left out"),
+            ("high", "This model does not support the effort parameter.", "left out"),
+            ("high", "unknown field `reasoning_effort`, expected one of `model`, `messages`", "left out"),
+        ] {
+            assert_eq!(after(level, Dialect::Generic, 400, text).as_deref(), Some(instead), "{text}");
+        }
+        let bare = "Request contains an invalid argument.";
+        assert_eq!(after("none", Dialect::Google, 400, bare).as_deref(), Some("minimal"));
+        for (level, status, text) in [
+            ("none", 400, bare),
+            ("high", 400, "unknown field `min_p`, expected one of `model`, `reasoning_effort`"),
+            ("high", 400, r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this reasoning effort.","param":"temperature"}}"#),
+            ("high", 400, "The model 'x' is unknown"),
+            ("high", 500, "reasoning_effort high is not supported"),
+        ] {
+            assert_eq!(after(level, Dialect::Generic, status, text), None, "{text}");
+        }
+        // One in your extra fields is yours to change.
+        let yours = map(json!({"reasoning_effort":"xhigh"}));
+        assert_eq!(Refused::default().learn_effort(Dialect::Generic, 400, "reasoning_effort xhigh is not supported", &yours, &yours), None);
     }
 
     #[test]
