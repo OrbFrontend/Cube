@@ -71,7 +71,8 @@ pub fn resolve(typed: &str, base: &Path) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-fn expand(typed: &str, base: &Path) -> PathBuf {
+/// The path `typed` stands for, whether it is there or not.
+pub(crate) fn expand(typed: &str, base: &Path) -> PathBuf {
     match (Path::new(typed).strip_prefix("~"), std::env::home_dir()) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => base.join(typed),
@@ -81,7 +82,17 @@ fn expand(typed: &str, base: &Path) -> PathBuf {
 /// Whether `shown` gives a path that `resolve` reads back: the list hands you
 /// the text.
 fn typable(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| crate::tools::visible(s) == s && !s.contains(['\n', '\t']))
+    path.to_str().is_some_and(plain)
+}
+
+/// Whether `s` shows as it is on one line.
+pub(crate) fn plain(s: &str) -> bool {
+    crate::tools::visible(s) == s && !s.contains(['\n', '\t'])
+}
+
+/// Whether a folder of this name is passed over; `at_home`: it is directly in home.
+pub(crate) fn skipped(name: &str, at_home: bool) -> bool {
+    SKIPPED.contains(&name) || at_home && SKIPPED_AT_HOME.contains(&name)
 }
 
 fn name(path: &Path) -> String {
@@ -111,7 +122,7 @@ fn scan(root: &Path) -> Vec<Folder> {
     while let Some((dir, depth)) = next.pop_front() {
         for path in inside(&dir, true) {
             let n = name(&path);
-            if n.starts_with('.') || SKIPPED.contains(&n.as_str()) || at_home && depth == 0 && SKIPPED_AT_HOME.contains(&n.as_str()) {
+            if n.starts_with('.') || skipped(&n, at_home && depth == 0) {
                 continue;
             }
             if found.len() >= SCANNED || Instant::now() > until {

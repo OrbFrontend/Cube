@@ -59,6 +59,12 @@ To add a rule, choose **+ Add a rule**. Enter a name, then a regular expression 
 
 Cube also masks matches from enabled rules in window titles and shell output sent to the model, and [hides them in your messages](#paste-keys-and-passwords). Small or stylized text can slip through. **Images you attach or ask Cube to open from disk go to the model without redaction.** Check them yourself before sharing.
 
+## Files you include
+
+When you [name a file with `@`](using-cube.md#include-files), its text goes to the model as part of your message, even if it is outside the work folder and shell access is off. Matches of your enabled security rules are masked, but Cube can’t recognize every secret, so check files such as `.env` before you include them. Images go without redaction. Cube never sends its own settings this way, as they can hold your keys.
+
+If sessions are saved, the contents are saved with them.
+
 ## Paste keys and passwords
 
 When you paste or type a secret in a message, Cube replaces it with a name such as `$CUBE_SECRET_GITHUB_TOKEN_7F3K` before saving or sending the message. The model and the saved session get the name. This is automatic, and also covers answers to Cube’s questions, drafts, `/compact` instructions, session names and `cube agent` goals.
@@ -84,7 +90,7 @@ Know the limits:
 
 ## Manage saved data
 
-- **Settings › Save sessions** is on by default. Saved conversations can include messages, replies, pasted images, window titles, command output and the lines Cube [changed in your files](using-cube.md#review-file-changes). In those lines, Cube hides what your security rules find and the secrets you pasted, but it can’t recognize every secret. Cube’s automatic screenshots are excluded. Turn this setting off before a private conversation. Use [`/resume` to delete older sessions](using-cube.md#manage-sessions).
+- **Settings › Save sessions** is on by default. Saved conversations can include messages, replies, pasted images, [files you included](#files-you-include), window titles, command output and the lines Cube [changed in your files](using-cube.md#review-file-changes). In those lines, Cube hides what your security rules find and the secrets you pasted, but it can’t recognize every secret. Cube’s automatic screenshots are excluded. Turn this setting off before a private conversation. Use [`/resume` to delete older sessions](using-cube.md#manage-sessions).
 - **Debug mode** separately keeps the last 50 screen views with screenshots, conversations and replies in `looks/`. It’s off in GitHub releases and on in builds from source. Set `CUBE_DEBUG=0` before starting Cube to disable it.
 - **Settings and logs** can contain keys, file paths and action details even when session saving is off. Keep the folder private. If you use `cube agent --save`, check the folder you chose for task screenshots too.
 

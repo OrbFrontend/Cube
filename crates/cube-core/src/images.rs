@@ -12,7 +12,7 @@ pub type Pasted = (u32, Arc<[u8]>);
 
 /// The longest side the model gets: what the big providers scale to anyway.
 const SIDE: usize = 1568;
-const START: &str = "[Image ";
+pub(crate) const START: &str = "[Image ";
 
 /// What stands for image `n` in a message.
 pub fn marker(n: u32) -> String {
@@ -44,6 +44,11 @@ pub fn encode(frame: &platform::screen::Frame) -> Result<Arc<[u8]>, String> {
 const FILE: u64 = 64 << 20;
 const ENDINGS: [&str; 10] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif"];
 
+/// Whether `p` is named like an image file.
+pub(crate) fn is_image(p: &Path) -> bool {
+    p.extension().is_some_and(|e| ENDINGS.iter().any(|n| e.eq_ignore_ascii_case(n)))
+}
+
 /// The image files that `pasted` is the paths of, as terminals and file
 /// managers paste or drop them: plain, quoted, escaped, or `file://`. Empty
 /// when anything else is in it: text that only mentions a file stays text.
@@ -52,8 +57,7 @@ pub fn files(pasted: &str) -> Vec<PathBuf> {
     let image = |p: &Path| {
         // A network path would sign in to whatever server a text names.
         let local = p.is_absolute() && !p.to_string_lossy().starts_with(r"\\") && !p.to_string_lossy().starts_with("//");
-        let named = p.extension().is_some_and(|e| ENDINGS.iter().any(|n| e.eq_ignore_ascii_case(n)));
-        local && named && p.is_file()
+        local && is_image(p) && p.is_file()
     };
     let whole = PathBuf::from(pasted);
     if image(&whole) {

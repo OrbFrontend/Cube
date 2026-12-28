@@ -283,16 +283,34 @@ const GIT: Duration = Duration::from_secs(1);
 /// where git isn't installed, or doesn't answer: what it reads there, its
 /// settings too, may be a command's, and a pipe named `.gitignore` never ends.
 fn ignored(root: &Path, paths: &[&Path], plan: Option<&Plan>) -> Option<HashSet<Vec<u8>>> {
-    let mut git = git(root, plan)?;
+    let asked = paths.iter().flat_map(|p| [p.as_os_str().as_encoded_bytes(), b"\0"]).collect::<Vec<_>>().concat();
+    let most = 2 * asked.len() as u64;
+    let out = git_says(git(root, plan)?, asked, most, GIT)?;
+    Some(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
+/// The files git knows in `folder` and those it doesn't ignore, from there.
+/// None where it knows of none: no repository, or one that ignores `folder`.
+pub(crate) fn in_repository(folder: &Path, within: Duration) -> Option<Vec<String>> {
+    /// Bytes of names, far more than anyone chooses from.
+    const MOST: u64 = 32 << 20;
+    let mut git = Command::new("git");
+    git.args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(folder);
+    let out = git_says(git, vec![], MOST, within)?;
+    let all: Vec<String> = out.split(|b| *b == 0).filter(|p| !p.is_empty()).filter_map(|p| String::from_utf8(p.to_vec()).ok()).collect();
+    (!all.is_empty()).then_some(all)
+}
+
+/// What `git` prints when it is given `asked`: `most` bytes of it at most. None
+/// if it isn't done `within` that time.
+fn git_says(mut git: Command, asked: Vec<u8>, most: u64, within: Duration) -> Option<Vec<u8>> {
     git.env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut git, 0);
     let mut child = git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let (mut to, from) = (child.stdin.take()?, child.stdout.take()?);
-    let asked = paths.iter().flat_map(|p| [p.as_os_str().as_encoded_bytes(), b"\0"]).collect::<Vec<_>>().concat();
     // At once: it answers while it reads, and either pipe can fill up. On
     // threads of their own, as a program that git left behind can hold them.
-    let most = 2 * asked.len() as u64;
     std::thread::spawn(move || to.write_all(&asked));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -300,7 +318,7 @@ fn ignored(root: &Path, paths: &[&Path], plan: Option<&Plan>) -> Option<HashSet<
         let read = from.take(most).read_to_end(&mut out);
         let _ = tx.send(read.map(|_| out));
     });
-    let out = rx.recv_timeout(GIT);
+    let out = rx.recv_timeout(within);
     #[cfg(target_os = "linux")]
     crate::tools::stop_namespace(child.id() as i32);
     // SAFETY: a plain call. The group is the child's own, which wasn't waited for.
@@ -310,7 +328,7 @@ fn ignored(root: &Path, paths: &[&Path], plan: Option<&Plan>) -> Option<HashSet<
     }
     let _ = child.kill();
     let _ = child.wait();
-    Some(out.ok()?.ok()?.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+    out.ok()?.ok()
 }
 
 /// `git check-ignore`, held to `plan` where there is one.

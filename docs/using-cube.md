@@ -14,6 +14,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | --- | --- |
 | Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. With **Displays**, no target is shown: Cube looks at the display as it is. |
 | Ask about a window, such as “sort these files” | With **Active window**, the default [capture scope](privacy.md#choose-what-to-share), send the message, then switch to the window. Cube looks at it right away. |
+| Include a file or folder | Type `@` and part of its name, then press **Enter** to choose it. See [Include files](#include-files). |
 | Attach an image | Press **Ctrl+V** or **Alt+V**, drop an image file on the terminal, or paste its path. Check the image for private details before sending. |
 | Include a key or password | Paste it. Cube hides it from the model and asks you before a command uses it. See [Paste keys and passwords](privacy.md#paste-keys-and-passwords). |
 | Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
@@ -28,6 +29,31 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 While it works, Cube can comment and carry on. Once a reply comes without a next step, it’s your turn: Cube gives the screen back and waits for your message. If you asked it to watch something or set a reminder, that goes on until it’s done. To stop one sooner, ask Cube to cancel it.
 
 If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window** or **Displays**. With **Displays**, Cube doesn’t bring back the app you were in. It looks at the display, clicks the app it needs and leaves that app in front. It can’t type into its own terminal, so if the terminal covers the whole display, make room for the other apps first. Check [what each scope shares](privacy.md#choose-what-to-share) first.
+
+## Include files
+
+Name a file with `@` in your message, and Cube gets its contents along with it, without running a command. This works with the shell off too.
+
+1. Type `@` and part of the file’s name, for example `explain @main`. Cube searches the [work folder](shell-access.md#choose-the-work-folder) and lists what fits. In a Git repository, files that Git ignores are left out of the search.
+2. Choose a file with **↑** and **↓** and press **Enter** or **Tab**. Choosing a folder looks inside it. Choose the same folder again to include the folder itself.
+3. Finish your message and press **Enter**. **Activity** shows what was attached, such as `Attached src/main.rs (120 lines)`, or why it couldn’t be.
+
+You can also type a path, and the list completes it. This finds files that the search leaves out, too.
+
+| To include… | Type |
+| --- | --- |
+| A file in the work folder | `@src/main.rs` |
+| A file elsewhere, from the work folder | `@../plan.md` |
+| A file anywhere | `@/etc/hosts` or `@~/notes.txt` (on Windows also `@D:\Reports\may.txt`) |
+| A name with spaces | `@"my notes.txt"`. The list adds the quotes. |
+| The names of what is in a folder | `@src/` |
+| An image | `@photo.png` |
+
+**The contents go to your model provider, wherever the file is**, and stay in the conversation. Check [what to share](privacy.md#files-you-include) first. Cube reads the file when it gets to your message, so it sees the latest version. If you change the file later, name it again.
+
+One message can include about 128 KB of text, or less if the conversation has little room left. A longer file is cut, and Cube is told where. PDFs and other files that aren’t plain text are not attached, but Cube learns their path and can open them with the [shell](shell-access.md) if it’s on. If nothing has that name, the `@` stays ordinary text.
+
+In an answer to a question of Cube’s, `@` works the same but there is no list, so type the whole path. The text after a slash command takes no files.
 
 ## Know when Cube looks and acts
 

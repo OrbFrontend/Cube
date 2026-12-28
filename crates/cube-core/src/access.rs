@@ -254,6 +254,16 @@ impl Places {
     }
 }
 
+/// Why Cube doesn't send `path`, one without links, even if you name it: it is
+/// Cube's own, and may have your keys. What is in `work`, the session's files, is open.
+pub(crate) fn never_sent(path: &Path, work: &Path) -> Option<&'static str> {
+    if ["/proc", "/dev", "/sys"].iter().any(|d| path.starts_with(d)) {
+        return Some("it belongs to the system");
+    }
+    let own = Places::here().closed.iter().any(|c| path.starts_with(c)) && !canonical(work).is_ok_and(|w| path.starts_with(w));
+    own.then_some("Cube’s own files stay closed")
+}
+
 /// Whether they name the same variable.
 fn same_name(a: &OsStr, b: &str) -> bool {
     if WINDOWS { a.eq_ignore_ascii_case(b) } else { a == b }

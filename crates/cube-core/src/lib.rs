@@ -20,6 +20,7 @@ pub mod files;
 pub mod folders;
 mod holds;
 pub mod images;
+pub mod mentions;
 pub mod os;
 mod project;
 // Windows can't make a command go through it.

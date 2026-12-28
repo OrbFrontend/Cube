@@ -120,6 +120,7 @@ use crate::clock::{self, now_ms};
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Who};
 use crate::holds::Holds;
+use crate::mentions::Attached;
 use crate::images::{self, Pasted};
 use crate::secrets;
 use crate::repeats::{Circles, Repeats};
@@ -2707,6 +2708,7 @@ impl Engine<'_> {
     /// `say` logged it when it was sent, at `at`.
     fn hear(&mut self, text: String, at: u64, images: Vec<Pasted>) {
         let text = self.link.store(|s| s.add_images(&text, images));
+        let text = self.mark_images(&text);
         // A message to answer: a run before it doesn't hold the chat back.
         self.run = None;
         self.refused = None;
@@ -4280,6 +4282,66 @@ impl Engine<'_> {
         self.link.store(|s| numbers.into_iter().filter_map(|number| Some(Image { number, jpeg: s.image(number)? })).collect())
     }
 
+    /// Keep the image files that `text` names with `@`, each with its marker
+    /// there from now on.
+    fn mark_images(&self, text: &str) -> String {
+        crate::mentions::mark_images(text, &crate::tools::launched().unwrap_or_default(), |file| {
+            let read = match crate::access::never_sent(file, &self.work) {
+                Some(why) => Err(why.to_string()),
+                None => crate::access::open_there(file).map_err(|e| e.to_string()).and_then(images::read_open),
+            };
+            match read {
+                Ok(jpeg) => Some(self.link.store(|s| s.add_image(jpeg))),
+                Err(e) => {
+                    self.link.log(Kind::Error, format!("Couldn’t attach {}: {e}", crate::files::from_here(&file.to_string_lossy())));
+                    None
+                }
+            }
+        })
+    }
+
+    /// The other files that `texts` name with `@`, for the model.
+    fn attached(&mut self, texts: &[&str]) -> Attached {
+        // Few messages name one.
+        if !texts.iter().any(|t| t.contains('@')) {
+            return Attached::default();
+        }
+        // Sized for the model in use, also in its first look.
+        let listed = self.client.context_tokens();
+        self.transcript.fit(&self.client, listed);
+        // A byte for each token left: about a quarter of the room.
+        let room = self.transcript.context().saturating_sub(self.transcript.tokens());
+        crate::mentions::attach(texts.iter().copied(), &crate::tools::launched().unwrap_or_default(), &self.work, &self.ctx.opts.guard, room as usize)
+    }
+
+    fn log_attached(&self, notes: Vec<Result<String, String>>) {
+        for note in notes {
+            match note {
+                Ok(done) => self.link.log(Kind::Info, done),
+                Err(why) => self.link.log(Kind::Error, why),
+            }
+        }
+    }
+
+    /// The model's result for your answer to its question, with the files it names.
+    fn answered_with(&mut self, answer: &str) -> (String, Vec<Result<String, String>>) {
+        let Attached { text, notes } = self.attached(&[answer]);
+        let answer = agent::answered(answer);
+        (if text.is_empty() { answer } else { format!("{answer}\n\n{text}") }, notes)
+    }
+
+    /// Put in `look` what the messages it reads bring: images and files. Returns
+    /// what to log of the files once they are sent.
+    fn bring(&mut self, look: &mut Look, said: &[(String, String)]) -> Vec<Result<String, String>> {
+        look.images = self.pasted(said);
+        let texts: Vec<&str> = said.iter().map(|(_, m)| m.as_str()).collect();
+        let Attached { text, notes } = self.attached(&texts);
+        if !text.is_empty() {
+            look.preface += &format!("\n\n{text}");
+        }
+        notes
+    }
+
     /// The model call of `call`, and what it leads to.
     fn ask_model(&mut self, mut look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         self.turn += 1;
@@ -4305,7 +4367,7 @@ impl Engine<'_> {
         if self.tools_on().contains(&subagent::TOOL) {
             look.text.push_str(&self.link.agents.roster(None));
         }
-        look.images = self.pasted(&said);
+        let attached = self.bring(&mut look, &said);
         self.meet_character();
         let (system, tools) = self.wording();
         self.ctx.note_zoom_exit(&mut self.transcript);
@@ -4379,6 +4441,7 @@ impl Engine<'_> {
             }
         }
         let call = result?;
+        self.log_attached(attached);
         self.failed_looks = 0;
         self.unread_result = false;
         // Read, in a look or in a chat.
@@ -5034,10 +5097,12 @@ impl Engine<'_> {
         if let Some(why) = closed {
             match reply.filter(|a| !a.is_empty()) {
                 Some(a) => {
-                    self.transcript.note_user(agent::answered(&a));
+                    let (told, attached) = self.answered_with(&a);
+                    self.transcript.note_user(told);
                     // On the way to another session, the log may already be that one's.
                     if !self.link.leaving() {
                         self.link.log(Kind::User, a);
+                        self.log_attached(attached);
                     }
                 }
                 None => self.transcript.note(why),
@@ -5054,8 +5119,10 @@ impl Engine<'_> {
                     self.settle_in();
                     self.show_next = true;
                 }
-                self.transcript.note_user(agent::answered(&a));
+                let (told, attached) = self.answered_with(&a);
+                self.transcript.note_user(told);
                 self.link.log(Kind::User, a);
+                self.log_attached(attached);
                 self.dead.clear();
                 self.repeats.clear();
             }
@@ -5070,6 +5137,7 @@ impl Engine<'_> {
     /// A reply as the conversation has it, with its images in the session.
     fn reply_text(&mut self, line: &str, images: Vec<Pasted>) -> String {
         let line = self.link.store(|s| s.add_images(line.trim(), images));
+        let line = self.mark_images(&line);
         self.answered.extend(images::mentioned(&line));
         line
     }
@@ -5588,7 +5656,8 @@ mod tests {
     fn reads(e: &mut Engine, name: &str) {
         let said = e.unread();
         let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
-        look.images = e.pasted(&said);
+        let attached = e.bring(&mut look, &said);
+        e.log_attached(attached);
         e.inbox.clear();
         e.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let mut call = said_call(name);
@@ -6226,6 +6295,33 @@ mod tests {
         takes(&mut e, h.say_with("and [Image 2]", &[(2, jpeg.clone())]));
         assert_eq!(e.pasted(&e.unread()).len(), 1);
         assert!(!request(&e).contains("Image 1:"));
+    }
+
+    /// Files named with `@` are in the look that reads the message, and only
+    /// there: what you said stays as you wrote it. Images get a marker.
+    #[test]
+    fn files_named_in_a_message_go_with_it() {
+        let root = Temp::new("ambient-mentions");
+        let folder = root.parent().unwrap().join("ambient-mentions-files");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("todo.txt"), "buy milk").unwrap();
+        std::fs::write(folder.join("a.png"), include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
+        cube!(root, h, link, e, Last);
+        let at = |name: &str| folder.join(name).display().to_string();
+        let text = format!("do what @{} says, as in @{}", at("todo.txt"), at("a.png"));
+        takes(&mut e, h.say(&text));
+        assert_eq!(e.unread()[0].1, format!("{text} [Image 1]"));
+        // It is read once its turn comes, also in the next Cube.
+        std::fs::write(folder.join("todo.txt"), "buy tea").unwrap();
+        reopen!(root, h, link, e);
+        reads(&mut e, "ask");
+        assert!(request(&e).contains("buy tea") && request(&e).contains("Image 1:"), "{}", request(&e));
+        assert!(texts(&h).iter().any(|t| t.starts_with("Attached ") && t.ends_with("todo.txt (1 line)")));
+        assert!(!e.said().iter().any(|m| m.1.contains("tea")));
+        // And with an answer.
+        let (told, attached) = e.answered_with(&format!("see @{}", at("todo.txt")));
+        assert!(told.starts_with("The user answered: see @") && told.contains("buy tea") && attached.len() == 1);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// The project's instructions stand at the head of the conversation, also
