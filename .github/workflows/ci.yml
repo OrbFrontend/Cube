@@ -40,6 +40,9 @@ jobs:
           bwrap --version && bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The always-on loop and the background agents against a model on this
+      # machine. They are ignored by default, as they open a loopback socket.
+      - run: cargo test -p cube-core --lib -- --ignored subagent:: ambient:: --skip replay_look
 
   licenses:
     runs-on: ubuntu-latest
