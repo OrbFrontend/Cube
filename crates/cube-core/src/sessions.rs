@@ -1166,12 +1166,17 @@ pub(crate) struct AgentMeta {
     pub v: u64,
     pub name: String,
     pub task: String,
+    /// The agent that started it. Empty: the main one.
+    pub by: String,
     /// Where its first command starts.
     pub folder: Option<String>,
+    /// The top of the git worktree it works in.
+    pub worktree: Option<String>,
     pub status: Status,
     /// When that began, in ms since 1970.
     pub since: u64,
-    /// What the main agent hasn't read: the agent's messages and results.
+    /// What the main agent hasn't read: the agent's messages, its results unless
+    /// they went to the one that started it, and those it left unread itself.
     pub unread: Vec<String>,
     /// The id the provider knows the agent by (`Client::session`).
     pub route: String,
@@ -1204,6 +1209,9 @@ pub(crate) struct Message {
     /// The agent who sent it. Empty: the main one.
     pub from: String,
     pub text: String,
+    /// It is what came of `from`. If its reader ends first, it goes further up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub result: bool,
 }
 
 /// An agent read back.

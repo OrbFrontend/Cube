@@ -580,6 +580,26 @@ impl Access {
         self.unlimited() || self.open(Privilege::Write) && self.open(Privilege::Read) || self.work_folder().is_some_and(|w| folder.starts_with(w)) || self.session_folders().iter().any(|w| folder.starts_with(w))
     }
 
+    /// Work in `tree`, a git worktree in a folder that is open: only that can be
+    /// changed from now on, and what was the work folder can be read. If `tree`
+    /// isn't what it was, there is no work folder: that never opens another.
+    pub(crate) fn keep_to(&mut self, tree: &Path) {
+        // One of an earlier session may be in a folder that isn't open now, and
+        // a command can have put a link in its place.
+        let open = self.has_folder(tree) && stays(tree);
+        self.also.read.extend(self.work_folder().map(|w| w.to_string_lossy().into_owned()));
+        self.works_in = open.then(|| tree.into());
+        // Its agent can delete its `.git`: then the repository is the one around it.
+        if !self.kept_to(tree) {
+            self.works_in = None;
+        }
+    }
+
+    /// Whether `tree` is the work folder.
+    pub(crate) fn kept_to(&self, tree: &Path) -> bool {
+        self.work_folder().is_some_and(|w| w == tree)
+    }
+
     /// The work dirs of Cube and its agents, as they are now.
     fn session_folders(&self) -> Vec<PathBuf> {
         let Some(session) = &self.session else { return vec![] };

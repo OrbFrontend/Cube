@@ -124,7 +124,8 @@ use crate::mentions::Attached;
 use crate::images::{self, Pasted};
 use crate::secrets;
 use crate::repeats::{Circles, Repeats};
-use crate::subagent::{self, AgentLog, Hub};
+use crate::subagent::{self, AgentLog, Hub, Where};
+use crate::worktree::{self, Made};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4706,11 +4707,11 @@ impl Engine<'_> {
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(args, shot, view),
             EDIT if self.ctx.opts.code.is_some() => self.edit_file(args, shot, view),
             name if subagent::ours(name) => {
-                let folder = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
-                // Unless you say no to the folder.
+                // Unless you say no to the folder or the worktree.
                 self.went(true);
-                let said = match self.lend(name, args) {
-                    Ok(lent) => self.link.agents.call(name, args, folder.as_deref(), lent),
+                let at = if name == subagent::START { self.place(args) } else { Ok(Where::default()) };
+                let said = match at {
+                    Ok(at) => self.link.agents.call(None, name, args, at),
                     Err(why) => format!("Not done: {why}"),
                 };
                 audit(json!({"tool": name, "args": args, "summary": said}));
@@ -4727,12 +4728,59 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// Where a new agent works. Err: why it can't start.
+    fn place(&mut self, args: &Value) -> Result<Where, String> {
+        self.link.agents.may_start(None, args)?;
+        let name = match &args["worktree"] {
+            Value::Null => "",
+            Value::String(name) => name.trim(),
+            // Without one it would work in your files.
+            other => return Err(format!("`worktree` takes the new worktree's name, not {other}")),
+        };
+        let own = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
+        let mut at = Where { own, lent: self.lend(args)?, ..Where::default() };
+        if !name.is_empty() {
+            let (tree, start) = self.make_worktree(name, args, at.lent.as_deref())?;
+            (at.worktree, at.start) = (Some(tree), Some(start));
+        }
+        Ok(at)
+    }
+
+    /// Make the git worktree `name` for a new agent: its top, and where the
+    /// agent starts in it. `lent`: the folder you opened for it.
+    fn make_worktree(&mut self, name: &str, args: &Value, lent: Option<&std::path::Path>) -> Result<(PathBuf, PathBuf), String> {
+        let Some(shell) = &self.ctx.opts.code else { return Err("a worktree takes the shell tool, which is off".into()) };
+        let plan = worktree::plan(name, &shell.folder().join(args["folder"].as_str().unwrap_or("").trim()))?;
+        let mut access = shell.access.clone();
+        if let Some(lent) = lent {
+            access.works_in = Some(lent.into());
+        }
+        let tools = crate::tools::Tools::later(shell.workdir.clone(), false).with(access);
+        self.ctx.prepare_shell();
+        let unanswered = std::cell::Cell::new(false);
+        let (made, summary, mut ran) = {
+            let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
+            self.link.set_state(State::Running(format!("git worktree add {name}")));
+            let (pause, abort) = (&self.link.pause, &self.link.abort);
+            plan.make(tools, &ask, &|| pause.is_on() || abort.load(Ordering::SeqCst))
+        };
+        self.log_shell(json!({"tool": crate::tools::NAME, "worktree": name}), &summary, ran.as_mut());
+        match made {
+            Made::Yes(start) => Ok((plan.at, start)),
+            Made::No(why) => Err(why),
+            Made::Declined => {
+                self.went(false);
+                Err(if unanswered.get() { no_answer(&self.link.pause, "the request to make the worktree") } else { "the user didn't allow making the worktree".into() })
+            }
+        }
+    }
+
     /// The folder a new agent is to work in, if that isn't open to it and you
     /// say it may be. Err: it may not.
-    fn lend(&mut self, name: &str, args: &Value) -> Result<Option<PathBuf>, String> {
+    fn lend(&mut self, args: &Value) -> Result<Option<PathBuf>, String> {
         let Some(shell) = &self.ctx.opts.code else { return Ok(None) };
         let named = args["folder"].as_str().unwrap_or("").trim();
-        let Some(question) = subagent::folder_question(name, args, &shell.folder().join(named), &shell.access)? else { return Ok(None) };
+        let Some(question) = subagent::folder_question(args, &shell.folder().join(named), &shell.access)? else { return Ok(None) };
         self.ctx.release_cursor();
         let notify = self.notify(Notice::Approval);
         match self.link.ask(ApprovalScope::Access, &question.text, notify) {
@@ -4740,7 +4788,7 @@ impl Engine<'_> {
             Some('s') => self.link.agents.granted().store(true, Ordering::SeqCst),
             answer => {
                 self.went(false);
-                return Err(if answer.is_some() { "the user didn't allow that folder. Don't ask for it again" } else { "the request for that folder got no answer" }.into());
+                return Err(if answer.is_some() { "the user didn't allow that folder. Don't ask for it again".into() } else { no_answer(&self.link.pause, "the request for that folder") });
             }
         }
         Ok(Some(question.folder))
@@ -5438,6 +5486,11 @@ const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their
 /// No answer came to an approval for `what`.
 pub(crate) fn not_approved(transcript: &mut Transcript, what: &str) {
     transcript.note(format!("Not done: the approval request got no answer in {} s: {what}. The user didn't decline and may be away.", APPROVAL_TIMEOUT.as_secs()));
+}
+
+/// Why `request` has no answer: pausing closes it, too.
+pub(crate) fn no_answer(pause: &Pause, request: &str) -> String {
+    format!("{request} {}", if pause.is_on() { "was closed as the user paused Cube" } else { "got no answer" })
 }
 
 /// A look: anything new from the user (first), the time, a wake that came
@@ -6156,6 +6209,70 @@ mod tests {
         assert!(!hub.granted().load(Ordering::SeqCst) && before.load(Ordering::SeqCst));
     }
 
+    /// Where a new agent works: in a worktree, once you allow the command that
+    /// makes it, or in a folder you opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_agent_gets_its_place() {
+        let Some(w) = crate::testing::World::new("agent-place") else { return };
+        cube!(root, h, link, e, "agent-place", New);
+        link.pause.set(false, "test");
+        let mut c = Config { settings_only: true, endpoint: "http://127.0.0.1:9/v1".into(), notify: false, ..Config::default() };
+        c.set_model(Role::Cube, "m");
+        [crate::tools::NAME, subagent::TOOL].into_iter().for_each(|t| c.set_tool(t, true));
+        link.agents.configure(&c, None);
+        // It works in a folder of the repository, with something uncommitted there.
+        let (project, other) = (w.project(), w.home.join("other"));
+        crate::testing::write(&project.join("src/main.rs"), "changed\n");
+        crate::testing::write(&other.join("deep/a.txt"), "one\n");
+        for args in [&["init", "-q", "-b", "main"][..], &["add", "."], &["commit", "-qm", "first"]] {
+            crate::testing::git(&other, args);
+        }
+        let access = access::Access { asks_each: true, works_in: Some(project.join("src")), ..w.access.clone() };
+        e.ctx.opts.code = Some(w.tools_with(access));
+        // `keys`: your answer to each question that comes. 'p' pauses instead.
+        let mut place = |more: Value, keys: &'static str| {
+            let mut args = json!({"name": "a", "task": "t"});
+            more.as_object().unwrap().iter().for_each(|(k, v)| args[k] = v.clone());
+            let you = h.clone();
+            let you = std::thread::spawn(move || {
+                let (mut last, mut asked) = (0, vec![]);
+                for key in keys.chars() {
+                    fake::until("it asks", || you.shared.lock().pending.as_ref().is_some_and(|a| a.id != last));
+                    let a = you.shared.lock().pending.clone().unwrap();
+                    (last, _) = (a.id, asked.push(a.question));
+                    if key == 'p' { _ = you.pause.set(true, "test") } else { you.answer(a.id, key).unwrap() };
+                }
+                asked
+            });
+            e.went(true);
+            let at = e.place(&args);
+            link.pause.set(false, "test");
+            (at, you.join().unwrap(), e.rest.is_ok())
+        };
+        let tree = |repository: &std::path::Path, name: &str| repository.join(".cube/worktrees").join(name);
+
+        let (at, asked, goes_on) = place(json!({"worktree": "fix"}), "n");
+        assert!(at.is_err() && !goes_on);
+        assert!(asked[0].contains("git worktree add") && asked[0].contains(&*project.to_string_lossy()), "{asked:?}");
+        let (at, _, goes_on) = place(json!({"worktree": "fix"}), "p");
+        assert!(at.is_err() && !goes_on && !project.join(".cube").exists());
+        assert!(place(json!({"worktree": true}), "").0.is_err(), "or it would work in your files");
+
+        let at = place(json!({"worktree": "fix"}), "y").0.unwrap();
+        assert_eq!((at.worktree, at.start, at.lent), (Some(tree(&project, "fix")), Some(tree(&project, "fix").join("src")), None));
+        assert_eq!(std::fs::read_to_string(tree(&project, "fix").join("src/main.rs")).unwrap(), "fn main() {}\n", "from the last commit");
+        assert!(place(json!({"worktree": "fix"}), "").0.is_err(), "it is there already");
+
+        // In another repository: first you open that, then the command asks.
+        let deep = json!({"worktree": "fix", "folder": other.join("deep")});
+        assert!(place(deep.clone(), "n").0.is_err() && !other.join(".cube").exists());
+        let (at, asked, _) = place(deep, "yy");
+        let at = at.unwrap();
+        assert!(asked.iter().all(|q| q.contains(&*other.to_string_lossy())) && asked[1].contains("git worktree add"), "{asked:?}");
+        assert_eq!((at.worktree, at.start, at.lent), (Some(tree(&other, "fix")), Some(tree(&other, "fix").join("deep")), Some(other.join("deep"))));
+    }
+
     /// With commands that may write outside their folder.
     fn anywhere(mut cfg: Config) -> Config {
         access::Privilege::ALL.into_iter().for_each(|p| cfg.shell_access.set(p, access::Level::Allow));
@@ -6187,7 +6304,7 @@ mod tests {
         e.transcript.finish();
         e.save();
         for name in ["finish", "command", "call"] {
-            link.agents.call("start_agent", &json!({"name": name, "task": format!("the task: {name}")}), None, None);
+            link.agents.call(None, "start_agent", &json!({"name": name, "task": format!("the task: {name}")}), Where::default());
         }
         fake::until("each is where it should be", || {
             // PowerShell makes the file before it writes to it.
@@ -6218,7 +6335,7 @@ mod tests {
         // It goes on, knowing that its command may have run.
         link.pause.set(false, "test");
         e.apply(anywhere(fake.with_agents()));
-        link.agents.call("message", &json!({"to": "command", "text": "go on now"}), None, None);
+        link.agents.call(None, "message", &json!({"to": "command", "text": "go on now"}), Where::default());
         fake::until("it ends", || doing(&h, "command") == subagent::Doing::Ended(subagent::Status::Finished));
         let told = fake::told(fake.asked().last().unwrap());
         assert!(told.contains(STOPPED_DURING) && told.contains("): go on now"), "{told}");
@@ -6241,7 +6358,7 @@ mod tests {
         e.save();
         let begin = |link: &Link, name: &str| {
             let sent = fake.asked().len();
-            let said = link.agents.call("start_agent", &json!({"name": name, "task": "wait"}), None, None);
+            let said = link.agents.call(None, "start_agent", &json!({"name": name, "task": "wait"}), Where::default());
             assert!(said.starts_with("Started"), "{said}");
             fake::until("it asks", || fake.asked().len() > sent);
         };

@@ -36,7 +36,7 @@ fn reaches(port: u16) -> String {
 
 impl World {
     /// None where the sandbox can't be tested.
-    fn new(name: &str) -> Option<Self> {
+    pub(crate) fn new(name: &str) -> Option<Self> {
         if no_bwrap() {
             return None;
         }
@@ -182,6 +182,98 @@ fn commits_need_no_approval() {
     assert_eq!(git(&other, &["log", "-1", "--format=%s"]), "there", "{out}");
     assert!(!out.contains("dear decoy") && q.starts_with("Grant extra access to this command?\nRead and change files: "), "{q}");
     assert!(q.contains("\nModel’s reason: Commit Network: none\nWorking directory: "), "on one line: {q}");
+}
+
+/// The main agent makes one for an agent, which can commit in it and only read
+/// the checkout Cube works in.
+#[test]
+fn an_agents_worktree_is_all_it_can_change() {
+    use crate::worktree::{self, Made};
+    let Some(w) = World::new("agent-worktree") else { return };
+    write(&w.home.join(".gitconfig"), "[user]\n\tname = decoy\n\temail = a@b\n");
+    let asks = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
+    let plan = worktree::plan("fix", &w.project()).unwrap();
+    let (Made::Yes(start), summary, _) = plan.make(w.tools(), &asks, &|| false) else { panic!("not made") };
+    assert_eq!(start, plan.at, "{summary}");
+    let mut access = w.access.clone();
+    access.keep_to(&plan.at);
+    let mut t = w.tools_with(access);
+    let out = sh(&mut t, "echo new > made && git add made && git commit -qm there; git status --short --branch; cat ../../../src/main.rs");
+    assert!(out.contains("## fix") && out.contains("fn main"), "{out}");
+    assert_eq!(git(&w.project(), &["log", "-1", "--format=%s", "fix"]), "there", "{out}");
+    let out = sh(&mut t, "echo x > ../../../planted; true");
+    assert!(!w.project().join("planted").exists(), "{out}");
+    assert_eq!(git(&w.project(), &["status", "--porcelain"]), "");
+    // The main agent can take it away again.
+    let out = sh(&mut w.tools(), "git merge -q fix && git worktree remove .cube/worktrees/fix && git branch -d fix");
+    assert!(out.starts_with("exit 0") && w.project().join("made").exists() && !plan.at.exists(), "{out}");
+    // A second one of that name: git says what is wrong.
+    git(&w.project(), &["branch", "fix"]);
+    let (Made::No(why), ..) = worktree::plan("fix", &w.project()).unwrap().make(w.tools(), &asks, &|| false) else { panic!("made") };
+    assert!(why.contains("already exists"), "{why}");
+}
+
+/// What became of its worktree since, or where Cube works now, never opens the
+/// checkout to an agent that was held to one.
+#[test]
+fn a_worktree_that_is_no_more_opens_nothing_else() {
+    use crate::worktree::{self, Made};
+    let mut written = vec![];
+    for what in ["no-git", "gone", "link", "elsewhere"] {
+        let Some(w) = World::new(&format!("lost-worktree-{what}")) else { return };
+        let plan = worktree::plan("fix", &w.project()).unwrap();
+        let (Made::Yes(_), ..) = plan.make(w.tools(), &|_, q| panic!("asked: {q}"), &|| false) else { panic!("not made") };
+        let other = w.home.join("other");
+        write(&other.join("a.txt"), "another project\n");
+        let mut access = w.access.clone();
+        match what {
+            // The agent can do that itself: it is in the worktree.
+            "no-git" => std::fs::remove_file(plan.at.join(".git")).unwrap(),
+            "gone" => std::fs::remove_dir_all(&plan.at).unwrap(),
+            "link" => {
+                std::fs::remove_dir_all(&plan.at).unwrap();
+                symlink(w.project().join("src"), &plan.at).unwrap();
+            }
+            _ => access.works_in = Some(other.clone()),
+        }
+        access.keep_to(&plan.at);
+        let mut t = w.tools_with(access).starting_in(Some(w.work()));
+        let closed = [w.project().join("planted"), w.project().join("src/planted"), other.join("planted")];
+        for p in &closed {
+            sh(&mut t, &format!("echo x > '{}'; true", p.display()));
+            written.extend(p.exists().then(|| format!("{what}: {}", p.strip_prefix(&w.home).unwrap().display())));
+        }
+        let read = if what == "elsewhere" { other.join("a.txt") } else { w.project().join("src/main.rs") };
+        assert!(sh(&mut t, &format!("cat '{}'", read.display())).starts_with("exit 0"), "{what}: it can still read there");
+    }
+    assert!(written.is_empty(), "{written:?}");
+}
+
+/// Cube may work in a worktree itself, and in a folder of it.
+#[test]
+fn an_agents_worktree_starts_from_the_one_cube_works_in() {
+    use crate::worktree::{self, Made};
+    let Some(mut w) = World::new("worktree-of-worktree") else { return };
+    write(&w.home.join(".gitconfig"), "[user]\n\tname = decoy\n\temail = a@b\n");
+    let mine = w.home.join("mine");
+    git(&w.project(), &["worktree", "add", "-q", "-b", "mine", &mine.display().to_string()]);
+    write(&mine.join("src/more.rs"), "// mine\n");
+    git(&mine, &["add", "."]);
+    git(&mine, &["commit", "-qm", "mine"]);
+    w.access.works_in = Some(mine.join("src"));
+    let plan = worktree::plan("fix", &mine.join("src")).unwrap();
+    let (Made::Yes(start), summary, _) = plan.make(w.tools(), &|_, q| panic!("asked: {q}"), &|| false) else { panic!("not made") };
+    assert_eq!((&plan.at, &start), (&mine.join(".cube/worktrees/fix"), &mine.join(".cube/worktrees/fix/src")), "{summary}");
+    let mut access = w.access.clone();
+    access.keep_to(&plan.at);
+    let mut t = w.tools_with(access).starting_in(Some(start));
+    let out = sh(&mut t, "cat more.rs && echo new > made && git add made && git commit -qm there && git log -3 --format=%s");
+    assert!(out.starts_with("exit 0") && out.contains("// mine\nthere\nmine\nfirst"), "{out}");
+    for p in [mine.join("planted"), mine.join("src/planted"), w.project().join("planted")] {
+        let out = sh(&mut t, &format!("echo x > '{}'; true", p.display()));
+        assert!(!p.exists(), "{}: {out}", p.display());
+    }
+    assert_eq!(git(&mine, &["status", "--porcelain"]), "");
 }
 
 /// A worktree's data is elsewhere. A `.git` file that names a folder which
@@ -894,7 +986,6 @@ fn the_desktop_is_open_but_for_cube() {
     assert!(!has(sh(&mut t, &probe), "bus"));
     let (out, _) = asked(&mut t, json!({"command": probe, "needs": ["desktop"]}), 'y');
     assert!(has(out.clone(), "bus") && !has(out.clone(), "cube") && !has(out.clone(), "settings"), "{out}");
-    assert!(out.contains("cube is Cube's own and always closed."), "{out}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

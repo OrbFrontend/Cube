@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use regex::{Match, Regex};
 use serde_json::Value;
@@ -69,15 +69,22 @@ struct Vault {
     plain: Vec<String>,
 }
 
-static VAULT: LazyLock<Mutex<Vault>> = LazyLock::new(|| Mutex::new(Vault::new(&crate::config::Config::default().rules())));
+/// Read by many at once: with a hundred agents, one text after the other would
+/// hold them all up.
+static VAULT: LazyLock<RwLock<Vault>> = LazyLock::new(|| RwLock::new(Vault::new(&crate::config::Config::default().rules())));
 
-fn vault() -> MutexGuard<'static, Vault> {
-    VAULT.lock().unwrap_or_else(|e| e.into_inner())
+fn vault() -> RwLockReadGuard<'static, Vault> {
+    VAULT.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn change() -> RwLockWriteGuard<'static, Vault> {
+    VAULT.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Find by these rules from now on.
 pub fn use_rules(rules: &[Rule]) {
-    vault().guard = Arc::new(Guard::new(rules));
+    let guard = Arc::new(Guard::new(rules));
+    change().guard = guard;
 }
 
 /// The security rules, for text that is about files and not for the model:
@@ -95,13 +102,13 @@ pub struct Hidden {
 
 /// `text` with its secrets hidden, and what they are.
 pub fn hide(text: &str) -> (String, Vec<Hidden>) {
-    vault().hide(text)
+    change().hide(text)
 }
 
 /// You undid the hiding of `these`, which happened in the text you are writing:
 /// what `text` shows again is no secret, and what has left it is one again.
 pub fn take_back(text: &str, these: &[Hidden]) {
-    vault().take_back(text, these);
+    change().take_back(text, these);
 }
 
 /// The secrets a command names. Err: a variable that stands for nothing.

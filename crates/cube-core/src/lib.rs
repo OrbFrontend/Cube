@@ -39,3 +39,4 @@ pub mod subagent;
 mod testing;
 pub mod tools;
 pub mod triage;
+mod worktree;

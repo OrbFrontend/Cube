@@ -405,7 +405,9 @@ impl Tools {
             // Once, if it stays that way.
             self.own_tmp = base.is_some() && !self.access.is_granted();
             let was = access::private(&self.workdir).join("tmp");
-            if std::fs::read_dir(&was).is_ok_and(|mut d| d.next().is_some()) {
+            // `desktop` leaves the folders that its sockets were mounted on.
+            let theirs = |e: std::fs::DirEntry| [".X11-unix", ".ICE-unix"].iter().any(|n| e.file_name() == *n);
+            if std::fs::read_dir(&was).is_ok_and(|d| d.flatten().any(|e| !theirs(e))) {
                 let paths = if cfg!(target_os = "macos") {
                     "$TMPDIR and `~` point to your usual folders"
                 } else if cfg!(windows) {
@@ -1089,6 +1091,21 @@ impl Ran {
     /// Nothing ran, and this is why.
     fn said(why: String) -> Self {
         Self { status: why, output: None, started_in: None, ended_in: None, touched: None, files: None, command: None }
+    }
+
+    /// It ran, and said that it worked.
+    pub(crate) fn worked(&self) -> bool {
+        self.output.is_some() && self.status.lines().next() == Some("exit 0")
+    }
+
+    /// How it ended and the end of its errors, on one line.
+    pub(crate) fn brief(&self) -> String {
+        const MOST: usize = 500;
+        let said = self.output.as_ref().map(|(_, e)| format!("{}{}", e.head, e.tail)).unwrap_or_default();
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = &said[said.ceil_char_boundary(said.len().saturating_sub(MOST))..];
+        let status = self.status.lines().next().unwrap_or("");
+        if said.is_empty() { status.into() } else { format!("{status}, {}", visible(said)) }
     }
 
     /// bwrap itself gave up: the command never started.

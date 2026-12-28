@@ -22,7 +22,7 @@ The model can see command output, including filenames. If Cube opens an image, i
 
 By default, commands can read, edit and delete files in the folder where you started Cube. They can run installed programs and use temporary files. **Inside a Git repository, the entire repository is writable**, even if you started in a subfolder. This includes Git settings and hooks. Review changes before running builds or Git commands yourself.
 
-Starting in your home folder gives commands no work folder. Choose a specific folder with `/cd` before your first message. If you’ve already started chatting, use `/clear` first. A command that changes directories gains no extra access. If Cube asks to start a background agent in another folder, approving makes that folder writable for the agent.
+Starting in your home folder gives commands no work folder. Choose a specific folder with `/cd` before your first message. If you’ve already started chatting, use `/clear` first. A command that changes directories gains no extra access. If Cube asks to start a background agent in another folder, approving makes that folder writable for the agent and those it starts. An agent with [its own worktree](using-cube.md#give-an-agent-its-own-copy-of-a-repository) can change that worktree and the repository’s Git data, but only read the rest of the work folder.
 
 For recurring instructions, put an `AGENTS.md` in the folder where Cube starts work. In a Git repository, Cube also reads instructions from the repository root down to that folder. More specific instructions take precedence, and your messages come first. Review those files in unfamiliar projects. Cube normally needs extra permission to change instructions it follows.
 
