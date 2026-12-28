@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -946,8 +946,9 @@ struct App {
     folders: RefCell<FoldersFound>,
     /// The approval on screen: a new question starts at the top.
     approval: RefCell<Option<Shown>>,
-    /// The entry shown in full in the activity log, by its number
-    /// (see `Shared::log_dropped`), so new entries don't move it.
+    /// The entry selected in the activity log and shown in full, by its number
+    /// (see `Shared::log_dropped`), so new entries don't move it. Replies are
+    /// in full without it.
     expanded: Option<u64>,
     /// The message opened under "Your messages": a newer one starts closed.
     told_open: Option<String>,
@@ -963,6 +964,7 @@ struct App {
     opt_list: RefCell<Pane>,
     now_view: RefCell<Pane>,
     log_view: Cell<LogView>,
+    reply_rows: RefCell<ReplyRows>,
     /// Clickable regions of the last frame.
     hits: RefCell<Vec<(Rect, Hit)>>,
     /// Text that can be selected in the last frame, and the frame itself.
@@ -1114,6 +1116,31 @@ struct LogView {
     first: (u64, isize),
     rows: usize,
     width: usize,
+    /// The last entry shown.
+    last: u64,
+}
+
+/// How many rows each reply in the activity log takes, by its number, in a
+/// log this wide: laying out all their Markdown for every frame would be slow.
+#[derive(Default)]
+struct ReplyRows {
+    width: usize,
+    rows: HashMap<u64, usize>,
+}
+
+impl ReplyRows {
+    /// Forget those of another width, and entries before number `oldest`.
+    fn keep(&mut self, width: usize, oldest: u64) {
+        if self.width != width {
+            *self = Self { width, ..Self::default() };
+        }
+        self.rows.retain(|id, _| *id >= oldest);
+    }
+
+    fn of(&mut self, id: u64, e: &ambient::Entry) -> usize {
+        let width = self.width;
+        *self.rows.entry(id).or_insert_with(|| entry_lines(e, false, width).len())
+    }
 }
 
 /// The endpoint and key a model list was fetched with.
@@ -2003,7 +2030,7 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -3149,7 +3176,7 @@ impl App {
                 };
                 match open {
                     Some(e) => self.copy = Some(e.more.iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
-                    None => self.flash = yellow("No activity entry is open. Press ↑ to open one, then Ctrl+O to copy it."),
+                    None => self.flash = yellow("No activity entry is selected. Press ↑ to select one, then Ctrl+O to copy it."),
                 }
             }
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3498,7 +3525,7 @@ impl App {
     }
 
     /// Move the expanded entry to the next older (or newer) entry that
-    /// opens. Past the newest, everything is one line again.
+    /// opens. Past the newest, everything but replies is one line again.
     fn expand_next(&mut self, older: bool) {
         let s = self.shared.lock();
         let log = activity_entries(&s);
@@ -3507,9 +3534,9 @@ impl App {
         let width = v.width;
         let hit = |&i: &usize| expands(log[i].1, width);
         // Scrolled up, the first to open is the newest on screen.
-        let end = if v.hold.is_some() { log.partition_point(|e| e.0 < v.first.0) + v.rows } else { log.len() };
+        let end = if v.hold.is_some() { log.partition_point(|e| e.0 <= v.last) } else { log.len() };
         let next = match (at, older) {
-            (None, true) => (0..end.min(log.len())).rev().find(hit),
+            (None, true) => (0..end).rev().find(hit),
             (None, false) => None,
             (Some(i), true) => (0..i).rev().find(hit).or(Some(i)),
             (Some(i), false) => (i + 1..log.len()).find(hit),
@@ -3967,20 +3994,30 @@ impl App {
     }
 
     /// The log's rows on screen (see `LogView`): an entry is one line, except
-    /// the open one, which is wrapped in full, and what the model thinks now. The title says what is below.
+    /// replies and the open one, wrapped in full, and what the model thinks now. The title says what is below.
     /// Each line comes with what a click on it does, if anything.
     fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Row>, Vec<Option<Hit>>) {
         let log = activity_entries(s);
         let n = log.len();
         let open = self.expanded.and_then(|id| log.iter().position(|e| e.0 == id));
-        let tall = open.map_or(1, |o| entry_lines(log[o].1, true, width).len());
         // The last entry's rows, if it is still coming in and isn't open.
         let live = log.last().filter(|e| e.0 == LIVE && open != Some(n - 1)).map(|e| live_rows(e.1, LIVE_ROWS.min(rows / 2).max(1), width));
-        let more = live.as_ref().map_or(0, |l| l.len() - 1);
-        // Where entry `i` starts, counting lines from the oldest.
-        let line = |i: usize| i + if open.is_some_and(|o| o < i) { tall - 1 } else { 0 } + if i == n { more } else { 0 };
+        let mut replies = self.reply_rows.borrow_mut();
+        replies.keep(width, s.log_dropped());
+        // Where each entry starts, counting lines from the oldest, and the end.
+        let mut starts = vec![0];
+        for (i, &(id, e)) in log.iter().enumerate() {
+            let tall = match &live {
+                Some(rows) if i + 1 == n => rows.len(),
+                _ if e.kind == Kind::Tell => replies.of(id, e),
+                _ if open == Some(i) => entry_lines(e, true, width).len(),
+                _ => 1,
+            };
+            starts.push(starts[i] + tall);
+        }
+        let line = |i: usize| starts[i];
         let max = line(n).saturating_sub(rows);
-        let reveal = |top: usize| open.map_or(top, |o| top.max((line(o) + tall).saturating_sub(rows)).min(line(o)));
+        let reveal = |top: usize| open.map_or(top, |o| top.max(line(o + 1).saturating_sub(rows)).min(line(o)));
         let mut v = self.log_view.get();
         let top = v.hold.map_or(max, |(id, row)| {
             let i = log.partition_point(|e| e.0 < id);
@@ -3994,6 +4031,7 @@ impl App {
             if lines.is_empty() {
                 v.first = (id, row);
             }
+            v.last = id;
             // An open one closes, even if the window grew until it fits.
             let hit = (open == Some(i) || expands(log[i].1, width)).then_some(Hit::Entry(id, row));
             let entry = match &live {
@@ -4008,14 +4046,14 @@ impl App {
         (v.reveal, v.rows, v.width) = (false, rows, width);
         self.log_view.set(v);
         let newer = (0..n).filter(|&i| line(i) >= end).count();
-        let below = if open.is_some_and(|o| line(o) < end && line(o) + tall > end) {
+        let below = if (0..n).any(|i| line(i) < end && line(i + 1) > end) {
             "PgDn for the rest".into()
         } else if newer > 0 {
             format!("{newer} newer below")
         } else {
             String::new()
         };
-        let copy = open.is_some_and(|o| line(o) < end && line(o) + tall > top).then(|| COPY_TIP.to_string());
+        let copy = open.is_some_and(|o| line(o) < end && line(o + 1) > top).then(|| COPY_TIP.to_string());
         (with_facts("Activity", std::iter::once(below).chain(copy)), lines, hits)
     }
 
@@ -4551,7 +4589,7 @@ impl App {
             "# Shortcuts",
             "Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit.",
             "PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it.",
-            "Drag over text to copy it. Ctrl+O copies the open activity entry in full.",
+            "Drag over text to copy it. ↑ or a click selects an activity entry, Ctrl+O copies it.",
             cube_core::os::SELECT_TEXT,
         ];
         let mut t = vec![];
@@ -4769,11 +4807,11 @@ fn told(s: &Shared, width: usize, most: usize) -> Told {
     Told { title, rows, opens }
 }
 
-/// One activity entry: a line, or when `open`, its full text wrapped
-/// under the tag. A collapsed line that doesn't fit ends in "…".
+/// One activity entry: a line, or when `open` or a reply, its full text
+/// wrapped under the tag, which stands out when `open`. A collapsed line that doesn't fit ends in "…".
 fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let tag = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
-    entry_rows(e, open, tag, width)
+    entry_rows(e, open || e.kind == Kind::Tell, tag, width)
 }
 
 /// Files listed under an entry in an agent's log. Of more, only the line that
@@ -5468,8 +5506,9 @@ mod tests {
         assert!(matches!(a.screen, Screen::Home) && a.input.value() == "x");
     }
 
+    /// Replies are in full from the start; ↑ selects them and opens the rest.
     #[test]
-    fn replies_and_looks_expand() {
+    fn replies_show_in_full_and_looks_expand() {
         let mut a = app(Screen::Home);
         let reply = "Here's what's been going on in the GATEWAY group while you were away:\n1. Someone shared a build link.\n2. The release moved to Friday, after the demo.";
         log(&a, Kind::Tell, reply);
@@ -5477,9 +5516,11 @@ mod tests {
         // Older entries fell off: numbers, not positions, pick the entry.
         a.shared.lock().drop_oldest();
         let closed = render(&a);
-        shows(&closed, &["…"], &["after the demo"]);
+        let whole = ["1. Someone shared a build link.", "after the demo.", "Cube’s terminal has focus"];
+        shows(&closed, &whole, &["Ctrl+O to copy"]);
         press(&mut a, KeyCode::Up);
-        shows(&render(&a), &["1. Someone shared a build link.", "after the demo.", "Cube’s terminal has focus"], &[]);
+        shows(&render(&a), &whole, &[]);
+        shows(&render(&a), &["Ctrl+O to copy"], &[]);
         // Up again: the entry before it that opens, skipping short lines
         // of the other kinds.
         for (id, why) in [(8, "a short line is skipped"), (7, "your message opens too"), (4, "the step's line is cut"), (2, "a look"), (1, "the oldest"), (1, "stays on the oldest")] {
@@ -5500,11 +5541,10 @@ mod tests {
     fn replies_and_questions_show_markdown() {
         let mut a = app(Screen::Home);
         log(&a, Kind::Tell, REPORT);
-        shows(&render(&a), &["reply   Builds Two failed overnight: Branch Result Why main ok beta"], &[]);
-        press(&mut a, KeyCode::Up);
         let open = sized(&a, 110, 45);
         let rows = ["reply   Builds ", "  Two failed overnight:", "  Branch  Result  Why ", "  main      ok ", "  beta    failed  the disk", "  • Free some space", "    • target is the biggest", "  │ Ask first."];
         assert!(rows.iter().all(|r| open.contains(r)) && !open.contains("**"), "{open}");
+        press(&mut a, KeyCode::Up);
         ctrl(&mut a, 'o');
         assert_eq!(a.copy.take().as_deref(), Some(REPORT), "copied as written");
         log(&a, Kind::User, "keep **this**");
@@ -6993,19 +7033,31 @@ mod tests {
         log(&a, Kind::Info, "newer still");
         assert!(sized(&a, w, h).contains("newer still"));
 
-        // Opened, a long reply shows from its start, then the rest.
+        // A long reply shows its end as it comes. Selected, it shows from
+        // its start, then the rest.
         let reply = words(200);
         log(&a, Kind::Tell, &reply);
+        shows(&sized(&a, w, h), &["word200"], &["word1 "]);
         press(&mut a, KeyCode::Up);
         shows(&sized(&a, w, h), &["word1 ", "PgDn for the rest"], &["word200"]);
         go(&mut a, (w, h), &[KeyCode::PageDown; 10]);
         shows(&sized(&a, w, h), &["word200"], &["word1 ", "for the rest"]);
         press(&mut a, KeyCode::Down);
-        assert!(a.expanded.is_none() && sized(&a, w, h).contains("word1 "), "closed, it is one line at the end again");
+        assert!(a.expanded.is_none() && sized(&a, w, h).contains("word200"), "it stays in full, at its end");
+        // Scrolled up past its end, ↑ selects it where it shows.
+        go(&mut a, (w, h), &[KeyCode::PageUp]);
+        shows(&sized(&a, w, h), &["PgDn for the rest"], &["word200"]);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.expanded, Some(a.shared.lock().log_end() - 1));
+        // In a narrower window it takes more rows, and still ends at the end.
+        press(&mut a, KeyCode::Down);
+        assert!(sized(&a, 60, h).contains("word200") && sized(&a, w, h).contains("word200"));
 
         // Opened and closed by a click, the log stays where you scrolled.
-        for _ in 0..4 {
-            wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollUp);
+        for _ in 0..40 {
+            if !sized(&a, w, h).contains("The guard accepted") || sized(&a, w, h).contains("word1 ") {
+                wheel_over(&mut a, "Activity", size, MouseEventKind::ScrollUp);
+            }
         }
         let here = sized(&a, w, h);
         let row = here.lines().position(|l| l.contains("next time pick the funniest")).unwrap() as u16;
@@ -7015,7 +7067,7 @@ mod tests {
         assert_eq!(sized(&a, w, h), here);
         // ↑ opens from what is on screen, not from the newest.
         press(&mut a, KeyCode::Up);
-        assert_eq!(a.expanded, Some(8));
+        assert_eq!(a.expanded, Some(9), "the guard’s answer");
     }
 
     /// At its end, the log follows new entries even while one is open.

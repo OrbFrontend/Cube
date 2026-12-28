@@ -18,7 +18,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | Include a key or password | Paste it. Cube hides it from the model and asks you before a command uses it. See [Paste keys and passwords](privacy.md#paste-keys-and-passwords). |
 | Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
 | Answer a question | Type the answer and press **Enter**. Press **Esc** to cancel the question. |
-| See more of a message | Click the entry to expand it. **Ctrl+O** copies the open entry. **PgUp** and **PgDn** scroll the activity log. |
+| See more of an entry | Cube’s replies always show in full. Click any other entry that is cut, or select it with **↑**, to expand it. **Ctrl+O** copies the selected entry, a reply too. **PgUp** and **PgDn** scroll the activity log. |
 | Open settings or help | Press **Tab** for Settings or type `/help` for commands and keys. **Esc** goes back. |
 | Follow the model’s reasoning | Watch the end of **Activity** while Cube is thinking. See [Follow the model’s reasoning](#follow-the-models-reasoning). |
 | Pause or resume | Press **Esc** on the main screen or use the [desktop shortcut](privacy.md#pause-or-take-over). |
