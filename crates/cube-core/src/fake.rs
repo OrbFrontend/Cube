@@ -127,11 +127,11 @@ pub(crate) fn results(request: &Value) -> Vec<String> {
     last
 }
 
-/// Wait up to 10 s for `done`.
+/// Wait up to 30 s for `done`: a busy computer takes long to start commands.
 pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "never happened: {what}");
+        assert!(start.elapsed() < Duration::from_secs(30), "never happened: {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }

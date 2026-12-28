@@ -3401,6 +3401,54 @@ mod tests {
         assert!(says(&link, "a2", "go on").starts_with("Not done"), "going on counts, too");
     }
 
+    /// As many as there can be each run a command at the same moment, from a
+    /// terminal that gives Cube 256 open files. The limit is the whole
+    /// process's: this runs in one of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn all_agents_can_run_a_command_at_once() {
+        const ALONE: &str = "CUBE_TEST_OPEN_FILES";
+        if std::env::var_os(ALONE).is_none() {
+            let me = std::env::current_exe().unwrap();
+            let ran = std::process::Command::new(me).args(["--ignored", "--exact", "subagent::tests::all_agents_can_run_a_command_at_once"]).env(ALONE, "1").output().unwrap();
+            let out = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut l), 0);
+            l.rlim_cur = 256;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &l), 0);
+        }
+        platform::init();
+        // Each says that it runs, and waits for the pipe to open, which costs
+        // the other tests nothing.
+        let fake = Fake::new(|r| match turn(r) {
+            0 => Answer::Call(tools::NAME, json!({"command": "touch began-$$; : < go; echo went"})),
+            _ => done("over"),
+        });
+        let (_root, _h, link, _over) = cube("open-files", &fake.with_agents());
+        let works = crate::testing::Temp::closed("subagent-open-files");
+        std::fs::create_dir(works.join(".git")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(works.join("go")).status().unwrap().success());
+        for i in 0..AT_ONCE {
+            let at = Where { lent: Some(works.to_path_buf()), ..Where::default() };
+            let said = link.agents.call(None, START, &json!({"name": format!("a{i}"), "task": "t", "folder": *works}), at);
+            assert!(said.starts_with("Started"), "{said}");
+        }
+        let results = || fake.asked().iter().filter(|r| turn(r) == 1).flat_map(crate::fake::results).collect::<Vec<_>>();
+        let began = || std::fs::read_dir(&*works).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("began-")).count();
+        until("each command runs or has failed", || began() + results().len() >= AT_ONCE);
+        assert_eq!((began(), results()), (AT_ONCE, vec![]), "all run at once");
+        // Open until the last one has come to it.
+        let _go = std::fs::OpenOptions::new().write(true).open(works.join("go")).unwrap();
+        until("all have ended", || link.agents.all().iter().all(|a| !a.running()));
+        let results = results();
+        assert!(results.len() == AT_ONCE && results.iter().all(|r| r.contains("exit 0") && r.contains("went")), "{results:?}");
+    }
+
     /// Several start one at the same moment: never more than there is room for.
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
