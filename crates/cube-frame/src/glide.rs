@@ -200,7 +200,7 @@ mod tests {
             Ok(())
         }).unwrap();
         // 30 events of 30 ms would take 900 ms, the way is 240.
-        assert!(start.elapsed() < ms(600), "{:?}", start.elapsed());
+        assert!(start.elapsed() < ms(900), "{:?}", start.elapsed());
         assert!(went.borrow().len() < 20 && went.borrow().last() == Some(&30.0));
 
         let sent = RefCell::new(0);

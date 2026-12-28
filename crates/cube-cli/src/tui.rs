@@ -6966,7 +6966,8 @@ mod tests {
         press(&mut a, KeyCode::PageUp);
         let here = render(&a);
         think(&a, "One\ntwo\nthree");
-        let rows = |out: &str| out.lines().filter(|l| l.contains(" 14:")).map(String::from).collect::<Vec<_>>();
+        // The thought has the time it is now, which may be 14:… too.
+        let rows = |out: &str| out.lines().filter(|l| l.contains(" 14:") && !l.contains(" thought ")).map(String::from).collect::<Vec<_>>();
         assert_eq!(rows(&render(&a)), rows(&here));
         assert!(!before.contains("thought"));
     }

@@ -652,17 +652,20 @@ fn a_host_is_asked_about_while_the_command_waits() {
     let Some(mut w) = World::new("hosts") else { return };
     let get = "curl -s -o /dev/null -w '%{http_code}' http://host.invalid/; echo; curl -s -o /dev/null -w '%{http_code}' http://host.invalid/again; true";
     let hosts = Arc::new(std::sync::Mutex::new(vec![]));
+    // You take longer than the limit, which leaves a busy machine time to
+    // start the sandbox and curl.
+    let answers = Duration::from_millis(3500);
     for (key, code) in [('n', "403\n403"), ('y', "502\n502")] {
         let seen = hosts.clone();
         w.access.ask_host = Some(Arc::new(move |q, _| {
             seen.lock().unwrap().push(q.to_string());
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(answers);
             Some(key)
         }));
         let start = Instant::now();
-        let out = run(&mut w.tools(), json!({"command": get, "timeout_s": 1}));
+        let out = run(&mut w.tools(), json!({"command": get, "timeout_s": 3}));
         assert!(out.starts_with("exit 0") && out.contains(code), "{out}");
-        assert!(start.elapsed() > Duration::from_millis(1500));
+        assert!(start.elapsed() > answers);
         assert_eq!(out.contains("The user didn't allow this command to reach host.invalid."), key == 'n', "{out}");
     }
     assert!(hosts.lock().unwrap().iter().all(|q| q.contains("Network: host.invalid")) && hosts.lock().unwrap().len() == 2);

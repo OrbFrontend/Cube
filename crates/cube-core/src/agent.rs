@@ -2088,24 +2088,19 @@ impl Ctx {
         if !self.human() {
             return Ok(None);
         }
-        let warned = self.warned.take();
         let switched = self.switched;
         let now = self.capture()?;
         // Another window, or this one elsewhere: the point means nothing now.
         if self.switched != switched || (now.bounds, now.zoom) != (before.bounds, before.zoom) {
+            self.warned = None;
             return Ok(Some((now, true)));
         }
         let (now, up) = came_up(before, now, points, || {
             platform::overlay::pump(MOVING_GAP.as_secs_f64());
             self.capture()
         })?;
-        // The pointer itself may open what is there, each time it arrives.
-        // Once the model has looked again, the same place is what it means.
-        let up = up && !warned.is_some_and(|w| near_grid(w, points[0]));
-        if up {
-            self.warned = Some(points[0]);
-        }
-        Ok(Some((now, up || self.switched != switched)))
+        let leave = leave_once(&mut self.warned, points[0], up);
+        Ok(Some((now, leave || self.switched != switched)))
     }
 
     /// Before a real click at (gx, gy): bring the window there forward if it
@@ -3627,6 +3622,17 @@ fn came_up(before: &Frame, now: Frame, points: &[(f64, f64)], later: impl FnOnce
     Ok((later, up))
 }
 
+/// Whether to leave the action at `at`, where something came `up`. Only once
+/// (`warned`): the pointer itself may open what is there, each time it
+/// arrives. The model has looked again since, so the same place is what it means.
+fn leave_once(warned: &mut Option<(f64, f64)>, at: (f64, f64), up: bool) -> bool {
+    let told = warned.take().is_some_and(|w| near_grid(w, at));
+    if up && !told {
+        *warned = Some(at);
+    }
+    up && !told
+}
+
 /// How long after a capture the one that tells what moves by itself comes.
 pub(crate) const MOVING_GAP: Duration = Duration::from_millis(120);
 
@@ -4604,6 +4610,20 @@ pub(crate) mod tests {
         let one = came_up(&shot(0, &[]), shot(0, &[button]), &[page], || panic!("nothing to doubt")).unwrap();
         assert!(!one.1);
         assert!(CAME_UP.starts_with("ERROR "), "so it may be tried again");
+    }
+
+    /// A menu that opens whenever the pointer arrives is refused once, not
+    /// for ever; another place, or the same one later, is asked about again.
+    #[test]
+    fn a_place_is_left_only_once() {
+        let mut warned = None;
+        let mut leave = |at, up| leave_once(&mut warned, at, up);
+        let (menu, ok) = ((200.0, 100.0), (700.0, 900.0));
+        assert!(!leave(menu, false));
+        assert!(leave(menu, true) && !leave((203.0, 98.0), true), "it goes ahead the second time");
+        assert!(leave(menu, true), "and that was all it was good for");
+        assert!(leave(ok, true) && leave(menu, true), "somewhere else");
+        assert!(!leave(ok, false) && leave(menu, true), "an action in between");
     }
 
     /// The whole batch is checked before its first step (opensky 0dd125d).
