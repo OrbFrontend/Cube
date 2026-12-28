@@ -60,6 +60,10 @@ When Cube is done, the pointer travels back to where you had it. If you pause Cu
 
 While Cube drags something, the pointer keeps to a straight line, so drawn lines stay straight. On Wayland desktops that don’t tell Cube where the pointer is, its first move is a jump.
 
+### Type with an input method on
+
+If you write Chinese, Japanese or another language with an input method, Cube turns it off while it types and on again right after, so the text arrives as written. This works with IBus and Fcitx 5 on X11, Hyprland and Sway, and with the Japanese and Traditional Chinese (Taiwan) input methods on Windows. On KDE and GNOME with Wayland it stays on: switch to a plain keyboard yourself if typed text comes out wrong.
+
 ## Follow the model’s reasoning
 
 While the model works on its next step, the newest lines of its reasoning appear at the end of **Activity**, marked **thought**. When it finishes, they shrink to one line. Click that line or select it with **↑** to read all of it, and press **Ctrl+O** to copy it.

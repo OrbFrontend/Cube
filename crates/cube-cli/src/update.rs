@@ -198,6 +198,8 @@ fn stage(target: &Path, new: &Path) -> Result<Staged, String> {
     let mut out = std::fs::File::create_new(&part).map_err(|e| io(&part, e))?;
     let staged = Staged { target: target.to_path_buf(), part };
     std::io::copy(&mut std::fs::File::open(new).map_err(|e| io(new, e))?, &mut out).map_err(|e| io(&staged.part, e))?;
+    // Else a power cut soon after could leave an empty program under its name.
+    out.sync_all().map_err(|e| io(&staged.part, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

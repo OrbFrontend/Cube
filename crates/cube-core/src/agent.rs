@@ -1422,6 +1422,7 @@ const NO_VISIBLE_CHANGE: &str = "No visible change";
 const REPEATED: &str = "BLOCKED: the same action at this spot already had no visible effect; try something different";
 const CARET_ONLY: &str = "No visible change beyond the caret, if it moved";
 const SMALL_CHANGE: &str = "a small change on screen, as a letter or two make";
+const SMALL_ELSEWHERE: &str = "a small change on screen, away from the point";
 const KEEPS_CHANGING: &str = "Can't tell whether it worked: something small on screen keeps changing with no input";
 const CANT_TELL: &str = "Can't tell whether it worked: Cube gets no new picture of this full-screen app";
 const CAME_UP: &str = "ERROR the screen changed at the target while the pointer was on its way, so nothing was done there. Look again";
@@ -1551,6 +1552,38 @@ fn caret_blinks(
         last = frame;
     }
     Ok((last, false))
+}
+
+/// Whether a click at grid point `at` that seems to have done nothing did
+/// something small elsewhere, and the latest capture: a digit in the display of
+/// a calculator is too little of a big window for `judge`, and the same key
+/// again would be refused (opensky f0bdc3c, 19ba779). As for typing, it must hold
+/// still, so a clock or a spinner doesn't pass for it.
+fn small_effect(
+    before: &Frame,
+    mut last: Frame,
+    at: (f64, f64),
+    mut capture: impl FnMut() -> Result<Frame, String>,
+    clock: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<(Frame, bool), String> {
+    let differs = |a: &Frame, b: &Frame| !a.maybe_old && !b.maybe_old && a.bounds == b.bounds && !screen::only_caret_differs_beside(a, b, at);
+    if !differs(before, &last) {
+        return Ok((last, false));
+    }
+    let since = clock();
+    let mut started = since;
+    while started < since + TYPED_HOLD {
+        pause((started + TYPED_GAP).saturating_sub(clock()));
+        started = clock();
+        let frame = capture()?;
+        let moved = frame.maybe_old || differs(&last, &frame);
+        last = frame;
+        if moved {
+            return Ok((last, false));
+        }
+    }
+    Ok((last, true))
 }
 
 /// What to add when the click `steps[i]` did nothing visible and the typing
@@ -2238,6 +2271,17 @@ impl Ctx {
         Ok((after, if says.is_empty() { what } else { format!("{says} · {what}") }, ok))
     }
 
+    /// The outcome `r` of a click at `at`, with a closer look if it shows nothing.
+    fn look_closer(&mut self, before: &Frame, at: (f64, f64), r: Outcome) -> Result<Outcome, String> {
+        let (after, what, ok) = r;
+        if ok || what != NO_VISIBLE_CHANGE {
+            return Ok((after, what, ok));
+        }
+        let start = Instant::now();
+        let (after, ok) = small_effect(before, after, at, || self.capture(), || start.elapsed(), |d| platform::overlay::pump(d.as_secs_f64()))?;
+        Ok((after, if ok { SMALL_ELSEWHERE.into() } else { what }, ok))
+    }
+
     fn pointer_to(&mut self, pid: i32, before: &Frame, kind: &str, (x, y): (f64, f64), (gx, gy): (f64, f64), dy: i64) -> Result<Outcome, String> {
         // One hit test answers both: a control to press, a field to focus.
         let ax::ClickTargets { landed, press, field: mut found } = if kind == "click" { ax::click_targets(pid, gx, gy) } else { ax::ClickTargets::default() };
@@ -2256,6 +2300,7 @@ impl Ctx {
                 if !late {
                     r = self.check_toggle(before, (x, y), press.as_ref().expect("pressed"), r)?;
                 }
+                r = self.look_closer(before, (x, y), r)?;
                 let (after, what, ok) = r;
                 let label = short(node.label().unwrap_or(""));
                 return Ok((after, format!("accessibility press {} {label:?}{} · {what}", node.role, if late { " timed out" } else { "" }), ok));
@@ -2359,6 +2404,9 @@ impl Ctx {
             if ok {
                 what = "keyboard focus is in the text field there now: its caret blinks".into();
             }
+        }
+        if kind != "scroll" {
+            (after, what, ok) = self.look_closer(before, (x, y), (after, what, ok))?;
         }
         if ok {
             self.tiers[slot] += 1;
@@ -4078,6 +4126,27 @@ pub(crate) mod tests {
         }
         // Typed, but the clock leaves it open.
         assert_eq!(typed(None, |ms| vec![when(ms > 0, LETTER), digit((ms + 700) / 1000)]).1, KEEPS_CHANGING);
+    }
+
+    #[test]
+    fn a_click_that_changes_one_digit_far_away_counts() {
+        // A click at (520, 300) px that shows nothing 650 ms after it.
+        let effect = |draw: &dyn Fn(u64) -> Vec<[usize; 4]>| {
+            let now = std::cell::Cell::new(650);
+            let shot = |ms| painted(1040, 600, [255, 0], &draw(ms));
+            let clock = || Duration::from_millis(now.get());
+            let (_, ok) = small_effect(&shot(0), shot(650), (500., 500.), || Ok(shot(now.get())), clock, |d| now.set(now.get() + d.as_millis() as u64)).unwrap();
+            (ok, now.get())
+        };
+        let when = |on: bool, what: [usize; 4]| if on { what } else { [0; 4] };
+        const DIGIT: [usize; 4] = [980, 30, 10, 16];
+        let (ok, at) = effect(&|ms| vec![when(ms > 0, DIGIT)]);
+        assert!(ok && at < 2000, "a digit in the display: {at}");
+        assert!(effect(&|ms| vec![when(ms > 0, DIGIT), when((ms / 530).is_multiple_of(2), [20, 26, 1, 16])]).0, "a caret blinks meanwhile");
+        assert_eq!(effect(&|_| vec![]), (false, 650), "nothing at all takes no longer");
+        assert_eq!(effect(&|ms| vec![when(ms > 0, [510, 290, 20, 16])]), (false, 650), "the button that lights up under the pointer");
+        assert!(!effect(&|ms| vec![[980 + (ms / 1000 + 1) as usize % 5 * u64::from(ms > 0) as usize, 30, 6, 10]]).0, "a clock with seconds");
+        assert!(!effect(&|ms| vec![[980 + (ms / 100) as usize % 5, 30, 6, 10]]).0, "a spinner");
     }
 
     /// `caret_blinks` for a click at (300, 60) px, 650 ms after it, in a view

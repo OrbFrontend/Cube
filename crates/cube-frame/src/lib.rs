@@ -388,6 +388,19 @@ pub fn changed_more_than(a: &Frame, b: &Frame, threshold: f64) -> bool {
 /// Two pictures of the same place that differ in nothing wider than a text
 /// caret. Any difference counts, however faint.
 pub fn only_caret_differs(a: &Frame, b: &Frame) -> bool {
+    caret_differs(a, b, None)
+}
+
+/// `only_caret_differs`, but for what is around grid point `at` (the box of
+/// `diff_near`): there a button lights up under the pointer.
+pub fn only_caret_differs_beside(a: &Frame, b: &Frame, (nx, ny): (f64, f64)) -> bool {
+    let px = |n: f64, size: usize| n / 1000.0 * size as f64;
+    caret_differs(a, b, Some((px(nx, a.width), px(ny, a.height), near_reach(a) as f64)))
+}
+
+/// `beside`: the middle of a square to leave out, and half its side.
+fn caret_differs(a: &Frame, b: &Frame, beside: Option<(f64, f64, f64)>) -> bool {
+    let left_out = |x: usize, y: usize| beside.is_some_and(|(cx, cy, r)| (x as f64 - cx).abs() <= r && (y as f64 - cy).abs() <= r);
     const WIDE: usize = 3;
     const HIGH: usize = 64;
     if (a.width, a.height, a.bounds, a.zoom) != (b.width, b.height, b.bounds, b.zoom) || a.maybe_old || b.maybe_old {
@@ -400,7 +413,7 @@ pub fn only_caret_differs(a: &Frame, b: &Frame) -> bool {
             continue;
         }
         for (x, (p, q)) in p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0).enumerate() {
-            if p != q {
+            if p != q && !left_out(x, y) {
                 (left, right) = (left.min(x), right.max(x));
                 if right - left >= WIDE || y - *top.get_or_insert(y) >= HIGH {
                     return false;
@@ -477,8 +490,12 @@ pub fn diff_near(a: &Frame, b: &Frame, at: (f64, f64)) -> f64 {
 
 /// `diff_near`, with what moves by itself left out (counted as unchanged).
 pub fn diff_near_except(a: &Frame, b: &Frame, at: (f64, f64), moving: Option<&Moving>) -> f64 {
-    let r = (a.width.max(a.height) as i64 / 12).max(24);
-    changed_around(a, b, at, r, moving).0
+    changed_around(a, b, at, near_reach(a), moving).0
+}
+
+/// How far from a point still counts as near it.
+fn near_reach(a: &Frame) -> i64 {
+    (a.width.max(a.height) as i64 / 12).max(24)
 }
 
 /// How much of the square of half-side `r` pixels around grid point (nx, ny)

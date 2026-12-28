@@ -37,6 +37,7 @@ pub fn pump(secs: f64) {
         std::thread::sleep(std::time::Duration::from_secs_f64(secs.max(0.0)));
         return;
     }
+    crate::keys::refresh();
     let date = NSDate::dateWithTimeIntervalSinceNow(secs);
     NSRunLoop::currentRunLoop().runUntilDate(&date);
 }

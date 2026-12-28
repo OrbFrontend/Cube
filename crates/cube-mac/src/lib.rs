@@ -4,6 +4,7 @@
 pub mod ax;
 pub mod clipboard;
 pub mod input;
+mod keys;
 pub mod left;
 pub use cube_ocr as ocr;
 pub use cube_frame::{files, output};

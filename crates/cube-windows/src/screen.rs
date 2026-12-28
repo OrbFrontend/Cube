@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 
 use cube_frame::Rect;
-pub use cube_frame::{Change, Display, Frame, WindowInfo, Zoom, Moving, caret_blinked_at, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, scroll_shift, to_global, to_grid};
+pub use cube_frame::{Change, Display, Frame, WindowInfo, Zoom, Moving, caret_blinked_at, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, only_caret_differs_beside, scroll_shift, to_global, to_grid};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,

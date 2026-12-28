@@ -17,7 +17,7 @@ fn source() -> Result<CFRetained<CGEventSource>, String> {
     CGEventSource::new(CGEventSourceStateID::Private).ok_or("macOS couldn't create an input event source".into())
 }
 
-/// ANSI keycodes for a US layout.
+/// ANSI keycodes for a US layout. `keys::find` has the one for the layout chosen now.
 fn keycode(name: &str) -> Option<u16> {
     // Contiguous runs in ANSI keycode order. Code 10 is the ISO section key.
     if let [ch] = name.as_bytes() {
@@ -43,10 +43,18 @@ fn parse_combo(combo: &str) -> Result<(CGEventFlags, u16), String> {
             "shift" => flags |= CGEventFlags::MaskShift,
             "opt" | "option" | "alt" => flags |= CGEventFlags::MaskAlternate,
             "ctrl" | "control" => flags |= CGEventFlags::MaskControl,
-            k => key = Some(keycode(k).ok_or_else(|| format!("unknown key {k:?}"))?),
+            k => key = Some((k.to_string(), keycode(k).ok_or_else(|| format!("unknown key {k:?}"))?)),
         }
     }
-    Ok((flags, key.ok_or("combo has no key")?))
+    let (name, code) = key.ok_or("combo has no key")?;
+    // A character is where this keyboard has it; other keys are the same on all.
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let (place, shift) = crate::keys::find(c, code, flags.contains(CGEventFlags::MaskCommand))?;
+        flags.set(CGEventFlags::MaskShift, shift || flags.contains(CGEventFlags::MaskShift));
+        return Ok((flags, place));
+    }
+    Ok((flags, code))
 }
 
 /// How long a typed key stays down.
@@ -87,6 +95,14 @@ const TYPE_CHUNK: usize = 12;
 /// The most UTF-16 units macOS takes in one event.
 const EVENT_UNITS: usize = 20;
 
+const SPACE: u16 = b' ' as u16;
+
+/// The rest between two events that both start with a space, as only a gap
+/// longer than one event has. macOS takes them for a double space and asks the
+/// app about its text; in Mail and Safari, keys sent meanwhile arrive before
+/// the second one (opensky f81ad90).
+const GAP_REST: Duration = Duration::from_millis(100);
+
 /// Up to this many characters, or any text without letters (numbers,
 /// formulas), go one character per event. Apps without a text view
 /// (Calculator) read only an event's first character, so "38*12-17" arrived
@@ -99,6 +115,8 @@ const ONE_EACH: usize = 60;
 /// character longer than that (a long emoji sequence) is cut at code points.
 /// A space stays with what is before it: macOS turns two quick ones into a
 /// full stop, and can take a single one for the second (opensky e2b1596).
+/// What follows two spaces starts a new event: Mail keeps only one of two
+/// spaces in the middle of one (opensky 417fb2d).
 fn type_chunks(line: &str, alone: bool) -> Vec<Vec<u16>> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut out: Vec<Vec<u16>> = vec![];
@@ -121,7 +139,8 @@ fn type_chunks(line: &str, alone: bool) -> Vec<Vec<u16>> {
             out.push(part);
             continue;
         }
-        let full = if g == " " { cur.len() == EVENT_UNITS } else { alone || cur.len() + units.len() > TYPE_CHUNK };
+        let after_gap = cur.ends_with(&[SPACE, SPACE]);
+        let full = if g == " " { cur.len() == EVENT_UNITS } else { alone || after_gap || cur.len() + units.len() > TYPE_CHUNK };
         if !cur.is_empty() && full {
             out.push(std::mem::take(&mut cur));
         }
@@ -142,8 +161,16 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         if i > 0 {
             post_key(pid, &src, 36, CGEventFlags::empty(), None, TYPE_DOWN)?;
         }
+        let mut gap = false;
         for chunk in type_chunks(line.strip_suffix('\r').unwrap_or(line), alone) {
+            let again = std::mem::replace(&mut gap, chunk[0] == SPACE) && gap;
+            if again {
+                sleep(GAP_REST);
+            }
             post_key(pid, &src, 0, CGEventFlags::empty(), Some(&chunk), TYPE_DOWN)?;
+            if again {
+                sleep(GAP_REST);
+            }
         }
     }
     Ok(())
@@ -370,6 +397,10 @@ mod tests {
         // Calculator reads the first character, and doesn't need the spaces.
         let first: String = text(type_chunks("12 + 3", true)).iter().map(|c| c.chars().next().unwrap()).collect();
         assert_eq!(first, "12+3");
+        // Nothing follows two spaces in their event, or Mail drops one.
+        for (line, events) in [("One.  Two", vec!["One.  ", "Two"]), ("    if x:", vec!["    ", "if x:"]), ("a b c", vec!["a b c"])] {
+            assert_eq!(text(type_chunks(line, false)), events);
+        }
         let gap = " ".repeat(50);
         assert_eq!(text(type_chunks(&gap, true)).iter().map(String::len).collect::<Vec<_>>(), [20, 20, 10]);
     }

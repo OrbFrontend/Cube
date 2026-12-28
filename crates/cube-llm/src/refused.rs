@@ -7,9 +7,15 @@ use crate::REASONING_FIELDS;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-/// The fields `Options::fields` adds that a request can do without, a nested
-/// one before its parent: an error that spells the whole path means that one.
-const OWN: [&str; 5] = ["chat_template_kwargs.preserve_thinking", "chat_template_kwargs.clear_thinking", "chat_template_kwargs", "stream_options", "thinking"];
+/// The fields Cube adds that a request can do without, a nested one before its
+/// parent: an error that spells the whole path means that one.
+const OWN: [&str; 6] = ["chat_template_kwargs.preserve_thinking", "chat_template_kwargs.clear_thinking", "chat_template_kwargs", "stream_options", "thinking", STREAM];
+
+/// OpenAI streams some models only to organizations it has verified (opensky
+/// a8d715c). Without it the reply comes in one piece, and a slow one can't be
+/// told from a dead connection, so only an error's `param` counts, not a word
+/// near a refusal.
+const STREAM: &str = "stream";
 
 /// How a provider says it doesn't take a field. Parts of words, so that a code
 /// such as `unsupported_parameter` counts.
@@ -39,7 +45,13 @@ impl Refused {
     pub fn strip(&self, fields: &mut Map<String, Value>, yours: &Map<String, Value>) {
         for name in self.fields.iter().filter(|n| !yours.contains_key(top(n))) {
             match name.split_once('.') {
-                None => _ = fields.remove(*name),
+                None => {
+                    fields.remove(*name);
+                    // It is only allowed with the other.
+                    if *name == STREAM && !yours.contains_key("stream_options") {
+                        fields.remove("stream_options");
+                    }
+                }
                 Some((parent, key)) => {
                     let Some(o) = fields.get_mut(parent).and_then(Value::as_object_mut) else { continue };
                     o.remove(key);
@@ -90,7 +102,7 @@ impl Refused {
             places(&low, name, false).into_iter().filter_map(apart).min()
         };
         let name = own.iter().copied().find(|n| params.iter().any(|p| p == n)).or_else(|| {
-            let near = own.iter().filter_map(|n| gap(n).filter(|g| *g <= NEAR).map(|g| (g, *n)));
+            let near = own.iter().filter(|n| **n != STREAM).filter_map(|n| gap(n).filter(|g| *g <= NEAR).map(|g| (g, *n)));
             // The first of those as near.
             near.min_by_key(|(g, _)| *g).map(|(_, n)| n)
         })?;
@@ -145,7 +157,7 @@ mod tests {
     }
 
     fn sent() -> Map<String, Value> {
-        map(json!({"stream_options":{"include_usage":true},"chat_template_kwargs":{"preserve_thinking":true,"clear_thinking":false},"temperature":0.2}))
+        map(json!({"stream":true,"stream_options":{"include_usage":true},"chat_template_kwargs":{"preserve_thinking":true,"clear_thinking":false},"temperature":0.2}))
     }
 
     fn learned(status: u16, text: &str) -> Option<String> {
@@ -159,6 +171,7 @@ mod tests {
             (r#"{"error":{"message":"property 'chat_template_kwargs' is unsupported","type":"invalid_request_error"}}"#, "chat_template_kwargs"),
             (r#"{"detail":[{"type":"extra_forbidden","loc":["body","chat_template_kwargs"],"msg":"Extra inputs are not permitted","input":{"preserve_thinking":true,"clear_thinking":false}}]}"#, "chat_template_kwargs"),
             (r#"{"error":{"message":"Invalid request: not supported here","param":"stream_options"}}"#, "stream_options"),
+            (r#"{"error":{"message":"Your organization must be verified to stream this model.","param":"stream","code":"unsupported_value"}}"#, "stream"),
             // The accepted ones are listed after it.
             ("unknown field `chat_template_kwargs`, expected one of `model`, `messages`, `temperature`, `top_p`, `max_tokens`, `stream_options`", "chat_template_kwargs"),
             ("Unknown argument chat_template_kwargs.preserve_thinking", "chat_template_kwargs.preserve_thinking"),
@@ -175,6 +188,7 @@ mod tests {
             (400, "The model 'x' is unknown"),
             (400, "stream_options must be an object"),
             (500, "chat_template_kwargs is unsupported"),
+            (400, "This model does not support tools with stream"),
             // Reasoning, but not on a message.
             (400, "'reasoning' is not supported"),
         ] {
@@ -196,14 +210,18 @@ mod tests {
     fn refused_fields_are_left_out_one_by_one() {
         let (mut r, mut fields, none) = (Refused::default(), sent(), Map::new());
         for (text, left) in [
-            ("unknown field preserve_thinking", json!({"stream_options":{"include_usage":true},"chat_template_kwargs":{"clear_thinking":false},"temperature":0.2})),
-            ("unknown field clear_thinking", json!({"stream_options":{"include_usage":true},"temperature":0.2})),
-            ("unknown field stream_options", json!({"temperature":0.2})),
+            ("unknown field preserve_thinking", json!({"stream":true,"stream_options":{"include_usage":true},"chat_template_kwargs":{"clear_thinking":false},"temperature":0.2})),
+            ("unknown field clear_thinking", json!({"stream":true,"stream_options":{"include_usage":true},"temperature":0.2})),
+            ("unknown field stream_options", json!({"stream":true,"temperature":0.2})),
         ] {
             assert!(r.learn(422, text, &fields, &none, &[]).is_some(), "{text}");
             r.strip(&mut fields, &none);
             assert_eq!(Value::Object(fields.clone()), left);
             assert_eq!(r.learn(422, text, &fields, &none, &[]), None, "no longer sent");
         }
+        // Token counts come with a stream only.
+        let mut fields = sent();
+        Refused { fields: [STREAM].into(), ..Default::default() }.strip(&mut fields, &none);
+        assert!(!fields.contains_key(STREAM) && !fields.contains_key("stream_options") && fields.contains_key("temperature"));
     }
 }

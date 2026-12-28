@@ -87,7 +87,6 @@ struct ChatBody<'a> {
     model: &'a str,
     messages: &'a [Value],
     tools: &'a Value,
-    stream: bool,
     #[serde(flatten)]
     fields: serde_json::Map<String, Value>,
 }
@@ -538,6 +537,7 @@ impl Client {
         let o = Options { max_tokens: self.options.max_tokens.or(max_tokens), ..self.options.clone() };
         let mut fields = o.fields(r.protocol, Dialect::of(&self.endpoint), has_tools);
         if r.protocol == Protocol::OpenAi {
+            fields.insert("stream".into(), true.into());
             refused.strip(&mut fields, &o.extra);
         }
         fields
@@ -559,7 +559,7 @@ impl Client {
                     refused.strip_replayed(messages.to_mut());
                 }
                 let messages = &messages;
-                serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, stream: true, fields }).map_err(encode)
+                serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, fields }).map_err(encode)
             }
             Protocol::Anthropic => {
                 let mut body = anthropic::body(&self.model, messages, tools, fields, markers)?;
@@ -1483,6 +1483,20 @@ mod tests {
             assert_eq!(b["temperature"], 0.2);
             assert!(b["messages"][0]["content"][0].get("cache_control").is_some());
         }
+    }
+
+    /// OpenAI streams some models only to organizations it has verified.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn asks_for_a_reply_in_one_piece_when_it_may_not_stream() {
+        let refusal = json!({"error":{"message":"Your organization must be verified to stream this model.","type":"invalid_request_error","param":"stream","code":"unsupported_value"}});
+        let (c, server) = serve("/v1/chat/completions", vec![(400, refusal.to_string()), (200, tool("idle")), (200, tool("idle"))]);
+        for _ in 0..2 {
+            assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "idle");
+        }
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].2["stream"], true);
+        assert!(seen[1..].iter().all(|(_, _, b)| b.get("stream").is_none() && b.get("stream_options").is_none()));
     }
 
     #[test]

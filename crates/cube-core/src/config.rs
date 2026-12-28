@@ -815,6 +815,8 @@ fn write(path: &std::path::Path, v: &impl Serialize) -> Result<(), String> {
     let _ = std::fs::remove_file(&tmp);
     let mut f = create_private(&tmp).map_err(|e| e.to_string())?;
     f.write_all(&serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    // Else a power cut could leave the name on an empty file (opensky 7308df6).
+    f.sync_all().map_err(|e| e.to_string())?;
     drop(f);
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }

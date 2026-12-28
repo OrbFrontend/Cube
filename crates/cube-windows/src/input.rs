@@ -25,17 +25,18 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetWindowDpiAwarenessContext,
     PhysicalToLogicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
     VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, ClipCursor, GetClipCursor, GetCursorPos, GetSystemMetrics,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, WM_LBUTTONDBLCLK,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, ClipCursor, GUITHREADINFO, GetClipCursor, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetCursorPos, WM_IME_CONTROL, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
@@ -91,7 +92,24 @@ struct Key {
     implied: u8,
 }
 
-fn named(name: &str) -> Option<Key> {
+/// The control that gets the keys, else the window in front.
+fn focused() -> Option<HWND> {
+    let front = win::foreground()?;
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let focus = unsafe { GetGUIThreadInfo(win::thread_pid(front).0, &mut info) }.ok().map(|_| info.hwndFocus).filter(|h| !h.is_invalid());
+    Some(focus.unwrap_or(front))
+}
+
+/// The keyboard layout of the control that gets the keys. Each thread has its
+/// own, and Cube's stays the one it started with. In Notepad the text box can
+/// have another one than its window (opensky cad0c56).
+fn typed_on() -> HKL {
+    let layout = unsafe { GetKeyboardLayout(focused().map_or(0, |h| win::thread_pid(h).0)) };
+    // Some console windows have none to tell.
+    if layout.is_invalid() { unsafe { GetKeyboardLayout(0) } } else { layout }
+}
+
+fn named(name: &str, layout: HKL) -> Option<Key> {
     let k = |vk: VIRTUAL_KEY, extended| Some(Key { vk: vk.0, extended, implied: 0 });
     match name {
         "return" | "enter" => k(VK_RETURN, false),
@@ -113,13 +131,13 @@ fn named(name: &str) -> Option<Key> {
             let n: u16 = f[1..].parse().ok().filter(|n| (1..=24).contains(n))?;
             Some(Key { vk: VK_F1.0 + n - 1, extended: false, implied: 0 })
         }
-        _ => key_char(name).and_then(char_key),
+        _ => key_char(name).and_then(|c| char_key(c, layout)),
     }
 }
 
 /// Letters and digits by their virtual keys (layout independent, as
-/// shortcuts are meant); other characters as the current layout types them.
-fn char_key(c: char) -> Option<Key> {
+/// shortcuts are meant); other characters as `layout` types them.
+fn char_key(c: char, layout: HKL) -> Option<Key> {
     if c.is_ascii_alphanumeric() {
         return Some(Key { vk: c.to_ascii_uppercase() as u16, extended: false, implied: 0 });
     }
@@ -127,7 +145,7 @@ fn char_key(c: char) -> Option<Key> {
     if c.encode_utf16(&mut buf).len() != 1 {
         return None;
     }
-    let r = unsafe { VkKeyScanW(buf[0]) };
+    let r = unsafe { VkKeyScanExW(buf[0], layout) };
     if r == -1 {
         return None;
     }
@@ -137,8 +155,8 @@ fn char_key(c: char) -> Option<Key> {
     Some(Key { vk, extended: false, implied })
 }
 
-fn parse_combo(combo: &str) -> Result<(u8, Key), String> {
-    let (mods, key) = cube_frame::input::parse_combo(combo, named)?;
+fn parse_combo(combo: &str, layout: HKL) -> Result<(u8, Key), String> {
+    let (mods, key) = cube_frame::input::parse_combo(combo, |name| named(name, layout))?;
     Ok((mods | key.implied, key))
 }
 
@@ -199,8 +217,8 @@ const MODS: [(u8, VIRTUAL_KEY); 4] = [(CTRL, VK_CONTROL), (SHIFT, VK_SHIFT), (AL
 /// none for the arrows and their neighbours, which `named` marks). Chromium takes
 /// `KeyboardEvent.code` from the scan code: with 0 it's empty, and apps that
 /// match `code` (VS Code keybindings, web apps) miss the key (opensky #421, lab 27).
-fn key_event(vk: u16, extended: bool, up: bool) -> INPUT {
-    let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+fn key_event(vk: u16, extended: bool, up: bool, layout: HKL) -> INPUT {
+    let sc = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, Some(layout)) };
     let extended = extended || matches!(sc >> 8, 0xe0 | 0xe1);
     let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
     if up {
@@ -248,7 +266,8 @@ pub(crate) fn keys_read(app: HWND) -> Result<bool, String> {
     sent.map(|_| read)
 }
 
-fn combo_inputs(mods: u8, key: Key) -> Vec<INPUT> {
+fn combo_inputs(mods: u8, key: Key, layout: HKL) -> Vec<INPUT> {
+    let key_event = |vk, extended, up| key_event(vk, extended, up, layout);
     let held: Vec<VIRTUAL_KEY> = MODS.iter().filter(|(m, _)| mods & m != 0).map(|&(_, vk)| vk).collect();
     let mut v: Vec<INPUT> = held.iter().map(|vk| key_event(vk.0, *vk == VK_LWIN, false)).collect();
     v.push(key_event(key.vk, key.extended, false));
@@ -334,10 +353,12 @@ fn release(ups: &[INPUT]) -> Result<(), String> {
 /// Press the combo, keep it down `hold` (at least `TAP`, so a game that
 /// checks keys once a frame sees it), then let go.
 pub fn key_combo(pid: i32, combo: &str, hold: Duration) -> Result<(), String> {
-    let (mods, key) = parse_combo(combo)?;
     wait_modifiers_up()?;
     ensure_front(pid)?;
-    let events = combo_inputs(mods, key);
+    // Only now is it known what gets the keys.
+    let layout = typed_on();
+    let (mods, key) = parse_combo(combo, layout)?;
+    let events = combo_inputs(mods, key, layout);
     let (downs, ups) = events.split_at(events.len() / 2);
     send_keys(downs)?;
     let since = crate::watch::now();
@@ -353,10 +374,10 @@ const TYPE_CHUNK: usize = 32;
 
 /// One character's events: a Unicode unit down and up (two for a surrogate
 /// pair), Return or Tab for a line break or tab, nothing for other controls.
-fn char_inputs(c: char) -> Vec<INPUT> {
+fn char_inputs(c: char, layout: HKL) -> Vec<INPUT> {
     match c {
-        '\n' => combo_inputs(0, Key { vk: VK_RETURN.0, extended: false, implied: 0 }),
-        '\t' => combo_inputs(0, Key { vk: VK_TAB.0, extended: false, implied: 0 }),
+        '\n' => combo_inputs(0, Key { vk: VK_RETURN.0, extended: false, implied: 0 }, layout),
+        '\t' => combo_inputs(0, Key { vk: VK_TAB.0, extended: false, implied: 0 }, layout),
         c if c.is_control() => vec![],
         c => {
             let mut buf = [0u16; 2];
@@ -366,11 +387,11 @@ fn char_inputs(c: char) -> Vec<INPUT> {
 }
 
 /// The batches `type_text` sends: whole characters, about `TYPE_CHUNK` units each.
-fn text_batches(text: &str) -> Vec<Vec<INPUT>> {
+fn text_batches(text: &str, layout: HKL) -> Vec<Vec<INPUT>> {
     let mut out = vec![];
     let mut batch: Vec<INPUT> = vec![];
     for c in text.chars() {
-        batch.extend(char_inputs(c));
+        batch.extend(char_inputs(c, layout));
         if batch.len() >= TYPE_CHUNK * 2 {
             out.push(std::mem::take(&mut batch));
         }
@@ -379,6 +400,50 @@ fn text_batches(text: &str) -> Vec<Vec<INPUT>> {
         out.push(batch);
     }
     out
+}
+
+/// Whether the input method of `layout` takes characters another program sends
+/// for the start of a word: those for Japanese and for Chinese in Taiwan do.
+/// Return then only confirms the word and sends nothing (opensky 41c52f9).
+fn takes_text(layout: HKL) -> bool {
+    matches!(layout.0 as usize & 0xffff, 0x0411 | 0x0404)
+}
+
+/// An input method that was on and is off until this is dropped, so also after
+/// an error or a stop partway.
+struct ImeOff(HWND);
+
+impl ImeOff {
+    const GET_OPEN: usize = 5;
+    const SET_OPEN: usize = 6;
+
+    /// None: nothing to switch off.
+    fn new(layout: HKL) -> Option<Self> {
+        if !takes_text(layout) {
+            return None;
+        }
+        let ime = Some(unsafe { ImmGetDefaultIMEWnd(focused()?) }).filter(|h| !h.is_invalid())?;
+        if Self::ask(ime, Self::GET_OPEN, 0) == 0 {
+            return None;
+        }
+        Self::ask(ime, Self::SET_OPEN, 0);
+        Some(Self(ime))
+    }
+
+    /// 0 also when the app hangs: it isn't waited for.
+    fn ask(ime: HWND, what: usize, value: isize) -> usize {
+        let mut answer = 0;
+        unsafe { SendMessageTimeoutW(ime, WM_IME_CONTROL, WPARAM(what), LPARAM(value), SMTO_ABORTIFHUNG, 100, Some(&mut answer)) };
+        answer
+    }
+}
+
+impl Drop for ImeOff {
+    fn drop(&mut self) {
+        // The app can still be busy with the last characters.
+        sleep(Duration::from_millis(100));
+        Self::ask(self.0, Self::SET_OPEN, 1);
+    }
 }
 
 /// Type text as Unicode key events (layout and IME independent) into the
@@ -392,7 +457,9 @@ fn text_batches(text: &str) -> Vec<Vec<INPUT>> {
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     wait_modifiers_up()?;
     ensure_front(pid)?;
-    for (i, batch) in text_batches(text).iter().enumerate() {
+    let layout = typed_on();
+    let _plain = ImeOff::new(layout);
+    for (i, batch) in text_batches(text, layout).iter().enumerate() {
         if i > 0 && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
             return Err("another window came to the front; stopped typing partway".into());
         }
@@ -802,6 +869,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_some_input_methods_take_sent_text() {
+        let layout = |id: usize| HKL(id as *mut _);
+        assert!(takes_text(layout(0x0411_0411)) && takes_text(layout(0x0404_0404)));
+        // US, and Chinese in mainland China.
+        assert!(!takes_text(layout(0x0409_0409)) && !takes_text(layout(0x0804_0804)));
+    }
+
+    /// The layout of the thread that runs the test.
+    fn own() -> HKL {
+        unsafe { GetKeyboardLayout(0) }
+    }
+
+    #[test]
     fn cubes_own_input_is_not_yours_even_before_you_touch_anything() {
         // The hooks started 60 s ago and saw nothing of yours. Cube typed 1 s ago.
         assert_eq!(idle_secs(100_000, Some((40_000, 0)), 1.0, Some(1.0)), 60.0);
@@ -848,21 +928,21 @@ mod tests {
 
     #[test]
     fn combos() {
-        let (m, k) = parse_combo("cmd+shift+n").unwrap();
+        let (m, k) = parse_combo("cmd+shift+n", own()).unwrap();
         assert_eq!((m, k.vk), (CTRL | SHIFT, b'N' as u16));
-        assert_eq!(parse_combo("ctrl+s").unwrap().0, CTRL);
-        assert_eq!(parse_combo("Return").unwrap().1.vk, VK_RETURN.0);
-        let (_, pd) = parse_combo("pagedown").unwrap();
+        assert_eq!(parse_combo("ctrl+s", own()).unwrap().0, CTRL);
+        assert_eq!(parse_combo("Return", own()).unwrap().1.vk, VK_RETURN.0);
+        let (_, pd) = parse_combo("pagedown", own()).unwrap();
         assert!(pd.extended && pd.vk == VK_NEXT.0);
-        assert_eq!(parse_combo("alt+f4").unwrap(), (ALT, Key { vk: VK_F1.0 + 3, extended: false, implied: 0 }));
-        assert_eq!(parse_combo("win+e").unwrap().0, WIN);
-        assert!(parse_combo("ctrl").is_err());
-        assert!(parse_combo("ctrl+nope").is_err());
+        assert_eq!(parse_combo("alt+f4", own()).unwrap(), (ALT, Key { vk: VK_F1.0 + 3, extended: false, implied: 0 }));
+        assert_eq!(parse_combo("win+e", own()).unwrap().0, WIN);
+        assert!(parse_combo("ctrl", own()).is_err());
+        assert!(parse_combo("ctrl+nope", own()).is_err());
     }
 
     #[test]
     fn combo_events_release_in_reverse() {
-        let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 });
+        let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 }, own());
         let keys: Vec<(u16, bool)> = v.iter().map(|i| unsafe { (i.Anonymous.ki.wVk.0, i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP)) }).collect();
         assert_eq!(keys, [(VK_CONTROL.0, false), (VK_SHIFT.0, false), (b'S' as u16, false), (b'S' as u16, true), (VK_SHIFT.0, true), (VK_CONTROL.0, true)]);
     }
@@ -871,7 +951,7 @@ mod tests {
     fn combo_halves_are_presses_then_releases() {
         // key_combo holds between the halves.
         for (mods, key) in [(0, "w"), (SHIFT, "w"), (CTRL | SHIFT | ALT, "s"), (WIN, "e")] {
-            let v = combo_inputs(mods, parse_combo(key).unwrap().1);
+            let v = combo_inputs(mods, parse_combo(key, own()).unwrap().1, own());
             let (downs, ups) = v.split_at(v.len() / 2);
             assert!(downs.iter().all(|i| unsafe { !i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
             assert!(ups.iter().all(|i| unsafe { i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
@@ -881,7 +961,7 @@ mod tests {
 
     #[test]
     fn partial_batches_only_release_held_keys() {
-        let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 });
+        let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 }, own());
         for (n, count) in [0, 1, 2, 3, 2, 1, 0].into_iter().enumerate() {
             let up = releases(&v[..n]);
             assert_eq!(up.len(), count);
@@ -892,7 +972,7 @@ mod tests {
                 }
             }
         }
-        let text = text_batches("ab").concat();
+        let text = text_batches("ab", own()).concat();
         let up = releases(&text[..3]);
         assert_eq!(up.len(), 1);
         assert_eq!(unsafe { up[0].Anonymous.ki.wScan }, b'b' as u16);
@@ -901,16 +981,16 @@ mod tests {
     #[test]
     fn combo_events_carry_scan_codes() {
         // US positions: Ctrl 0x1D, S 0x1F; Left arrow is E0 4B, so extended.
-        let v = combo_inputs(CTRL, Key { vk: b'S' as u16, extended: false, implied: 0 });
+        let v = combo_inputs(CTRL, Key { vk: b'S' as u16, extended: false, implied: 0 }, own());
         let scans: Vec<u16> = v.iter().map(|i| unsafe { i.Anonymous.ki.wScan }).collect();
         assert_eq!(scans, [0x1d, 0x1f, 0x1f, 0x1d]);
-        let left = combo_inputs(0, parse_combo("left").unwrap().1);
+        let left = combo_inputs(0, parse_combo("left", own()).unwrap().1, own());
         assert!(left.iter().all(|i| unsafe { i.Anonymous.ki.wScan == 0x4b && i.Anonymous.ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY) }));
     }
 
     #[test]
     fn text_pairs_and_newlines() {
-        let v = text_batches("a😀\nb").concat();
+        let v = text_batches("a😀\nb", own()).concat();
         // a: 2, emoji: two units × 2, newline: Return down/up, b: 2.
         assert_eq!(v.len(), 2 + 4 + 2 + 2);
         assert!(v.chunks(2).all(|p| unsafe { p[1].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
@@ -920,10 +1000,10 @@ mod tests {
     fn batches_never_split_a_character() {
         // 31 letters (62 events), then an emoji (4) straddles the 64-event mark.
         let text = format!("{}😀b", "a".repeat(31));
-        let batches = text_batches(&text);
+        let batches = text_batches(&text, own());
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [66, 2]);
         let long = "x".repeat(200);
-        assert!(text_batches(&long).iter().all(|b| b.len() == TYPE_CHUNK * 2 || b.len() == 200 * 2 % (TYPE_CHUNK * 2)));
+        assert!(text_batches(&long, own()).iter().all(|b| b.len() == TYPE_CHUNK * 2 || b.len() == 200 * 2 % (TYPE_CHUNK * 2)));
     }
 
     #[test]

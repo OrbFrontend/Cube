@@ -12,6 +12,7 @@ mod desk;
 pub mod files;
 mod generic;
 mod hypr;
+mod ime;
 pub mod input;
 mod keymap;
 mod kwin;

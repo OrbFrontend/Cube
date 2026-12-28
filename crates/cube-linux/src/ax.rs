@@ -1396,10 +1396,11 @@ pub fn app_name(pid: i32) -> Option<String> {
     Some(name)
 }
 
-/// Where desktop files are: the user's, Snap's, Flatpak's, then `$XDG_DATA_DIRS`.
+/// Where desktop files are: the user's, Snap's, Flatpak's (the user's and
+/// everyone's), then `$XDG_DATA_DIRS`.
 fn app_dirs(home: std::path::PathBuf) -> Vec<std::path::PathBuf> {
     let data_dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    let mut dirs = vec![home.join(".local/share/applications"), "/var/lib/snapd/desktop/applications".into(), "/var/lib/flatpak/exports/share/applications".into()];
+    let mut dirs = vec![home.join(".local/share/applications"), home.join(".local/share/flatpak/exports/share/applications"), "/var/lib/snapd/desktop/applications".into(), "/var/lib/flatpak/exports/share/applications".into()];
     dirs.extend(data_dirs.split(':').map(|d| std::path::PathBuf::from(d).join("applications")));
     dirs
 }

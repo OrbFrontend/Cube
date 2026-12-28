@@ -455,6 +455,7 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
         crate::x11::preload(&syms)?;
     }
     wait_modifiers_up()?;
+    let _plain = crate::ime::off();
     let keys = |text: &str| -> Vec<(Key, Vec<i32>)> {
         let key = |c| match c {
             '\n' => Some(Key::Code(KEY_ENTER)),
