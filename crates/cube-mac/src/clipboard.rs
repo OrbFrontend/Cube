@@ -1,18 +1,29 @@
 //! Copying text you select in Cube's own terminal, and images you paste into it.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use cube_frame::Frame;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
 use objc2_foundation::NSString;
 
 pub use crate::screen::decode;
 
+/// AppKit crashes when two threads use pasteboards at once, even two different
+/// ones. A copy runs on a thread of its own, so each use holds this.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Put `text` on the clipboard.
 pub fn set(text: &str) -> Result<(), String> {
+    let _one = one_at_a_time();
     put(&NSPasteboard::generalPasteboard(), text)
 }
 
 /// The image on the clipboard, if it holds one.
 pub fn image() -> Result<Option<Frame>, String> {
+    let _one = one_at_a_time();
     picture(&NSPasteboard::generalPasteboard())
 }
 
@@ -34,6 +45,7 @@ mod tests {
     /// On a pasteboard of its own: never over yours.
     #[test]
     fn text_goes_on_a_pasteboard() {
+        let _one = one_at_a_time();
         let board = NSPasteboard::pasteboardWithUniqueName();
         put(&board, "“pick” 日本\nthe\tkindest").unwrap();
         let text = board.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string());
@@ -44,6 +56,7 @@ mod tests {
     #[test]
     fn images_come_from_a_pasteboard() {
         use objc2_foundation::NSData;
+        let _one = one_at_a_time();
         let board = NSPasteboard::pasteboardWithUniqueName();
         put(&board, "only text").unwrap();
         assert!(picture(&board).unwrap().is_none());
