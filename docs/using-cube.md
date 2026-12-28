@@ -12,7 +12,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 
 | To… | Do this |
 | --- | --- |
-| Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. |
+| Act in a particular app now | Switch to the app and back to Cube. Check the target above the message box, type the request and press **Ctrl+R**. With an empty box, this runs your last instruction. With **Displays**, no target is shown: Cube looks at the display as it is. |
 | Ask about a window, such as “sort these files” | With **Active window**, the default [capture scope](privacy.md#choose-what-to-share), send the message, then switch to the window. Cube looks at it right away. |
 | Attach an image | Press **Ctrl+V** or **Alt+V**, drop an image file on the terminal, or paste its path. Check the image for private details before sending. |
 | Include a key or password | Paste it. Cube hides it from the model and asks you before a command uses it. See [Paste keys and passwords](privacy.md#paste-keys-and-passwords). |
@@ -26,7 +26,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 
 While it works, Cube can comment and carry on. Once a reply comes without a next step, it’s your turn: Cube gives the screen back and waits for your message. If you asked it to watch something or set a reminder, that goes on until it’s done. To stop one sooner, ask Cube to cancel it.
 
-If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window**. Check [what each scope shares](privacy.md#choose-what-to-share) first.
+If you want Cube to switch between apps on its own, choose **Settings › Capture scope › Auto window** or **Displays**. With **Displays**, Cube doesn’t bring back the app you were in. It looks at the display, clicks the app it needs and leaves that app in front. It can’t type into its own terminal, so if the terminal covers the whole display, make room for the other apps first. Check [what each scope shares](privacy.md#choose-what-to-share) first.
 
 ## Know when Cube looks and acts
 

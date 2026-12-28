@@ -62,6 +62,9 @@
 //! (`Handle::run`, Ctrl+R in the TUI): Cube skips the chat, brings back the
 //! last app you were in that it may act on (`Shared::target`) and looks at
 //! once. A chat whose answer is to act does the same, unless you're typing.
+//! In Displays Cube brings nothing forward: it looks at the display as it is,
+//! also with its own window in front, and the model clicks the app it wants
+//! and stays there. Keys are refused while they would go to Cube's window.
 //! With `computer` off there is nothing to do in that app: it stays where it
 //! is, and a run from Cube's own window is answered like any message.
 //!
@@ -295,7 +298,7 @@ pub struct Shared {
     pub state: State,
     pub front: String,
     /// Where a run goes (`Handle::run`): the last app you were in that Cube
-    /// may act on. Empty until there is one.
+    /// may act on. Empty until there is one, and in Displays.
     pub target: String,
     pub note: String,
     /// What the model thinks now, while Cube waits for its call.
@@ -1669,7 +1672,7 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
     let mut lines = vec![format!("You are Cube on the user's {}.", crate::os::COMPUTER)];
     if has("computer") {
         lines.push(match scope {
-            Scope::Displays => format!("Work on the display shown. Click another app only to reach a requested target. Keys, typing and menus go to the front app, which changes on click. {}", agent::display_view()),
+            Scope::Displays => format!("Work on the display shown. Click another app only to reach a requested target. Keys, typing and menus go to the front app, which changes on click. While Cube's terminal or a connected app is in front they are refused: click the app you want first. {}", agent::display_view()),
             Scope::Auto => "Work in the front window. Use window to switch to a listed window, even in a chat without a screenshot. You'll see it on the next look.".into(),
             Scope::Window => "Stay in the front window. Never switch apps.".into(),
         });
@@ -2600,6 +2603,7 @@ impl Engine<'_> {
         }
         if cfg.scope != self.cfg.scope {
             // Look again from scratch at the new view.
+            self.link.shared.lock().target = self.target.as_ref().filter(|_| cfg.scope != Scope::Displays).map(|t| t.1.clone()).unwrap_or_default();
             self.ctx.leave_zoom("the view setting changed");
             self.ctx.display = None;
             self.here = None;
@@ -2732,6 +2736,22 @@ impl Engine<'_> {
             self.set_sight(Sight::Working);
         }
         self.run = Some(Run::Switch(at + SWITCH_WITHIN));
+        if self.on_displays() && self.cfg.tool_on("computer") {
+            self.run_on_display();
+        }
+    }
+
+    /// Displays: the model sees all of one and goes where it wants by itself.
+    fn on_displays(&self) -> bool {
+        self.ctx.opts.scope == Scope::Displays
+    }
+
+    /// A run in Displays: look at the display as it is, and bring nothing forward.
+    fn run_on_display(&mut self) {
+        self.run = Some(Run::Look);
+        let why = std::mem::take(&mut self.run_why);
+        self.link.agents.main_acts(&why);
+        self.next_check = Instant::now();
     }
 
     /// Take the screen, or give it back: then nothing is left to look at.
@@ -3536,13 +3556,24 @@ impl Engine<'_> {
         }
     }
 
+    /// Displays: whether the display is looked at with Cube's own window in
+    /// front, as the model is at work there. Not while it only watches: what
+    /// Cube writes in its window is a change, and each look writes more. For
+    /// the same reason not after failed looks.
+    fn looks_past_own(&self) -> bool {
+        self.on_displays() && self.sight == Sight::Working && self.failed_looks <= FAILED_LOOK_RETRIES
+    }
+
     /// You're in `app`, which Cube may act on: a run goes there from now.
     fn set_target(&mut self, pid: i32, app: &str) {
         if self.target.as_ref().is_some_and(|(p, a)| *p == pid && a == app) {
             return;
         }
         self.target = Some((pid, app.to_string()));
-        self.link.shared.lock().target = app.to_string();
+        // Kept for another scope: in Displays a run goes to no app.
+        if !self.on_displays() {
+            self.link.shared.lock().target = app.to_string();
+        }
     }
 
     /// Before your first message too: where a run would go.
@@ -3677,14 +3708,15 @@ impl Engine<'_> {
             Err(_) if self.sight == Sight::Off => return Err(NO_SCREEN.into()),
             Err(why) => return Err(why),
         };
-        if let Some(why) = self.own(pid) {
+        let own = self.own(pid);
+        if let Some(why) = own.filter(|_| !self.looks_past_own()) {
             return Err(why.into());
         }
         let name = ax::app_name(pid);
         let app = name.clone().unwrap_or_else(|| format!("pid {pid}"));
         let win = screen::pick_window(pid, None, ax::main_window_frame(pid));
         // The desktop or a panel in front is no app to go back to.
-        if let Some(w) = win.as_ref().filter(|w| name.is_some() && w.id != 0) {
+        if let Some(w) = win.as_ref().filter(|w| own.is_none() && name.is_some() && w.id != 0) {
             self.set_target(pid, &app);
             self.target_win = Some(w.id);
         }
@@ -3704,7 +3736,7 @@ impl Engine<'_> {
             }
             return Err(AWAY.into());
         }
-        if pid != self.ctx.pid {
+        if pid != self.ctx.pid && own.is_none() {
             agent::wake_web(pid);
         }
         let before = (self.ctx.pid, self.ctx.win.id, self.here_key());
@@ -3723,7 +3755,7 @@ impl Engine<'_> {
         if before != (pid, win.id, self.here_key()) {
             self.ctx.leave_zoom("the front display changed");
             // You moved: look at where you are now.
-            self.new_view(&app);
+            self.new_view(if own.is_some() { "Cube’s own window" } else { &app });
         }
         Ok(())
     }
@@ -4673,8 +4705,19 @@ impl Engine<'_> {
     /// The model's answer in a chat is to act on screen, with no screenshot
     /// to act on: it takes the screen. Go to the window it chose (Auto
     /// window), or the one it worked in, or the app you were in, and look
-    /// there, unless you're typing or moved to another window.
+    /// there, unless you're typing or moved to another window. In Displays it
+    /// looks at the display as it is.
     fn act_from_chat(&mut self, turn: usize, args: &Value, view: u32) {
+        if self.on_displays() {
+            if self.sight == Sight::Off {
+                self.set_sight(Sight::Working);
+            }
+            self.run_why = args["note"].as_str().unwrap_or("").into();
+            self.run_on_display();
+            self.link.log(Kind::Info, "The model takes the screen, looking at the display");
+            self.transcript.note("Not run: there was no screenshot. You see the display in your next look.");
+            return;
+        }
         let step = &args["steps"][0];
         // The window you're in, if it's neither Cube's nor an agent's.
         let front = ax::frontmost_pid().ok().filter(|p| self.own(*p).is_none() && self.link.agents.on_screen().is_none());
@@ -4999,7 +5042,7 @@ impl Engine<'_> {
         let since = Instant::now();
         self.work_in((self.ctx.pid, self.ctx.win.id), quiet_since);
         let mut log = vec![];
-        let (front_pid, front_win) = (self.ctx.pid, self.ctx.win.clone());
+        let front_pid = self.ctx.pid;
         let link = self.link;
         let seen = agent::Seen { frame: planned.clone(), sample, focus: read.focus.clone() };
         let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.wrote().then_some(agent::Interruption::Message) }, &mut acting);
@@ -5023,12 +5066,10 @@ impl Engine<'_> {
             self.new_view(&ax::app_name(self.ctx.pid).unwrap_or_default());
             self.work_in((self.ctx.pid, self.ctx.win.id), quiet_since);
         }
-        // Screen mode: a click into another app's window brought that app
-        // forward. Give you back the app you were in, unless you took over.
-        if !brought && self.ctx.pid != front_pid && !matches!(end, Ok(BatchEnd::Interrupted(_))) {
-            ax::bring_to_front(front_pid);
-            self.ctx.pid = front_pid;
-            self.ctx.win = front_win;
+        // Displays: a click into another app's window brought that app forward.
+        // The model stays there, or its next keys would go to the one before.
+        if !brought && self.ctx.pid != front_pid {
+            self.new_view(&ax::app_name(self.ctx.pid).unwrap_or_default());
         }
         for l in log {
             let shown = l.split_once(' ').map(|(_, r)| r).unwrap_or(&l).trim().to_string();
@@ -7518,6 +7559,40 @@ mod tests {
         e.apply(cfg);
         e.go(None, Instant::now(), vec![]);
         assert_eq!(e.sight, Sight::Working);
+    }
+
+    /// Displays: the model takes the display as it is. The app you were in
+    /// before stays where it is, whether the model asks or you run something.
+    #[test]
+    fn displays_brings_no_app_forward() {
+        cube!(root, h, link, e, "displays-free", Last);
+        e.cfg.api_keys.insert(e.cfg.endpoint(), "k".into());
+        e.set_target(i32::MAX, "Spectacle");
+        assert_eq!(h.shared.lock().target, "Spectacle");
+        let displays = Config { scope: Scope::Displays, ..e.cfg.clone() };
+        let window = e.cfg.clone();
+        e.apply(displays);
+        assert_eq!(h.shared.lock().target, "", "a run goes to no app");
+        // One it worked in before is no reason to go back either.
+        e.place = Some(Place { window: (i32::MAX, 7), seen: 0, acted: 0 });
+        assert!(!e.looks_past_own(), "not without the screen");
+        e.act_from_chat(1, &json!({"note": "open a page", "steps": [{"action": "key", "text": "ctrl+t"}]}), 0);
+        assert_eq!((e.sight, e.run), (Sight::Working, Some(Run::Look)));
+        assert!(e.looks_past_own());
+        assert!(!texts(&h).iter().any(|t| t.contains("Spectacle")), "{:?}", texts(&h));
+        e.failed_looks = FAILED_LOOK_RETRIES + 1;
+        assert!(!e.looks_past_own(), "what Cube logs of a failure must not bring the next");
+        e.failed_looks = 0;
+        e.set_sight(Sight::Watching);
+        assert!(!e.looks_past_own());
+        e.set_sight(Sight::Off);
+        e.go(None, Instant::now(), vec![]);
+        assert_eq!((e.sight, e.run), (Sight::Working, Some(Run::Look)));
+        e.apply(window);
+        assert_eq!(h.shared.lock().target, "Spectacle", "the other scopes go back to it");
+        assert!(!e.looks_past_own());
+        e.go(None, Instant::now(), vec![]);
+        assert!(matches!(e.run, Some(Run::Switch(_))));
     }
 
     /// Active window: the first window you go to after you write is shown to

@@ -790,7 +790,11 @@ impl Ctx {
     /// it can look at another display with the `display` action.
     pub(crate) fn view_text(&self, app: &str, switchable: bool) -> String {
         let zoom = if self.zoomed() { " (zoomed view)" } else { "" };
-        let front = format!("{app} · window {:?}{zoom}", self.win.title.as_deref().unwrap_or(""));
+        let front = if self.hidden.contains(&self.pid) {
+            format!("Cube's own window, so keys are refused until you click another app{zoom}")
+        } else {
+            format!("{app} · window {:?}{zoom}", self.win.title.as_deref().unwrap_or(""))
+        };
         let Some(d) = &self.display else { return front };
         let ds = screen::displays();
         let n = ds.iter().position(|o| o.id == d.id).map_or(1, |i| i + 1);
@@ -903,6 +907,22 @@ impl Ctx {
         }
     }
 
+    /// Before keys or a menu command: Err if they would go to Cube's own
+    /// window. A click on a taskbar may have brought an app forward since
+    /// the look: then they go there.
+    fn check_keys(&mut self) -> Result<(), String> {
+        let pid = keys_go_to(self.pid, &self.hidden, || ax::frontmost_pid().ok())
+            .filter(|p| *p == self.pid || !screen::is_protected(*p))
+            .ok_or("ERROR Cube's own window has the keyboard, so nothing was sent. Click the app you want first")?;
+        if pid != self.pid {
+            self.leave_zoom("the front app changed");
+            self.pid = pid;
+            self.win = screen::pick_window(pid, None, ax::main_window_frame(pid)).unwrap_or_else(|| no_window(pid));
+            wake_web(pid);
+        }
+        Ok(())
+    }
+
     /// Screen mode, after a click reached another app: that app is in front
     /// now (a real click activates it; tier 1 doesn't, so do it), and typing
     /// and keys go there.
@@ -915,6 +935,16 @@ impl Ctx {
         self.win = screen::pick_window(pid, None, ax::main_window_frame(pid)).unwrap_or_else(|| no_window(pid));
         wake_web(pid);
     }
+}
+
+/// The app that keys reach while Cube works in `pid`: that one, or if it is
+/// Cube's own (`hidden`), the one in `front` by now. None: still Cube's own,
+/// or not known.
+fn keys_go_to(pid: i32, hidden: &[i32], front: impl FnOnce() -> Option<i32>) -> Option<i32> {
+    if !hidden.contains(&pid) {
+        return Some(pid);
+    }
+    front().filter(|p| *p > 0 && !hidden.contains(p))
 }
 
 fn screen_visible() -> Result<(), String> {
@@ -1688,6 +1718,11 @@ impl Ctx {
     fn step(&mut self, st: &Value, aim: &Aim, frame: &Frame, dead: &mut DeadSpots) -> Result<Outcome, String> {
         self.drop_settled();
         let text = st["text"].as_str().unwrap_or("");
+        if matches!(st["action"].as_str(), Some("type_text" | "key" | "menu"))
+            && let Err(why) = self.check_keys()
+        {
+            return refused(frame, why);
+        }
         match st["action"].as_str().unwrap_or("") {
             action if is_pointer(action) => self.point(action, aim, st["dy"].as_i64(), frame, dead),
             "type_text" => match type_text(self.pid, text, st["line_break"] == SOFT_BREAK) {
@@ -1976,9 +2011,14 @@ impl Ctx {
     /// change it, and what it shows, listed for `usage`.
     pub(crate) fn read_look(&mut self, frame: &Frame, usage: MarkUse) -> Result<(Vec<u8>, Observation), String> {
         let screen = self.display.is_some();
-        let (jpeg, early) = self.ahead.take().map(|a| a.finish(self.pid, screen, frame)).unwrap_or_default();
+        let (jpeg, mut early) = self.ahead.take().map(|a| a.finish(self.pid, screen, frame)).unwrap_or_default();
         let jpeg = jpeg.map_or_else(|| screen::jpeg(frame), Ok)?;
-        let seen = collect_marks(self.pid, frame, &jpeg, usage, screen, Some(&self.opts.guard), early);
+        // Cube's own window has no controls for the model.
+        let pid = if self.hidden.contains(&self.pid) { 0 } else { self.pid };
+        if pid == 0 && self.pid != 0 {
+            early.walk = Some(Default::default());
+        }
+        let seen = collect_marks(pid, frame, &jpeg, usage, screen, Some(&self.opts.guard), early);
         Ok((jpeg, seen))
     }
 
@@ -4577,6 +4617,23 @@ pub(crate) mod tests {
         let mut ctx = Ctx::bare(None, opts, false, Arc::new(Terminal { home: None }));
         (ctx.pid, ctx.win, ctx.hidden) = (1, WindowInfo { bounds, ..no_window(1) }, vec![]);
         (ctx, frame)
+    }
+
+    /// Displays shows the display with Cube's terminal in front too, but what
+    /// the model types never goes there.
+    #[test]
+    fn keys_never_go_to_cubes_own_window() {
+        let own = [7, 8];
+        assert_eq!(keys_go_to(5, &own, || panic!("no need to ask")), Some(5));
+        assert_eq!(keys_go_to(7, &own, || Some(5)), Some(5), "a taskbar click brought it forward");
+        for front in [Some(7), Some(8), Some(0), None] {
+            assert_eq!(keys_go_to(7, &own, || front), None, "{front:?}");
+        }
+        let (mut ctx, _) = zoom_fixture();
+        assert!(ctx.view_text("Konsole", false).starts_with("Konsole"));
+        ctx.hidden = vec![ctx.pid];
+        let text = ctx.view_text("Konsole", false);
+        assert!(text.starts_with("Cube's own window, so keys are refused") && !text.contains("Konsole"), "{text}");
     }
 
     /// Lab 50: a mangled key (`"x2 "`) is refused by name, before anything

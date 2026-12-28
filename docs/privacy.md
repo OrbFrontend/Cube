@@ -26,7 +26,7 @@ When Cube looks, your chosen model receives a screenshot, text read from it, ava
 | --- | --- |
 | **Active window** (default) | One app window at a time, including the first one you go to after each message. Background agents have no screen access. |
 | **Auto window** | One window at a time and the titles of all open windows while using the screen. Cube can switch windows. Switching windows yourself stops automatic switching until you write again. |
-| **Displays** | A full display at a time, starting with the active window’s display. Other apps and notifications on that display can appear too. |
+| **Displays** | A full display at a time, starting with the active window’s display. Other apps and notifications on that display can appear too. Cube looks even while its own terminal is in front. On Linux and Windows the terminal is in the picture too, with whatever it shows. |
 
 On some Linux Wayland desktops, sharing a window supplies the whole display. Check the sharing prompt. On GNOME, Auto window behaves like Active window for switching apps.
 
