@@ -30,6 +30,35 @@ In Active window the first window after each message (or answer to a question) i
 
 The price is what this change had removed: one look for each message, also for shell work. Other windows still aren't captured. Auto window and Displays are as they were. Not tried with a real model yet.
 
+## How always-on Cube gets the screen
+
+[`Sight`](../crates/cube-core/src/ambient.rs) tracks when the main agent can look. [Capture scope](../docs/privacy.md#choose-what-to-share) determines what it can see. Only **Active window** takes the path through `Shown`, including when **Auto window** falls back to it on GNOME.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Off
+    Off : No capture or window titles
+    Shown : One immediate look
+    Working : Desktop work
+    Watching : Watch for changes
+
+    Off --> Shown : First eligible window after a message or answer
+    Off --> Working : computer or Ctrl+R
+    Off --> Watching : idle(watch=true)
+    Shown --> Working : computer
+    Shown --> Watching : idle(watch=true)
+    Working --> Watching : idle with watch true or omitted
+    Shown --> Off : Reply, other tool, plain idle or skipped look
+    Working --> Off : Reply, other tool or idle(watch=false)
+    Watching --> Off : Reply or idle(watch=false)
+```
+
+**From any state**, a new message, a final reply, `idle(watch=false)` or turning off **computer** returns Cube to `Off`. With **computer** off it stays there. A chat without a screenshot leaves the first window pending.
+
+Plain `idle` omits `watch`. It keeps a watch going, as do `computer` and other tools such as `shell`. A Hold rule skips a `Shown` look, but delays a look in `Working` or `Watching`.
+
+In either window scope, switching away yourself blocks looks until you return or write again. **Auto window** also lets Cube choose another window. **Displays** captures one whole display at a time and skips the window check. Pausing blocks capture without changing `Sight`.
+
 ## Latency
 
 Tools and system prompt stay the same whether Cube has the screen or not, so the prompt cache holds.
