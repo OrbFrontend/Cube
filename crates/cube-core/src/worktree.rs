@@ -44,7 +44,8 @@ pub(crate) fn plan(name: &str, folder: &Path) -> Result<Planned, String> {
     let Some(root) = folder.ancestors().find(|d| d.join(".git").exists()) else {
         return Err(format!("{} is in no git repository, so there can be no worktree. Start the agent without `worktree`", folder.display()));
     };
-    let at = root.join(AT).join(name);
+    // By its parts, so that Windows gets no `/` in it: `cmd` takes that for a switch.
+    let at: PathBuf = root.join(AT).join(name).components().collect();
     if at.symlink_metadata().is_ok() {
         return Err(format!("there is a worktree {name} already, at {}. Choose another name", at.display()));
     }
@@ -126,6 +127,8 @@ mod tests {
         let (_dir, root) = repository("cube-worktree-place");
         let p = plan("fix", &root.join("sub")).unwrap();
         assert_eq!((&p.root, &p.at, &p.inside), (&root, &root.join(AT).join("fix"), &root.join(AT).join("fix/sub")));
+        // Paths are equal whichever separator they have.
+        assert!(!cfg!(windows) || !format!("{} {}", p.at.display(), p.inside.display()).contains('/'), "{p:?}");
         std::fs::create_dir_all(&p.at).unwrap();
         assert!(plan("fix", &root).is_err());
         let none = Temp::made("cube-worktree-none");

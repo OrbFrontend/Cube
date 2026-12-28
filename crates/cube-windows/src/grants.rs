@@ -341,7 +341,8 @@ pub fn create_there(path: &Path) -> Result<File> {
     let name = names.pop().ok_or(ErrorKind::InvalidInput)?;
     let mut dir = OwnedHandle::from(itself(up, FILE_LIST_DIRECTORY)?);
     for n in names {
-        dir = named(&dir, &n, FILE_LIST_DIRECTORY, FILE_OPEN_IF, FILE_DIRECTORY_FILE)?;
+        // Its attributes tell whether it is a link.
+        dir = named(&dir, &n, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_OPEN_IF, FILE_DIRECTORY_FILE)?;
         if File::from(dir.try_clone()?).metadata()?.is_symlink() {
             return Err(Error::new(ErrorKind::PermissionDenied, "a folder on the way is a link"));
         }
