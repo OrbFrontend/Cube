@@ -945,6 +945,8 @@ struct App {
     question_from: Option<Instant>,
     /// The updated cube: quitting restarts into it.
     restart: Option<PathBuf>,
+    /// `/exit` was typed, and nothing is left to ask about.
+    exits: bool,
     /// An endpoint stepped to with ←→ is saved but reaches the engine only
     /// once you leave its row: passing a provider doesn't switch to it.
     unsent: bool,
@@ -2054,7 +2056,7 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
         let perms = Perms::check(&cfg);
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2401,22 +2403,27 @@ impl App {
         updated
     }
 
+    /// Whether to quit now, as you asked. What commands left running is asked
+    /// about first. Asked again, it quits: they stop, as when Cube ends any other way.
+    fn may_quit(&mut self) -> bool {
+        self.restart = None;
+        let asked = matches!(&self.confirm, Some(Confirm { what: Doubt::Quit(_), .. }));
+        let left = if asked { vec![] } else { platform::session::left_running() };
+        if left.is_empty() {
+            self.confirm = None;
+            return true;
+        }
+        self.ask(Doubt::Quit(left));
+        false
+    }
+
     /// False means quit.
     fn key(&mut self, k: KeyEvent) -> bool {
         self.forget_stale_reply();
         self.flash = None;
         self.select = None;
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            // Pressed again, it quits: they stop, as when Cube ends any other way.
-            self.restart = None;
-            let asked = matches!(&self.confirm, Some(Confirm { what: Doubt::Quit(_), .. }));
-            let left = if asked { vec![] } else { platform::session::left_running() };
-            if left.is_empty() {
-                self.confirm = None;
-                return false;
-            }
-            self.ask(Doubt::Quit(left));
-            return true;
+            return !self.may_quit();
         }
         if self.confirming() {
             return self.confirm_key(k);
@@ -2476,7 +2483,10 @@ impl App {
             return true;
         }
         match self.screen {
-            Screen::Home => self.home_key(k),
+            Screen::Home => {
+                self.home_key(k);
+                return !self.exits;
+            }
             Screen::Sessions(_) => self.sessions_key(k),
             Screen::Rewind(_) => self.rewind_key(k),
             Screen::Agents(_) => self.agents_key(k),
@@ -3068,6 +3078,7 @@ impl App {
             }
             Command::Update => done = self.open_update(),
             Command::Help => self.open_help(None),
+            Command::Exit => self.exits = self.may_quit(),
         }
         if done {
             self.written();
@@ -5882,6 +5893,23 @@ mod tests {
         assert_eq!(a.input.value(), "/compact ");
         press(&mut a, KeyCode::Enter);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Compact(None))) && a.input.value().is_empty());
+    }
+
+    /// As Ctrl+C does, and the command isn't kept as a draft.
+    #[test]
+    fn exit_quits() {
+        for typed in ["/exit", "/ex"] {
+            let (mut a, _rx) = app_with(Screen::Home);
+            type_text(&mut a, typed);
+            // Chosen in the list, it is filled in first.
+            if typed != "/exit" {
+                assert!(a.key(KeyEvent::from(KeyCode::Enter)) && a.input.value() == "/exit");
+            }
+            assert!(!a.key(KeyEvent::from(KeyCode::Enter)) && a.input.value().is_empty());
+        }
+        let (mut a, _rx) = app_with(Screen::Home);
+        type_text(&mut a, "/exit now");
+        assert!(a.key(KeyEvent::from(KeyCode::Enter)) && a.input.value() == "/exit now");
     }
 
     #[test]

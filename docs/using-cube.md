@@ -24,7 +24,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | Open settings or help | Press **Tab** for Settings or type `/help` for commands and keys. **Esc** goes back. |
 | Follow the model’s reasoning | Watch the end of **Activity** while Cube is thinking. See [Follow the model’s reasoning](#follow-the-models-reasoning). |
 | Pause or resume | Press **Esc** on the main screen or use the [desktop shortcut](privacy.md#pause-or-take-over). |
-| Quit | Press **Ctrl+C**. If Cube asks about commands left running, review the list: **y** stops them, **l** leaves them running and **n** cancels. |
+| Quit | Press **Ctrl+C** or type `/exit`. If Cube asks about commands left running, review the list: **y** stops them, **l** leaves them running and **n** cancels. |
 
 While it works, Cube can comment and carry on. Once a reply comes without a next step, it’s your turn: Cube gives the screen back and waits for your message. If you asked it to watch something or set a reminder, that goes on until it’s done. To stop one sooner, ask Cube to cancel it.
 

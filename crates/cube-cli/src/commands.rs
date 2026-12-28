@@ -15,6 +15,7 @@ pub enum Command {
     Model,
     Update,
     Help,
+    Exit,
 }
 
 /// A command as you type it.
@@ -39,6 +40,7 @@ pub const COMMANDS: &[Entry] = &[
     Entry { command: Command::Model, name: "model", takes: None, about: "Choose the model" },
     Entry { command: Command::Update, name: "update", takes: None, about: "Install a newer version, if there is one" },
     Entry { command: Command::Help, name: "help", takes: None, about: "Commands and keys" },
+    Entry { command: Command::Exit, name: "exit", takes: None, about: "Quit Cube" },
 ];
 
 impl Entry {
