@@ -96,7 +96,7 @@ Before the first message, use `/cd` to choose a [work folder](shell-access.md#ch
 
 ## Use background agents
 
-You can ask Cube to divide a job among up to four background agents. For example, ask one to summarize a folder of notes while another checks a draft against a checklist.
+You can ask Cube to divide a job among background agents. For example, ask one to summarize a folder of notes while another checks a draft against a checklist. Cube decides how many to start, up to 128 at once. More agents can cost more, so if you want fewer, say so in your message: “Use at most three agents.”
 
 1. Press **Tab** and open **Tools**. Turn on **agents** with **Enter**.
 2. Give the agents something they can use. Enable [shell](shell-access.md) for files and commands. For desktop work, enable **computer** and choose **Auto window** or **Displays** under **Capture scope**. With **Active window**, only the main Cube can use the screen.

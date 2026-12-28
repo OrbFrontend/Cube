@@ -65,8 +65,9 @@ pub(crate) fn ours(name: &str) -> bool {
     matches!(name, START | STOP | MESSAGE)
 }
 
-/// Agents that run at once.
-const AT_ONCE: usize = 4;
+/// Agents that run at once: a stop for a runaway, not a target. How many a
+/// job needs is for the main agent to judge, or for the user to say.
+const AT_ONCE: usize = 128;
 /// Turns until an agent has to report. `message` gives it as many again.
 const TURNS: usize = 80;
 /// The part of the hourly budget they may spend: the rest is there for the
