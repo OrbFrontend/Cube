@@ -59,36 +59,20 @@ static WORK_PLACE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 /// own: with one file, allowing Cube in one terminal made KDE ask again in the
 /// other, every time. A launcher without an app unit (ssh) uses the plain name.
 fn token_file(input: bool) -> std::path::PathBuf {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    match launcher(&cgroup) {
-        Some(app) => shared_token_file(input).with_file_name(format!("{}-{app}", token_name(input))),
-        None => shared_token_file(input),
-    }
-}
-
-fn token_name(input: bool) -> &'static str {
     // The RemoteDesktop name predates screen capture through it: kept, so an
     // existing grant still restores silently.
-    if input { "remote-desktop-token" } else { "screencast-token" }
+    let name = if input { "remote-desktop-token" } else { "screencast-token" };
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    portal::state_dir().join(launcher(&cgroup).map_or(name.into(), |app| format!("{name}-{app}")))
 }
 
-/// Where older versions kept the one token, for every launcher.
-fn shared_token_file(input: bool) -> std::path::PathBuf {
-    portal::state_dir().join(token_name(input))
-}
-
-/// This launcher's token, else the shared one (perhaps this launcher's grant
-/// from an older version; if it is another's, the desktop just asks).
 fn saved_token(input: bool) -> Option<String> {
-    [token_file(input), shared_token_file(input)]
-        .iter()
-        .find_map(|f| std::fs::read_to_string(f).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
+    std::fs::read_to_string(token_file(input)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// Ask again next time. The shared one goes too, or it would be restored instead.
+/// Ask again next time.
 fn forget_token(input: bool) {
     let _ = std::fs::remove_file(token_file(input));
-    let _ = std::fs::remove_file(shared_token_file(input));
 }
 
 /// The app whose systemd unit this process is in, from `/proc/self/cgroup`:

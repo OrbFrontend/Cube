@@ -62,9 +62,6 @@ pub const KNOWN: [Preset; 4] = [
 
 pub const DEFAULT_ENDPOINT: &str = PRESETS[0].url;
 
-/// The default endpoint of older Cubes, which their configs don't name.
-pub const OLD_DEFAULT_ENDPOINT: &str = KNOWN[0].url;
-
 /// The provider an endpoint URL belongs to, by host, offered or not.
 pub fn preset(url: &str) -> Option<Preset> {
     let host = split(url.trim()).map(|u| u.host.to_ascii_lowercase())?;

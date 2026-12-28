@@ -1338,9 +1338,6 @@ impl Link {
     /// there is one: a new one.
     pub(crate) fn open(&self, cfg: &Config, start: &Start) {
         let root = &start.root;
-        if cfg.save_sessions {
-            self.import_older(cfg, root);
-        }
         let id = match &start.session {
             Session::New => None,
             Session::Id(id) => Some(id.clone()),
@@ -1459,27 +1456,6 @@ impl Link {
         if let Some(mut p) = self.parked.lock().unwrap().take() {
             let whole = p.transcript.checkpoint();
             self.store(|s| s.close(&whole, p.state));
-        }
-    }
-
-    /// What Cube kept before it had sessions becomes one, once.
-    fn import_older(&self, cfg: &Config, root: &std::path::Path) {
-        // Beside the sessions: the settings folder.
-        let dir = root.parent().unwrap_or(root);
-        let mut older = match crate::config::older(dir) {
-            Some(o) => o,
-            None if sessions::last(root).is_some() => return,
-            // From an older config still: its brief is the first thing you said.
-            None => {
-                let said = cfg.legacy_brief.iter().filter(|b| !b.trim().is_empty()).map(|b| (clock(), b.trim().to_string())).collect();
-                crate::config::Older { said, ended: None, at: now_ms() }
-            }
-        };
-        older.said.drain(..older.said.len().saturating_sub(USER_KEPT));
-        let imported = if older.said.is_empty() { Ok(()) } else { sessions::import(root, &older.said, older.ended, older.at).map(drop) };
-        match imported {
-            Ok(()) => crate::config::remove_older(dir),
-            Err(e) => self.log(Kind::Error, format!("Couldn’t make a session of your earlier messages: {e}. They stay in said.json.")),
         }
     }
 
@@ -5653,7 +5629,7 @@ mod tests {
 
     /// Lacks only a key: the endpoint has a usual model.
     fn no_model() -> Config {
-        Config { endpoint: cube_llm::route::OLD_DEFAULT_ENDPOINT.into(), settings_only: true, ..Config::default() }
+        Config { endpoint: cube_llm::route::KNOWN[0].url.into(), settings_only: true, ..Config::default() }
     }
 
     fn engine(link: &Link) -> Engine<'_> {
@@ -7385,18 +7361,6 @@ mod tests {
         let (h2, link2) = started(&root, Session::Id(a.0.clone()));
         let e2 = engine(&link2);
         assert_eq!((h2.session(), said_texts(&e2)), (a, vec!["read my mail".to_string()]));
-    }
-
-    #[test]
-    fn an_older_cubes_files_go_once_they_are_a_session() {
-        let root = Temp::new("ambient-older");
-        let dir = root.parent().unwrap();
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("said.json"), r#"[["14:02:11","watch my mail"]]"#).unwrap();
-        std::fs::write(dir.join("ended.json"), r#""all read""#).unwrap();
-        cube!(root, h, link, e, Last);
-        assert_eq!((e.ended.as_deref(), e.said().len(), e.transcript.head.as_str()), (Some("all read"), 1, "Earlier, the user said:\n[14:02:11] watch my mail"));
-        assert!(!dir.join("said.json").exists() && !dir.join("ended.json").exists());
     }
 
     #[test]

@@ -48,9 +48,6 @@ pub struct Config {
     /// A key for each endpoint, by URL. None for the one in use: read from
     /// its usual environment variable (`OPENROUTER_API_KEY`, …), else `CUBE_API_KEY`.
     pub api_keys: BTreeMap<String, String>,
-    /// Older configs: one key for whichever endpoint was in use.
-    #[serde(rename = "api_key", skip_serializing)]
-    pub legacy_api_key: Option<String>,
     /// The model for each endpoint, by URL. None for the one in use: `CUBE_MODEL`,
     /// else the provider's usual one (`route::preset`), else you choose.
     pub models: BTreeMap<String, String>,
@@ -60,9 +57,6 @@ pub struct Config {
     /// in use: the same as Cube's if that is there too, else the provider's
     /// usual one.
     pub agent_models: BTreeMap<String, String>,
-    /// Older configs: one model for whichever endpoint was in use.
-    #[serde(rename = "model", skip_serializing)]
-    pub legacy_model: Option<String>,
     /// Request options by endpoint, then model: only those that differ from Cube's.
     pub request_options: OptionsBy,
     /// The background agents': only those that differ from `request_options`.
@@ -74,15 +68,9 @@ pub struct Config {
     /// What Cube looks at, and whether it may change windows itself.
     #[serde(rename = "capture_scope")]
     pub scope: crate::agent::Scope,
-    /// Older configs: `true` meant whole displays.
-    #[serde(rename = "whole_screen", skip_serializing)]
-    pub legacy_whole_screen: Option<bool>,
     /// Always-on tools turned on or off, by name: only those that differ
     /// from `TOOLS`. One that's on is in the model's schema and allowed.
     pub tools: BTreeMap<String, bool>,
-    /// Older configs: the shell tool's switch.
-    #[serde(rename = "code_tools", skip_serializing)]
-    pub legacy_shell: Option<bool>,
     /// Ask before each shell command where not all they do can be limited
     /// (Windows). Elsewhere `shell_access` alone says what is asked about.
     pub ask_commands: bool,
@@ -90,9 +78,6 @@ pub struct Config {
     pub shell_access: crate::access::Levels,
     /// What is open to them besides.
     pub shell_also: crate::access::Also,
-    /// Older configs: standing instructions, now the first thing you said.
-    #[serde(rename = "brief", skip_serializing)]
-    pub legacy_brief: Option<String>,
     /// Act only after this many seconds without a click, key or scroll from you.
     pub quiet_secs: f64,
     /// Look no more often than this, except right after a step of Cube's that worked.
@@ -136,23 +121,18 @@ impl Default for Config {
             endpoint: String::new(),
             added_endpoints: Vec::new(),
             api_keys: BTreeMap::new(),
-            legacy_api_key: None,
             models: BTreeMap::new(),
             agent_endpoint: String::new(),
             agent_models: BTreeMap::new(),
-            legacy_model: None,
             request_options: BTreeMap::new(),
             agent_options: BTreeMap::new(),
             allow_cursor: false,
             human_cursor: false,
             scope: Default::default(),
-            legacy_whole_screen: None,
             tools: BTreeMap::new(),
-            legacy_shell: None,
             ask_commands: true,
             shell_access: Default::default(),
             shell_also: Default::default(),
-            legacy_brief: None,
             quiet_secs: 1.5,
             min_look_secs: 3.0,
             busy_look_secs: 30.0,
@@ -527,29 +507,7 @@ impl Config {
     }
 
     pub(crate) fn parse(json: &[u8]) -> Option<Self> {
-        let mut c: Self = serde_json::from_slice(json).ok()?;
-        // Before the default endpoint changed: a key or model saved with none
-        // named was for the old one, and must not go to the new one.
-        let old = route::OLD_DEFAULT_ENDPOINT;
-        let used = c.legacy_api_key.is_some() || c.legacy_model.is_some() || c.api_keys.contains_key(old) || c.models.contains_key(old);
-        if used && set(&c.endpoint).is_none() && env("CUBE_LLM_URL").is_none() {
-            c.set_endpoint(Role::Cube, old);
-        }
-        if let Some(k) = c.legacy_api_key.take().filter(|k| !k.trim().is_empty()) {
-            let e = c.endpoint();
-            c.api_keys.entry(e).or_insert(k);
-        }
-        if let Some(m) = c.legacy_model.take().filter(|m| !m.trim().is_empty()) {
-            let e = c.endpoint();
-            c.models.entry(e).or_insert_with(|| m.trim().into());
-        }
-        if let Some(on) = c.legacy_shell.take() {
-            c.set_tool(crate::tools::NAME, c.tools.get(crate::tools::NAME).copied().unwrap_or(on));
-        }
-        if c.legacy_whole_screen.take() == Some(true) {
-            c.scope = crate::agent::Scope::Displays;
-        }
-        Some(c)
+        serde_json::from_slice(json).ok()
     }
 
     /// Save what changed since `before`, as this Cube last read or saved it.
@@ -625,32 +583,6 @@ impl Config {
 
 /// What you told Cube, oldest first: (HH:MM:SS, text). Kept across restarts.
 pub type Said = Vec<(String, String)>;
-
-/// What Cube kept before it had sessions: what you told it, why the model
-/// ended the conversation if it did, and when that was saved (ms since 1970).
-pub(crate) struct Older {
-    pub said: Said,
-    pub ended: Option<String>,
-    pub at: u64,
-}
-
-fn older_paths(dir: &std::path::Path) -> [PathBuf; 2] {
-    ["said.json", "ended.json"].map(|f| dir.join(f))
-}
-
-/// What is in `dir` from an older Cube: None when there is nothing, or no more.
-pub(crate) fn older(dir: &std::path::Path) -> Option<Older> {
-    let [said, ended] = older_paths(dir);
-    let at = std::fs::metadata(&said).and_then(|m| m.modified()).map(crate::clock::ms_of).ok()?;
-    let said = serde_json::from_slice(&std::fs::read(said).ok()?).ok()?;
-    let ended = std::fs::read(ended).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    Some(Older { said, ended, at })
-}
-
-/// A session has it all now.
-pub(crate) fn remove_older(dir: &std::path::Path) {
-    older_paths(dir).iter().for_each(|p| _ = std::fs::remove_file(p));
-}
 
 /// Debug mode: what the model was shown and what it answered is kept after
 /// every model call (`agent::save_look`). On in builds from source; off in
@@ -849,20 +781,16 @@ mod tests {
         let asks = |json: &[u8]| Config::parse(json).unwrap().access(Default::default()).asks_always();
         let some = !crate::access::all_limited();
         assert_eq!(asks(b"{}"), some);
-        assert_eq!(asks(br#"{"ask_before": "never"}"#), some, "an older Cube's setting, for more than commands");
         assert!(!asks(br#"{"ask_commands": false}"#));
     }
 
     #[test]
-    fn capture_scope_reads_old_and_new_configs() {
+    fn capture_scope_is_kept() {
         use crate::agent::Scope;
         assert_eq!(Config::parse(b"{}").unwrap().scope, Scope::Window);
-        assert_eq!(Config::parse(br#"{"whole_screen": false}"#).unwrap().scope, Scope::Window);
-        assert_eq!(Config::parse(br#"{"whole_screen": true}"#).unwrap().scope, Scope::Displays);
         for scope in Scope::ALL {
             let c = Config { scope, ..Config::default() };
             let json = serde_json::to_string(&c).unwrap();
-            assert!(!json.contains("whole_screen"), "{json}");
             assert_eq!(Config::parse(json.as_bytes()).unwrap(), c);
         }
         assert_eq!(Config::parse(br#"{"capture_scope": "auto"}"#).unwrap().scope, Scope::Auto);
@@ -918,24 +846,6 @@ mod tests {
         }
     }
 
-    /// What was saved for the default endpoint of older Cubes stays there.
-    #[test]
-    fn the_old_default_endpoint_keeps_its_setup() {
-        if std::env::var_os("CUBE_LLM_URL").is_some() {
-            return;
-        }
-        let old = route::OLD_DEFAULT_ENDPOINT;
-        let c = Config::parse(br#"{"api_key": "sk-old", "model": "x/y"}"#).unwrap();
-        assert_eq!((c.endpoint.as_str(), c.api_key().0.as_str(), c.model().as_str()), (old, "sk-old", "x/y"));
-        assert_eq!((c.added_endpoints.as_slice(), c.api_keys.len()), (&[old.to_string()][..], 1));
-        let json = serde_json::json!({"endpoint": "", "api_keys": {old: "sk-old"}}).to_string();
-        assert_eq!(Config::parse(json.as_bytes()).unwrap().endpoint, old);
-        // Another endpoint stays the one in use; nothing saved: the new default.
-        let json = serde_json::json!({"endpoint": "http://gpu-box:9000/v1", "api_keys": {old: "sk-old"}}).to_string();
-        assert_eq!(Config::parse(json.as_bytes()).unwrap().endpoint, "http://gpu-box:9000/v1");
-        assert_eq!(Config::parse(b"{}").unwrap().endpoint(), route::DEFAULT_ENDPOINT);
-    }
-
     #[test]
     fn settings_only_ignores_the_environment() {
         // Whatever this shell has set, none of it counts.
@@ -971,10 +881,6 @@ mod tests {
         c.set_endpoint(Role::Cube, a);
         c.set_key(Role::Cube, " ");
         assert!(c.api_keys.is_empty());
-        // An older config's one key goes to the endpoint it was used with.
-        let old = Config::parse(br#"{"endpoint": "https://api.anthropic.com/v1/messages", "api_key": "sk-old"}"#).unwrap();
-        assert_eq!(old.api_keys.get("https://api.anthropic.com/v1/messages").map(String::as_str), Some("sk-old"));
-        assert!(!serde_json::to_string(&old).unwrap().contains(r#""api_key""#));
     }
 
     #[test]
@@ -1002,10 +908,6 @@ mod tests {
         c.set_model(Role::Cube, "local/m");
         c.delete_endpoint(Role::Cube).unwrap();
         assert!(!c.models.contains_key("http://gpu-box:9000/v1"));
-        // An older config's one model goes to the endpoint it was used with.
-        let old = Config::parse(br#"{"endpoint": "http://localhost:11434/v1", "model": "qwen"}"#).unwrap();
-        assert_eq!(old.models.get("http://localhost:11434/v1").map(String::as_str), Some("qwen"));
-        assert!(!serde_json::to_string(&old).unwrap().contains(r#""model""#));
     }
 
     #[test]
@@ -1035,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_keep_only_changes_and_read_the_old_shell_switch() {
+    fn tools_keep_only_changes() {
         let mut c = Config::default();
         assert_eq!(c.tools_on(), ["computer", "ask", "idle"]);
         c.set_tool("idle", false);
@@ -1043,22 +945,10 @@ mod tests {
         assert_eq!(c.tools_on(), ["computer", "ask", crate::tools::NAME]);
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["tools"], serde_json::json!({"idle": false, "shell": true}));
-        assert!(json.get("code_tools").is_none());
         assert_eq!(Config::parse(json.to_string().as_bytes()).unwrap(), c);
         c.set_tool("idle", true);
         c.set_tool(crate::tools::NAME, false);
         assert!(c.tools.is_empty());
-        // Older configs: the shell switch, unless tools already say.
-        assert!(Config::parse(br#"{"code_tools": true}"#).unwrap().tool_on(crate::tools::NAME));
-        assert!(!Config::parse(br#"{"code_tools": true, "tools": {"shell": false}}"#).unwrap().tool_on(crate::tools::NAME));
-        assert_eq!(Config::parse(br#"{"code_tools": false}"#).unwrap(), Config::default());
-    }
-
-    #[test]
-    fn old_brief_is_read_but_not_written() {
-        let c = Config::parse(br#"{"brief": "pick the kindest option"}"#).unwrap();
-        assert_eq!(c.legacy_brief.as_deref(), Some("pick the kindest option"));
-        assert!(!serde_json::to_string(&c).unwrap().contains("brief"));
     }
 
     #[test]

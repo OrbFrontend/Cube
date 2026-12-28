@@ -85,8 +85,6 @@ const TAKE_WITHIN: Duration = Duration::from_secs(15);
 const CHANGES: u64 = 1 << 20;
 /// After the title of a session that goes on from before a message in another.
 const REWOUND: &str = " (rewound)";
-/// The same, as titles saved by an older Cube have it.
-const REWOUND_BEFORE: &str = " · rewound";
 /// The longest title, in characters.
 const TITLE: usize = 80;
 /// Files counted in a session's folder at most.
@@ -364,7 +362,7 @@ fn title_of(text: &str) -> String {
 
 /// The title of a session that goes on from an earlier point of `title`'s.
 fn rewound(title: &str) -> String {
-    let title = title.strip_suffix(REWOUND).or(title.strip_suffix(REWOUND_BEFORE)).unwrap_or(title);
+    let title = title.strip_suffix(REWOUND).unwrap_or(title);
     let room = TITLE - REWOUND.chars().count();
     let title = if title.chars().count() <= room { title.into() } else { title.chars().take(room - 1).chain(['…']).collect::<String>() };
     title + REWOUND
@@ -1392,28 +1390,6 @@ fn remove(dir: &Path) -> std::io::Result<()> {
     first
 }
 
-/// Make a session of what an older Cube kept: the messages, and why the
-/// conversation ended. Its id, once it has been read back.
-pub(crate) fn import(root: &Path, said: &Said, ended: Option<String>, at: u64) -> Result<String, String> {
-    let mut store = Store::new(root, true);
-    let id = store.id.clone();
-    let first = said.first().map_or("", |(_, text)| text);
-    store.meta.title = title_of(first);
-    store.make();
-    let state = State { earlier: said.clone(), ended, closed: Some(at), ..State::default() };
-    store.checkpoint(&Transcript::new("", Ttl::Hour).checkpoint(), state.clone());
-    let trouble = store.trouble();
-    drop(store);
-    let back = trouble.map_or_else(|| load(&root.join(&id)), Err);
-    match back {
-        Ok(l) if l.damaged.is_none() && l.state == state => Ok(id),
-        r => {
-            let _ = fs::remove_dir_all(root.join(&id));
-            Err(r.err().unwrap_or_else(|| "it didn't read back the same".into()))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,7 +1403,6 @@ mod tests {
     fn a_rewound_title_says_so_once_and_fits() {
         assert_eq!(rewound("Mail"), "Mail (rewound)");
         assert_eq!(rewound(&rewound("Mail")), "Mail (rewound)");
-        assert_eq!(rewound("Mail · rewound"), "Mail (rewound)", "from a title an older Cube saved");
         let long = rewound(&title_of(&"x".repeat(200)));
         assert_eq!((long.chars().count(), long.ends_with("… (rewound)"), rewound(&long)), (TITLE, true, long.clone()));
     }
@@ -1802,19 +1777,5 @@ mod tests {
         for f in [CONTEXT, HISTORY, "meta.json", "lock"] {
             assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
         }
-    }
-
-    #[test]
-    fn an_older_cubes_messages_become_a_session() {
-        let root = Temp::new("cube-sessions-import");
-        let said = vec![("14:02:11".to_string(), "watch my mail".to_string()), ("14:03:00".into(), "and be brief".into())];
-        let id = import(&root, &said, Some("done".into()), 1_766_000_000_000).unwrap();
-        let (s, l) = Store::open(&root, &id, true).unwrap();
-        assert_eq!((s.title(), l.state.earlier, l.state.ended, l.state.closed), ("watch my mail", said.clone(), Some("done".into()), Some(1_766_000_000_000)));
-        drop(s);
-        assert_eq!(last(&root), Some(id));
-        let blocked = root.join("file");
-        fs::write(&blocked, "").unwrap();
-        assert!(import(&blocked, &said, None, 0).is_err());
     }
 }
