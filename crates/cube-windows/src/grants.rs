@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::fmt::{self, Display, Formatter};
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,8 @@ use std::time::Duration;
 use cube_frame::sandbox::{Place, Plan, Point, Rest, plain};
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
-    FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
 };
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, UNICODE_STRING};
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, PSECURITY_DESCRIPTOR, PSID, SetKernelObjectSecurity};
@@ -326,6 +327,28 @@ pub fn open_there(path: &Path) -> Result<File> {
     if at(&f)? == path { Ok(f) } else { Err(Error::new(ErrorKind::PermissionDenied, "it was replaced while it was opened")) }
 }
 
+/// The same, to change it as well.
+pub fn open_to_change(path: &Path) -> Result<File> {
+    let f = OpenOptions::new().read(true).write(true).open(path)?;
+    if at(&f)? == path { Ok(f) } else { Err(Error::new(ErrorKind::PermissionDenied, "it was replaced while it was opened")) }
+}
+
+/// Make the file at `path`, which has no links in it, and the folders on the
+/// way that aren't there: each in the handle of the one before it.
+pub fn create_there(path: &Path) -> Result<File> {
+    let up = path.ancestors().skip(1).find(|d| d.symlink_metadata().is_ok()).ok_or(ErrorKind::NotFound)?;
+    let mut names: Vec<Vec<u16>> = path.strip_prefix(up).map_err(Error::other)?.iter().map(|n| n.encode_wide().collect()).collect();
+    let name = names.pop().ok_or(ErrorKind::InvalidInput)?;
+    let mut dir = OwnedHandle::from(itself(up, FILE_LIST_DIRECTORY)?);
+    for n in names {
+        dir = named(&dir, &n, FILE_LIST_DIRECTORY, FILE_OPEN_IF, FILE_DIRECTORY_FILE)?;
+        if File::from(dir.try_clone()?).metadata()?.is_symlink() {
+            return Err(Error::new(ErrorKind::PermissionDenied, "a folder on the way is a link"));
+        }
+    }
+    named(&dir, &name, FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_CREATE, FILE_NON_DIRECTORY_FILE).map(File::from)
+}
+
 /// Where what `f` has open is.
 fn at(f: &File) -> Result<PathBuf> {
     let mut buf = vec![0u16; 1024];
@@ -342,15 +365,20 @@ fn at(f: &File) -> Result<PathBuf> {
 
 /// Open the entry `name` of the folder `dir`: the link, if it is one.
 fn child(dir: &OwnedHandle, name: &[u16], access: FILE_ACCESS_RIGHTS) -> Result<OwnedHandle> {
+    named(dir, name, access, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_NO_RECALL)
+}
+
+/// The same, or make it, as `how` says.
+fn named(dir: &OwnedHandle, name: &[u16], access: FILE_ACCESS_RIGHTS, how: NTCREATEFILE_CREATE_DISPOSITION, options: NTCREATEFILE_CREATE_OPTIONS) -> Result<OwnedHandle> {
     let bytes = size_of_val(name) as u16;
     let name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: windows::core::PWSTR(name.as_ptr() as *mut u16) };
     let what = OBJECT_ATTRIBUTES { Length: size_of::<OBJECT_ATTRIBUTES>() as u32, RootDirectory: raw(dir), ObjectName: &name, ..Default::default() };
     let mut h = HANDLE::default();
     let mut io = IO_STATUS_BLOCK::default();
-    let options = FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_NO_RECALL | FILE_SYNCHRONOUS_IO_NONALERT;
+    let options = options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
     // SAFETY: all it points to outlives the call, and the handle is ours alone.
     unsafe {
-        NtCreateFile(&mut h, access | SYNCHRONIZE, &what, &mut io, None, FILE_FLAGS_AND_ATTRIBUTES(0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, options, None, 0).ok()?;
+        NtCreateFile(&mut h, access | SYNCHRONIZE, &what, &mut io, None, FILE_FLAGS_AND_ATTRIBUTES(0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, how, options, None, 0).ok()?;
         Ok(OwnedHandle::from_raw_handle(h.0))
     }
 }

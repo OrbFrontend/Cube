@@ -411,6 +411,14 @@ pub(crate) fn note_view(transcript: &mut Transcript, viewed: Result<(String, Arc
     (summary, picture)
 }
 
+/// The same of a change to a file.
+pub(crate) fn note_edit(transcript: &mut Transcript, guard: &crate::security::Guard, edited: &crate::edit::Edited) {
+    transcript.note(guard.scrub(&edited.summary).0);
+    if edited.declined {
+        transcript.note_user("Approval did not come through. Do not make this change, by a command either.");
+    }
+}
+
 /// What the model reads of a command that ran.
 pub(crate) fn shell_lines(guard: &crate::security::Guard, summary: String, ran: crate::tools::Ran, tools: Option<&mut crate::tools::Tools>) -> Vec<String> {
     let mut hit: Vec<String> = vec![];
@@ -2750,7 +2758,8 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let (system, mut tools) = (system(ctx.opts.scope == Scope::Displays), tools(ctx.opts.scope == Scope::Displays));
     if let Some(t) = &ctx.opts.code {
-        tools.as_array_mut().expect("a list of tools").extend([crate::tools::schema(t.folder(), &t.workdir, &t.access), crate::tools::view_schema()]);
+        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir, &t.access));
+        tools.as_array_mut().expect("a list of tools").extend(crate::tools::beside_shell(&t.access));
     }
     let frame = ctx.capture()?;
     let mut t = Task {
@@ -3056,6 +3065,19 @@ impl Task<'_> {
                 let digest = result.as_ref().map(|r| r.digest());
                 note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                 return self.after_shell(&call, digest, took);
+            }
+            crate::edit::EDIT if self.ctx.opts.code.is_some() => {
+                self.acted = turn;
+                let console = self.ctx.console.clone();
+                let quiet = std::cell::Cell::new(self.quiet_since);
+                let mut edited = self.ctx.prepare_shell().edit(&call.args, &approval(&*console, &quiet));
+                self.quiet_since = quiet.get();
+                let entry = json!({"ts": now_secs(), "turn": turn, "tool": call.name, "path": edited.path, "summary": edited.summary});
+                for e in crate::ambient::edit_log(entry, &mut edited) {
+                    say!(self.ctx.console, "turn {turn}: {}", e.text);
+                }
+                note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
+                return self.after_shell(&call, edited.summary, Duration::ZERO);
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
                 let console = self.ctx.console.clone();

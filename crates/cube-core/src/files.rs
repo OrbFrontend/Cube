@@ -4,6 +4,10 @@
 //! touches hundreds, so a few are named and the rest counted by folder; a
 //! line opens to the list. A file that was only read is left out of the line
 //! when the command names it: you have just read that.
+//!
+//! The edits come with what changed in each (`diff`); all else is paths only.
+//! Without a repository nothing says what is a build's or a package manager's,
+//! so there, more than a few files are only counted.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -16,6 +20,7 @@ use platform::files::Touched;
 use platform::sandbox::Plan;
 use serde_json::{Value, json};
 
+use crate::diff::{self, Edits, FileDiff, Room, State, What};
 use crate::tools::visible;
 
 /// Names or folders in a row, for each thing done.
@@ -24,11 +29,17 @@ const SHOWN: usize = 3;
 const LISTED: usize = 200;
 /// Paths in the audit log, for each thing done: it holds 1 MB.
 const LOGGED: usize = 50;
+/// Files that are compared where no repository says which are the project's.
+const FEW: usize = 5;
+/// Bytes of files read and compared after one command.
+const COMPARED: usize = 16 << 20;
 
 #[derive(Debug)]
 pub struct Files {
     /// What it changed in the project. None when that is nothing.
     pub edits: Option<Shown>,
+    /// The same, line by line. None when nothing is to be said of it.
+    pub diff: Option<Edits>,
     /// All else it touched.
     pub rest: Option<Shown>,
     /// For the audit log.
@@ -79,18 +90,34 @@ impl Files {
     /// `held`: the work folder of a command that was held to a plan, and the
     /// plan of one without needs. That folder is then the only repository to
     /// ask git about, and git is held to the plan. None: git is asked about the
-    /// repository around `folder`.
-    pub fn new(touched: Result<Touched, String>, cmd: &str, folder: &Path, held: Option<(&Path, &Plan)>) -> Self {
-        let home = std::env::home_dir().filter(|h| h.parent().is_some());
-        Self::of(touched, cmd, folder, home.as_deref(), held)
+    /// repository around `folder`. `temporary`: whether a path is the session's
+    /// own, for temporary files: those aren't compared.
+    pub fn new(touched: Result<Touched, String>, cmd: &str, folder: &Path, held: Option<(&Path, &Plan)>, temporary: &dyn Fn(&Path) -> bool) -> Self {
+        Self::of(touched, cmd, folder, home().as_deref(), held, temporary)
     }
 
-    fn of(touched: Result<Touched, String>, cmd: &str, folder: &Path, home: Option<&Path>, held: Option<(&Path, &Plan)>) -> Self {
+    /// The same for one file that Cube changed itself for the model (`edit`):
+    /// always an edit, wherever it is.
+    pub(crate) fn edited(path: &Path, old: Option<&[u8]>, new: &[u8], folder: &Path) -> Self {
+        let before = old.map_or(State::Absent, State::Bytes);
+        let what = if old.is_some() { What::Changed } else { What::Created };
+        let d = FileDiff::new(path, what, &before, &State::Bytes(new), None, true, &mut Room::new());
+        let mut edits = Draft::default();
+        edits.add(what.label(), vec![(path.into(), d.lines)], None, &|p| short(p, folder, home().as_deref()));
+        if old.is_none() && path.file_name().is_some_and(|n| n == "AGENTS.md") {
+            edits.parts.push(FOLLOWED.into());
+        }
+        let log = json!({what.label(): [path.display().to_string()]});
+        Self { edits: edits.shown(), diff: Some(Edits { files: vec![d], more: 0 }), rest: None, log }
+    }
+
+    fn of(mut touched: Result<Touched, String>, cmd: &str, folder: &Path, home: Option<&Path>, held: Option<(&Path, &Plan)>, temporary: &dyn Fn(&Path) -> bool) -> Self {
+        let texts = touched.as_mut().map(|t| std::mem::take(&mut t.texts)).unwrap_or_default();
         let t = match touched {
             Ok(t) => t,
             Err(why) => {
                 let rest = Some(Shown { line: format!("files not recorded: {why}"), list: None });
-                return Self { edits: None, rest, log: json!({"not_recorded": why}) };
+                return Self { edits: None, diff: None, rest, log: json!({"not_recorded": why}) };
             }
         };
         let changes = t.changed.iter().map(|(p, _)| p).chain(&t.created).chain(&t.deleted);
@@ -100,6 +127,9 @@ impl Files {
         let bare = |paths: Vec<PathBuf>| paths.into_iter().map(|p| (p, None)).collect::<Vec<Item>>();
         let (mut edits, mut rest, mut log) = (Draft::default(), Draft::default(), serde_json::Map::new());
         let (mut quiet_changes, mut unlisted) = (0, t.missed);
+        let ours = |p: &PathBuf| !is_quiet(p, home) && project.has(p) && !is_folder(p);
+        let edited = t.changed.iter().map(|(p, _)| p).chain(&t.created).chain(&t.deleted).filter(|p| ours(p)).count();
+        let mut compared = Compared { texts, few: project.repository || edited <= FEW, left: COMPARED, room: Room::new(), out: Edits::default() };
         for (what, items) in [("changed", t.changed), ("created", bare(t.created)), ("deleted", bare(t.deleted)), ("read", bare(t.read))] {
             let read = what == "read";
             let (quiet, items): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|(p, _)| is_quiet(p, home) || read && is_git_config(p, home));
@@ -114,11 +144,17 @@ impl Files {
             // Edits first: the audit log takes only so many.
             let paths: Vec<String> = ours.iter().chain(&others).take(LOGGED).map(|(p, _)| p.display().to_string()).collect();
             log.insert(what.into(), json!(paths));
+            let ours = match what {
+                "changed" => compared.all(What::Changed, ours, temporary),
+                "created" => compared.all(What::Created, ours, temporary),
+                "deleted" => compared.all(What::Deleted, ours, temporary),
+                _ => ours,
+            };
             edits.add(what, ours, None, &short);
             rest.add(what, others, read.then_some(cmd), &short);
         }
         if instructions {
-            edits.parts.push("a new AGENTS.md is followed in later sessions".into());
+            edits.parts.push(FOLLOWED.into());
         }
         if quiet_changes > 0 {
             rest.parts.push(format!("{quiet_changes} changed in .git and caches"));
@@ -129,8 +165,85 @@ impl Files {
         if unlisted > 0 {
             log.insert("unlisted".into(), json!(unlisted));
         }
-        Self { edits: edits.shown(), rest: rest.shown(), log: Value::Object(log) }
+        let diff = Some(compared.out).filter(|e| !e.files.is_empty());
+        Self { edits: edits.shown(), diff, rest: rest.shown(), log: Value::Object(log) }
     }
+}
+
+const FOLLOWED: &str = "a new AGENTS.md is followed in later sessions";
+
+fn home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.parent().is_some())
+}
+
+/// Whether `Touched` has it as a folder.
+fn is_folder(p: &Path) -> bool {
+    p.as_os_str().as_encoded_bytes().ends_with(b"/")
+}
+
+/// The edits, compared one after the other for as long as there is room.
+struct Compared {
+    texts: BTreeMap<PathBuf, (Vec<u8>, Vec<u8>)>,
+    /// They are few enough, or a repository says that they are the project's.
+    few: bool,
+    /// Of `COMPARED`.
+    left: usize,
+    room: Room,
+    out: Edits,
+}
+
+impl Compared {
+    /// Compare `items`, and count their lines where that wasn't done.
+    fn all(&mut self, what: What, items: Vec<Item>, temporary: &dyn Fn(&Path) -> bool) -> Vec<Item> {
+        items.into_iter().map(|(path, counted)| {
+            if is_folder(&path) || temporary(&path) {
+                return (path, counted);
+            }
+            if self.out.files.len() >= LISTED {
+                self.out.more += 1;
+                return (path, counted);
+            }
+            let d = self.one(&path, what, counted);
+            let lines = d.lines.or(counted);
+            self.out.files.push(d);
+            (path, lines)
+        }).collect()
+    }
+
+    fn one(&mut self, path: &Path, what: What, counted: Option<(usize, usize)>) -> FileDiff {
+        const MANY: &str = "not shown, as many files changed";
+        if !self.few {
+            return FileDiff::named(path, what, counted, MANY);
+        }
+        let texts = match what {
+            What::Created => match created(path) {
+                Some(text) => Some((vec![], text)),
+                None => return FileDiff::named(path, what, counted, "not a file that can be shown"),
+            },
+            _ => self.texts.remove(path),
+        };
+        let size = texts.as_ref().map_or(0, |(old, new)| old.len() + new.len());
+        if size > self.left {
+            return FileDiff::named(path, what, counted, MANY);
+        }
+        self.left -= size;
+        let (before, after) = match (&texts, what) {
+            (Some((_, new)), What::Created) => (State::Absent, State::Bytes(new)),
+            (Some((old, _)), What::Deleted) => (State::Bytes(old), State::Absent),
+            (Some((old, new)), What::Changed) => (State::Bytes(old), State::Bytes(new)),
+            (None, What::Deleted) => (State::Unknown, State::Absent),
+            (None, _) => (State::Unknown, State::Unknown),
+        };
+        FileDiff::new(path, what, &before, &after, counted, false, &mut self.room)
+    }
+}
+
+/// What is in a file that a command made, up to a byte more than is compared.
+/// None: it isn't a regular file any more, or closed to you.
+fn created(path: &Path) -> Option<Vec<u8>> {
+    let mut text = vec![];
+    crate::access::open_there(path).ok()?.take(diff::TEXT as u64 + 1).read_to_end(&mut text).ok()?;
+    Some(text)
 }
 
 /// Where a change is an edit you'd want to see: the repository the command
@@ -138,21 +251,24 @@ impl Files {
 /// a repository, or in a folder that is ignored itself, just that folder.
 struct Project<'a> {
     root: &'a Path,
+    /// It is a repository, and git said what it ignores.
+    repository: bool,
     ignored: HashSet<Vec<u8>>,
 }
 
 impl<'a> Project<'a> {
     /// The one `folder` is in, of which `changes` may be a part.
     fn of(folder: &'a Path, changes: &[&PathBuf], held: Option<(&Path, &Plan)>) -> Self {
-        let alone = Self { root: folder, ignored: HashSet::new() };
+        let alone = Self { root: folder, repository: false, ignored: HashSet::new() };
         let known = |d: &&Path| held.map_or_else(|| d.join(".git").exists(), |(w, _)| *d == w && d.join(".git").exists());
         let Some(root) = folder.ancestors().find(known) else { return alone };
         let inside: Vec<&Path> = changes.iter().map(|p| p.as_path()).filter(|p| p.starts_with(root)).collect();
         if inside.is_empty() {
             return alone;
         }
-        let ignored = ignored(root, &[&[folder], &inside[..]].concat(), held.map(|h| h.1)).unwrap_or_default();
-        if ignored.contains(folder.as_os_str().as_encoded_bytes()) { alone } else { Self { root, ignored } }
+        let ignored = ignored(root, &[&[folder], &inside[..]].concat(), held.map(|h| h.1));
+        let (repository, ignored) = (ignored.is_some(), ignored.unwrap_or_default());
+        if ignored.contains(folder.as_os_str().as_encoded_bytes()) { alone } else { Self { root, repository, ignored } }
     }
 
     fn has(&self, path: &Path) -> bool {
@@ -252,8 +368,12 @@ fn short(path: &Path, folder: &Path, home: Option<&Path>) -> String {
 
 /// A folder on one line, from home when it's in there.
 pub fn shown(folder: &Path) -> String {
-    let home = std::env::home_dir().filter(|h| h.parent().is_some());
-    folder_from(folder, home.as_deref())
+    folder_from(folder, home().as_deref())
+}
+
+/// A file of a `FileDiff` from the folder Cube works in, or from home.
+pub fn from_here(path: &str) -> String {
+    short(Path::new(path), &crate::tools::launched().unwrap_or_default(), home().as_deref())
 }
 
 fn folder_from(folder: &Path, home: Option<&Path>) -> String {
@@ -268,7 +388,7 @@ fn folder_from(folder: &Path, home: Option<&Path>) -> String {
 /// The lines added to and removed from all of them, if they were counted.
 fn lines(of: &[&Item]) -> String {
     let sum = of.iter().try_fold((0, 0), |sum, (_, n)| n.map(|n| (sum.0 + n.0, sum.1 + n.1)));
-    sum.map_or(String::new(), |(added, removed)| format!(" +{added} -{removed}"))
+    sum.map(diff::counts).filter(|s| !s.is_empty()).map_or(String::new(), |s| format!(" {s}"))
 }
 
 /// The deepest folder that holds all of them.
@@ -310,7 +430,7 @@ mod tests {
     }
 
     fn files(t: Touched) -> Files {
-        Files::of(Ok(t), "cd ~/work; cat a.rs $(ls x*)", Path::new("/h/me/work"), Some(Path::new("/h/me")), None)
+        Files::of(Ok(t), "cd ~/work; cat a.rs $(ls x*)", Path::new("/h/me/work"), Some(Path::new("/h/me")), None, &|_| false)
     }
 
     fn line(s: &Option<Shown>) -> &str {
@@ -324,7 +444,7 @@ mod tests {
             created: paths(&["/srv/a\nb", "/h/me/work/new/"]),
             ..Touched::default()
         });
-        assert_eq!((line(&f.edits), line(&f.rest)), ("changed old +1 -2 · created new/", "changed ~/bin · created /srv/a\\nb"));
+        assert_eq!((line(&f.edits), line(&f.rest)), ("changed old +1 −2 · created new/", "changed ~/bin · created /srv/a\\nb"));
         assert!(f.edits.unwrap().list.is_none(), "the line says it all");
         assert_eq!(f.log, json!({"changed": ["/h/me/work/old", "/h/me/bin"], "created": ["/h/me/work/new/", "/srv/a\nb"]}));
     }
@@ -345,10 +465,10 @@ mod tests {
         let read = (0..5).map(|i| format!("/h/me/repo/c{i}/lib.rs").into()).chain((0..5).map(|i| format!("/srv/x/{i}").into())).collect();
         let changed = (0..4).map(|i| (format!("/h/me/repo/src/{i}.rs").into(), Some((2, 1)))).collect();
         let f = files(Touched { changed, created, read, ..Touched::default() });
-        assert_eq!(line(&f.rest), "changed 4 in ~/repo/src/ +8 -4 · created ~/repo/src/new.rs, 60 in ~/repo/target/ · read 5 in ~/repo/, 5 in /srv/x/");
+        assert_eq!(line(&f.rest), "changed 4 in ~/repo/src/ +8 −4 · created ~/repo/src/new.rs, 60 in ~/repo/target/ · read 5 in ~/repo/, 5 in /srv/x/");
         let list = f.rest.unwrap().list.unwrap();
         assert_eq!(list.lines().count(), 75, "every file, when opened");
-        assert!(list.contains("changed ~/repo/src/2.rs +2 -1\n") && list.contains("read /srv/x/4"), "{list}");
+        assert!(list.contains("changed ~/repo/src/2.rs +2 −1\n") && list.contains("read /srv/x/4"), "{list}");
         assert_eq!(f.log["created"].as_array().unwrap().len() + f.log["unlisted"].as_u64().unwrap() as usize, 61, "none left out unsaid");
     }
 
@@ -378,6 +498,75 @@ mod tests {
         assert_eq!(line(&f.rest), "changed ~/.gitconfig");
     }
 
+    /// Only edits in the project are compared, and nothing is read of the rest.
+    #[test]
+    fn only_edits_have_a_diff() {
+        let repo = crate::testing::Temp::made("cube-diffs");
+        crate::testing::git(&repo, &["init", "-q"]);
+        for (at, text) in [(".gitignore", "target/\n"), ("new.rs", "fn new() {}\n"), ("target/out.rs", "fn built() {}\n"), ("Cargo.lock", "a\n"), (".git/index2", "x\n"), ("scratch.txt", "temporary\n")] {
+            crate::testing::write(&repo.join(at), text);
+        }
+        let repo = repo.canonicalize().unwrap();
+        let texts = |old: &str, new: &str| (old.as_bytes().to_vec(), new.as_bytes().to_vec());
+        let touched = Touched {
+            changed: vec![(repo.join("a.rs"), Some((1, 1))), (repo.join("Cargo.lock"), Some((1, 1))), (repo.join("target/b.rs"), Some((1, 1))), ("/elsewhere/c".into(), Some((1, 1)))],
+            created: ["new.rs", "target/out.rs", ".git/index2", "scratch.txt"].map(|p| repo.join(p)).to_vec(),
+            deleted: vec![repo.join("gone.rs")],
+            texts: [("a.rs", texts("a\n", "b\n")), ("Cargo.lock", texts("b\n", "a\n")), ("target/b.rs", texts("a\n", "b\n")), ("gone.rs", texts("x\ny\n", "")), ("/elsewhere/c", texts("a\n", "b\n"))].map(|(p, t)| (repo.join(p), t)).into(),
+            ..Touched::default()
+        };
+        let f = Files::of(Ok(touched), "make", &repo, None, None, &|p| p.ends_with("scratch.txt"));
+        let diff = f.diff.unwrap();
+        let seen: Vec<_> = diff.files.iter().map(|d| (d.path.rsplit('/').next().unwrap(), d.counts(), d.why.clone().unwrap_or_default(), d.text.lines().count())).collect();
+        let row = |p, c: &str, why: &str, n| (p, c.to_string(), why.to_string(), n);
+        assert_eq!(seen, [row("a.rs", "+1 −1", "", 3), row("Cargo.lock", "+1 −1", "lock file", 0), row("new.rs", "+1", "", 2), row("gone.rs", "−2", "", 3)]);
+        let line = f.edits.unwrap().line;
+        assert!(line.contains("created new.rs +1, scratch.txt") && line.contains("deleted gone.rs −2"), "{line}");
+        assert!(!f.rest.unwrap().line.contains('@'));
+    }
+
+    /// Like a checkout, or a formatter: one line, and a diff that ends.
+    #[test]
+    fn many_edits_stay_one_line_and_a_short_diff() {
+        let repo = crate::testing::Temp::made("cube-many");
+        crate::testing::git(&repo, &["init", "-q"]);
+        let repo = repo.canonicalize().unwrap();
+        let old: String = (0..400).map(|i| format!("{i}\n")).collect();
+        let paths: Vec<PathBuf> = (0..1_000).map(|i| repo.join(format!("src/{i}.rs"))).collect();
+        let touched = || Touched {
+            changed: paths.iter().map(|p| (p.clone(), Some((400, 400)))).collect(),
+            texts: paths.iter().map(|p| (p.clone(), (old.clone().into_bytes(), old.replace('\n', "!\n").into_bytes()))).collect(),
+            ..Touched::default()
+        };
+        let f = Files::of(Ok(touched()), "git checkout x", &repo, None, None, &|_| false);
+        assert_eq!(f.edits.unwrap().line, "changed 1000 in src/ +400000 −400000");
+        let diff = f.diff.unwrap();
+        assert_eq!((diff.files.len(), diff.more), (LISTED, 1_000 - LISTED));
+        let rows: usize = diff.files.iter().map(|d| d.text.lines().count()).sum();
+        assert!((600..=800).contains(&rows), "{rows}");
+        assert!(diff.files.iter().all(|d| d.lines == Some((400, 400)) && d.left_out().is_some()), "what is left out is said for each");
+        assert!(serde_json::to_string(&diff).unwrap().len() < 200_000);
+    }
+
+    /// Nothing says there what is a package manager's.
+    #[test]
+    fn without_a_repository_only_a_few_files_are_compared() {
+        let dir = crate::testing::Temp::made("cube-plain");
+        let dir = dir.canonicalize().unwrap();
+        assert!(!dir.ancestors().any(|d| d.join(".git").exists()), "this test needs a temporary folder outside a repository");
+        let made = |n: usize| {
+            let created: Vec<PathBuf> = (0..n).map(|i| dir.join(format!("node_modules/m{i}/index.js"))).collect();
+            created.iter().for_each(|p| crate::testing::write(p, "x\n"));
+            Files::of(Ok(Touched { created, ..Touched::default() }), "npm install", &dir, None, None, &|_| false)
+        };
+        assert!(made(FEW).diff.unwrap().files.iter().all(|d| d.text.contains("+x")));
+        let f = made(3_000);
+        let diff = f.diff.unwrap();
+        assert_eq!((diff.files.len(), diff.more), (LISTED, 3_000 - LISTED));
+        assert!(diff.files.iter().all(|d| d.text.is_empty() && d.left_out().unwrap().contains("many files")));
+        assert_eq!(f.edits.unwrap().line, "created 3000 in node_modules/");
+    }
+
     /// Edits to the code aren't lost among what a build and its temporary
     /// files bring, wherever in the repository the command worked.
     #[test]
@@ -390,11 +579,11 @@ mod tests {
         std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
         let build = || (0..60).map(|i| repo.join(format!("target/x/{i}"))).chain(["/elsewhere/t".into()]);
         let touched = || Touched { changed: vec![(repo.join("zoo.md"), Some((3, 1)))], created: build().chain([repo.join("src/new.rs")]).collect(), ..Touched::default() };
-        let seen = |from: &str| Files::of(Ok(touched()), "make", &repo.join(from), None, None);
+        let seen = |from: &str| Files::of(Ok(touched()), "make", &repo.join(from), None, None, &|_| false);
         let f = seen("");
-        assert_eq!((line(&f.edits), line(&f.rest)), ("changed zoo.md +3 -1 · created src/new.rs", "created /elsewhere/t, 60 in target/x/"));
+        assert_eq!((line(&f.edits), line(&f.rest)), ("changed zoo.md +3 −1 · created src/new.rs", "created /elsewhere/t, 60 in target/x/"));
         assert_eq!(f.log["created"][0], json!(repo.join("src/new.rs")), "kept in the audit log");
-        assert_eq!(line(&seen("src").edits), format!("changed {} +3 -1 · created new.rs", repo.join("zoo.md").display()));
+        assert_eq!(line(&seen("src").edits), format!("changed {} +3 −1 · created new.rs", repo.join("zoo.md").display()));
         assert_eq!(line(&seen("target/x").edits), "created 60 in ./", "it worked there");
     }
 }

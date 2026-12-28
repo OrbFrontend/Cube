@@ -19,6 +19,7 @@ Keep Cube running while you work. Turn on **Settings › Desktop notifications**
 | Use a suggestion | Press **→** in the empty message box after a reply. Edit the suggestion and press **Enter** to send it. |
 | Answer a question | Type the answer and press **Enter**. Press **Esc** to cancel the question. |
 | See more of an entry | Cube’s replies always show in full. Click any other entry that is cut, or select it with **↑**, to expand it. **Ctrl+O** copies the selected entry, a reply too. **PgUp** and **PgDn** scroll the activity log. |
+| See what changed in your files | Open an **edits** entry in **Activity**, or type `/diff`. See [Review file changes](#review-file-changes). |
 | Open settings or help | Press **Tab** for Settings or type `/help` for commands and keys. **Esc** goes back. |
 | Follow the model’s reasoning | Watch the end of **Activity** while Cube is thinking. See [Follow the model’s reasoning](#follow-the-models-reasoning). |
 | Pause or resume | Press **Esc** on the main screen or use the [desktop shortcut](privacy.md#pause-or-take-over). |
@@ -75,6 +76,23 @@ If nothing appears, the model may not be reasoning, or its provider may keep the
 ```json
 {"thinking": {"type": "adaptive", "display": "summarized"}}
 ```
+
+## Review file changes
+
+When Cube changes files in your project, **Activity** shows an **edits** entry with the lines added and removed, such as `changed src/main.rs +12 −3`. Click it, or select it with **↑**, to see the lines themselves: added in green, removed in red. **Ctrl+O** copies them.
+
+Type `/diff` to see all changes of this session in one place, by file, with those of background agents. Scroll with **↑**, **↓**, **PgUp** and **PgDn**, and press **Esc** to go back. A file that is back to how it was before Cube changed it is left out. `/diff` shows each change Cube saw being made, so changes you had already made before the session aren’t in it.
+
+What you see depends on how the file was changed:
+
+- **With Cube’s edit tool:** always shown, on every system, also for files outside the project.
+- **By a shell command:** Linux only. On macOS and Windows, Cube can’t see which files a command changes, so check with a tool such as `git diff`. Changes you or another program make to the same file while the command runs can show up too.
+
+Commands’ changes are shown only for files in the project. What Git ignores, such as build output, is left out. Without a Git repository, Cube can’t tell your files from downloaded ones, so if a command changes more than five files, you only see their names and counts.
+
+Some files show their name and why there are no lines: binary files, files over 1 MB, files that usually hold secrets, such as `.env`, and, after commands, lock files, minified and generated code. Long diffs stop after 200 lines per file and 800 per command, and say how many changed lines are left out.
+
+If sessions are saved, these lines are saved with them. See [Manage saved data](privacy.md#manage-saved-data).
 
 ## Speak to Cube
 

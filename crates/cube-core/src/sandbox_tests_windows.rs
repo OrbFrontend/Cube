@@ -429,3 +429,28 @@ fn one_question_for_the_command_and_its_needs() {
     let q = questions.borrow();
     assert!(matches!(&q[..], [(ApprovalScope::ShellCommand, first), (ApprovalScope::Access, _)] if first.starts_with("Run this shell command?")));
 }
+
+/// The edit tool changes what a command could, and asks where one would.
+#[test]
+fn edits_follow_the_same_rules() {
+    let w = World::new("edits");
+    let mut t = w.tools();
+    let never = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
+    let edit = |p: PathBuf, old: &str| json!({"path": p, "edits": [{"old": old, "new": "x"}]});
+    assert!(t.edit(&json!({"path": "src/main.rs", "edits": [{"old": "{}", "new": "{ run() }"}]}), &never).files.is_some());
+    assert!(t.edit(&json!({"path": r"a\b\new.rs", "content": "mod x;"}), &never).files.is_some());
+    assert_eq!(std::fs::read_to_string(w.project().join(r"a\b\new.rs")).unwrap(), "mod x;");
+    // Elsewhere, also by a link and in other letter case.
+    junction(&w.project().join("docs"), &w.home.join("Documents"));
+    for path in [w.home.join("Documents/letter.txt"), w.project().join("docs/letter.txt"), w.project().join("DOCS/LETTER.TXT")] {
+        let asked = RefCell::new(String::new());
+        assert!(t.edit(&edit(path, "dear"), &|_, q| { asked.replace(q.into()); 'n' }).declined);
+        assert!(asked.borrow().contains("letter.txt"), "{asked:?}");
+    }
+    assert_eq!(std::fs::read_to_string(w.home.join("Documents/letter.txt")).unwrap(), "dear decoy");
+    assert!(t.edit(&edit(w.home.join(SETTINGS).join("config.json"), "decoy"), &never).summary.contains("always closed"));
+    // A folder swapped for a link after it was looked at.
+    assert!(crate::access::open_to_change(&w.project().join(r"docs\letter.txt"), None).is_err());
+    assert!(crate::access::create_there(&w.project().join(r"docs\new.txt")).is_err());
+    assert!(!w.home.join(r"Documents\new.txt").exists());
+}

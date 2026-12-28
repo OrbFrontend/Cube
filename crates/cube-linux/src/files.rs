@@ -452,7 +452,12 @@ impl Log {
             match (&before.stamp, &after) {
                 (None, None) => {}
                 (None, Some(_)) => t.created.push(folder(path, &after)),
-                (Some(_), None) => t.deleted.push(folder(path, &before.stamp)),
+                (Some(_), None) => {
+                    if let Some(text) = before.text {
+                        t.texts.insert(path.clone(), (text, vec![]));
+                    }
+                    t.deleted.push(folder(path, &before.stamp));
+                }
                 (Some(b), Some(a)) => {
                     let new = after.as_ref().filter(|s| before.text.is_some() && s.size <= TEXT).and_then(|s| content(&path, s));
                     if b == a || b.dir && a.dir || new.is_some() && new == before.text {
@@ -460,7 +465,9 @@ impl Log {
                             t.read.push(path);
                         }
                     } else {
-                        t.changed.push((path, before.text.zip(new).and_then(|(old, new)| lines(&old, &new))));
+                        let texts = before.text.zip(new);
+                        t.changed.push((path.clone(), texts.as_ref().and_then(|(old, new)| lines(old, new))));
+                        t.texts.extend(texts.map(|both| (path, both)));
                     }
                 }
             }

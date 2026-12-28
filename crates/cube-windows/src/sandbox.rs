@@ -47,7 +47,7 @@ use windows::core::{BOOL, Error, PCWSTR, PWSTR, Result as Win};
 
 pub use cube_frame::sandbox::{Limits, Net, Place, Plan, Point, Privilege, Rest, canonical, resolved};
 
-pub use crate::grants::{close, open_there, settled};
+pub use crate::grants::{close, create_there, open_there, open_to_change, settled};
 use crate::grants::{Opened, PUBLIC, Sid, Use, marks, open};
 use crate::win::wide;
 

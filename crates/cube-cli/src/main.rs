@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod commands;
+mod diffs;
 mod markdown;
 #[cfg(windows)]
 mod paste;

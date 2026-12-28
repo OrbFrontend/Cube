@@ -63,7 +63,7 @@ impl Secret {
 /// The secrets of this Cube. One for the process: its agents, its sessions and
 /// every rule that keeps text from the model share it.
 struct Vault {
-    guard: Guard,
+    guard: Arc<Guard>,
     secrets: Vec<Arc<Secret>>,
     /// What you took back: no secrets.
     plain: Vec<String>,
@@ -77,7 +77,13 @@ fn vault() -> MutexGuard<'static, Vault> {
 
 /// Find by these rules from now on.
 pub fn use_rules(rules: &[Rule]) {
-    vault().guard = Guard::new(rules);
+    vault().guard = Arc::new(Guard::new(rules));
+}
+
+/// The security rules, for text that is about files and not for the model:
+/// what an `edits` entry shows of them.
+pub(crate) fn guard() -> Arc<Guard> {
+    vault().guard.clone()
 }
 
 /// One that was hidden: its variable, and what it seems to be.
@@ -141,7 +147,7 @@ pub(crate) fn shown(secrets: &[Arc<Secret>]) -> String {
 
 impl Vault {
     fn new(rules: &[Rule]) -> Self {
-        Self { guard: Guard::new(rules), secrets: vec![], plain: vec![] }
+        Self { guard: Arc::new(Guard::new(rules)), secrets: vec![], plain: vec![] }
     }
 
     fn hide(&mut self, text: &str) -> (String, Vec<Hidden>) {

@@ -270,6 +270,8 @@ The tool description states facts only ("Can change files in /path. No network."
 - **What is mounted is what was looked at.** Another command could swap a folder for a link between Cube's check and the mount. So the work folder and approved paths are opened first, checked, and mounted by descriptor (`--bind-fd`, bubblewrap 0.10). Before 0.10 they are checked right before the start, and that moment stays.
 - **Of `/sys`** only what describes the computer is there: a dozen kernel mounts lie in the rest.
 
+- **Cube's own writes** (`edit_file`, 2026-12-28) are made in Cube's process, not in the sandbox: that would need a program there for each OS. The plan says where a command would find the file and whether it may change it. If not, the need is asked for as `write PATH` is, for that file alone. The file is then opened by the resolved path, and refused if what opened is somewhere else (Linux: `/proc/self/fd`, macOS: `O_NOFOLLOW_ANY` and `F_GETPATH`, Windows: the handle's final path). New files and folders are made in the handle of the folder before. A hard link to a file the plan keeps read-only is refused, by its number on the disk, on Linux and macOS.
+
 ## Order of work
 
 1. (Done) **Linux, files and services.** `access.rs`, the arguments above, environment, seccomp, `needs`, `view_image`. Network is all or nothing: `network *` or none. This closes every hole in the first table.

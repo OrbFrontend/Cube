@@ -258,6 +258,9 @@ fn contract() {
         let _: fn(&Path, &dyn Fn() -> bool) -> Result<(), String> = crate::sandbox::close;
         // The file at a path without links, if that is the one that opens.
         let _: fn(&Path) -> std::io::Result<std::fs::File> = crate::sandbox::open_there;
+        // The same to change it, and a new one there with the folders on the way.
+        let _: fn(&Path) -> std::io::Result<std::fs::File> = crate::sandbox::open_to_change;
+        let _: fn(&Path) -> std::io::Result<std::fs::File> = crate::sandbox::create_there;
         let _: fn(&Path) -> PathBuf = shell::plain_path;
         let _: fn(&str) -> std::io::Result<String> = session::console_line;
         let _: fn() -> Option<String> = clipboard::text;

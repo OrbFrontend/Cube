@@ -39,10 +39,11 @@ use serde_json::{Value, json};
 
 use crate::access::Access;
 use crate::agent::{self, BatchEnd, Completion, Ctx, DeadSpots, Gate, Interruption, MarkUse, Observation, OnInput, Plan, Scope};
-use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking, shell_log};
+use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking, edit_log, shell_log};
 use crate::clock;
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Desk, Turn, Who};
+use crate::edit::EDIT;
 use crate::holds::Holds;
 use crate::repeats::{Circles, Repeats};
 use crate::sessions::{self, AgentMeta, AgentState, AgentStore, LoadedAgent, Message};
@@ -1089,7 +1090,7 @@ fn agent_tools(on: &[&str], scope: Scope, start: &Path, work: &Path, access: &Ac
     }
     if on.contains(&tools::NAME) {
         out.push(tools::schema(start, work, access));
-        out.push(tools::view_schema());
+        out.extend(tools::beside_shell(access));
     }
     out.push(json!({"type":"function","function":{"name":MESSAGE,
         "description":"Write to the main agent or another one, only when it can't wait for `done`: a question, a finding they need now.",
@@ -1870,6 +1871,7 @@ impl Worker {
             }
             _ if name == tools::NAME => self.shell(&call.args)?,
             _ if name == tools::VIEW => self.view(&call.args)?,
+            EDIT => self.edit(&call.args)?,
             _ => return self.refuse(format!("unknown tool {name}")),
         }
         self.failures = 0;
@@ -2253,6 +2255,22 @@ impl Worker {
         self.circles(tools::VIEW, args, picture, Duration::ZERO)
     }
 
+    /// As `Engine::edit_file`.
+    fn edit(&mut self, args: &Value) -> Result<(), End> {
+        let unanswered = std::cell::Cell::new(false);
+        let mut code = self.ctx.opts.code.take().expect("checked");
+        let mut edited = code.edit(args, &self.approval(&unanswered));
+        self.ctx.opts.code = Some(code);
+        let entry = audit(&self.agent, json!({"tool": EDIT, "path": edited.path, "summary": edited.summary}));
+        edit_log(entry, &mut edited).into_iter().for_each(|e| self.hub.log(&self.agent, e));
+        if edited.declined && unanswered.get() {
+            self.unapproved(&format!("the change of {}", edited.path));
+            return Ok(());
+        }
+        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
+        self.circles(EDIT, args, edited.summary, Duration::ZERO)
+    }
+
     /// As `Engine::log_shell`.
     fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut Ran>) {
         entry["summary"] = summary.into();
@@ -2554,6 +2572,28 @@ mod tests {
             assert!(result(&link, name, Status::Finished).contains("gave up waiting"));
         }
         assert!(fake.asked().iter().any(|r| told(r).contains("No answer in 0 minutes.")));
+    }
+
+    /// An agent has the edit tool, and what it changed is in the main log too.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_agents_edits_are_in_both_logs() {
+        // In the repository, which is its work folder.
+        let own = crate::testing::Temp(std::env::current_exe().unwrap().canonicalize().unwrap().with_file_name(format!("agent-edits-own-{}", std::process::id())));
+        std::fs::create_dir_all(&*own).unwrap();
+        let file = own.join("note.txt");
+        let fake = Fake::new(move |r| match turn(r) {
+            0 => Answer::Call(EDIT, json!({"path": file, "content": "one\n"})),
+            1 => Answer::Call(EDIT, json!({"path": file, "edits": [{"old": "one", "new": "two"}]})),
+            _ => done("written"),
+        });
+        let (_root, h, link, _over) = cube("agent-edits", &fake.with_agents());
+        start(&link, "a");
+        result(&link, "a", Status::Finished);
+        let edits = h.edits().0;
+        assert_eq!(edits.iter().map(|e| (e.agent.as_deref(), e.diff.as_ref().unwrap().files[0].counts())).collect::<Vec<_>>(), [(Some("a"), "+1".into()), (Some("a"), "+1 −1".into())]);
+        assert!(h.agent_log("a", (0, 0)).new.iter().filter(|e| e.diff.is_some()).count() == 2);
+        assert_eq!(crate::diff::by_file(edits.iter().flat_map(|e| e.diff.as_ref().unwrap().files.clone()).map(|d| ((), d))).len(), 1);
     }
 
     #[test]

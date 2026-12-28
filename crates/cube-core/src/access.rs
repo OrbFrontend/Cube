@@ -750,6 +750,17 @@ impl Access {
         }
     }
 
+    /// What it takes, besides what is open, that Cube itself changes or makes
+    /// the file at `path` for the model: that file and nothing next to it.
+    /// None: it is open. `now`: what a command can do without any needs.
+    pub(crate) fn to_change(&self, path: &Path, now: &Plan) -> Result<Option<Need>, String> {
+        let p = self.checked(path.into())?;
+        if self.places.cube.as_ref() == Some(&p) {
+            return Err(format!("{} is Cube itself, which can't be changed", p.display()));
+        }
+        self.left(Need::Write(p, false), now)
+    }
+
     /// The privileges a need is a matter of. `now`: what a command can do
     /// without it.
     fn takes(&self, n: &Need, now: Option<&Plan>) -> Vec<Privilege> {
@@ -1866,14 +1877,95 @@ fn regular(file: std::fs::File) -> std::io::Result<std::fs::File> {
 /// a folder on the way can be swapped for a link after it was looked at.
 #[cfg(target_os = "linux")]
 pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
+    regular(itself(at, std::fs::OpenOptions::new().read(true), 0)?)
+}
+
+#[cfg(unix)]
+fn replaced() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "it was replaced while it was opened")
+}
+
+/// What opens at `at`, if that is where it is.
+#[cfg(target_os = "linux")]
+fn itself(at: &Path, how: &mut std::fs::OpenOptions, flags: i32) -> std::io::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(at)?;
-    if std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != at {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "it was replaced while it was opened"));
-    }
-    regular(file)
+    let file = how.custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(at)?;
+    if std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? == at { Ok(file) } else { Err(replaced()) }
 }
+
+/// The same: the system refuses links, but takes a name in other letter case.
+#[cfg(target_os = "macos")]
+fn itself(at: &Path, how: &mut std::fs::OpenOptions, flags: i32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = how.custom_flags(flags | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY).open(at)?;
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the call writes at most PATH_MAX bytes, and ends them with a zero.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+    if path[..len] == *at.as_os_str().as_bytes() { Ok(file) } else { Err(replaced()) }
+}
+
+/// The same file, to read and to change it in place: so its permissions, its
+/// owner and other names it has stay. One that `plan` keeps as it is, under
+/// another name, doesn't open.
+#[cfg(unix)]
+pub(crate) fn open_to_change(at: &Path, plan: Option<&Plan>) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = regular(itself(at, std::fs::OpenOptions::new().read(true).write(true), 0)?)?;
+    let m = file.metadata()?;
+    let kept = |p: &Path| std::fs::metadata(p).is_ok_and(|k| k.is_file() && (k.dev(), k.ino()) == (m.dev(), m.ino()));
+    let shut = plan.into_iter().flat_map(|p| &p.points).any(|(p, point)| match point {
+        Point::Real { at: real, write: false } => real != at && kept(real),
+        Point::Shut { dir: false } => p != at && kept(p),
+        _ => false,
+    });
+    if shut { Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "it is another name of a file that is closed")) } else { Ok(file) }
+}
+
+/// Make the file at `at`, which has no links in it, and the folders on the way
+/// that aren't there. Each is made in the one that was opened before it, so a
+/// folder that is swapped for a link meanwhile leads nowhere else.
+#[cfg(unix)]
+pub(crate) fn create_there(at: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let err = std::io::Error::last_os_error;
+    let up = at.ancestors().skip(1).find(|d| d.symlink_metadata().is_ok()).ok_or(std::io::ErrorKind::NotFound)?;
+    let names = at.strip_prefix(up).map_err(std::io::Error::other)?;
+    let names = names.iter().map(|n| Ok(CString::new(n.as_bytes())?)).collect::<std::io::Result<Vec<_>>>()?;
+    let (name, folders) = names.split_last().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut dir = itself(up, std::fs::OpenOptions::new().read(true), libc::O_DIRECTORY)?;
+    let open = |dir: &File, name: &CString, flags: i32| {
+        // SAFETY: plain calls with a C string that outlives them, and a
+        // descriptor that is ours alone.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o666) };
+        if fd < 0 { Err(err()) } else { Ok(unsafe { File::from_raw_fd(fd) }) }
+    };
+    for f in folders {
+        // SAFETY: as above.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), f.as_ptr(), 0o777) } < 0 && err().kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err());
+        }
+        dir = open(&dir, f, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    }
+    open(&dir, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
+}
+
+/// The same on Windows, where a path leads to the name a file really has.
+#[cfg(windows)]
+pub(crate) fn open_to_change(at: &Path, _plan: Option<&Plan>) -> std::io::Result<std::fs::File> {
+    regular(platform::sandbox::open_to_change(at)?)
+}
+
+#[cfg(windows)]
+pub(crate) use platform::sandbox::create_there;
 
 /// The same on Windows.
 #[cfg(windows)]
@@ -1884,8 +1976,7 @@ pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
 /// The same: here the system refuses any link on the way.
 #[cfg(target_os = "macos")]
 pub fn open_there(at: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    regular(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY).open(at)?)
+    regular(itself(at, std::fs::OpenOptions::new().read(true), 0)?)
 }
 
 #[cfg(test)]

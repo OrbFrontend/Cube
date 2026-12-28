@@ -84,7 +84,7 @@ Know the limits:
 
 ## Manage saved data
 
-- **Settings › Save sessions** is on by default. Saved conversations can include messages, replies, pasted images, window titles and command output. Cube’s automatic screenshots are excluded. Turn this setting off before a private conversation. Use [`/resume` to delete older sessions](using-cube.md#manage-sessions).
+- **Settings › Save sessions** is on by default. Saved conversations can include messages, replies, pasted images, window titles, command output and the lines Cube [changed in your files](using-cube.md#review-file-changes). In those lines, Cube hides what your security rules find and the secrets you pasted, but it can’t recognize every secret. Cube’s automatic screenshots are excluded. Turn this setting off before a private conversation. Use [`/resume` to delete older sessions](using-cube.md#manage-sessions).
 - **Debug mode** separately keeps the last 50 screen views with screenshots, conversations and replies in `looks/`. It’s off in GitHub releases and on in builds from source. Set `CUBE_DEBUG=0` before starting Cube to disable it.
 - **Settings and logs** can contain keys, file paths and action details even when session saving is off. Keep the folder private. If you use `cube agent --save`, check the folder you chose for task screenshots too.
 

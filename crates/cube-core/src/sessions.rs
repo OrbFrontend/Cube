@@ -56,6 +56,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ambient::{Entry, Kind, LOG_KEPT};
 use crate::clock;
+use crate::diff::Edits;
 use crate::config::{Locked, Said, create_private, lock_file};
 use crate::images::{Pasted, marker};
 use crate::subagent::Status;
@@ -407,12 +408,15 @@ struct Saved {
     expression: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     more: Option<String>,
+    /// An older Cube takes no notice of it, and shows `more`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diff: Option<Edits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<String>,
 }
 
 fn saved_line(e: &Entry, at: u64) -> Vec<u8> {
-    let saved = Saved { at, kind: e.kind, text: e.text.clone(), expression: e.expression.clone(), more: e.more.clone(), agent: e.agent.clone() };
+    let saved = Saved { at, kind: e.kind, text: e.text.clone(), expression: e.expression.clone(), more: e.more.clone(), diff: e.diff.as_deref().cloned(), agent: e.agent.clone() };
     line(serde_json::to_value(saved).expect("plain data"), at)
 }
 
@@ -941,6 +945,17 @@ impl Store {
         self.dir.as_ref().filter(|_| self.saves()).and_then(|d| tail(&d.join(HISTORY)).ok()).unwrap_or_default()
     }
 
+    /// Where all that was logged is, to read it without the lock (`edits_in`).
+    /// None: it isn't all on disk.
+    pub(crate) fn past_lines(&self) -> Option<Past> {
+        let path = self.dir.as_ref().filter(|_| self.on && !self.failed)?.join(HISTORY);
+        if !self.made {
+            return Some(Past::Waiting(self.waiting.concat()));
+        }
+        let len = fs::metadata(&path).ok()?.len();
+        Some(Past::File(path, len))
+    }
+
     /// You asked for another session, which the engine opens once it is free.
     pub(crate) fn leave(&mut self) {
         self.leaving = true;
@@ -1078,6 +1093,28 @@ fn replay<S: Serialize + DeserializeOwned + Default>(v: &Value, ttl: Ttl, transc
     Ok(())
 }
 
+/// The history of a session, as far as it went.
+pub(crate) enum Past {
+    File(PathBuf, u64),
+    Waiting(Vec<u8>),
+}
+
+/// Its entries with a diff.
+pub(crate) fn edits_in(past: Past) -> Vec<Entry> {
+    let of = |line: &[u8]| {
+        let has = line.windows(7).any(|w| w == b"\"diff\":");
+        has.then(|| serde_json::from_slice::<Saved>(line).ok()).flatten().filter(|s| s.diff.is_some()).map(Saved::entry)
+    };
+    match past {
+        Past::Waiting(lines) => lines.split(|b| *b == b'\n').filter_map(of).collect(),
+        Past::File(path, len) => {
+            let Ok(f) = File::open(path) else { return vec![] };
+            // Line by line: a long session's is larger than what is in it here.
+            io::BufRead::split(io::BufReader::new(f.take(len)), b'\n').map_while(Result::ok).filter_map(|l| of(&l)).collect()
+        }
+    }
+}
+
 /// The newest `LOG_KEPT` entries of the history, with a line where the day
 /// changes. Lines that can't be read are left out: the file only grows, so
 /// nothing after them is lost.
@@ -1108,9 +1145,16 @@ fn tail(path: &Path) -> io::Result<Vec<Entry>> {
             log.push(Entry { restored: true, at: s.at, ..Entry::new(clock::time(s.at), Kind::Info, on.clone()) });
             day = on;
         }
-        log.push(Entry { expression: s.expression, more: s.more, agent: s.agent, restored: true, at: s.at, ..Entry::new(clock::time(s.at), s.kind, s.text) });
+        log.push(s.entry());
     }
     Ok(log)
+}
+
+impl Saved {
+    /// As it was logged, but no news any more.
+    fn entry(self) -> Entry {
+        Entry { expression: self.expression, more: self.more, diff: self.diff.map(Arc::new), agent: self.agent, restored: true, at: self.at, ..Entry::new(clock::time(self.at), self.kind, self.text) }
+    }
 }
 
 /// What the hub knows of an agent besides its conversation. Written when it

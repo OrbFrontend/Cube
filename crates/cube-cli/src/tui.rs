@@ -46,6 +46,7 @@ use cube_core::images::{self, Pasted};
 use cube_core::{clock, files, sessions};
 
 use crate::commands::{self, COMMANDS, Command, Parsed};
+use crate::diffs::{self, Changes};
 use crate::markdown;
 use crate::select::{Join, Row, TextArea};
 use crate::update::{self, Release};
@@ -765,6 +766,8 @@ enum Screen {
     Rewind(RewindPicker),
     /// The background agents.
     Agents(AgentList),
+    /// What changed in this session, and which part of it shows.
+    Diff(RefCell<Changes>, RefCell<Pane>),
     Help,
     /// A newer release, and whether to install it.
     Update,
@@ -1555,7 +1558,7 @@ const CLICK_GUARD: Duration = Duration::from_millis(600);
 /// and your messages always, any other where it has more to show or its line is cut at
 /// `width`.
 fn expands(e: &ambient::Entry, width: usize) -> bool {
-    e.more.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Thought | Kind::Look | Kind::Idle | Kind::User) || one_line(&entry_text(e)).width() > entry_room(width)
+    e.more.is_some() || e.diff.is_some() || matches!(e.kind, Kind::Tell | Kind::End | Kind::Thought | Kind::Look | Kind::Idle | Kind::User) || one_line(&entry_text(e)).width() > entry_room(width)
 }
 
 /// An entry's text, and the background agent it is about.
@@ -1897,7 +1900,7 @@ fn kind_style(k: Kind) -> Style {
 }
 
 /// What matters less, and what a setting is set to.
-const DIM: Style = Style::new().fg(Color::DarkGray);
+pub(crate) const DIM: Style = Style::new().fg(Color::DarkGray);
 const CYAN: Style = Style::new().fg(Color::Cyan);
 
 fn panel(title: &str) -> Block<'static> {
@@ -2456,6 +2459,12 @@ impl App {
             Screen::Sessions(_) => self.sessions_key(k),
             Screen::Rewind(_) => self.rewind_key(k),
             Screen::Agents(_) => self.agents_key(k),
+            Screen::Diff(_, ref mut pane) => match k.code {
+                KeyCode::Esc => self.screen = Screen::Home,
+                KeyCode::Home => pane.get_mut().top = 0,
+                KeyCode::End => pane.get_mut().top = usize::MAX,
+                code => _ = pane.get_mut().key(code),
+            },
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
             Screen::Settings { .. } if self.panel.is_some() => self.panel_key(k),
@@ -2983,6 +2992,7 @@ impl App {
             Command::Cd => done = self.change_folder(text),
             Command::Rewind => done = self.open_rewind(),
             Command::Agents => done = self.open_agents(),
+            Command::Diff => done = self.open_diff(),
             Command::Resume => self.open_sessions(),
             Command::Model => {
                 let sel = FIELDS.iter().position(|f| f.0 == Field::Model(Role::Cube)).unwrap_or(0);
@@ -3094,6 +3104,17 @@ impl App {
         true
     }
 
+    /// Show what changed in this session. False with nothing: it says why.
+    fn open_diff(&mut self) -> bool {
+        let changes = Changes::new(self.cube.edits());
+        if changes.files.is_empty() {
+            self.flash = yellow(diffs::nothing(&changes));
+            return false;
+        }
+        self.screen = Screen::Diff(RefCell::new(changes), RefCell::default());
+        true
+    }
+
     fn agents_key(&mut self, k: KeyEvent) {
         let names: Vec<(String, bool)> = self.shared.lock().agents.iter().map(|a| (a.name.clone(), a.doing.ended())).collect();
         let Screen::Agents(p) = &mut self.screen else { return };
@@ -3175,7 +3196,7 @@ impl App {
                     id => id.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize)),
                 };
                 match open {
-                    Some(e) => self.copy = Some(e.more.iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
+                    Some(e) => self.copy = Some(e.diff.as_ref().map(|d| diffs::text(d)).or(e.more.clone()).iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
                     None => self.flash = yellow("No activity entry is selected. Press ↑ to select one, then Ctrl+O to copy it."),
                 }
             }
@@ -3381,7 +3402,7 @@ impl App {
             }
             Screen::Help => self.help.get_mut().max() > 0,
             Screen::Sessions(p) => p.rename.is_none(),
-            Screen::Rewind(_) | Screen::Agents(_) => true,
+            Screen::Rewind(_) | Screen::Agents(_) | Screen::Diff(..) => true,
             Screen::Update => {
                 self.update_view.get_mut().scroll(by);
                 return;
@@ -3592,6 +3613,7 @@ impl App {
             ],
             Screen::Rewind(_) => &[enter("go back to before it"), CHOOSE, esc("back")],
             Screen::Agents(p) if p.open.is_some() => &[("↑↓ PgUp PgDn", "scroll", None), ctrl("Ctrl+D", 'd', "stop it"), esc("back")],
+            Screen::Diff(..) => &[("↑↓ PgUp PgDn", "scroll", None), esc("back")],
             Screen::Agents(_) => &[enter("open its log"), CHOOSE, ctrl("Ctrl+D", 'd', "stop it"), esc("back")],
             Screen::Sessions(p) if p.rename.is_some() => &[enter("save"), esc("cancel")],
             Screen::Sessions(_) => &[enter("open"), CHOOSE, SEARCH, ctrl("Ctrl+R", 'r', "rename"), del("delete"), esc("back")],
@@ -3728,6 +3750,15 @@ impl App {
             Screen::Sessions(p) => self.draw_sessions(f, body, p, &s),
             Screen::Rewind(p) => self.draw_rewind(f, body, p, &s),
             Screen::Agents(p) => self.draw_agents(f, body, p, &s),
+            Screen::Diff(changes, pane) => {
+                let mut changes = changes.borrow_mut();
+                changes.update(&s);
+                let facts = changes.facts();
+                let rows = changes.rows(text_width(body));
+                let nothing = Row::from(Line::styled("What changed was put back.", DIM));
+                let none = rows.is_empty().then_some(&nothing);
+                self.rows_box(f, body, "Changes in this session", &facts, "", rows.len().max(1), rows.iter().chain(none), &mut pane.borrow_mut());
+            }
             Screen::Help => self.draw_help(f, body),
             Screen::Update => self.draw_update(f, body),
         }
@@ -3748,7 +3779,7 @@ impl App {
     }
 
     fn draw_approval(&self, f: &mut Frame, body: Rect, q: &Approval) {
-        let lines = wrap_hard(&q.question, modal_width(body)).into_iter().map(Row::from).collect();
+        let lines = diffs::approval_rows(&q.question, modal_width(body));
         let mut drawn = self.approval.borrow_mut();
         let pane = match &mut *drawn {
             Some(v) if v.q == *q => &mut v.pane,
@@ -4004,13 +4035,15 @@ impl App {
         let live = log.last().filter(|e| e.0 == LIVE && open != Some(n - 1)).map(|e| live_rows(e.1, LIVE_ROWS.min(rows / 2).max(1), width));
         let mut replies = self.reply_rows.borrow_mut();
         replies.keep(width, s.log_dropped());
+        // Laid out once: a diff can have hundreds of rows.
+        let opened = open.map(|o| entry_lines(log[o].1, true, width));
         // Where each entry starts, counting lines from the oldest, and the end.
         let mut starts = vec![0];
         for (i, &(id, e)) in log.iter().enumerate() {
             let tall = match &live {
                 Some(rows) if i + 1 == n => rows.len(),
                 _ if e.kind == Kind::Tell => replies.of(id, e),
-                _ if open == Some(i) => entry_lines(e, true, width).len(),
+                _ if open == Some(i) => opened.as_ref().map_or(1, Vec::len),
                 _ => 1,
             };
             starts.push(starts[i] + tall);
@@ -4036,7 +4069,8 @@ impl App {
             let hit = (open == Some(i) || expands(log[i].1, width)).then_some(Hit::Entry(id, row));
             let entry = match &live {
                 Some(rows) if i + 1 == n => rows.clone(),
-                _ => entry_lines(log[i].1, open == Some(i), width),
+                _ if open == Some(i) => opened.clone().unwrap_or_default(),
+                _ => entry_lines(log[i].1, false, width),
             };
             lines.extend(entry.into_iter().zip(line(i)..).filter(|(_, at)| (top..end).contains(at)).map(|(l, _)| l));
             hits.resize(lines.len(), hit);
@@ -4590,6 +4624,7 @@ impl App {
             "Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit.",
             "PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it.",
             "Drag over text to copy it. ↑ or a click selects an activity entry, Ctrl+O copies it.",
+            "An edits entry opens to the lines added and removed. /diff shows all changes in this session.",
             cube_core::os::SELECT_TEXT,
         ];
         let mut t = vec![];
@@ -4824,8 +4859,13 @@ const FILES_SHOWN: usize = 20;
 fn agent_entry(e: ambient::Entry, width: usize) -> Vec<Row> {
     let long = e.kind == Kind::Files && e.more.as_ref().is_some_and(|m| m.lines().nth(FILES_SHOWN).is_some());
     let more = if long { None } else { e.more };
+    let diff = e.diff.as_ref().map(|d| diffs::log_rows(d, entry_room(width)));
     // Its name is in the title.
-    let e = ambient::Entry { agent: None, more, ..e };
+    let e = ambient::Entry { agent: None, more, diff: None, ..e };
+    if let Some(diff) = diff {
+        let line = wrap_rows(&e.text, entry_room(width)).into_iter().map(Row::from);
+        return tagged(&e, line.chain(diff).collect(), kind_style(e.kind));
+    }
     match e.kind {
         Kind::Look | Kind::Thought => entry_rows(&e, true, DIM, width).into_iter().map(|r| r.style(DIM)).collect(),
         kind => entry_rows(&e, true, kind_style(kind), width),
@@ -4838,6 +4878,10 @@ fn entry_rows(e: &ambient::Entry, open: bool, tag_style: Style, width: usize) ->
     let prose = matches!(e.kind, Kind::Tell | Kind::End | Kind::Thought);
     let body: Vec<Row> = match (open, prose) {
         (true, true) => markdown::rows(&e.text, room),
+        (true, false) if let Some(d) = &e.diff => {
+            let line = entry_text(e).lines().flat_map(|l| wrap_rows(l, room)).map(Row::from).collect::<Vec<_>>();
+            line.into_iter().chain(diffs::entry_rows(d, room)).collect()
+        }
         (true, false) => entry_text(e).lines().chain(e.more.iter().flat_map(|m| m.lines())).flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
         (false, _) => {
             let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&entry_text(e)) };
@@ -5396,7 +5440,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn screens_use_characters_the_console_has() {
-        const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’•…–—";
+        const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’•…–—−";
         let with = |screen: Screen, change: &dyn Fn(&mut App)| {
             let mut a = app(screen);
             change(&mut a);
@@ -7646,6 +7690,79 @@ mod tests {
             press(a, code);
         }
         sized(a, width, height);
+    }
+
+    /// An entry as a command that changed `files` makes it: path, what was
+    /// done, lines, text and what is left out of it.
+    fn log_edit(a: &App, line: &str, files: serde_json::Value) {
+        let diff = serde_json::from_value(serde_json::json!({ "files": files })).unwrap();
+        a.shared.lock().push_log(ambient::Entry { diff: Some(Arc::new(diff)), ..ambient::Entry::new("14:30:00", Kind::Edit, line) });
+    }
+
+    /// The color of the first cell of the row that has `text`.
+    fn color_of(a: &App, text: &str) -> Color {
+        let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        let (x, y) = spot(a, text);
+        t.backend().buffer().cell((x, y)).unwrap().fg
+    }
+
+    #[test]
+    fn an_edits_entry_opens_to_its_diff() {
+        let mut a = app(Screen::Home);
+        log_edit(&a, "changed src/a.rs +2 −1", serde_json::json!([{"path": "/p/src/a.rs", "what": "changed", "lines": [2, 1], "text": "@@ -1,2 +1,3 @@\n same\n-old line\n+new line\n+\tindented\n", "cut": 7}]));
+        shows(&render(&a), &["edits", "changed src/a.rs +2 −1"], &["old line"]);
+        press(&mut a, KeyCode::Up);
+        shows(&render(&a), &["@@ -1,2 +1,3 @@", " same", "-old line", "+new line", "+    indented", "… 7 more changed lines"], &["/p/src/a.rs"]);
+        assert_eq!((color_of(&a, "-old line"), color_of(&a, "+new line"), color_of(&a, "@@ -1")), (Color::Red, Color::Green, Color::DarkGray));
+        ctrl(&mut a, 'o');
+        assert_eq!(a.copy.take().unwrap(), "changed src/a.rs +2 −1\n/p/src/a.rs  +2 −1\n@@ -1,2 +1,3 @@\n same\n-old line\n+new line\n+\tindented\n… 7 more changed lines\n");
+        // Several are named, and one without a text says why.
+        log_edit(&a, "changed 2 in src/", serde_json::json!([{"path": "/p/b.rs", "what": "created", "lines": [1, 0], "text": "@@ -0,0 +1,1 @@\n+b\n"}, {"path": "/p/c.png", "what": "changed", "why": "binary"}]));
+        press(&mut a, KeyCode::Down);
+        shows(&render(&a), &["/p/b.rs  +1  created", "/p/c.png  binary"], &["old line"]);
+        // Every entry is open in an agent's log, so a long diff is cut there.
+        let long: String = (0..90).map(|i| format!("+{i}\n")).collect();
+        let entry = |text: &str| ambient::Entry { diff: Some(Arc::new(serde_json::from_value(serde_json::json!({"files": [{"path": "/p/a", "what": "changed", "text": text}]})).unwrap())), ..ambient::Entry::new("", Kind::Edit, "changed a") };
+        let rows = agent_entry(entry(&long), 80);
+        assert!(rows.len() == 42 && rows[41].line.to_string().contains("50 more lines. /diff shows them."), "{}", rows.len());
+    }
+
+    #[test]
+    fn diff_shows_what_changed_in_the_session() {
+        let mut a = app(Screen::Home);
+        type_text(&mut a, "/diff");
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.screen, Screen::Home) && a.flash.as_ref().unwrap().0.contains("hasn’t changed any"));
+        let edit = |path: &str, text: &str, before: &str, after: &str| serde_json::json!([{"path": path, "what": "changed", "lines": [1, 1], "text": text, "before": before, "after": after}]);
+        log_edit(&a, "changed a", edit("/p/a.rs", "-one\n+two\n", "1", "2"));
+        log_edit(&a, "changed back", edit("/p/back.rs", "-x\n+y\n", "1", "2"));
+        log_edit(&a, "changed back", edit("/p/back.rs", "-y\n+x\n", "2", "1"));
+        a.open_diff();
+        shows(&render(&a), &["Changes in this session (1 file, +1 −1)", "/p/a.rs  +1 −1  changed  14:30:00", "-one", "+two", "Esc back"], &["back.rs"]);
+        // It goes on while you look, also with a second change of a file.
+        log_edit(&a, "changed a", edit("/p/a.rs", &(0..60).map(|i| format!("+line {i}\n")).collect::<String>(), "2", "3"));
+        shows(&render(&a), &["/p/a.rs  +2 −2  changed  2 changes", "+line 3", "lines 1–"], &["+line 59"]);
+        press(&mut a, KeyCode::End);
+        shows(&render(&a), &["+line 59"], &["-one"]);
+        press(&mut a, KeyCode::Up);
+        press(&mut a, KeyCode::Esc);
+        assert!(matches!(a.screen, Screen::Home));
+        // All that changed was put back.
+        let mut a = app(Screen::Home);
+        log_edit(&a, "changed back", edit("/p/back.rs", "", "1", "2"));
+        log_edit(&a, "changed back", edit("/p/back.rs", "", "2", "1"));
+        assert!(!a.open_diff() && a.flash.as_ref().unwrap().0.contains("put back"));
+    }
+
+    #[test]
+    fn an_approval_shows_the_change_in_color() {
+        let a = app(Screen::Home);
+        ask(&a, 7, "Agent a: Change this file?\nRead and change files: ~/notes.txt\nModel’s reason: to tidy\n\n+1 −1\n@@ -1,1 +1,1 @@\n-old\n+new\n");
+        shows(&render(&a), &["Approval required", "Change this file?", "-old", "+new"], &[]);
+        assert_eq!((color_of(&a, "-old"), color_of(&a, "+new"), color_of(&a, "+1 −1")), (Color::Red, Color::Green, Color::Reset));
+        ask(&a, 8, "Run this shell command?\nx\n\ny\n-old\n");
+        assert_eq!(color_of(&a, "-old"), Color::Reset);
     }
 
     fn log(a: &App, kind: Kind, text: &str) {

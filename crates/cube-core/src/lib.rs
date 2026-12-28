@@ -11,6 +11,8 @@ pub mod ambient;
 pub mod clock;
 pub mod config;
 mod desk;
+pub mod diff;
+pub mod edit;
 #[cfg(test)]
 mod fake;
 pub mod files;

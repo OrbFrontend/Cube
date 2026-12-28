@@ -46,7 +46,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 use std::os::unix::process::CommandExt;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
@@ -128,7 +128,12 @@ pub const VIEW: &str = "view_image";
 
 /// Whether `name` is a tool that is there while the shell is on.
 pub fn with_shell(name: &str) -> bool {
-    name == NAME || name == VIEW
+    [NAME, VIEW, crate::edit::EDIT].contains(&name)
+}
+
+/// The tools that come with the shell, and aren't settings.
+pub fn beside_shell(access: &Access) -> [Value; 2] {
+    [crate::edit::schema(access), view_schema()]
 }
 
 /// Seconds a command gets, and the most it can ask for.
@@ -294,7 +299,7 @@ impl Tools {
         self
     }
 
-    fn make_workdir(&mut self) -> Result<(), String> {
+    pub(crate) fn make_workdir(&mut self) -> Result<(), String> {
         std::fs::create_dir_all(&self.workdir).map_err(|e| format!("Could not create the shell working directory {}: {e}", self.workdir.display()))?;
         // As approvals show it.
         let made = platform::sandbox::canonical(&self.workdir).map_err(|e| e.to_string())?;
@@ -470,7 +475,7 @@ impl Tools {
     }
 
     /// A path as the shell would take it: from its folder, `~` as home.
-    fn path_of(&self, named: &str) -> PathBuf {
+    pub(crate) fn path_of(&self, named: &str) -> PathBuf {
         let temp: &[&str] = if cfg!(target_os = "macos") { &["$TMPDIR/"] } else if cfg!(windows) { &["$env:TEMP\\", "$env:TEMP/", "%TEMP%\\"] } else { &[] };
         if !self.access.unlimited() && let Some(rest) = temp.iter().find_map(|t| named.strip_prefix(t)) {
             return access::private(&self.workdir).join("tmp").join(rest);
@@ -535,10 +540,10 @@ pub struct Ready {
 pub type Ask<'a> = dyn Fn(ApprovalScope, &str) -> char + 'a;
 
 /// What the model hears after session-wide shell approval.
-const GRANTED: &str = "The user granted all shell permissions set to Ask for this session. Blocked permissions stay blocked. Later commands need no `needs`.";
+pub(crate) const GRANTED: &str = "The user granted all shell permissions set to Ask for this session. Blocked permissions stay blocked. Later commands need no `needs`.";
 
 /// The model's reason for its needs, on one line that can't pass for others.
-fn why(args: &Value) -> String {
+pub(crate) fn why(args: &Value) -> String {
     let said = visible(args["why"].as_str().unwrap_or("")).split_whitespace().collect::<Vec<_>>().join(" ");
     if said.is_empty() { "No reason provided".into() } else { said.chars().take(200).collect() }
 }
@@ -636,13 +641,15 @@ impl Ready {
         });
         if let Some(touched) = ran.touched.take() {
             // Not the command's own: the note it left for Cube.
+            let mut own = HashSet::new();
             let touched = touched.map(|mut t| {
                 t.created.retain(|p| *p != self.told);
-                self.as_seen(t)
+                self.as_seen(t, &mut own)
             });
+            let temporary = |p: &Path| own.contains(p) || p.starts_with(&self.private) || self.told.parent().is_some_and(|w| p.starts_with(w));
             let work = self.limits.as_ref().map(|a| a.work_folder().unwrap_or_default());
             let held = work.as_deref().zip(self.base.as_ref().or(self.plan.as_deref()));
-            ran.files = Some(Files::new(touched, cmd, ran.ended_in.as_deref().unwrap_or(&self.folder), held));
+            ran.files = Some(Files::new(touched, cmd, ran.ended_in.as_deref().unwrap_or(&self.folder), held, &temporary));
         }
         if let Some(line) = self.limited(&ran) {
             ran.add(&line);
@@ -655,14 +662,16 @@ impl Ready {
         self.limits.as_ref().and_then(|a| a.places.home.clone()).unwrap_or_default()
     }
 
-    /// Files in its private folders by the paths it knows them by.
-    fn as_seen(&self, mut t: Touched) -> Touched {
+    /// Files in its private folders by the paths it knows them by, which go in
+    /// `own`: yours may have another file there.
+    fn as_seen(&self, mut t: Touched, own: &mut HashSet<PathBuf>) -> Touched {
         let home = self.home();
-        let seen = |p: &mut PathBuf| {
+        let mut seen = |p: &mut PathBuf| {
             if self.plan.is_none() {
                 return;
             }
             if let Some(yours) = access::as_yours(p, &self.private, &home) {
+                own.insert(yours.clone());
                 *p = yours;
             }
         };

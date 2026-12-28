@@ -1,6 +1,7 @@
 //! Which files a shell command read and changed, as a platform that can tell
 //! found them (lab 71: Linux only so far).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// By what came of each file: one read and then changed is only in
@@ -16,4 +17,7 @@ pub struct Touched {
     pub read: Vec<PathBuf>,
     /// Files past the most a command is followed for: in none of the lists.
     pub missed: usize,
+    /// What small files of `changed` held before and after, and those of
+    /// `deleted` before. Cube compares the edits among them, and keeps none.
+    pub texts: BTreeMap<PathBuf, (Vec<u8>, Vec<u8>)>,
 }

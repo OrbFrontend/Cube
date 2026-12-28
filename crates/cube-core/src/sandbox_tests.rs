@@ -591,7 +591,6 @@ fn images_follow_the_same_rules() {
     let mut t = w.tools();
     let picture = w.home.join("Documents/a.png");
     let named = |p: &str| json!({ "path": p });
-    let never = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
     std::fs::copy(&picture, w.project().join("open.png")).unwrap();
     symlink(&picture, w.project().join("link.png")).unwrap();
     symlink(w.home.join(".config/cube/config.json"), w.project().join("settings.png")).unwrap();
@@ -612,6 +611,158 @@ fn images_follow_the_same_rules() {
     std::fs::rename(w.project().join("dir"), w.project().join("was")).unwrap();
     symlink(w.home.join("Documents"), w.project().join("dir")).unwrap();
     assert!(crate::access::open_there(&at).is_err());
+}
+
+fn never(_: ApprovalScope, q: &str) -> char {
+    panic!("asked: {q}")
+}
+
+/// An edit that asks, answered with `key`: what the model hears, and the question.
+fn edit_asked(t: &mut Tools, args: serde_json::Value, key: char) -> (String, String) {
+    let question = RefCell::new(String::new());
+    let done = t.edit(&args, &|scope, q| {
+        assert!(scope == ApprovalScope::Access, "{q}");
+        assert!(question.replace(q.into()).is_empty(), "one question: {q}");
+        key
+    });
+    assert_eq!(done.declined, key == 'n' && !question.borrow().is_empty());
+    (done.summary, question.into_inner())
+}
+
+/// The edit tool changes what a command could, without a command.
+#[test]
+fn edits_follow_the_same_rules() {
+    let Some(w) = World::new("edits") else { return };
+    let mut t = w.tools();
+    let text = |p: &str| std::fs::read_to_string(w.home.join(p)).unwrap();
+    let edit = |p: &str, old: &str, new: &str| json!({"path": p, "edits": [{"old": old, "new": new}], "why": "to tidy"});
+
+    // In the project, also in folders that aren't there yet.
+    let main = w.project().join("src/main.rs");
+    std::fs::set_permissions(&main, std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+    let done = t.edit(&edit("src/main.rs", "{}", "{ run() }"), &never);
+    assert_eq!(done.summary, "src/main.rs → changed at line 1");
+    let files = done.files.unwrap();
+    assert_eq!(files.edits.unwrap().line, "changed src/main.rs +1 −1");
+    assert_eq!(files.diff.unwrap().files[0].text, "@@ -1,1 +1,1 @@\n-fn main() {}\n+fn main() { run() }\n");
+    assert_eq!((text("project/src/main.rs").as_str(), crate::testing::mode(&main)), ("fn main() { run() }\n", 0o750));
+    assert!(t.edit(&json!({"path": "a/b/new.rs", "content": "mod x;"}), &never).files.is_some());
+    assert_eq!(text("project/a/b/new.rs"), "mod x;");
+    assert!(t.edit(&json!({"path": "a/b/new.rs", "content": ""}), &never).summary.contains("there already"));
+    assert!(t.edit(&edit("src", "a", "b"), &never).summary.contains("a folder"));
+    assert!(t.edit(&edit("src/none.rs", "a", "b"), &never).summary.contains("there is no file"));
+
+    // Elsewhere it asks, for that file, and shows the change.
+    symlink(w.home.join("notes.txt"), w.project().join("link.txt")).unwrap();
+    for (path, file) in [("~/notes.txt", "notes.txt"), ("link.txt", "notes.txt"), ("../.bashrc", ".bashrc"), ("~/.config/app/app.conf", ".config/app/app.conf")] {
+        let was = text(file);
+        let (said, question) = edit_asked(&mut t, edit(path, "decoy", "real"), 'n');
+        assert!(said.ends_with("→ skipped") && text(file) == was, "{path}: {said}");
+        assert!(question.starts_with("Change this file?\nRead and change files: ") && question.contains(&*w.home.join(file).to_string_lossy()), "{path}: {question}");
+        assert!(question.contains("Model’s reason: to tidy") && question.contains("\n-decoy") && question.contains("\n+real"), "{question}");
+    }
+    assert!(edit_asked(&mut t, edit("link.txt", "decoy", "my"), 'y').0.contains("changed at line 1"));
+    assert_eq!(text("notes.txt"), "my notes");
+    assert!(w.project().join("link.txt").is_symlink(), "the link stays");
+    assert!(edit_asked(&mut t, json!({"path": "~/Documents/new/a.txt", "content": "x"}), 'n').1.starts_with("Create this file?"));
+    assert!(!w.home.join("Documents/new").exists());
+    // Not silently in the private folder that stands for it.
+    assert!(edit_asked(&mut t, json!({"path": "~/.config/app/new.conf", "content": "x"}), 'y').1.contains(".config/app/new.conf"));
+    assert_eq!(text(".config/app/new.conf"), "x");
+
+    // You see all that you allow, though the log would leave some of it out.
+    let long: String = (0..900).map(|i| format!("export V{i}=1\n")).collect::<String>() + &" ".repeat(900) + "run-this";
+    let (_, question) = edit_asked(&mut t, json!({"path": "~/.envrc", "content": long}), 'n');
+    assert!(question.contains("\n+export V899=1\n") && question.contains("run-this") && !question.contains('…'));
+
+    // Whether a text is in a closed file is told only once you let it in.
+    let (said, question) = edit_asked(&mut t, edit("~/.ssh/id_decoy", "guess", "x"), 'n');
+    assert!(!said.contains("isn't in the file") && question.contains("doesn’t fit"), "{said} {question}");
+    assert!(edit_asked(&mut t, edit("~/.ssh/id_decoy", "guess", "x"), 'y').0.contains("isn't in the file"));
+
+    // Cube's own, by any way.
+    symlink(w.home.join(".config/cube"), w.project().join("own")).unwrap();
+    for path in ["~/.config/cube/config.json", "own/config.json"] {
+        assert!(t.edit(&edit(path, "decoy", "x"), &never).summary.contains("always closed"), "{path}");
+    }
+    assert!(t.edit(&json!({"path": "own/new.json", "content": "x"}), &never).summary.contains("always closed"));
+    assert_eq!(text(".config/cube/config.json"), "decoy settings");
+    if !MAC {
+        // The commands' own `/tmp`.
+        let name = format!("cube-edit-{}", std::process::id());
+        assert!(t.edit(&json!({"path": format!("/tmp/{name}"), "content": "x"}), &never).files.is_some());
+        assert!(private(&w.work()).join("tmp").join(&name).exists() && !Path::new("/tmp").join(&name).exists());
+    }
+}
+
+#[test]
+fn an_edit_leaves_instructions_and_cube_alone() {
+    let Some(mut w) = World::new("edit-own") else { return };
+    let rules = w.project().join("AGENTS.md");
+    write(&rules, "rules");
+    write(&w.project().join("target/cube"), "binary");
+    w.access.places.cube = Some(w.project().join("target/cube"));
+    std::fs::hard_link(&rules, w.project().join("other.md")).unwrap();
+    let mut t = w.tools();
+    let edit = |p: &str, old: &str| json!({"path": p, "edits": [{"old": old, "new": "mine"}]});
+    let (_, question) = edit_asked(&mut t, edit("AGENTS.md", "rules"), 'n');
+    assert!(question.contains("AGENTS.md"), "{question}");
+    assert!(t.edit(&edit("other.md", "rules"), &never).summary.contains("another name of a file that is closed"));
+    assert!(t.edit(&edit("target/cube", "binary"), &never).summary.contains("Cube itself"));
+    assert_eq!(std::fs::read_to_string(&rules).unwrap(), "rules");
+    assert!(edit_asked(&mut t, edit("AGENTS.md", "rules"), 'y').0.contains("changed"));
+    // Once more: one answer is for one change.
+    assert!(!edit_asked(&mut t, edit("AGENTS.md", "mine\n"), 'n').1.is_empty() || std::fs::read_to_string(&rules).unwrap() == "mine");
+}
+
+#[test]
+fn an_edit_goes_by_the_settings() {
+    let Some(w) = World::new("edit-levels") else { return };
+    let edit = |p: &str, old: &str| json!({"path": p, "edits": [{"old": old, "new": "x"}]});
+    let mut access = w.access.clone();
+    access.levels.set(Privilege::Write, Level::Block);
+    let mut t = w.tools_with(access);
+    assert!(t.edit(&edit("~/notes.txt", "decoy"), &never).summary.contains("to Block"));
+    assert!(t.edit(&edit("src/main.rs", "main"), &never).files.is_some(), "the work folder stays open");
+    // Each command asks, so each edit does.
+    let mut t = w.tools_with(Access { asks_each: true, granted: Arc::default(), ..w.access.clone() });
+    let scopes = RefCell::new(vec![]);
+    let declined = t.edit(&json!({"path": "src/new.rs", "content": "x"}), &|scope, q| { scopes.borrow_mut().push((scope == ApprovalScope::ShellCommand, q.to_string())); 'n' });
+    assert!(declined.declined && !w.project().join("src/new.rs").exists());
+    assert!(scopes.borrow()[0].0 && scopes.borrow()[0].1.contains("src/new.rs"), "{scopes:?}");
+    // For the session: the next ones don't ask.
+    let mut t = w.tools_with(Access { granted: Arc::default(), ..w.access.clone() });
+    assert!(edit_asked(&mut t, edit("~/notes.txt", "decoy"), 's').0.contains("granted all shell permissions"));
+    assert!(t.edit(&edit("~/.bashrc", "decoy"), &never).files.is_some());
+    let mut t = w.tools_with(Access { levels: all(Level::Allow), granted: Arc::default(), ..w.access.clone() });
+    assert!(t.edit(&edit("~/Documents/letter.txt", "dear"), &never).files.is_some());
+}
+
+/// What was looked at is what is changed, whatever happens in between.
+#[test]
+fn an_edit_cannot_be_led_astray() {
+    let Some(w) = World::new("edit-race") else { return };
+    let mut t = w.tools();
+    let rc = w.home.join(".bashrc");
+    let args = json!({"path": "~/.bashrc", "edits": [{"old": "decoy", "new": "x"}]});
+    let done = t.edit(&args, &|_, _| { std::fs::write(&rc, "decoy, and more").unwrap(); 'y' });
+    assert!(done.summary.contains("changed meanwhile"), "{}", done.summary);
+    assert_eq!(std::fs::read_to_string(&rc).unwrap(), "decoy, and more");
+    // The file swapped for a link while you read the question.
+    let secret = w.home.join(".ssh/id_decoy");
+    std::fs::write(&rc, "decoy key").unwrap();
+    let done = t.edit(&args, &|_, _| { std::fs::remove_file(&rc).unwrap(); symlink(&secret, &rc).unwrap(); 'y' });
+    assert!(done.files.is_none(), "{}", done.summary);
+    // A folder swapped for a link once it was looked at.
+    let dir = w.project().join("dir");
+    write(&dir.join("letter.txt"), "mine");
+    let at = dir.join("letter.txt");
+    std::fs::rename(&dir, w.project().join("was")).unwrap();
+    symlink(w.home.join("Documents"), &dir).unwrap();
+    assert!(crate::access::open_to_change(&at, None).is_err());
+    assert!(crate::access::create_there(&dir.join("new.txt")).is_err() && crate::access::create_there(&dir.join("sub/new.txt")).is_err());
+    assert!(!w.home.join("Documents/new.txt").exists() && !w.home.join("Documents/sub").exists());
+    assert_eq!((std::fs::read_to_string(secret).unwrap().as_str(), std::fs::read_to_string(w.home.join("Documents/letter.txt")).unwrap().as_str()), ("decoy key", "dear decoy"));
 }
 
 /// What the user's files are: the record goes by the sandbox's paths.

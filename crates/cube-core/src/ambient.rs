@@ -111,6 +111,8 @@ use serde_json::{Value, json};
 
 use crate::access::{self, Access};
 use crate::sessions::{self, Loaded, Store};
+use crate::diff::Edits;
+use crate::edit::EDIT;
 use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
 use crate::clock::{self, now_ms};
@@ -136,7 +138,8 @@ pub enum Kind {
     Step,
     /// A shell command.
     Shell,
-    /// What a shell command changed in the project it worked in.
+    /// What a shell command changed in the project it worked in, or the model
+    /// with the edit tool.
     Edit,
     /// The other files it touched.
     Files,
@@ -187,6 +190,9 @@ pub struct Entry {
     pub expression: Option<String>,
     /// What the TUI adds under the text once you open the entry.
     pub more: Option<String>,
+    /// What `Kind::Edit` is about, line by line. The TUI has it in place of
+    /// `more`.
+    pub diff: Option<Arc<Edits>>,
     /// The background agent that did it. None: Cube itself.
     pub agent: Option<String>,
     /// From before this session was opened here: shown, but no news. It isn't
@@ -199,7 +205,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(clock: impl Into<String>, kind: Kind, text: impl Into<String>) -> Self {
-        Self { clock: clock.into(), at: now_ms(), kind, text: text.into(), expression: None, more: None, agent: None, restored: false, status: false }
+        Self { clock: clock.into(), at: now_ms(), kind, text: text.into(), expression: None, more: None, diff: None, agent: None, restored: false, status: false }
     }
 
     /// An entry about this run of Cube (`status`).
@@ -1048,6 +1054,21 @@ impl Handle {
         self.agents.stop_for_user(name)
     }
 
+    /// All that was changed in this session, by Cube and its agents: the
+    /// entries with a diff, oldest first. From disk where the session is
+    /// saved, as the log keeps only the newest. With the number of the next
+    /// log entry, which isn't among them.
+    pub fn edits(&self) -> (Vec<Entry>, u64) {
+        let (past, next, kept) = {
+            let s = self.shared.lock();
+            let past = s.store().past_lines();
+            // Only then: it copies them.
+            let kept = past.is_none().then(|| s.log().iter().filter(|e| e.diff.is_some()).cloned().collect());
+            (past, s.log_end(), kept)
+        };
+        (kept.unwrap_or_else(|| past.map(sessions::edits_in).unwrap_or_default()), next)
+    }
+
     /// What a background agent did: the newest `LOG_KEPT` entries, less those
     /// you had. `had`: which log that was (`AgentLog::of`) and the number of the
     /// next entry in it; (0, 0) for all.
@@ -1221,7 +1242,7 @@ impl Parked {
     fn revive(l: Loaded) -> Self {
         let Loaded { mut transcript, mut state, last, .. } = l;
         // These may have done something; what else was called did nothing.
-        if let Some("computer" | "ask" | crate::tools::NAME) = transcript.unfinished() {
+        if let Some("computer" | "ask" | crate::tools::NAME | EDIT) = transcript.unfinished() {
             transcript.note(STOPPED_DURING);
         }
         transcript.finish();
@@ -1754,7 +1775,7 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
             "parameters":{"type":"object","required":["message"],"properties":{"message":{"type":"string","minLength":1}}}}}));
     }
     if on.contains(&crate::tools::NAME) {
-        out.push(crate::tools::view_schema());
+        out.extend(crate::tools::beside_shell(access));
     }
     if on.contains(&subagent::TOOL) {
         out.extend(subagent::main_tools(on, scope));
@@ -4407,7 +4428,7 @@ impl Engine<'_> {
         }
         // Only the tools it was given: one that's off is refused, and it hears why.
         let setting = match call.name.as_str() {
-            crate::tools::VIEW => crate::tools::NAME,
+            crate::tools::VIEW | EDIT => crate::tools::NAME,
             name if subagent::ours(name) => subagent::TOOL,
             name => name,
         };
@@ -4521,6 +4542,7 @@ impl Engine<'_> {
                 }
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(&call.args, shot, view),
+            EDIT if self.ctx.opts.code.is_some() => self.edit_file(&call.args, shot, view),
             name if subagent::ours(name) => {
                 let folder = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
                 let said = match self.lend(name, &call.args) {
@@ -4603,6 +4625,30 @@ impl Engine<'_> {
             self.read_result(shot, view);
         }
         self.circles(crate::tools::VIEW, args, picture, Duration::ZERO);
+    }
+
+    /// Change a file for the model, which reads what came of it at once.
+    fn edit_file(&mut self, args: &Value, shot: Option<Shot>, view: u32) {
+        let unanswered = std::cell::Cell::new(false);
+        let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
+        let mut edited = self.ctx.prepare_shell().edit(args, &ask);
+        let entry = json!({"tool": EDIT, "path": edited.path, "summary": edited.summary});
+        edit_log(entry, &mut edited).into_iter().for_each(|e| self.link.shared.lock().push_log(e));
+        if edited.declined && unanswered.get() {
+            if self.sync_pause() {
+                // Pausing closed the approval: not a decline.
+                self.transcript.note(PAUSED_BEFORE);
+                self.unread_result = true;
+            } else {
+                self.not_approved(&format!("the change of {}", edited.path));
+            }
+            return;
+        }
+        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
+        if !edited.declined {
+            self.read_result(shot, view);
+        }
+        self.circles(EDIT, args, edited.summary, Duration::ZERO);
     }
 
     /// Run an approved command, the one from before stopped first. None: you
@@ -5147,10 +5193,28 @@ pub(crate) fn shell_log(entry: Value, summary: &str, mut ran: Option<&mut crate:
     // The tag says it was the shell.
     let shown = summary.strip_prefix("Shell ").unwrap_or(summary);
     let mut out = vec![Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) }];
-    let files = files.into_iter().flat_map(|f| [(Kind::Edit, f.edits), (Kind::Files, f.rest)]);
-    let clean = |s: String| secrets::scrub(&s, true).0;
-    out.extend(files.filter_map(|(kind, shown)| shown.map(|s| Entry { more: s.list.map(clean), ..Entry::new(clock(), kind, clean(s.line)) })));
+    out.extend(files.into_iter().flat_map(files_log));
     out
+}
+
+/// The same for a call of the edit tool: what it changed, or why nothing. Its
+/// `entry` has the path and not the texts: those are in the diff.
+pub(crate) fn edit_log(mut entry: Value, edited: &mut crate::edit::Edited) -> Vec<Entry> {
+    let files = edited.files.take();
+    if let Some(f) = &files {
+        entry["files"] = f.log.clone();
+    }
+    agent::audit(entry);
+    match files {
+        Some(f) => files_log(f),
+        None => vec![Entry::new(clock(), Kind::Shell, secrets::scrub(&edited.summary, true).0)],
+    }
+}
+
+fn files_log(files: crate::files::Files) -> Vec<Entry> {
+    let clean = |s: String| secrets::scrub(&s, true).0;
+    let shown = [(Kind::Edit, files.edits, files.diff.map(Arc::new)), (Kind::Files, files.rest, None)];
+    shown.into_iter().filter_map(|(kind, shown, diff)| shown.map(|s| Entry { more: s.list.map(clean), diff, ..Entry::new(clock(), kind, clean(s.line)) })).collect()
 }
 
 /// Add `entry` to the audit log, marked as always-on mode's.
@@ -5882,6 +5946,48 @@ mod tests {
         assert!(images.len() == 1 && images[0].number == 1 && images[0].jpeg.starts_with(&[0xFF, 0xD8]));
         e.transcript.push(&e.client, Look { images, ..Look::default() }, &said_call("idle"));
         assert!(e.pasted(&[]).is_empty() && request(&e).contains("Image 1:"));
+    }
+
+    /// What the model edits is in the log with its diff, here and in the next
+    /// Cube, and a hidden secret in the file is in none of it.
+    #[test]
+    fn an_edit_is_logged_with_its_diff() {
+        let root = Temp::new("ambient-edited");
+        let file = root.join("settings.txt");
+        std::fs::create_dir_all(&*root).unwrap();
+        let value = "Zq7-hunter-Vw3-lamp-91";
+        let (hidden, _) = secrets::hide(&format!("password={value}"));
+        assert!(!hidden.contains(value));
+        std::fs::write(&file, format!("host = a\nlogin = {value}\n")).unwrap();
+        cube!(root, h, link, e, Last);
+        takes(&mut e, h.say("use host b"));
+        reads(&mut e, EDIT);
+        e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
+        e.edit_file(&json!({"path": file, "edits": [{"old": "nothing", "new": "x"}]}), None, 0);
+        assert!(h.edits().0.is_empty() && texts(&h).last().unwrap().contains("not done: `old` isn't in the file"));
+        reads(&mut e, EDIT);
+        e.edit_file(&json!({"path": file, "edits": [{"old": "host = a", "new": "host = b"}]}), None, 0);
+        assert!(e.unread_result && request(&e).contains("changed at line 1"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("host = b\nlogin = {value}\n"));
+        e.save();
+        let shows = |edits: Vec<Entry>, sent: String| {
+            let [Entry { kind: Kind::Edit, text, diff: Some(d), .. }] = &edits[..] else { panic!("{edits:?}") };
+            assert!(text.starts_with("changed ") && text.ends_with("settings.txt +1 −1"), "{text}");
+            assert!(d.files[0].text.contains("-host = a\n+host = b\n login = $CUBE"), "{}", d.files[0].text);
+            assert!(!format!("{edits:?}{sent}").contains(value));
+        };
+        shows(h.edits().0, request(&e));
+        reopen!(root, h, link, e);
+        shows(h.edits().0, request(&e));
+        let saved: Vec<PathBuf> = walk(&root);
+        assert!(saved.iter().any(|p| p.ends_with("history.jsonl")));
+        assert!(saved.iter().filter(|p| **p != file).all(|p| !String::from_utf8_lossy(&std::fs::read(p).unwrap()).contains(value)));
+    }
+
+    /// The files in `dir` and what's under it.
+    fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+        let all = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path());
+        all.flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] }).collect()
     }
 
     /// Cube is killed at each point of a request, and started again.
@@ -7354,10 +7460,10 @@ mod tests {
         let mut all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
         let given = names(&all);
         assert_eq!(all.pop(), Some(subagent::TOOL), "it stands for three");
-        all.extend([crate::tools::VIEW, "start_agent", "message", "stop_agent"]);
+        all.extend([EDIT, crate::tools::VIEW, "start_agent", "message", "stop_agent"]);
         assert_eq!(given, all);
         assert_eq!(names(&["tell", "computer"]), ["computer", "tell"]);
-        assert_eq!(names(&[crate::tools::NAME]), [crate::tools::NAME, crate::tools::VIEW], "one comes with the other");
+        assert_eq!(names(&[crate::tools::NAME]), [crate::tools::NAME, EDIT, crate::tools::VIEW], "one comes with the other");
         assert!(names(&[]).is_empty());
     }
 

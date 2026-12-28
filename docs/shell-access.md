@@ -2,7 +2,7 @@
 
 # Shell access
 
-Turn on **Settings › Tools › shell** to let Cube run commands, open images and follow project instructions. It’s off by default. Use **Settings › Shell access** to decide when commands need your permission.
+Turn on **Settings › Tools › shell** to let Cube run commands, edit files, open images and follow project instructions. It’s off by default. Use **Settings › Shell access** to decide when commands need your permission.
 
 **The sandbox applies to shell commands.** With **computer** enabled, Cube can open a terminal and type commands there without an approval prompt. For shell work without desktop control, turn off **computer** and keep **Desktop and services** blocked where available.
 
@@ -25,6 +25,12 @@ By default, commands can read, edit and delete files in the folder where you sta
 Starting in your home folder gives commands no work folder. Choose a specific folder with `/cd` before your first message. If you’ve already started chatting, use `/clear` first. A command that changes directories gains no extra access. If Cube asks to start a background agent in another folder, approving makes that folder writable for the agent.
 
 For recurring instructions, put an `AGENTS.md` in the folder where Cube starts work. In a Git repository, Cube also reads instructions from the repository root down to that folder. More specific instructions take precedence, and your messages come first. Review those files in unfamiliar projects. Cube normally needs extra permission to change instructions it follows.
+
+## Let Cube edit files
+
+With the shell on, Cube and its background agents also have an edit tool. It replaces exact text in a file or creates a new one. If the text isn’t there, or is there more than once, nothing changes and Cube is told why. You can see each edit in **Activity** and with [`/diff`](using-cube.md#review-file-changes).
+
+The edit tool follows the same permissions as commands. Files a command may change are edited without a prompt. For any other file, such as one outside the work folder or an `AGENTS.md` Cube follows, **Change files** decides, and the request shows the change before it is made. If the file changes while you read the request, Cube leaves it alone. Cube’s own settings stay closed. If **Run commands** is on **Ask**, as it is by default on Windows, Cube asks before each edit too.
 
 ## Answer a request
 
