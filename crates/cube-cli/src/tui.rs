@@ -468,7 +468,7 @@ const FIELDS: [(Field, &str, &str); 16] = [
     (Field::Access, "Shell access", "Choose when shell commands need permission to access files, the network, apps and environment variables. Enable the shell in Tools."),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
-    (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item."),
+    (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item. Human-like moves it the way a hand would, which is slower."),
     (Field::Quiet, "Idle time before desktop actions", "How long you have to stop typing or using the mouse before Cube acts. It waits as long before it looks, unless the interval below comes first."),
     (Field::MinLook, "Minimum time between looks", "Space out looks to reduce costs. Once you’re idle, Cube can still look right after it changes the screen. Your messages don’t wait for this."),
     (Field::BusyLook, "Look interval while you’re busy", "How often Cube can look while you type or use the mouse, both when it watches and during a task. It’s never shorter than the minimum time between looks."),
@@ -516,6 +516,7 @@ impl Field {
         match self {
             Field::Model(role) => model_line(c, role),
             Field::Screen => c.scope.label().into(),
+            Field::Cursor if c.allow_cursor && c.human_cursor => "Human-like".into(),
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools if c.tools_on().is_empty() => "None".into(),
             Field::Tools => c.tools_on().join(", "),
@@ -543,7 +544,10 @@ impl Field {
         let way = if dir < 0 { -1 } else { 1 };
         match self {
             Field::Screen => c.scope = step(&Scope::ALL, &c.scope, way),
-            Field::Cursor => c.allow_cursor = !c.allow_cursor,
+            Field::Cursor => {
+                let now = (c.allow_cursor, c.allow_cursor && c.human_cursor);
+                (c.allow_cursor, c.human_cursor) = step(&[(false, false), (true, false), (true, true)], &now, way);
+            }
             Field::Suggest => c.suggest = !c.suggest,
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
@@ -6492,7 +6496,12 @@ mod tests {
         click(&mut a, row);
         assert!(matches!(a.screen, Screen::Settings { sel, .. } if sel == cursor) && !a.cfg.allow_cursor);
         click(&mut a, row);
-        assert!(a.cfg.allow_cursor);
+        assert!(a.cfg.allow_cursor && !a.cfg.human_cursor);
+        click(&mut a, row);
+        assert!(a.cfg.allow_cursor && a.cfg.human_cursor);
+        assert!(sized(&a, 116, 60).contains("Human-like"));
+        click(&mut a, row);
+        assert!(!a.cfg.allow_cursor && !a.cfg.human_cursor, "goes around to Off");
         tap(&mut a, "Idle time");
         tap(&mut a, "‹ 1.5 s");
         assert_eq!(a.cfg.quiet_secs, 1.0);

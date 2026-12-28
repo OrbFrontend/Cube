@@ -69,6 +69,8 @@ pub struct Config {
     pub agent_options: OptionsBy,
     /// Tier 3: borrow the real cursor when nothing gentler works.
     pub allow_cursor: bool,
+    /// With it on, move the cursor as a hand would (`cube_frame::glide`).
+    pub human_cursor: bool,
     /// What Cube looks at, and whether it may change windows itself.
     #[serde(rename = "capture_scope")]
     pub scope: crate::agent::Scope,
@@ -142,6 +144,7 @@ impl Default for Config {
             request_options: BTreeMap::new(),
             agent_options: BTreeMap::new(),
             allow_cursor: false,
+            human_cursor: false,
             scope: Default::default(),
             legacy_whole_screen: None,
             tools: BTreeMap::new(),

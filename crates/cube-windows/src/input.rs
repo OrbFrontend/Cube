@@ -662,6 +662,21 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
     dragged.and(press(Button::Left, false))
 }
 
+/// Take the real pointer to a global point the way a hand would, before a
+/// borrowed action there. Not to be called while borrowing: the hooks tell
+/// Cube's events by their mark, and must see yours, which end it.
+pub fn glide(x: f64, y: f64) -> Result<(), String> {
+    check_point(x, y)?;
+    let since = crate::watch::now();
+    let yours = || crate::watch::user_input_since(since) || crate::watch::cancelled_since(since);
+    // Not `move_to`: an app may confine the pointer short of a point on the
+    // way. The action itself checks that it got there.
+    cube_frame::glide::run(cursor_location(), (x, y), &crate::screen::displays(), yours, |_, (x, y)| {
+        let (nx, ny) = normalized(x, y);
+        send_mouse(mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0))
+    })
+}
+
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.
 pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     check_point(x, y)?;

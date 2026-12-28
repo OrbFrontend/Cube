@@ -224,6 +224,9 @@ impl Scope {
 
 pub struct Options {
     pub allow_cursor: bool,
+    /// With `allow_cursor`: the pointer goes there as a hand would take it, and
+    /// clicks are always the pointer's, not accessibility presses.
+    pub human_cursor: bool,
     /// The code tool (shell), if enabled with --code.
     pub code: Option<crate::tools::Tools>,
     /// What to look at.
@@ -582,6 +585,9 @@ impl Lease {
 }
 
 pub(crate) struct Ctx {
+    /// Where the last action was left because something came up there
+    /// (`arrived`), on the grid.
+    warned: Option<(f64, f64)>,
     /// The next look's settling pass, when a step already made it: a scroll
     /// needs it to report its distance, a final wait spends its last part on
     /// it. Don't wait again if that picture is still current.
@@ -646,6 +652,7 @@ impl Ctx {
     pub(crate) fn bare(home: Option<i32>, opts: Options, ambient: bool, console: Arc<dyn Console>) -> Self {
         Self {
             console,
+            warned: None,
             already_settled: None,
             sample: None,
             ahead: None,
@@ -1384,6 +1391,11 @@ fn refused(frame: &Frame, why: impl Into<String>) -> Result<Outcome, String> {
     Ok((frame.clone(), why.into(), false))
 }
 
+/// Whether two grid points are the same target.
+fn near_grid(p: (f64, f64), q: (f64, f64)) -> bool {
+    (p.0 - q.0).abs() <= 5.0 && (p.1 - q.1).abs() <= 5.0
+}
+
 /// The first 40 characters, for logs and approvals.
 fn short(s: &str) -> String {
     s.chars().take(40).collect()
@@ -1408,6 +1420,7 @@ const CARET_ONLY: &str = "No visible change beyond the caret, if it moved";
 const SMALL_CHANGE: &str = "a small change on screen, as a letter or two make";
 const KEEPS_CHANGING: &str = "Can't tell whether it worked: something small on screen keeps changing with no input";
 const CANT_TELL: &str = "Can't tell whether it worked: Cube gets no new picture of this full-screen app";
+const CAME_UP: &str = "ERROR the screen changed at the target while the pointer was on its way, so nothing was done there. Look again";
 const CURSOR_WAIT_EXPIRED: &str = "Timed out waiting for idle input to borrow the cursor";
 
 /// When to ask a toggle again that doesn't show a click yet.
@@ -1698,10 +1711,9 @@ impl Ctx {
         // A drag is the same only with the same end too: two roof lines
         // from one apex are two strokes (lab 50).
         let end = if action == "drag" { to } else { (x, y) };
-        let close = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() <= 5.0 && (p.1 - q.1).abs() <= 5.0;
         // Reaching the bottom doesn't rule out scrolling back up.
         let repeat = if action == "scroll" && dy < 0 { "scroll_up" } else { action };
-        if dead.iter().any(|(a, start, stop)| a == repeat && close(*start, (x, y)) && close(*stop, end)) {
+        if dead.iter().any(|(a, start, stop)| a == repeat && near_grid(*start, (x, y)) && near_grid(*stop, end)) {
             return refused(frame, REPEATED);
         }
         self.unswitched = false;
@@ -2022,6 +2034,20 @@ impl Ctx {
         if let (Some(g), Some(&(gx, gy))) = (self.ghost.as_mut(), points.first()) {
             g.show(gx, gy, "Cube · using your cursor", true);
         }
+        // The way there takes most of a second: check after it, not before.
+        if self.human() && let Some(&at) = points.first() {
+            let there = || screen::topmost_at(at.0, at.1).map(|w| w.id);
+            let was = there();
+            self.approach(at)?;
+            if self.display.is_some() {
+                for &(x, y) in points {
+                    self.app_at(x, y)?;
+                }
+                if there() != was {
+                    return Err("ERROR another window came up at the target point while the pointer was on its way, so nothing was done there. Look again".into());
+                }
+            }
+        }
         if self.display.is_some() {
             return Ok(());
         }
@@ -2035,6 +2061,51 @@ impl Ctx {
             }
         }
         Ok(())
+    }
+
+    /// Whether the pointer moves as a hand would take it (Borrow cursor: Human-like).
+    fn human(&self) -> bool {
+        self.opts.allow_cursor && self.opts.human_cursor
+    }
+
+    /// Take the borrowed pointer to `at` as a hand would. The action there
+    /// borrows it again and finds it in place. Err is an ERROR: the step
+    /// wasn't tried, so doing it again is no repeat (`DeadSpots`).
+    fn approach(&mut self, at: (f64, f64)) -> Result<(), String> {
+        let home = self.home(self.lease_input(), input::cursor_location());
+        let since = platform::watch::now();
+        let result = input::glide(at.0, at.1);
+        // Cut short by you, it is yours from there; by an error, it goes home.
+        let at = if result.is_ok() { at } else { input::cursor_location() };
+        self.lease = Some(Lease { home, at, since });
+        result.map_err(|e| format!("ERROR {e}"))
+    }
+
+    /// After a human-like way to the first of `points` (grid), which took most
+    /// of a second: the view as it is now, and whether to leave the action,
+    /// as something came up there. None: there was no such way.
+    fn arrived(&mut self, before: &Frame, points: &[(f64, f64)]) -> Result<Option<(Frame, bool)>, String> {
+        if !self.human() {
+            return Ok(None);
+        }
+        let warned = self.warned.take();
+        let switched = self.switched;
+        let now = self.capture()?;
+        // Another window, or this one elsewhere: the point means nothing now.
+        if self.switched != switched || (now.bounds, now.zoom) != (before.bounds, before.zoom) {
+            return Ok(Some((now, true)));
+        }
+        let (now, up) = came_up(before, now, points, || {
+            platform::overlay::pump(MOVING_GAP.as_secs_f64());
+            self.capture()
+        })?;
+        // The pointer itself may open what is there, each time it arrives.
+        // Once the model has looked again, the same place is what it means.
+        let up = up && !warned.is_some_and(|w| near_grid(w, points[0]));
+        if up {
+            self.warned = Some(points[0]);
+        }
+        Ok(Some((now, up || self.switched != switched)))
     }
 
     /// Before a real click at (gx, gy): bring the window there forward if it
@@ -2066,11 +2137,20 @@ impl Ctx {
 
     /// Hover itself returns the pre-move position, so it needs no separate query.
     fn begin_borrow(&mut self, start: impl FnOnce() -> Result<(f64, f64), String>) -> Result<(f64, f64), String> {
-        let lease = &self.lease;
-        let user_input = lease.as_ref().is_some_and(|l| platform::watch::user_input_since(l.since));
+        let user_input = self.lease_input();
         platform::watch::set_borrowing(true);
         let current = start().inspect_err(|_| platform::watch::set_borrowing(false))?;
-        Ok(lease.as_ref().filter(|l| l.still_owned(user_input, current)).map_or(current, |l| l.home))
+        Ok(self.home(user_input, current))
+    }
+
+    /// Whether you used the computer since Cube last left the pointer somewhere.
+    fn lease_input(&self) -> bool {
+        self.lease.as_ref().is_some_and(|l| platform::watch::user_input_since(l.since))
+    }
+
+    /// Where the pointer goes back to: where it is, unless Cube left it there.
+    fn home(&self, user_input: bool, current: (f64, f64)) -> (f64, f64) {
+        self.lease.as_ref().filter(|l| l.still_owned(user_input, current)).map_or(current, |l| l.home)
     }
 
     fn finish_borrow(&mut self, home: (f64, f64), at: (f64, f64)) -> Instant {
@@ -2138,7 +2218,7 @@ impl Ctx {
     fn pointer_to(&mut self, pid: i32, before: &Frame, kind: &str, (x, y): (f64, f64), (gx, gy): (f64, f64), dy: i64) -> Result<Outcome, String> {
         // One hit test answers both: a control to press, a field to focus.
         let ax::ClickTargets { landed, press, field: mut found } = if kind == "click" { ax::click_targets(pid, gx, gy) } else { ax::ClickTargets::default() };
-        if let Some((el, node)) = &press {
+        if let Some((el, node)) = press.as_ref().filter(|_| !self.human()) {
             let pressed = ax::press_element(el);
             // CannotComplete: the app was too slow to answer, but the
             // press may still land. Never follow it with a second click.
@@ -2184,6 +2264,13 @@ impl Ctx {
             && let Err(why) = self.prepare_borrow(&[(gx, gy)]) {
                 return refused(before, why);
             }
+        // A scroll moves whatever is there, and does no harm.
+        let arrived = if route == Route::Global && kind != "scroll" { self.arrived(before, &[(x, y)])? } else { None };
+        if let Some((now, true)) = &arrived {
+            return refused(now, CAME_UP);
+        }
+        // What the pointer lit up on arriving is no effect of the click.
+        let before = arrived.as_ref().map_or(before, |a| &a.0);
         let forward = if route == Route::Global && kind != "scroll" { self.come_forward(pid, (gx, gy))? } else { None };
         if let Some(now) = &forward
             && (self.switched || screen::diff_near(before, now, (x, y)) > 0.02) {
@@ -2288,6 +2375,11 @@ impl Ctx {
         if let Err(why) = self.prepare_borrow(&[ga, gb]) {
             return refused(before, why);
         }
+        let arrived = self.arrived(before, &[a, b])?;
+        if let Some((now, true)) = &arrived {
+            return refused(now, CAME_UP);
+        }
+        let before = arrived.as_ref().map_or(before, |a| &a.0);
         let sent = match self.borrowed(gb, || input::drag(ga.0, ga.1, gb.0, gb.1)) {
             Ok(sent) => sent,
             Err(e) => return refused(before, format!("ERROR {e}")),
@@ -2536,7 +2628,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         ctx.console,
         "model {} · starting in {} · {view} @{:.0},{:.0} {:.0}x{:.0} · borrow cursor {}",
         client.model, ax::app_name(ctx.pid).unwrap_or_default(), b.x, b.y, b.w, b.h,
-        if ctx.opts.allow_cursor { "on" } else { "off" }
+        if ctx.human() { "human-like" } else if ctx.opts.allow_cursor { "on" } else { "off" }
     );
     ahead::warm();
     if let Some(d) = &save_dir {
@@ -3310,17 +3402,10 @@ impl Aim {
     /// exempt: they move whatever pane is there. What moves by itself (a game,
     /// a video) is left out with `moving`.
     fn guessed_redrawn(&self, action: &str, planned: &Frame, now: &Frame, moving: Option<&screen::Moving>) -> bool {
-        /// Share of the square around the point that must change. Unmeasured:
-        /// the square's side is a third of the frame's long side (at least
-        /// 128 px), so a button turning enabled is ~1–7% of it even in a
-        /// 600×400 window, typed text a few %, a menu or a new page most of it.
-        /// Off-frame parts count as unchanged, so an edge doesn't inflate it.
-        const REDRAWN: f64 = 0.15;
         if !matches!(action, "click" | "double_click" | "right_click" | "hover" | "drag") {
             return false;
         }
-        let r = (planned.width.max(planned.height) as i64 / 6).max(64);
-        let redrawn = |p| screen::changed_around(planned, now, p, r, moving).1 > REDRAWN;
+        let redrawn = |p| redrawn_at(planned, now, p, moving);
         self.mark.is_none() && redrawn(self.at()) || action == "drag" && self.to_mark.is_none() && redrawn(self.to())
     }
 
@@ -3488,6 +3573,33 @@ fn focus_moved(steps: &[Value], i: usize, seen: &Seen, now: impl FnOnce() -> Opt
     }
     let then = seen.focus.as_ref()?;
     now().filter(|now| then.left_for(now))
+}
+
+/// Whether most of what is around grid point `p` was drawn anew: a menu or a
+/// dialog came up, or the page moved. Not a button that lit up.
+fn redrawn_at(a: &Frame, b: &Frame, p: (f64, f64), moving: Option<&screen::Moving>) -> bool {
+    /// Share of the square around the point that must change. Unmeasured:
+    /// the square's side is a third of the frame's long side (at least
+    /// 128 px), so a button turning enabled is ~1–7% of it even in a
+    /// 600×400 window, typed text a few %, a menu or a new page most of it.
+    /// Off-frame parts count as unchanged, so an edge doesn't inflate it.
+    const REDRAWN: f64 = 0.15;
+    let r = (a.width.max(a.height) as i64 / 6).max(64);
+    screen::changed_around(a, b, p, r, moving).1 > REDRAWN
+}
+
+/// Whether something came up at one of the `points` between `before` and
+/// `now`, and the newest capture. What changed then and again by `later`
+/// moves by itself (a game, a video) and doesn't count: a dialog comes once.
+fn came_up(before: &Frame, now: Frame, points: &[(f64, f64)], later: impl FnOnce() -> Result<Frame, String>) -> Result<(Frame, bool), String> {
+    let redrawn = |f: &Frame, moving: Option<&screen::Moving>| points.iter().any(|p| redrawn_at(before, f, *p, moving));
+    if !redrawn(&now, None) {
+        return Ok((now, false));
+    }
+    let later = later()?;
+    let moving = screen::Moving::between((before, &now), (&now, &later));
+    let up = redrawn(&later, moving.as_ref());
+    Ok((later, up))
 }
 
 /// How long after a capture the one that tells what moves by itself comes.
@@ -4306,6 +4418,26 @@ pub(crate) mod tests {
         let unknown = (f64::NAN, f64::NAN);
         assert!(lease.still_owned(false, unknown));
         assert!(!lease.still_owned(true, unknown));
+
+        // Two borrows in a row, like a way and the click after it: the
+        // pointer goes back to where the user had it, unless they took it.
+        let (mut ctx, _) = zoom_fixture();
+        assert_eq!(ctx.home(false, (5.0, 6.0)), (5.0, 6.0), "nothing borrowed");
+        ctx.lease = Some(lease);
+        assert_eq!(ctx.home(false, (10.0, 20.0)), (-25.0, 80.0));
+        assert_eq!(ctx.home(true, (10.0, 20.0)), (10.0, 20.0));
+        assert_eq!(ctx.home(false, (300.0, 20.0)), (300.0, 20.0));
+    }
+
+    /// Settings from before, or edited by hand: Human-like is a way to borrow
+    /// the pointer, never a permission to.
+    #[test]
+    fn human_like_needs_the_cursor() {
+        let (mut ctx, _) = zoom_fixture();
+        for (allow, human, is) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+            (ctx.opts.allow_cursor, ctx.opts.human_cursor) = (allow, human);
+            assert_eq!(ctx.human(), is);
+        }
     }
 
     #[test]
@@ -4334,7 +4466,7 @@ pub(crate) mod tests {
     fn zoom_fixture() -> (Ctx, Frame) {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
-        let opts = Options { allow_cursor: false, code: None, scope: Scope::Window, guard: Default::default() };
+        let opts = Options { allow_cursor: false, human_cursor: false, code: None, scope: Scope::Window, guard: Default::default() };
         let mut ctx = Ctx::bare(None, opts, false, Arc::new(Terminal { home: None }));
         (ctx.pid, ctx.win, ctx.hidden) = (1, WindowInfo { bounds, ..no_window(1) }, vec![]);
         (ctx, frame)
@@ -4416,6 +4548,36 @@ pub(crate) mod tests {
         let moving = screen::Moving::between((&l0, &seen), (&n, &n2)).unwrap();
         assert!(aim.guessed_redrawn("click", &seen, &n2, Some(&moving)), "the menu");
         assert!(aim.moved_except(&seen, &n2, false, &moving));
+    }
+
+    /// What a human-like way of a second may find on arriving (lab 85).
+    #[test]
+    fn what_came_up_on_the_way_is_not_clicked() {
+        let (w, h) = (600, 400);
+        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
+        // A game that never stops on the left, and boxes over it all.
+        let shot = |t: u8, boxes: &[[usize; 4]]| {
+            let mut px = vec![0u8; w * h * 4];
+            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let over = boxes.iter().any(|b| (b[0]..b[0] + b[2]).contains(&x) && (b[1]..b[1] + b[3]).contains(&y));
+                p[..3].fill(if over { 255 } else if x < 300 { 40 + t * 50 } else { 0 });
+            }
+            Frame::new(w, h, px, bounds)
+        };
+        let (game, page) = ((200.0, 500.0), (800.0, 500.0));
+        let up = |at: &[(f64, f64)], now: &[[usize; 4]], later: &[[usize; 4]]| came_up(&shot(0, &[]), shot(1, now), at, || Ok(shot(2, later))).unwrap();
+        let (button, dialog) = ([440, 184, 80, 32], [150, 100, 440, 200]);
+        assert!(!up(&[page], &[button], &[button]).1, "the button lit up under the pointer");
+        assert!(up(&[page], &[dialog], &[dialog]).1);
+        assert!(!up(&[game], &[], &[]).1, "a game always moves");
+        assert!(up(&[game], &[dialog], &[dialog]).1, "a dialog over the game");
+        assert!(up(&[(990.0, 20.0), page], &[dialog], &[dialog]).1, "where a drag ends");
+        // The newest picture comes back, and only a doubt costs a second one.
+        assert!(up(&[page], &[dialog], &[]).0.rgba() == shot(2, &[]).rgba());
+        let one = came_up(&shot(0, &[]), shot(0, &[button]), &[page], || panic!("nothing to doubt")).unwrap();
+        assert!(!one.1);
+        assert!(CAME_UP.starts_with("ERROR "), "so it may be tried again");
     }
 
     /// The whole batch is checked before its first step (opensky 0dd125d).

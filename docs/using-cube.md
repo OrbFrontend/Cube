@@ -40,6 +40,24 @@ Cube only looks at your screen during a desktop task or while it watches somethi
 
 Between looks, Cube checks for changes on your computer, without sending anything to the model. If nothing changed, there is usually no look. Once you’re idle, Cube looks right after a step that changed the screen, without waiting for the minimum time. Cube reads your messages right away, whatever these settings say, unless it is paused or on hold. If a request to the model fails, the next try waits for the minimum time.
 
+### Choose how Cube uses your pointer
+
+**Settings › Borrow cursor** has three choices:
+
+- **Off** (default): Cube never moves your pointer. Some apps ignore its clicks, and it can’t drag. On Linux it can’t click a point either.
+- **On**: Cube moves your pointer when you’re idle. It jumps straight to its target.
+- **Human-like**: the pointer travels there the way a hand would take it. Choose this if an app or game needs to see the pointer arrive.
+
+**Human-like** differs from **On** in a few ways:
+
+- Each click, scroll, hover or drag in a new place takes about half a second to a little over a second longer.
+- Clicks always use your pointer. With **On**, Cube presses many buttons through accessibility without moving it.
+- The pointer passes over what lies between, so a menu that opens on hover can open or close on the way. If that keeps happening, choose **On**.
+- If a dialog or menu comes up at the target on the way, Cube doesn’t click it. It looks again first.
+- If you use the mouse or keyboard while the pointer is on its way, it stops and nothing is clicked. Cube can’t notice this on Wayland.
+
+While Cube drags something, the pointer keeps to a straight line, so drawn lines stay straight. On Wayland desktops that don’t tell Cube where the pointer is, its first move is a jump.
+
 ## Follow the model’s reasoning
 
 While the model works on its next step, the newest lines of its reasoning appear at the end of **Activity**, marked **thought**. When it finishes, they shrink to one line. Click that line or select it with **↑** to read all of it, and press **Ctrl+O** to copy it.

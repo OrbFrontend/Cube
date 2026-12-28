@@ -134,6 +134,10 @@ fn contract() {
     // at the target. The caller owns the borrow and restores it with warp.
     let _: Result<(), String> = input::click(input::Route::Pid(0), 0.0, 0.0, input::Button::Left, 1);
     let _: Result<(), String> = input::drag(0.0, 0.0, 1.0, 1.0);
+    // Take the pointer there the way a hand would, ahead of one of the above.
+    // Err: you used the computer meanwhile, or it can't go there. Where the
+    // pointer isn't known, Ok and nothing moved.
+    let _: Result<(), String> = input::glide(0.0, 0.0);
     // Move the pointer there; returns where it was.
     let _: Result<(f64, f64), String> = input::hover(0.0, 0.0);
     let _: () = input::warp(0.0, 0.0);

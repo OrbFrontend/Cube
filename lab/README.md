@@ -104,6 +104,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [82-shell-access-windows.md](82-shell-access-windows.md) · The same on Windows 10 without an administrator, for files and variables. A write-restricted token doesn't stop deleting, so commands get a fully restricted one, which limits reading too. 45 ms per command. Windows' own TLS, named pipes and WMI fail in it; the network stays open
 - [83-screen-only-when-needed.md](83-screen-only-when-needed.md) · Shell work sent 27 needless screenshots in 30 sessions, one with credentials. Cube now has no screen until the model takes it, gives it back with the next other tool, and looks only at the window it works in.
 - [84-words-are-the-reply.md](84-words-are-the-reply.md): Cube had two ways to write to the user, text and the `tell` tool, so answers came twice and a `tell` halfway ended the turn unnoticed. Text is now the only one: beside a call it goes on, alone it hands over the turn.
+- [85-human-like-pointer.md](85-human-like-pointer.md): The borrowed pointer can travel like a hand instead of jumping (Borrow cursor: Human-like). What that breaks, and why it is off by default
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

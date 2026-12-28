@@ -564,6 +564,18 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
     })
 }
 
+/// Take the real pointer to a global point the way a hand would, before a
+/// borrowed action there. Your input ends it on X11 only: Wayland can't tell
+/// it from Cube's. Where the desktop doesn't say where the pointer is
+/// (`cursor_location`), nothing moves, and the action itself jumps there.
+pub fn glide(x: f64, y: f64) -> Result<(), String> {
+    let since = watch::now();
+    let yours = || watch::user_input_since(since) || watch::cancelled_since(since);
+    let r = as_own(|| cube_frame::glide::run(cursor_location(), (x, y), &screen::displays(), yours, step));
+    screen::invalidate(); // what is there is checked next, as it is now
+    r
+}
+
 /// Move the real pointer to a global point (hover). Returns where it was, for `warp`.
 pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     let was = cursor_location();

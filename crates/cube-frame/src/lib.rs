@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 pub mod ax;
 pub mod files;
+pub mod glide;
 pub mod input;
 pub mod ocr;
 pub mod output;

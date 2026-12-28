@@ -42,6 +42,8 @@ For chat without desktop control, press **Tab**, open **Tools** and turn off **c
 
 **Borrow cursor** is off by default. Enable it if an app ignores clicks or Cube needs to drag something. Cube may move your real pointer when you’re idle. On macOS and Windows, a separate pointer also shows where Cube is aiming.
 
+**Human-like** also moves your real pointer, [the way a hand would](using-cube.md#choose-how-cube-uses-your-pointer).
+
 ## Hide sensitive text
 
 In **Settings › Security**, highlight a rule and use **←** or **→** to choose what happens when Cube detects a match on screen.

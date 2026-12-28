@@ -50,6 +50,7 @@ Usage
 Task options
   --screen                   Capture one full display at a time
   --allow-cursor             Let Cube borrow your pointer
+  --human-cursor             The same, moving it the way a hand would
   --model ID                 Set the model ID
   --code                     Enable shell commands
   --allow LIST               Grant shell permissions for this task, e.g. --allow read,network
@@ -481,7 +482,8 @@ impl Echo {
 
 /// `cube agent [OPTIONS] GOAL...`: works in the window in front, re-chosen every turn.
 fn agent_cmd(mut a: Args) -> Result<(), String> {
-    let allow_cursor = a.flag("--allow-cursor");
+    let human_cursor = a.flag("--human-cursor");
+    let allow_cursor = a.flag("--allow-cursor") || human_cursor;
     let screen = a.flag("--screen");
     let save_dir = a.opt("--save")?.map(std::path::PathBuf::from);
     let code_on = a.flag("--code");
@@ -536,7 +538,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
     }
-    let opts = agent::Options { allow_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
+    let opts = agent::Options { allow_cursor, human_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {
@@ -631,11 +633,21 @@ fn menu(mut a: Args) -> Result<(), String> {
     Ok(())
 }
 
-/// `cube hover [TARGET] X Y` (0–1000 grid on the front window; holds 1 s,
-/// then puts the cursor back; debug).
+/// `cube hover [TARGET] X Y [--human]` (0–1000 grid on the front window; holds
+/// 1 s, then puts the cursor back; debug).
 fn hover(mut a: Args) -> Result<(), String> {
+    let human = a.flag("--human");
     let (_, win, (gx, gy)) = window_point(&mut a)?;
+    let before = platform::input::cursor_location();
+    if human {
+        platform::watch::start();
+        let (t, since) = (Instant::now(), platform::watch::now());
+        let went = platform::input::glide(gx, gy);
+        eprintln!("glided for {} ms · your input meanwhile: {}", t.elapsed().as_millis(), platform::watch::user_input_since(since));
+        went?;
+    }
     let was = platform::input::hover(gx, gy)?;
+    let was = if human { before } else { was };
     std::thread::sleep(Duration::from_secs(1));
     platform::input::warp(was.0, was.1);
     eprintln!("hovered global {gx:.0},{gy:.0} (window {}), cursor back at {:.0},{:.0}", win.id, was.0, was.1);

@@ -22,6 +22,7 @@ Single tasks use the endpoint, key and model saved in [Settings › Model](model
 | `--model ID` | Use a different model at the saved endpoint for this task. |
 | `--screen` | Share a full display at a time, including other visible apps. |
 | `--allow-cursor` | Let Cube move your pointer. |
+| `--human-cursor` | The same, but [move it the way a hand would](using-cube.md#choose-how-cube-uses-your-pointer). This is slower. |
 | `--save DIR` | Save task screenshots in a folder you choose. |
 | `--code` | Enable [shell commands and image files](shell-access.md) for this task. |
 | `--workdir DIR` | With `--code`, start commands in this folder. Cube creates it if needed. |

@@ -239,6 +239,21 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// Take the real cursor to a global point the way a hand would, before a
+/// borrowed action there. Not to be called while borrowing: the event tap
+/// tells Cube's events by their process, and must see yours, which end it.
+pub fn glide(x: f64, y: f64) -> Result<(), String> {
+    let src = &source()?;
+    let since = crate::watch::now();
+    let yours = || crate::watch::user_input_since(since) || crate::watch::cancelled_since(since);
+    let r = cube_frame::glide::run(cursor_location(), (x, y), &crate::screen::displays(), yours, |_, (x, y)| {
+        post(Route::Global, mouse(Route::Global, src, CGEventType::MouseMoved, x, y, Button::Left, 0)?);
+        Ok(())
+    });
+    mark_our_input();
+    r
+}
+
 /// Move the real cursor to a global point (hover). Returns where it was, for `warp`.
 pub fn hover(x: f64, y: f64) -> Result<(f64, f64), String> {
     let was = cursor_location();

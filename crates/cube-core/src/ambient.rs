@@ -2348,7 +2348,7 @@ pub(crate) fn options(cfg: &Config, work: &std::path::Path, hub: &Arc<Hub>, agen
         let access = Access { session: access::session_of(work), ask_host: Some(hub.asks_hosts(agent)), ..cfg.access(hub.granted()) };
         crate::tools::Tools::later(work.into(), false).with(access).starting_in(crate::tools::launched())
     });
-    agent::Options { allow_cursor: cfg.allow_cursor, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+    agent::Options { allow_cursor: cfg.allow_cursor, human_cursor: cfg.human_cursor, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 /// The folder for shell commands' temporary files: the session's, or one of
@@ -2551,7 +2551,7 @@ impl Engine<'_> {
             self.quit = true;
             return;
         }
-        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || !cfg.same_access(&self.cfg) || cfg.scope != self.cfg.scope;
+        let changed = cfg.allow_cursor != self.cfg.allow_cursor || cfg.human_cursor != self.cfg.human_cursor || cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || !cfg.same_access(&self.cfg) || cfg.scope != self.cfg.scope;
         if !cfg.same_access(&self.cfg) {
             // Your new choice counts, not what you allowed under the old one.
             self.link.agents.ask_again();
