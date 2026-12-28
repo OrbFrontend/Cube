@@ -62,8 +62,9 @@ use crate::images::{Pasted, marker};
 use crate::subagent::Status;
 
 /// The version of these files. A Cube opens no newer one. 2 is 1 as builds
-/// from source wrote it for a while. 3 has replies in words alone, without a call.
-const VERSION: u64 = 3;
+/// from source wrote it for a while. 3 has replies in words alone, without a call. 4 has
+/// replies of several calls.
+const VERSION: u64 = 4;
 const CONTEXT: &str = "context.jsonl";
 const HISTORY: &str = "history.jsonl";
 const IMAGES: &str = "images";
@@ -1551,6 +1552,36 @@ mod tests {
         assert_eq!((l.damaged, l.state.ended), (None, Some("done".into())));
         s.checkpoint(&Transcript::new("later", Ttl::Hour).checkpoint(), State::default());
         assert_eq!((s.trouble(), load(&dir).unwrap().transcript.head.as_str()), (None, "later"));
+    }
+
+    /// A session of the version before, as that one wrote it, opens and goes on.
+    #[test]
+    fn a_session_from_before_replies_of_several_calls_opens() {
+        let root = Temp::new("cube-sessions-v3");
+        let dir = root.join("old");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(META), r#"{"v":3,"title":"old","created":1,"used":1,"model":"m","route":"r"}"#).unwrap();
+        let turn = |id: u64| {
+            json!({"id": id, "preface": "", "text": "Now.", "zoomed": false, "number": null, "gone": false,
+                "reply": {"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{id}"), "type": "function", "function": {"name": "shell", "arguments": "{}"}}]},
+                "reply_chars": 100, "by": ["http://x", "m"], "call_id": format!("c{id}"), "call": "shell", "result": [], "done": id == 1})
+        };
+        let mut second = turn(2);
+        (second["t"], second["v"], second["at"]) = ("turn".into(), 3.into(), 6.into());
+        let lines = [
+            json!({"t": "checkpoint", "transcript": {"head": "", "earlier": {"lines": [], "omitted": 0}, "turns": [turn(1)], "next": [], "calls": 1}, "state": {}, "v": 3, "at": 5}),
+            second,
+            json!({"t": "result", "text": "ran", "user": false, "turns": 1, "v": 3, "at": 7}),
+        ]
+        .map(|l| l.to_string());
+        fs::write(dir.join(CONTEXT), lines.join("\n") + "\n").unwrap();
+        let (_, l) = Store::open(&root, "old", true).unwrap();
+        assert_eq!(l.damaged, None);
+        assert_eq!(l.transcript.unfinished(), Some("shell"));
+        let client = cube_llm::Client::new("http://x", "", "m");
+        let m = l.transcript.messages(&client, "", &cube_llm::transcript::Look::default());
+        let results: Vec<_> = m.iter().filter(|m| m["role"] == "tool").map(|m| (m["tool_call_id"].as_str().unwrap(), m["content"].as_str().unwrap())).collect();
+        assert_eq!(results, [("c1", "(no result)"), ("c2", "ran")]);
     }
 
     #[test]

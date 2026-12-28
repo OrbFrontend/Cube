@@ -1,6 +1,6 @@
 //! A run's conversation as it happened, kept between requests: each look
-//! the model was shown, its call with the reasoning it came with (under the
-//! provider's own field names), and one result for that call. Modeled on
+//! the model was shown, its reply with the reasoning it came with (under the
+//! provider's own field names), and one result for each call in it. Modeled on
 //! Orb's assistant transcript (lab 32).
 //!
 //! Requests repeat it byte for byte, so the prompt cache holds from one look
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::route::Dialect;
-use crate::{ANTHROPIC_THINKING, Client, Piece, REASONING_FIELDS, ToolCall, Ttl, cache_control, image_part, system_message};
+use crate::{ANTHROPIC_THINKING, Client, Piece, REASONING_FIELDS, ToolCall, Ttl, cache_control, image_part, remove_replayed, system_message};
 
 /// Earlier looks keep their screenshots up to `SHOTS_MAX`; past that only the
 /// newest `SHOTS_MIN` do. With the look being sent, the model sees 3 to 5.
@@ -46,6 +46,8 @@ const SHOT_TOKENS: u64 = 1_600;
 pub const GONE: &str = "(This look's screenshot and on-screen text are no longer kept.)";
 /// The result of a call nothing was said about.
 const NO_RESULT: &str = "(no result)";
+/// And of one in a reply that ended before it was its turn (`finish`).
+const NOT_RUN: &str = "Not run: Cube didn't get to it. Make it again if it still fits.";
 const EARLIER: &str = "Earlier in this conversation (older turns, summarized):";
 const LINE_CHARS: usize = 400;
 
@@ -203,10 +205,10 @@ fn one_line(text: &str, limit: usize) -> String {
     line
 }
 
-/// The model's call and what came of it, or its reply in words. Saved as it is.
+/// The model's calls and what came of them, or its reply in words. Saved as it is.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Call {
-    /// The assistant message, with the id `result` answers. Words alone have
+    /// The assistant message, with the ids the results answer. Words alone have
     /// no call, so no id and no result either.
     reply: Value,
     /// `reply`'s size as sent.
@@ -224,9 +226,53 @@ struct Call {
     /// Nothing more comes of the call by itself (`finish`).
     #[serde(default)]
     done: bool,
+    /// The calls after the first, each with its own result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Also>,
+    /// How many of those have begun: what comes now is the result of the last
+    /// of them, or of the first call while there is none.
+    #[serde(default, skip_serializing_if = "none")]
+    begun: usize,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Also {
+    #[serde(rename = "call_id")]
+    id: String,
+    #[serde(default)]
+    result: Vec<Line>,
 }
 
 impl Call {
+    /// Each call's id and result.
+    fn results(&self) -> impl Iterator<Item = (&str, &[Line])> {
+        std::iter::once((self.id.as_str(), &self.result[..])).chain(self.more.iter().map(|a| (a.id.as_str(), &a.result[..])))
+    }
+
+    /// Every line that came of it.
+    fn lines(&self) -> impl Iterator<Item = &Line> {
+        self.results().flat_map(|(_, r)| r)
+    }
+
+    /// Where what comes now goes.
+    fn open(&mut self) -> &mut Vec<Line> {
+        match self.begun.checked_sub(1).and_then(|i| self.more.get_mut(i)) {
+            Some(also) => &mut also.result,
+            None => &mut self.result,
+        }
+    }
+
+    /// The next call's turn. False: there is none.
+    fn next(&mut self) -> bool {
+        let more = self.begun < self.more.len();
+        self.begun += usize::from(more);
+        more
+    }
+
     /// A reply in words alone.
     fn is_words(&self) -> bool {
         !self.reply["tool_calls"].is_array()
@@ -306,6 +352,8 @@ enum Change {
     Turn(Box<SavedTurn>),
     /// Something that came of the last call.
     Result(Line),
+    /// The next call of the same reply has its turn.
+    Call,
     /// A line for the next look.
     Next { text: String },
     /// The last call is over.
@@ -319,13 +367,13 @@ impl Turn {
     }
 
     fn tokens(&self) -> u64 {
-        self.look_tokens() + tokens(self.call.reply_chars + self.call.result.iter().map(|l| l.text.len()).sum::<usize>())
+        self.look_tokens() + tokens(self.call.reply_chars + self.call.lines().map(|l| l.text.len()).sum::<usize>())
     }
 
     /// The turn as one line: the summary when the model's can't be had.
     fn summary(&self) -> Line {
         let view = &self.look.text;
-        let Call { line, result, .. } = &self.call;
+        let line = &self.call.line;
         let call = if !view.is_empty() && view.chars().count() <= 100 { format!("{view}; {line}") } else { line.clone() };
         let tag = match (self.look.number, self.look.zoomed) {
             (Some(n), true) => format!("[look {n}, zoomed] "),
@@ -334,11 +382,11 @@ impl Turn {
             (None, false) => String::new(),
         };
         let call = format!("{tag}{call}");
-        let user = result.iter().any(|l| l.user);
-        let mut results: Vec<_> = result.iter().collect();
+        let user = self.call.lines().any(|l| l.user);
+        let mut results: Vec<_> = self.call.lines().collect();
         // Reserve up to half the line for results. If they won't fit, put
         // the user's answer before any long list of steps.
-        let room = result.iter().map(|l| l.text.chars().count() + 2).sum::<usize>();
+        let room = results.iter().map(|l| l.text.chars().count() + 2).sum::<usize>();
         let call = one_line(&call, LINE_CHARS - room.min(LINE_CHARS / 2));
         if user && call.chars().count() + room > LINE_CHARS {
             results.sort_by_key(|l| !l.user);
@@ -441,11 +489,8 @@ pub struct Transcript {
 
 /// The reasoning fields Cube replays, all of them.
 pub(super) fn strip_reasoning(reply: &mut Value) {
-    if let Some(o) = reply.as_object_mut() {
-        for k in REASONING_FIELDS.iter().chain([&ANTHROPIC_THINKING]) {
-            o.remove(*k);
-        }
-    }
+    remove_replayed(reply, &REASONING_FIELDS);
+    remove_replayed(reply, &[ANTHROPIC_THINKING]);
 }
 
 /// Makes the part for a look's screenshot, or for the pasted image with this number.
@@ -531,9 +576,12 @@ impl Transcript {
         let first = self.earlier.after(&self.head);
         let mut head = Some(first.as_str());
         let mut out = vec![system_message(system, self.ttl)];
-        for t in &self.turns[..upto] {
-            out.push(look_message(head.take(), &[], &t.look, None, image));
-            let Call { reply, by, id, result, .. } = &t.call;
+        for (i, t) in self.turns[..upto].iter().enumerate() {
+            // The last request ended here. After many calls the lookback from
+            // this one's end may not reach that far.
+            let marker = (i + 1 == upto && !t.call.more.is_empty()).then_some(self.ttl);
+            out.push(look_message(head.take(), &[], &t.look, marker, image));
+            let Call { reply, by, .. } = &t.call;
             let mut reply = reply.clone();
             if !keep || (by.0.as_str(), by.1.as_str()) != me {
                 strip_reasoning(&mut reply);
@@ -542,8 +590,10 @@ impl Transcript {
             if t.call.is_words() {
                 continue;
             }
-            let result = if result.is_empty() { NO_RESULT.into() } else { result.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") };
-            out.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+            for (id, result) in t.call.results() {
+                let result = if result.is_empty() { NO_RESULT.into() } else { result.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") };
+                out.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+            }
         }
         if let Some(look) = look {
             out.push(look_message(head, &self.next, look, Some(self.ttl), image));
@@ -552,26 +602,34 @@ impl Transcript {
     }
 
     /// The model answered `look` with `call`: from now on both are part of
-    /// the conversation, and what follows is the call's result. The call's
+    /// the conversation, and what follows is the call's result, or of its
+    /// first until `next_call`. The call's
     /// token count, where the provider gave one, measures the conversation.
     pub fn push(&mut self, client: &Client, mut look: Look, call: &ToolCall) {
-        self.calls += 1;
         let mut reply = call.message.clone();
         let words = call.is_words();
-        if !words && !reply["tool_calls"].is_array() {
-            reply["tool_calls"] = json!([{"type":"function","function":{"name":call.name,"arguments":call.args.to_string()}}]);
+        if !words && reply["tool_calls"].as_array().is_none_or(|c| c.len() != call.calls().count()) {
+            reply["tool_calls"] = call.calls().map(|(name, args)| json!({"type":"function","function":{"name":name,"arguments":args.to_string()}})).collect();
         }
         // Each result answers one call: a provider that numbers every call
         // the same (or not at all) gets ids of its own. Nine letters and
         // digits, which every provider takes.
-        let id = match reply["tool_calls"][0]["id"].as_str() {
-            _ if words => String::new(),
-            Some(id) if !id.is_empty() && !self.turns.iter().any(|t| t.call.id == id) => id.to_string(),
-            _ => format!("call{:05}", self.calls % 100_000),
-        };
-        if !words {
-            reply["tool_calls"][0]["id"] = id.clone().into();
+        let mut ids: Vec<String> = vec![];
+        for c in reply.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten() {
+            self.calls += 1;
+            let known = |id: &str| ids.iter().any(|i| i == id) || self.turns.iter().any(|t| t.call.results().any(|(i, _)| i == id));
+            let id = match c["id"].as_str() {
+                Some(id) if !id.is_empty() && !known(id) => id.to_string(),
+                _ => format!("call{:05}", self.calls % 100_000),
+            };
+            c["id"] = id.clone().into();
+            ids.push(id);
         }
+        // Words count too: `apply` counts the same.
+        self.calls += usize::from(words);
+        let mut ids = ids.into_iter();
+        let id = ids.next().unwrap_or_default();
+        let more = ids.map(|id| Also { id, result: vec![] }).collect();
         // Rendered the same as it was sent, the lines for this look first.
         if !self.next.is_empty() {
             let next = std::mem::take(&mut self.next).join("\n");
@@ -583,15 +641,16 @@ impl Transcript {
             strip_reasoning(&mut sent);
         }
         let reply_chars = sent.to_string().len();
-        let mut line = if words { format!("replied: {}", call.text) } else { call.name.clone() };
-        for (key, value) in call.args.as_object().into_iter().flatten().filter(|(key, _)| *key != "steps") {
-            line.push_str(&format!(" {key}={value}"));
-        }
+        let said = |(name, args): (&str, &Value)| {
+            let args = args.as_object().into_iter().flatten().filter(|(key, _)| *key != "steps").map(|(key, value)| format!(" {key}={value}"));
+            name.to_string() + &args.collect::<String>()
+        };
+        let line = if words { format!("replied: {}", call.text) } else { call.calls().map(said).collect::<Vec<_>>().join(", then ") };
         let size = |j: &[u8]| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h));
         let shot = look.jpeg.as_deref().map_or(0, size);
         let pasted = look.images.iter().map(|i| size(&i.jpeg)).sum();
         let by = (client.endpoint.clone(), client.model.clone());
-        let made = Call { reply, reply_chars, by, id, line: one_line(&line, LINE_CHARS), result: vec![], done: false };
+        let made = Call { reply, reply_chars, by, id, line: one_line(&line, LINE_CHARS), result: vec![], done: false, more, begun: 0 };
         self.turns.push(Turn { look, shot, pasted, call: made });
         self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
@@ -614,8 +673,9 @@ impl Transcript {
     fn result(&mut self, text: String, user: bool) {
         match self.turns.last_mut().filter(|t| !t.call.is_words()) {
             Some(t) => {
-                t.call.result.push(Line { text, user, turns: 1 });
-                self.changed(|t| Change::Result(t.turns.last().and_then(|t| t.call.result.last()).expect("just added").clone()));
+                let line = Line { text, user, turns: 1 };
+                t.call.open().push(line.clone());
+                self.changed(|_| Change::Result(line));
             }
             None => self.note_next(text),
         }
@@ -627,8 +687,22 @@ impl Transcript {
         self.changed(|t| Change::Next { text: t.next.last().expect("just added").clone() });
     }
 
-    /// The last call is over: what it did is in its result.
+    /// The next call of the last reply has its turn: what follows is its
+    /// result. False: there is none.
+    pub fn next_call(&mut self) -> bool {
+        let next = self.turns.last_mut().is_some_and(|t| !t.call.done && t.call.next());
+        if next {
+            self.changed(|_| Change::Call);
+        }
+        next
+    }
+
+    /// The last reply's calls are over: what they did is in their results.
+    /// One that didn't get its turn never ran, and says so.
     pub fn finish(&mut self) {
+        while self.next_call() {
+            self.note(NOT_RUN);
+        }
         if let Some(t) = self.turns.last_mut().filter(|t| !t.call.done) {
             t.call.done = true;
             self.changed(|_| Change::Done);
@@ -638,7 +712,7 @@ impl Transcript {
     /// The tool of the last call, if it never finished: Cube stopped during it.
     pub fn unfinished(&self) -> Option<&str> {
         let t = self.turns.last().filter(|t| !t.call.done)?;
-        t.call.reply["tool_calls"][0]["function"]["name"].as_str()
+        t.call.reply["tool_calls"][t.call.begun]["function"]["name"].as_str()
     }
 
     /// No turns, no summary: nothing the model did is in it.
@@ -701,11 +775,12 @@ impl Transcript {
     pub fn apply(&mut self, change: &Value) -> Result<(), String> {
         match Change::deserialize(change).map_err(|e| e.to_string())? {
             Change::Turn(t) => {
-                self.calls += 1;
+                self.calls += 1 + t.call.more.len();
                 self.next.clear();
                 self.turns.push(t.turn());
             }
-            Change::Result(line) => self.turns.last_mut().ok_or("a result without a call")?.call.result.push(line),
+            Change::Result(line) => self.turns.last_mut().ok_or("a result without a call")?.call.open().push(line),
+            Change::Call => return self.turns.last_mut().is_some_and(|t| t.call.next()).then_some(()).ok_or("a call that isn't there".into()),
             Change::Next { text } => self.next.push(text),
             Change::Done => self.turns.last_mut().ok_or("an end without a call")?.call.done = true,
         }
@@ -1396,6 +1471,121 @@ mod tests {
         assert!(t.take_changes().is_empty(), "nothing is queued unless asked");
         assert!(t.apply(&json!({"t":"unheard of"})).is_err());
     }
+    /// A reply that calls these, in a provider's own ids.
+    fn several(calls: &[(&str, &str)]) -> ToolCall {
+        let asked = |(name, id): &(&str, &str)| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{\"n\":1}"}});
+        let message = json!({"role":"assistant","content":"","reasoning_content":"hm","tool_calls":calls.iter().map(asked).collect::<Vec<_>>()});
+        let more = calls[1..].iter().map(|(name, _)| crate::More { name: name.to_string(), args: json!({"n":1}), broken: None }).collect();
+        ToolCall { name: calls[0].0.into(), args: json!({"n":1}), message, more, ..ToolCall::default() }
+    }
+
+    /// Each call's id and result in a request, in the order sent.
+    fn answers(m: &[Value]) -> Vec<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        m.iter().filter(|m| m["role"] == "tool").map(|m| (text(&m["tool_call_id"]), text(&m["content"]))).collect()
+    }
+
+    #[test]
+    fn every_call_of_a_reply_has_its_own_result() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.keep_changes();
+        let empty = t.checkpoint();
+        // The same id twice, and none.
+        t.push(&c, look(1), &several(&[("shell", "a"), ("edit_file", "a"), ("shell", ""), ("shell", "d")]));
+        t.note("one");
+        assert!(t.next_call());
+        t.note("two");
+        t.note_user("and more");
+        assert_eq!(t.unfinished(), Some("edit_file"));
+        let begun = reread(&empty, &t.take_changes());
+        // Cube ended here: the rest say so, however it is read back.
+        t.finish();
+        for mut other in [begun, reread(&t.checkpoint(), &[])] {
+            other.finish();
+            assert_eq!(other.messages(&c, "sys", &look(2))[2..], reread(&t.checkpoint(), &[]).messages(&c, "sys", &look(2))[2..]);
+        }
+        assert!(!t.next_call() && t.unfinished().is_none());
+        let m = t.messages(&c, "sys", &look(2));
+        let ids: Vec<_> = m[2]["tool_calls"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        let got = answers(&m);
+        assert_eq!(got.iter().map(|a| a.0.clone()).collect::<Vec<_>>(), ids, "in order, each once");
+        assert_eq!(got.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["one", "two\nand more", NOT_RUN, NOT_RUN]);
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert!(m[2].to_string().contains("hm"), "the reasoning is on the one message");
+        // Numbering goes on past every call, saved or not.
+        let next = |mut t: Transcript| {
+            t.push(&c, look(3), &call("idle", "a", ""));
+            t.turns.last().unwrap().call.id.clone()
+        };
+        let saved = reread(&t.checkpoint(), &[]);
+        let id = next(t);
+        assert!(!ids.contains(&id));
+        assert_eq!(id, next(saved));
+    }
+
+    /// Messages wants all results in the one user turn after the calls.
+    #[test]
+    fn several_results_go_back_in_one_turn_on_messages() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.push(&c, look(1), &several(&[("shell", "a"), ("shell", "b")]));
+        t.note("one");
+        t.next_call();
+        t.note("two");
+        let b = crate::anthropic::body("m", &t.messages(&c, "sys", &look(2)), &json!([]), Default::default(), true).unwrap();
+        let turns = b["messages"].as_array().unwrap();
+        assert_eq!(turns.iter().map(|t| t["role"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "assistant", "user"]);
+        let kinds = |t: &Value| t["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(kinds(&turns[1]), ["tool_use", "tool_use"]);
+        assert_eq!(kinds(&turns[2])[..3], ["tool_result", "tool_result", "text"]);
+        assert_eq!((&turns[2]["content"][0]["tool_use_id"], &turns[2]["content"][1]["tool_use_id"]), (&json!("a"), &json!("b")));
+        // The last request ended at the first look: it can be read from there.
+        let marks = |v: &Value| v.to_string().matches("cache_control").count();
+        assert_eq!((marks(&b["system"]), marks(&turns[0]), marks(&turns[1]), marks(&turns[2])), (1, 1, 0, 1));
+    }
+
+    #[test]
+    fn a_reply_of_several_calls_is_retired_and_rewound_whole() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        fill(&mut t, &c, 1..=1);
+        t.push(&c, Look { id: 7, ..look(2) }, &several(&[("shell", "a"), ("edit_file", "b")]));
+        t.note("one");
+        t.next_call();
+        t.note_user("two");
+        t.finish();
+        let line = t.turns[1].summary();
+        assert!(line.user && line.text.contains("shell n=1, then edit_file n=1; one; two"), "{}", line.text);
+        let size = t.turns[1].tokens();
+        t.turns[1].call.more[0].result.clear();
+        assert!(t.turns[1].tokens() < size, "its results count");
+        assert!(t.rewind_to(7));
+        assert_eq!(answers(&t.messages(&c, "sys", &look(3))).len(), 1);
+        fill(&mut t, &c, 2..=4);
+        t.push(&c, look(5), &several(&[("shell", "x"), ("shell", "y")]));
+        t.finish();
+        t.compact_now(&c, "sys", None, &mut |_| Ok("short".into())).unwrap();
+        assert_eq!(answers(&t.messages(&c, "sys", &look(6))).iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["x", "y"]);
+    }
+
+    /// Nothing of the new fields is written for a single call, and a turn
+    /// saved before them reads as it did.
+    #[test]
+    fn a_single_call_is_saved_as_before() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.push(&c, look(1), &call("shell", "a", ""));
+        t.note("ran");
+        t.finish();
+        let saved = t.checkpoint();
+        let keys: Vec<_> = saved["turns"][0].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["id", "preface", "text", "zoomed", "number", "gone", "reply", "reply_chars", "by", "call_id", "call", "result", "done"]);
+        assert_eq!(answers(&reread(&saved, &[]).messages(&c, "sys", &look(2))), [("a".to_string(), "ran".to_string())]);
+        let m = t.messages(&c, "sys", &look(2));
+        assert!(!m[1].to_string().contains("cache_control"), "one breakpoint less than after several");
+    }
+
     #[test]
     fn the_record_names_screenshots() {
         let c = client("m");

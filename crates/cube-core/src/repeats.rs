@@ -24,8 +24,9 @@ const WITHIN: Duration = Duration::from_secs(10 * 60);
 /// Points this close (on the 0–1000 grid) are the same place.
 const NEAR: f64 = 25.0;
 
-/// The longest circle of calls that is looked for.
-const CIRCLE: usize = 6;
+/// The longest circle of calls that is looked for: the same reply again and
+/// again, however many calls it makes.
+const CIRCLE: usize = cube_llm::MOST_CALLS;
 /// Round it this often, the model hears of it…
 const HEAR: usize = 5;
 /// …and this often, it is stopped. If it may be waiting, or the results
@@ -202,7 +203,9 @@ mod tests {
     fn the_same_calls_with_the_same_results_are_circles() {
         use Circles::*;
         let six = [("a", ""), ("b", ""), ("c", ""), ("a", ""), ("b", ""), ("d", "")];
-        for calls in [&[("ls", "x")][..], &[("ls", "x"), ("cat x", "")], &[("a", ""), ("a", ""), ("b", "")], &six] {
+        let reply: Vec<String> = (0..cube_llm::MOST_CALLS).map(|i| format!("cat {i}")).collect();
+        let reply: Vec<_> = reply.iter().map(|c| (c.as_str(), "")).collect();
+        for calls in [&[("ls", "x")][..], &[("ls", "x"), ("cat x", "")], &[("a", ""), ("a", ""), ("b", "")], &six, &reply] {
             let mut r = Repeats::default();
             // Something else before it.
             assert_eq!(circles(&mut r, &[("pwd", "/"), ("id", "z")], 1), []);

@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{ANTHROPIC_THINKING, ToolCall, cut_off};
+use crate::{ANTHROPIC_THINKING, MOST_CALLS, More, ToolCall, cut_off};
 
 /// `text` and `image_url` parts as Messages blocks. A data URL becomes a
 /// base64 image source; any other image URL becomes a URL source.
@@ -68,6 +68,7 @@ fn messages(msgs: &[Value], markers: bool) -> Result<(Value, Vec<Value>), String
                 let mut new: Vec<Value> = m[ANTHROPIC_THINKING].as_array().cloned().unwrap_or_default();
                 new.extend(blocks(&m["content"], markers));
                 for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    new.extend(c[ANTHROPIC_THINKING].as_array().into_iter().flatten().cloned());
                     let f = &c["function"];
                     let input = match &f["arguments"] {
                         Value::String(a) => serde_json::from_str(a).unwrap_or_else(|_| json!({})),
@@ -137,44 +138,57 @@ pub fn body(model: &str, msgs: &[Value], tool_defs: &Value, fields: Map<String, 
     Ok(Value::Object(b))
 }
 
-/// The first tool call, the text, the thinking, and usage as all prompt
+/// The tool calls, the text, the thinking, and usage as all prompt
 /// tokens and those read from cache; the message to replay is OpenAI-shaped,
-/// with the thinking blocks under `ANTHROPIC_THINKING`. As `crate::parse`.
+/// with the thinking blocks under `ANTHROPIC_THINKING`: on the message, or on
+/// the later call they came before. As `crate::parse`.
 pub(crate) fn reply(v: &Value) -> (bool, ToolCall) {
     let content = v["content"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let used = content.iter().find(|b| b["type"] == "tool_use");
-    let call = used.and_then(|b| Some((b["name"].as_str()?.to_string(), b["input"].clone())));
+    let (mut calls, mut asked): (Vec<More>, Vec<Value>) = (vec![], vec![]);
+    let (mut thinking, mut waiting): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
+    for b in content {
+        match b["type"].as_str() {
+            Some("thinking" | "redacted_thinking") if asked.is_empty() => thinking.push(b.clone()),
+            Some("thinking" | "redacted_thinking") => waiting.push(b.clone()),
+            Some("tool_use") => {
+                let Some(name) = b["name"].as_str() else { continue };
+                let mut call = json!({"id":b["id"],"type":"function","function":{"name":name,"arguments":b["input"].to_string()}});
+                if !waiting.is_empty() {
+                    call[ANTHROPIC_THINKING] = std::mem::take(&mut waiting).into();
+                }
+                asked.push(call);
+                calls.push(More { name: name.into(), args: b["input"].clone(), broken: None });
+            }
+            _ => {}
+        }
+    }
+    asked.truncate(MOST_CALLS);
+    thinking.append(&mut waiting);
     let text: Vec<&str> = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
     let text = text.join("\n");
-    let thinking: Vec<Value> = content.iter().filter(|b| b["type"] == "thinking" || b["type"] == "redacted_thinking").cloned().collect();
-    let reasoning: Vec<&str> = thinking.iter().filter_map(|b| b["thinking"].as_str()).collect();
+    let reasoning: Vec<&str> = content.iter().filter(|b| b["type"] == "thinking").filter_map(|b| b["thinking"].as_str()).collect();
+    let reasoning = reasoning.join("\n\n");
     let mut message = json!({"role":"assistant","content":text});
     if !thinking.is_empty() {
-        message[ANTHROPIC_THINKING] = thinking.clone().into();
+        message[ANTHROPIC_THINKING] = thinking.into();
     }
-    if let (Some(b), Some((name, input))) = (used, &call) {
-        message["tool_calls"] = json!([{"id":b["id"],"type":"function","function":{"name":name,"arguments":input.to_string()}}]);
+    if !asked.is_empty() {
+        message["tool_calls"] = asked.into();
     }
     let u = &v["usage"];
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     let cached = n("cache_read_input_tokens");
-    let called = call.is_some();
-    let (name, args) = call.unwrap_or_default();
-    let answer = ToolCall {
-        name,
-        args,
+    let mut answer = ToolCall {
         prompt_tokens: n("input_tokens") + cached + n("cache_creation_input_tokens"),
         cached_tokens: cached,
         output_tokens: n("output_tokens"),
         message,
-        reasoning: reasoning.join("\n\n"),
+        reasoning,
         text,
-        dropped: content.iter().filter(|b| b["type"] == "tool_use").count().saturating_sub(1),
-        cut_off: cut_off(v),
         // Neither a cost nor the bytes sent.
         ..Default::default()
     };
-    (called, answer)
+    (answer.take_calls(calls, cut_off(v)), answer)
 }
 
 #[cfg(test)]
@@ -260,5 +274,41 @@ mod tests {
                 ]}
             ])
         );
+    }
+
+    /// Thinking between two calls goes back where it was: moved, its signature
+    /// is refused. Chat/completions gets none of it.
+    #[test]
+    fn several_calls_and_the_thinking_between_them() {
+        let content = json!([
+            {"type":"thinking","thinking":"Both.","signature":"s1"},
+            {"type":"text","text":"Reading."},
+            {"type":"tool_use","id":"a","name":"shell","input":{"command":"ls"}},
+            {"type":"thinking","thinking":"And this.","signature":"s2"},
+            {"type":"tool_use","id":"b","name":"edit_file","input":{"path":"x"}}
+        ]);
+        let (called, r) = reply(&json!({"content":content,"stop_reason":"tool_use","usage":{}}));
+        assert!(called && r.reasoning == "Both.\n\nAnd this.");
+        assert_eq!(r.calls().map(|(n, _)| n).collect::<Vec<_>>(), ["shell", "edit_file"]);
+        assert_eq!(r.more[0], More { name: "edit_file".into(), args: json!({"path":"x"}), broken: None });
+        let b = body("m", std::slice::from_ref(&r.message), &json!([]), Map::new(), true).unwrap();
+        assert_eq!(b["messages"][0]["content"], content);
+        assert!(!json!(crate::for_chat(std::slice::from_ref(&r.message), true)).to_string().contains("thinking"));
+        let mut other = r.message;
+        crate::transcript::strip_reasoning(&mut other);
+        assert!(!other.to_string().contains("thinking") && other["tool_calls"].as_array().unwrap().len() == 2);
+    }
+
+    #[test]
+    fn a_reply_cut_off_keeps_the_calls_before() {
+        let v = |n: usize| json!({"content":(0..n).map(|i| json!({"type":"tool_use","id":i.to_string(),"name":"shell","input":{}})).collect::<Vec<_>>(),"stop_reason":"max_tokens","usage":{}});
+        let (_, one) = reply(&v(1));
+        assert!(one.cut_off && one.more.is_empty());
+        let (_, three) = reply(&v(3));
+        assert!(!three.cut_off && three.more[0].broken.is_none() && three.more[1].broken == Some(crate::Broken::CutOff));
+        // The one cut off is past those that count.
+        let (_, many) = reply(&v(MOST_CALLS + 2));
+        assert!((many.dropped, many.more.len()) == (2, MOST_CALLS - 1) && many.more.iter().all(|m| m.broken.is_none()));
+        assert_eq!(many.message["tool_calls"].as_array().unwrap().len(), MOST_CALLS);
     }
 }

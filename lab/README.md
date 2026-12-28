@@ -106,6 +106,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [84-words-are-the-reply.md](84-words-are-the-reply.md): Cube had two ways to write to the user, text and the `tell` tool, so answers came twice and a `tell` halfway ended the turn unnoticed. Text is now the only one: beside a call it goes on, alone it hands over the turn.
 - [85-human-like-pointer.md](85-human-like-pointer.md): The borrowed pointer can travel like a hand instead of jumping (Borrow cursor: Human-like). What that breaks, and why it is off by default
 - [86-opensky-seventh-pass.md](86-opensky-seventh-pass.md): opensky since lab 78. Built: Mac shortcuts by the keyboard layout chosen now (Windows by the one of the control that gets them), input methods off while Cube types, small effects of a click away from the pointer, double spaces in Mail, replies in one piece where OpenAI won't stream, settings that survive a power cut. English counted three times on English computers was measured and not taken: with Cube's Whisper it gives as much as it takes
+- [87-several-calls.md](87-several-calls.md): Cube ran only the first tool call of a reply. Now all run, in order, also after one fails, until one is declined or has a result to read first. The rules, and what saved conversations and the prompt cache needed
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

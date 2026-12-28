@@ -115,6 +115,7 @@ use crate::diff::Edits;
 use crate::edit::EDIT;
 use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
+use crate::calls;
 use crate::clock::{self, now_ms};
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Who};
@@ -652,7 +653,7 @@ pub struct Pause {
     how: Mutex<String>,
     /// How many times it was switched: part of `Board::version`, so what
     /// shows the switch redraws at once, before the engine catches up.
-    flips: AtomicU64,
+    pub(crate) flips: AtomicU64,
 }
 
 impl Pause {
@@ -1704,11 +1705,11 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
     }
     lines.push("Read FROM THE USER first. Follow earlier requests until changed. Answer and act on each event once.".into());
     if has(TELL) {
-        lines.push(agent::RULES.into());
+        lines.push(format!("{} {}", agent::RULES, calls::rule(on)));
         lines.push("Use tell for everything you write to the user: answers, requested findings, blockers. It hands the turn to them, so finish the work first.".into());
     } else {
-        lines.push("Each look, call one tool or reply in words. The user reads all you write outside tools.".into());
-        lines.push("To say something and keep working, write it beside your next call. Words alone hand the turn to the user: reply that way once the work is done or blocked. A result or timer you wait for still brings you back.".into());
+        lines.push(format!("Each look, call a tool or reply in words. The user reads all you write outside tools. {}", calls::rule(on)));
+        lines.push("To say something and keep working, write it beside your next calls. Words alone hand the turn to the user: reply that way once the work is done or blocked. A result or timer you wait for still brings you back.".into());
     }
     if has("ask") {
         lines.push(agent::ASK.into());
@@ -1744,11 +1745,18 @@ let words = if has(TELL) { "" } else { ", reply in words alone" };
 /// (`Options::must_call`). Everywhere else they need none, and it isn't there.
 const TELL: &str = "tell";
 
+/// Calls that do something or ask you: they wait while Cube is paused, and for
+/// what you wrote.
+fn acts(name: &str) -> bool {
+    matches!(name, "computer" | "ask") || crate::tools::with_shell(name) || subagent::ours(name)
+}
+
 /// What a reply says to the user, as one message: its words, alone or beside
 /// a call, and those `TELL` carries.
 fn words(call: &cube_llm::ToolCall) -> Option<String> {
     let text = call.text.trim();
-    let carried = if call.name == TELL && !call.cut_off { call.args["message"].as_str().unwrap_or("").trim() } else { "" };
+    let told = calls::plan(call).into_iter().zip(call.calls()).find_map(|(not, (name, args))| (not.is_none() && name == TELL && !call.cut_off).then_some(args));
+    let carried = told.and_then(|args| args["message"].as_str()).unwrap_or("").trim();
     let parts: Vec<&str> = [text, carried].into_iter().filter(|s| !s.is_empty()).collect();
     match parts[..] {
         [] => None,
@@ -2131,6 +2139,10 @@ struct Engine<'a> {
     /// What came of a shell command that the model hasn't read. In Cube's
     /// own window, where no look comes, it makes a chat due.
     unread_result: bool,
+    /// Whether the next call of the same reply runs (`calls`).
+    rest: calls::Rest,
+    /// A refused call of this reply is in `refused` already.
+    counted: bool,
     /// What the model saw when it ran that command: while the view stays
     /// so, it reads the result without a new screenshot (lab 68).
     ran_at: Option<Shot>,
@@ -2424,6 +2436,8 @@ impl<'a> Engine<'a> {
             turn: 0,
             failed_looks: 0,
             unread_result: false,
+            rest: Ok(()),
+            counted: false,
             ran_at: None,
             job: None,
             folder: None,
@@ -2828,12 +2842,16 @@ impl Engine<'_> {
     /// than the time between looks allows. The same failure again and again
     /// (`what`) stops until you step in.
     fn refuse(&mut self, what: &str, why: &str, view: u32) {
-        if count_refusal(&mut self.refused, what) >= REFUSALS {
+        // Once for a reply: the model hasn't heard of the first yet.
+        let counted = std::mem::replace(&mut self.counted, true) && self.refused.is_some();
+        let n = if counted { 0 } else { count_refusal(&mut self.refused, what) };
+        if n >= REFUSALS {
             self.ctx.release_cursor();
             self.transcript.note(format!("{why} Cube now waits for the user."));
             return;
         }
         self.transcript.note(why);
+        self.went(true);
         self.follow_up = true;
         self.unread_result |= self.sight == Sight::Off;
         self.look_now(view);
@@ -2845,6 +2863,7 @@ impl Engine<'_> {
         match self.repeats.called(name, args, result, took) {
             Some(Circles::Stop(n)) => {
                 self.transcript.note(format!("You made the same calls with the same results {n} times in a row. Cube now waits for the user."));
+                self.rest = Err(calls::AFTER);
                 self.wait_for_you(CIRCLING, "Cube made the same calls over and over and stopped. Write to go on.");
             }
             Some(c) => {
@@ -4227,7 +4246,8 @@ impl Engine<'_> {
     /// chat (no `shot`) runs nothing on screen.
     fn call(&mut self, look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         let done = self.ask_model(look, said, shot, started);
-        // Until here is saved, a call Cube stops during has no known end.
+        // Until here is saved, a call Cube stops during has no known end. Those
+        // of the reply that an error kept from running say so.
         self.transcript.finish();
         self.save();
         done
@@ -4375,8 +4395,8 @@ impl Engine<'_> {
         self.publish_said();
         // Before anything it calls for runs.
         self.save();
-        if call.dropped > 0 {
-            self.transcript.note(agent::dropped(&call));
+        if let Some(why) = calls::dropped(&call) {
+            self.transcript.note_next(why);
         }
         self.link.agents.spent(call.cost);
         if call.cost.is_none() && !self.warned_cost {
@@ -4389,10 +4409,9 @@ impl Engine<'_> {
             s.looks += usize::from(looked);
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
-        let acts = matches!(call.name.as_str(), "computer" | "ask") || crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
-        let expression = self.character.as_ref().and_then(|c| c.expression(&call.args));
+        let acts = call.calls().any(|(name, _)| acts(name));
         let words = words(&call);
-        if call.name != "idle" || words.is_some() {
+        if call.name != "idle" || !call.more.is_empty() || words.is_some() {
             self.drop_suggestion();
         }
         if let Some(said) = &words {
@@ -4407,123 +4426,198 @@ impl Engine<'_> {
                 self.transcript.note("Your text was shown to the user.");
             }
         }
-        let note = call.args["note"].as_str().unwrap_or("").trim();
-        let line = || format!("{note}  ({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
+        let took = || format!("({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
+        self.counted = false;
         // Its arguments are missing or half there: nothing of it runs.
         if call.cut_off {
             self.link.log(Kind::Error, format!("The model’s {} call was cut off at its output limit. It was not run.", call.name));
             // In Cube's own window no look comes: another chat.
             self.unread_result = shot.is_none();
-            self.refuse(CUT_OFF, &agent::cut_off(&call), view);
+            self.refuse(CUT_OFF, &agent::cut_off(&call, &call.name), view);
             return Ok(());
         }
-        // Words, and no more to do: your turn, and the screen is yours again.
-        if let Some(said) = words.filter(|_| call.is_words() || call.name == TELL) {
-            self.refused = None;
-            self.ctx.release_cursor();
-            self.ctx.leave_zoom("you handed control back");
-            self.set_sight(Sight::Off);
-            self.circles(TELL, &json!({"message": said}), (), Duration::ZERO);
+        if call.is_words() {
+            self.your_turn(words.as_deref().unwrap_or_default());
             return Ok(());
         }
+        let mut shot = shot;
+        let plan = calls::plan(&call);
+        let mut held = vec![];
+        for (i, (name, args)) in call.calls().enumerate() {
+            if i > 0 {
+                self.transcript.next_call();
+            }
+            let stop = if i > 0 { self.held_back(flips) } else { None };
+            match (stop, plan[i].as_ref()) {
+                (Some(why), _) | (None, Some(&calls::Not::Fits(why))) => {
+                    self.transcript.note(why);
+                    // Not waiting is no loss to tell you of.
+                    held.extend(Some(name).filter(|n| *n != "idle"));
+                }
+                (None, Some(calls::Not::Broken(why))) => {
+                    held.push(name);
+                    self.rest = Err(calls::AFTER);
+                    self.refuse(CUT_OFF, why, view);
+                }
+                (None, None) if name == TELL && words.is_some() => {
+                    self.rest = Ok(());
+                    // Said, and it goes on if more comes after it.
+                    if plan[i + 1..].iter().all(Option::is_some) {
+                        self.your_turn(words.as_deref().unwrap_or_default());
+                    }
+                }
+                (None, None) => {
+                    if i > 0 {
+                        self.link.set_state(State::Thinking);
+                        // What the calls before it did, before it runs.
+                        self.save();
+                    }
+                    self.rest = Err(calls::AFTER);
+                    self.run_call(name, args, &mut shot, view, started, &took)?;
+                }
+            }
+        }
+        // On the way to another session, the log may already be that one's.
+        if !held.is_empty() && !self.link.leaving() {
+            let shown = format!("Not run from the same reply: {}", held.join(", "));
+            audit(json!({"turn": turn, "skipped": shown}));
+            self.link.log(Kind::Yield, shown);
+        }
+        Ok(())
+    }
+
+    /// Why the next call of the same reply doesn't run now. `flips`: the pause
+    /// switch as it was when the model was asked. Resumed since, it was still
+    /// asked for before you paused.
+    fn held_back(&mut self, flips: u64) -> Option<&'static str> {
+        if self.link.abort.load(Ordering::SeqCst) || self.link.leaving() || self.link.wanted() {
+            return Some(CLOSED_BEFORE);
+        }
+        if self.sync_pause() || self.link.pause.flips.load(Ordering::SeqCst) != flips {
+            return Some(PAUSED_BEFORE);
+        }
+        if self.link.wrote() {
+            self.follow_up = true;
+            return Some(WROTE_BEFORE);
+        }
+        self.rest.err()
+    }
+
+    /// Words, and no more to do: your turn, and the screen is yours again.
+    fn your_turn(&mut self, said: &str) {
+        self.refused = None;
+        self.ctx.release_cursor();
+        self.ctx.leave_zoom("you handed control back");
+        self.set_sight(Sight::Off);
+        self.circles(TELL, &json!({"message": said}), (), Duration::ZERO);
+    }
+
+    /// One call of a reply, the only one or in its turn. `took`: what the reply
+    /// took and used, for the log.
+    fn run_call(&mut self, name: &str, args: &Value, shot: &mut Option<Shot>, view: u32, started: Instant, took: &dyn Fn() -> String) -> Result<(), String> {
+        let turn = self.turn;
+        let note = args["note"].as_str().unwrap_or("").trim();
+        let line = || format!("{note}  {}", took());
         // Only the tools it was given: one that's off is refused, and it hears why.
-        let setting = match call.name.as_str() {
+        let setting = match name {
             crate::tools::VIEW | EDIT => crate::tools::NAME,
             name if subagent::ours(name) => subagent::TOOL,
-            name => name,
+            other => other,
         };
         if !self.tools_on().contains(&setting) {
             let why = if self.no_desktop && setting == "computer" {
                 "Not run: there is no desktop to work on from where the user runs Cube now.".into()
             } else if crate::config::TOOLS.iter().any(|t| t.0 == setting) {
-                format!("The user turned the {setting} tool off in settings: {} was not run. Use only the tools you have.", call.name)
+                format!("The user turned the {setting} tool off in settings: {name} was not run. Use only the tools you have.")
             } else {
-                format!("unknown tool {}", call.name)
+                format!("unknown tool {name}")
             };
-            self.link.log(Kind::Error, format!("model called {}: {why}", call.name));
-            self.refuse(&call.name, &why, view);
+            self.link.log(Kind::Error, format!("model called {name}: {why}"));
+            self.refuse(name, &why, view);
             return Ok(());
         }
-        if let Some(key) = missing_text(&call.name, &call.args) {
+        if let Some(key) = missing_text(name, args) {
             self.unread_result = shot.is_none();
-            self.refuse(MISSING_TEXT, &format!("Not run. {} needs a nonempty {key} string.", call.name), view);
+            self.refuse(MISSING_TEXT, &format!("Not run. {name} needs a nonempty {key} string."), view);
             return Ok(());
         }
         // Malformed or repeated steps count until others run (`act`).
-        if call.name != "computer" || self.refused.as_ref().is_none_or(|(n, _)| n != MALFORMED && n != LOOPING) {
+        if name != "computer" || self.refused.as_ref().is_none_or(|(n, _)| n != MALFORMED && n != LOOPING) {
             self.refused = None;
         }
-        if matches!(call.name.as_str(), "idle" | "computer") {
-            self.set_wake(&call.args["wake"]);
+        if matches!(name, "idle" | "computer") {
+            self.set_wake(&args["wake"]);
         }
         // Paused as the answer came: what would act or ask waits for you.
+        let acts = acts(name);
         if acts && self.sync_pause() {
-            self.link.log(Kind::Pause, format!("Held back the model’s {} call", call.name));
+            self.link.log(Kind::Pause, format!("Held back the model’s {name} call"));
             self.transcript.note(PAUSED_BEFORE);
-            self.unread_result = self.sight == Sight::Off || crate::tools::with_shell(&call.name) || subagent::ours(&call.name);
+            self.unread_result = self.sight == Sight::Off || crate::tools::with_shell(name) || subagent::ours(name);
             return Ok(());
         }
         // You wrote while the model thought: its answer is from before that.
         if acts && self.link.wrote() {
             self.follow_up = true;
-            return self.skip(format!("Held back the model’s {} call (you wrote meanwhile)", call.name), WROTE_BEFORE);
+            return self.skip(format!("Held back the model’s {name} call (you wrote meanwhile)"), WROTE_BEFORE);
         }
-        if call.name == "idle" {
+        if name == "idle" {
             self.ctx.release_cursor();
             self.ctx.leave_zoom("you handed control back");
         }
-        match call.name.as_str() {
+        match name {
             "computer" if self.sight == Sight::Shown => self.set_sight(Sight::Working),
             "computer" => {}
             // Left out, it goes on seeing what it asked to see: nothing else might wake it.
-            "idle" if call.args["watch"].as_bool().unwrap_or(matches!(self.sight, Sight::Working | Sight::Watching)) && self.tools_on().contains(&"computer") => self.set_sight(Sight::Watching),
+            "idle" if args["watch"].as_bool().unwrap_or(matches!(self.sight, Sight::Working | Sight::Watching)) && self.tools_on().contains(&"computer") => self.set_sight(Sight::Watching),
             "idle" => self.set_sight(Sight::Off),
             _ if matches!(self.sight, Sight::Shown | Sight::Working) => self.set_sight(Sight::Off),
             _ => {}
         }
-        match call.name.as_str() {
+        match name {
             "idle" => {
                 if !note.is_empty() {
                     self.link.log(Kind::Idle, line());
                 }
                 self.link.agents.main_done();
                 self.transcript.note("ok");
-                if self.wake.is_some() && call.args["wake"].is_object() {
+                if self.wake.is_some() && args["wake"].is_object() {
                     self.repeats.fresh();
                 }
             }
             "ask" => {
                 self.ctx.release_cursor();
                 self.link.agents.main_done();
-                let q = call.args["question"].as_str().unwrap_or("").trim();
+                let expression = self.character.as_ref().and_then(|c| c.expression(args));
+                let q = args["question"].as_str().unwrap_or("").trim();
                 self.put_question(q, expression, view);
             }
-            "computer" if shot.is_none() => self.act_from_chat(turn, &call.args, view),
+            "computer" if shot.is_none() => self.act_from_chat(turn, args, view),
             "computer" => {
                 if !note.is_empty() {
                     self.link.log(Kind::Look, line());
                 }
-                let shot = shot.expect("a chat doesn't get here");
-                self.act(turn, &call.args, &shot.seen, &shot.frame, shot.view, started)?;
+                let shot = shot.take().expect("a chat doesn't get here");
+                self.act(turn, args, &shot.seen, &shot.frame, shot.view, started)?;
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
                 let unanswered = std::cell::Cell::new(false);
                 let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
-                let approved = self.ctx.prepare_shell().approve(&call.args, &ask);
+                let approved = self.ctx.prepare_shell().approve(args, &ask);
                 let since = Instant::now();
                 let (summary, mut result) = match approved {
                     Ok(ready) => match self.run_shell(ready) {
                         Some((summary, ran)) => (summary, Some(ran)),
                         // You wrote: read that first.
                         None => {
-                            audit(json!({"tool": name, "args": call.args, "summary": "still running"}));
+                            audit(json!({"tool": name, "args": args, "summary": "still running"}));
                             return Ok(());
                         }
                     },
                     Err(not_run) => *not_run,
                 };
                 let took = since.elapsed();
-                self.log_shell(json!({"tool": name, "args": call.args}), &summary, result.as_mut());
+                self.log_shell(json!({"tool": name, "args": args}), &summary, result.as_mut());
                 if result.is_none() && self.sync_pause() {
                     // Pausing closed the approval: not a decline.
                     self.transcript.note(summary);
@@ -4534,26 +4628,30 @@ impl Engine<'_> {
                     self.not_approved("the shell command");
                 } else {
                     let digest = result.as_ref().map(|r| r.digest());
+                    // None: you said no.
+                    self.went(result.is_some());
                     agent::note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
                     if digest.is_some() {
                         self.read_result(shot, view);
                     }
-                    self.circles(name, &call.args, digest, took);
+                    self.circles(name, args, digest, took);
                 }
             }
-            name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(&call.args, shot, view),
-            EDIT if self.ctx.opts.code.is_some() => self.edit_file(&call.args, shot, view),
+            name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(args, shot, view),
+            EDIT if self.ctx.opts.code.is_some() => self.edit_file(args, shot, view),
             name if subagent::ours(name) => {
                 let folder = self.ctx.opts.code.as_ref().map(|t| t.folder().to_path_buf());
-                let said = match self.lend(name, &call.args) {
-                    Ok(lent) => self.link.agents.call(name, &call.args, folder.as_deref(), lent),
+                // Unless you say no to the folder.
+                self.went(true);
+                let said = match self.lend(name, args) {
+                    Ok(lent) => self.link.agents.call(name, args, folder.as_deref(), lent),
                     Err(why) => format!("Not done: {why}"),
                 };
-                audit(json!({"tool": name, "args": call.args, "summary": said}));
+                audit(json!({"tool": name, "args": args, "summary": said}));
                 self.transcript.note(&*said);
                 // The screen doesn't show it: it goes on at once.
                 self.read_result(shot, view);
-                self.circles(name, &call.args, said, Duration::ZERO);
+                self.circles(name, args, said, Duration::ZERO);
             }
             other => {
                 self.link.log(Kind::Error, format!("model called unknown tool {other}"));
@@ -4574,8 +4672,10 @@ impl Engine<'_> {
         match self.link.ask(ApprovalScope::Access, &question.text, notify) {
             Some('y') => {}
             Some('s') => self.link.agents.granted().store(true, Ordering::SeqCst),
-            Some(_) => return Err("the user didn't allow that folder. Don't ask for it again".into()),
-            None => return Err("the request for that folder got no answer".into()),
+            answer => {
+                self.went(false);
+                return Err(if answer.is_some() { "the user didn't allow that folder. Don't ask for it again" } else { "the request for that folder got no answer" }.into());
+            }
         }
         Ok(Some(question.folder))
     }
@@ -4583,20 +4683,28 @@ impl Engine<'_> {
     /// Output doesn't change the screen: without a turn of its own, the model
     /// might never read it. That is a look if the view changed, else
     /// `same_look` (or a chat, in Cube's window), at once (`unread_due`).
-    fn read_result(&mut self, shot: Option<Shot>, view: u32) {
+    fn read_result(&mut self, shot: &mut Option<Shot>, view: u32) {
         self.unread_result = true;
-        match shot {
+        match shot.take() {
             // The baseline stays: the check tells if it changed.
             Some(shot) => {
                 self.ran_at = Some(shot);
                 self.next_check = Instant::now();
             }
+            // Kept by a call before this one of the same reply.
+            None if self.ran_at.is_some() => self.next_check = Instant::now(),
             None => self.look_now(view),
         }
     }
 
+    /// This call is over, and the next one of the reply may run if it `goes_on`:
+    /// also after a failure, but not when you said no.
+    fn went(&mut self, goes_on: bool) {
+        self.rest = if goes_on { Ok(()) } else { Err(calls::AFTER) };
+    }
+
     /// Show the model an image file, in a turn that follows at once.
-    fn view_image(&mut self, args: &Value, shot: Option<Shot>, view: u32) {
+    fn view_image(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
         let unanswered = std::cell::Cell::new(false);
         let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
         let viewed = self.ctx.prepare_shell().view(args, &ask);
@@ -4621,6 +4729,7 @@ impl Engine<'_> {
             number
         });
         self.log_shell(entry, &summary, None);
+        self.went(!declined);
         if !declined {
             self.read_result(shot, view);
         }
@@ -4628,10 +4737,11 @@ impl Engine<'_> {
     }
 
     /// Change a file for the model, which reads what came of it at once.
-    fn edit_file(&mut self, args: &Value, shot: Option<Shot>, view: u32) {
+    fn edit_file(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
         let unanswered = std::cell::Cell::new(false);
         let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
         let mut edited = self.ctx.prepare_shell().edit(args, &ask);
+        self.went(!edited.declined);
         let entry = json!({"tool": EDIT, "path": edited.path, "summary": edited.summary});
         edit_log(entry, &mut edited).into_iter().for_each(|e| self.link.shared.lock().push_log(e));
         if edited.declined && unanswered.get() {
@@ -5248,6 +5358,9 @@ fn seen_view(ctx: &Ctx) -> (i32, u32, Option<u32>) {
 /// The model's call didn't run because you paused.
 const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Look again after they resume.";
 
+/// The model's call didn't run because you quit, or went to another session.
+const CLOSED_BEFORE: &str = "Not done: the user closed this session before this ran.";
+
 /// The model's call didn't run because you wrote after it was asked.
 const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their message first.";
 
@@ -5661,6 +5774,250 @@ mod tests {
         e.stop_agents("over", LEAVING);
     }
 
+    /// A Cube whose model answers what the user says with these calls, then in
+    /// words, and the folder its commands may write to.
+    macro_rules! calls {
+        ($root:ident, $h:ident, $link:ident, $e:ident, $fake:ident, $work:ident, $name:literal, $answer:expr) => {
+            cube!($root, $h, $link, $e, $name, New);
+            $link.pause.set(false, "test");
+            let $work = $e.work.clone();
+            std::fs::create_dir_all(&$work).unwrap();
+            let make = $answer;
+            let (first, folder) = (std::sync::Mutex::new(true), $work.clone());
+            let $fake = Fake::new(move |_| if std::mem::take(&mut *first.lock().unwrap()) { make(&folder) } else { Answer::Words("ok") });
+            $e.apply($fake.with_agents());
+            takes(&mut $e, $h.say("go"));
+        };
+    }
+
+    fn creates(path: PathBuf) -> (&'static str, Value) {
+        (EDIT, json!({"path": path, "content": "1\n"}))
+    }
+
+    fn changes(path: PathBuf, old: &str) -> (&'static str, Value) {
+        (EDIT, json!({"path": path, "edits": [{"old": old, "new": "2"}]}))
+    }
+
+    /// The results the model reads in its next turn.
+    fn results(e: &mut Engine, fake: &Fake) -> Vec<String> {
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        fake::results(fake.asked().last().unwrap())
+    }
+
+    /// One request for all of them, each with its own result. One that fails
+    /// doesn't keep the rest from running.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn calls_of_one_reply_run_in_order() {
+        let make = |w: &PathBuf| Answer::Calls(vec![creates(w.join("a")), changes(w.join("a"), "1"), (crate::tools::VIEW, json!({"path": w.join("a")})), creates(w.join("b")), changes(w.join("b"), "none"), changes(w.join("b"), "1"), ("idle", json!({"note": ""}))]);
+        calls!(root, h, link, e, fake, work, "several", make);
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert_eq!((fake.asked().len(), e.unread_result), (1, true));
+        assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "2\n");
+        assert_eq!(std::fs::read_to_string(work.join("b")).unwrap(), "2\n");
+        assert!((h.shared.lock().spent_total - 0.01).abs() < 1e-9, "one reply, paid once");
+        assert!(!texts(&h).iter().any(|t| t.contains("Not run from")), "{:?}", texts(&h));
+        let r = results(&mut e, &fake);
+        assert!(r[0].contains("created, 1 line") && r[1].contains("changed at line 1") && r[2].contains("a"), "{r:?}");
+        assert!(r[3].contains("created") && r[4].contains("isn't in the file") && r[5].contains("changed at line 1") && r[6].contains("only on its own"), "{r:?}");
+    }
+
+    /// Calls that can't run at all count once for a reply: the model hears of
+    /// them only after it, and Cube doesn't give up on it before.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn refused_calls_count_once_for_a_reply() {
+        let nothing = || ("ask", json!({"question": ""}));
+        calls!(root, h, link, e, fake, work, "several-refused", move |w: &PathBuf| Answer::Calls((0..REFUSALS + 1).map(|_| nothing()).chain([creates(w.join("a"))]).collect()));
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(work.join("a").exists() && e.unread_result);
+        let r = results(&mut e, &fake);
+        assert!(r[..REFUSALS as usize + 1].iter().all(|r| r.contains("needs a nonempty question") && !r.contains("waits for the user")), "{r:?}");
+    }
+
+    /// The shell keeps its folder from one to the next, and one that fails
+    /// doesn't stop the next.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn commands_of_one_reply_follow_each_other() {
+        if crate::tools::no_bwrap() {
+            return;
+        }
+        let shell = |command: &str| (crate::tools::NAME, json!({"command": command}));
+        calls!(root, h, link, e, fake, work, "several-commands", move |w: &PathBuf| {
+            Answer::Calls(vec![shell(&format!("cd '{}'", w.display())), shell("echo one > made"), shell("cat made"), shell("exit 3"), shell("echo two > made")])
+        });
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert_eq!(h.shared.lock().commands, 5);
+        let r = results(&mut e, &fake);
+        assert!(r[2].contains("exit 0") && r[2].contains("one") && r[3].contains("exit 3") && r[4].contains("exit 0"), "{r:?}");
+        assert_eq!(std::fs::read_to_string(work.join("made")).unwrap().trim(), "two");
+    }
+
+    /// You write while a command runs: it goes on, and what was to follow it
+    /// waits until the model has read that.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_message_during_a_command_holds_the_rest_of_the_reply() {
+        if crate::tools::no_bwrap() {
+            return;
+        }
+        calls!(root, h, link, e, fake, work, "several-job", |w: &PathBuf| {
+            let waits = format!("cd '{}'; touch runs; until [ -e go ]; do sleep 0.02; done", w.display());
+            Answer::Calls(vec![(crate::tools::NAME, json!({"command": waits})), (crate::tools::NAME, json!({"command": "true"})), creates(w.join("b"))])
+        });
+        let (you, runs) = (h.clone(), work.join("runs"));
+        let you = std::thread::spawn(move || {
+            fake::until("it runs", || runs.exists());
+            you.say("wait").unwrap();
+        });
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        you.join().unwrap();
+        assert!(e.job.is_some() && !work.join("b").exists(), "a second command would have stopped it");
+        e.handle_cmds();
+        let r = results(&mut e, &fake);
+        assert!(r[0].contains("Still running") && r[1..] == [WROTE_BEFORE, WROTE_BEFORE], "{r:?}");
+        std::fs::write(work.join("go"), "").unwrap();
+        fake::until("it ends", || {
+            e.collect_job();
+            e.job.is_none()
+        });
+        assert!(request(&e).contains("has ended"));
+    }
+
+    /// The second call asks. What you do then decides about it, and the third
+    /// never runs unless you allowed the second.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn what_you_do_between_two_calls_holds_the_rest() {
+        for (what, second, third) in [
+            ("allow", "created", "created"),
+            ("decline", "Approval did not come through", calls::AFTER),
+            ("pause", PAUSED_BEFORE, PAUSED_BEFORE),
+            ("pause and resume", "", PAUSED_BEFORE),
+            ("write", "created", WROTE_BEFORE),
+            ("quit", "closed this session", CLOSED_BEFORE),
+        ] {
+            let elsewhere = crate::testing::Temp::closed("ambient-elsewhere");
+            let asks = elsewhere.join("asks");
+            calls!(root, h, link, e, fake, work, "several-you", {
+                let asks = asks.clone();
+                move |w: &PathBuf| Answer::Calls(vec![creates(w.join("a")), creates(asks.clone()), creates(w.join("b"))])
+            });
+            e.apply(Config { ask_commands: true, ..fake.with_agents() });
+            e.ctx.opts.code.as_mut().unwrap().access.works_in = Some(work.clone());
+            let you = h.clone();
+            let you = std::thread::spawn(move || {
+                fake::until("it asks", || you.shared.lock().pending.is_some());
+                let a = you.shared.lock().pending.clone().unwrap();
+                assert!(a.question.contains("asks") && !a.question.contains("content"), "it shows itself: {}", a.question);
+                match what {
+                    "allow" => you.answer(a.id, 'y').unwrap(),
+                    "decline" => you.answer(a.id, 'n').unwrap(),
+                    "pause" => _ = you.pause.set(true, "test"),
+                    "pause and resume" => {
+                        you.pause.set(true, "test");
+                        fake::until("it closed", || you.shared.lock().pending.is_none());
+                        you.pause.set(false, "test");
+                    }
+                    "write" => {
+                        you.say("wait").unwrap();
+                        you.answer(a.id, 'y').unwrap();
+                    }
+                    _ => you.quit(),
+                }
+            });
+            e.chat(TERMINAL_IN_FRONT).unwrap();
+            you.join().unwrap();
+            assert!(work.join("a").exists(), "{what}");
+            assert_eq!((asks.exists(), work.join("b").exists()), (matches!(what, "allow" | "write"), what == "allow"), "{what}");
+            let next = json!({"messages": e.transcript.messages(&e.client, "sys", &Look::default())});
+            let r = fake::results(&next);
+            assert!(r[0].contains("created") && r[1].contains(second) && r[2].contains(third), "{what}: {r:?}");
+            assert_eq!(e.transcript.unfinished(), None);
+            assert!(e.unread_result, "{what}: the model hears of the first");
+        }
+    }
+
+    /// What acts on screen saw it before the other calls, and what ends the
+    /// work comes before their results: neither runs beside them.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn the_screen_and_idle_go_alone() {
+        calls!(root, h, link, e, fake, work, "several-screen", |w: &PathBuf| {
+            Answer::Calls(vec![("idle", json!({"note": "", "wake": {"minutes": 5, "check": "x"}})), creates(w.join("a")), ("computer", json!({"steps": [{"action": "click", "x": 1, "y": 1}]})), creates(w.join("b"))])
+        });
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(work.join("a").exists() && !work.join("b").exists() && e.wake.is_none() && e.sight == Sight::Off);
+        let r = results(&mut e, &fake);
+        assert!(r[0].contains("only on its own") && r[2].contains("may have changed the screen") && r[3] == calls::AFTER, "{r:?}");
+        assert!(texts(&h).iter().any(|t| t == "Not run from the same reply: computer, edit_file"));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_reply_cut_off_runs_the_calls_that_are_whole() {
+        calls!(root, h, link, e, fake, work, "several-cut", |w: &PathBuf| Answer::Cut(vec![creates(w.join("a")), creates(w.join("b"))]));
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(work.join("a").exists() && !work.join("b").exists() && e.unread_result);
+        let r = results(&mut e, &fake);
+        assert!(r[0].contains("created") && r[1].contains("before the `edit_file` call was complete"), "{r:?}");
+        assert!(h.shared.lock().log().iter().all(|e| e.kind != Kind::Error || !e.text.contains("cut off")));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn calls_past_the_most_are_left_out() {
+        calls!(root, h, link, e, fake, work, "several-many", |w: &PathBuf| Answer::Calls((0..cube_llm::MOST_CALLS + 2).map(|i| creates(w.join(i.to_string()))).collect()));
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert_eq!(std::fs::read_dir(&*work).unwrap().count(), cube_llm::MOST_CALLS);
+        assert_eq!(results(&mut e, &fake).len(), cube_llm::MOST_CALLS);
+        assert!(fake::told(fake.asked().last().unwrap()).contains("The last 2 calls of your reply were left out"));
+        assert!(!texts(&h).iter().any(|t| t.contains("Not run")));
+    }
+
+    /// `tell` before other calls is a word on the way. Alone it hands over.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn tell_before_other_calls_goes_on() {
+        calls!(root, h, link, e, fake, work, "several-tell", |w: &PathBuf| Answer::Calls(vec![(TELL, json!({"message": "One moment."})), creates(w.join("a")), (TELL, json!({"message": "All done."}))]));
+        let mut cfg = e.cfg.clone();
+        cfg.set_options(Role::Cube, cube_llm::options::Options { tool_choice: cube_llm::options::ToolChoice::Forced, ..Default::default() });
+        e.apply(cfg);
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(work.join("a").exists() && e.unread_result && !e.replied);
+        let said: Vec<_> = h.shared.lock().log().iter().filter(|e| e.kind == Kind::Tell).map(|e| e.text.clone()).collect();
+        assert_eq!(said, ["One moment."]);
+        let r = fake::results(&json!({"messages": e.transcript.messages(&e.client, "sys", &Look::default())}));
+        assert!(r[0].contains("shown to the user") && r[2].contains("Not shown to the user"), "{r:?}");
+    }
+
+    /// Cube is killed in the second of three calls: the first has its result,
+    /// the second is unknown, the third never ran.
+    #[test]
+    fn a_crash_between_two_calls_leaves_each_its_result() {
+        cube!(root, h, link, e, "several-crash", Last);
+        takes(&mut e, h.say("go"));
+        reads(&mut e, "idle");
+        e.transcript.finish();
+        let more = |name: &str| cube_llm::More { name: name.into(), args: json!({}), broken: None };
+        let call = cube_llm::ToolCall { more: vec![more(crate::tools::NAME), more(EDIT)], ..said_call(EDIT) };
+        e.transcript.push(&e.client, Look::default(), &call);
+        e.transcript.note("changed");
+        assert!(e.transcript.next_call());
+        e.save();
+        reopen!(root, h, link, e);
+        let next = |e: &Engine| json!({"messages": e.transcript.messages(&e.client, "sys", &Look::default())});
+        let r = fake::results(&next(&e));
+        assert!(r[0] == "changed" && r[1] == STOPPED_DURING && r[2].starts_with("Not run"), "{r:?}");
+        let before = next(&e);
+        e.save();
+        reopen!(root, h, link, e);
+        assert_eq!(fake::results(&next(&e)), fake::results(&before));
+    }
+
     /// The folder as a crash now would leave it, opened by the next Cube. The
     /// lock isn't in it: on Windows nobody else can read that one.
     fn crashed(root: &std::path::Path, name: &str) -> Temp {
@@ -5936,7 +6293,7 @@ mod tests {
         takes(&mut e, h.say("what is in a.png?"));
         reads(&mut e, crate::tools::VIEW);
         e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
-        e.view_image(&json!({"path": file}), None, 0);
+        e.view_image(&json!({"path": file}), &mut None, 0);
         assert!(e.unread_result && request(&e).contains("a.png → Image 1"));
         assert_eq!(h.next_image(), 2);
         e.transcript.finish();
@@ -5963,10 +6320,10 @@ mod tests {
         takes(&mut e, h.say("use host b"));
         reads(&mut e, EDIT);
         e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
-        e.edit_file(&json!({"path": file, "edits": [{"old": "nothing", "new": "x"}]}), None, 0);
+        e.edit_file(&json!({"path": file, "edits": [{"old": "nothing", "new": "x"}]}), &mut None, 0);
         assert!(h.edits().0.is_empty() && texts(&h).last().unwrap().contains("not done: `old` isn't in the file"));
         reads(&mut e, EDIT);
-        e.edit_file(&json!({"path": file, "edits": [{"old": "host = a", "new": "host = b"}]}), None, 0);
+        e.edit_file(&json!({"path": file, "edits": [{"old": "host = a", "new": "host = b"}]}), &mut None, 0);
         assert!(e.unread_result && request(&e).contains("changed at line 1"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("host = b\nlogin = {value}\n"));
         e.save();
@@ -7390,10 +7747,10 @@ mod tests {
     fn ambient_rules_follow_enabled_tools_and_scope() {
         for scope in Scope::ALL {
             let shell = system_prompt(&[crate::tools::NAME], scope, None);
-            assert!(shell.contains("call one tool or reply in words") && !shell.contains(agent::POINTING));
+            assert!(shell.contains("call a tool or reply in words") && !shell.contains(agent::POINTING));
             assert!(!shell.contains("Use window") && !shell.contains("wake"));
             let desktop = system_prompt(&["computer"], scope, None);
-            assert!(desktop.contains("call one tool or reply in words") && desktop.contains(agent::POINTING));
+            assert!(desktop.contains("call a tool or reply in words") && desktop.contains(agent::POINTING));
             assert!(!desktop.contains(agent::RULES) && !desktop.contains("tell"), "one way to write");
             let forced = system_prompt(&["computer", "idle", TELL], scope, None);
             assert!(forced.contains(agent::RULES) && forced.contains("Use tell") && !forced.contains("in words"));
@@ -7489,6 +7846,8 @@ mod tests {
             e.repeats.ran(e.ctx.win.id, did.clone(), Instant::now());
         }
         for n in 1..=REFUSALS {
+            // Each in a reply of its own.
+            e.counted = false;
             e.act(1, &args, &Observation::default(), &frame, 0, Instant::now()).unwrap();
             assert_eq!(e.refused, Some((LOOPING.into(), n)));
         }

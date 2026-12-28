@@ -29,6 +29,17 @@ impl Temp {
     }
 }
 
+#[cfg(unix)]
+impl Temp {
+    /// A folder that a call has to ask for: commands have a /tmp of their own.
+    pub(crate) fn closed(name: &str) -> Self {
+        let dir = std::env::current_exe().unwrap().with_file_name(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
 impl std::ops::Deref for Temp {
     type Target = Path;
     fn deref(&self) -> &Path {

@@ -42,6 +42,8 @@ On macOS and Linux, commands within the default permissions run without a prompt
 | **n** | **Decline** | Skip the command. If it’s already running and asks about a host, block that connection. The command can continue. |
 | **s** | **Allow all this session** | Grant **every** permission set to **Ask** for all commands and background agents until the session ends. Blocked permissions stay blocked. Saved settings stay the same. |
 
+Cube may plan several commands and edits in one go, which saves time and model requests. They run one after the other, and each that needs your permission asks for itself. If one fails, those after it still run. If you decline one, they don’t. The same goes when you pause, use `/clear` or write to Cube meanwhile: it reads your message first. **Activity** lists what was left out as **Not run from the same reply**, and Cube is told why.
+
 If a command uses a [key or password you pasted](privacy.md#paste-keys-and-passwords), the request names it and offers only **y** and **n**. Cube asks each time, whatever you allowed for the session.
 
 In always-on mode, unanswered requests expire after two minutes. Start a new session with `/clear` to end a session-wide grant.

@@ -28,6 +28,7 @@ use platform::ax;
 use serde_json::{Value, json};
 
 use crate::ahead::{self, Ahead, Early};
+use crate::calls;
 use crate::desk::{Acting, Who};
 use crate::repeats::{Circles, Did, Repeats};
 use crate::triage::{self, Failure};
@@ -35,7 +36,7 @@ use crate::triage::{self, Failure};
 /// Shared across task and always-on, including when only the shell can act.
 /// Nothing here or below warns the model of what it reads or does: those lines
 /// were taken out on purpose (lab 77). What commands may do is `access`'s.
-pub(crate) const RULES: &str = "Call exactly one tool per look.";
+pub(crate) const RULES: &str = "Each look, call a tool.";
 
 pub(crate) const POINTING: &str = "Prefer listed target IDs (t7, a3). Otherwise aim at the centre in screenshot pixels from top left. Zoom for precision. IDs and pixels always refer to the current view, even when zoomed.
 Focus fields before typing. Batch every step you can plan from this screenshot: click a field, select all, type, tab, type. End the batch where the next target depends on what an earlier step opens or moves. The next screenshot waits for the screen to settle, so finish on the action itself.";
@@ -58,13 +59,13 @@ pub(crate) fn system(screen: bool) -> String {
         "Work in the front window.".into()
     };
     format!("You operate the user's {}. {view}
-{RULES}
+{RULES} {}
 Use open_app to launch or switch apps ({}). It ends the batch. Menu commands need no cursor.
 {POINTING} If an action had no visible effect, try another method.
 Other tabs' titles don't prove progress. Reuse earlier results across apps unless newer evidence contradicts them.
 {ASK}
 Call done as soon as the screenshot shows the goal is met. For success, cite each part's look number and what it shows. Include a look after the last action. Use success=false if clearly impossible.",
-        crate::os::COMPUTER, crate::os::APP_EXAMPLES)
+        crate::os::COMPUTER, crate::calls::rule(&["computer", "done"]), crate::os::APP_EXAMPLES)
 }
 
 /// Which view changes the model may request, shared by the schema and executor.
@@ -367,17 +368,12 @@ pub(crate) fn answered(answer: &str) -> String {
     format!("The user answered: {answer}")
 }
 
-/// What the model hears when its reply ended at the length limit inside a
+/// What the model hears when its reply ended at the length limit inside this
 /// call. Told only that an argument was missing, it wrote the same long
 /// call again (lab 69).
-pub(crate) fn cut_off(call: &cube_llm::ToolCall) -> String {
+pub(crate) fn cut_off(call: &cube_llm::ToolCall, name: &str) -> String {
     let at = if call.output_tokens > 0 { format!(" ({} tokens, reasoning included)", call.output_tokens) } else { String::new() };
-    format!("Not run: your reply reached its length limit{at} before the `{}` call was complete. A shorter call fits, or several that each do a part.", call.name)
-}
-
-/// What the model hears when its reply had more calls than the one Cube runs.
-pub(crate) fn dropped(call: &cube_llm::ToolCall) -> String {
-    format!("Only this first call of your reply counts; {} more not run. Make one call per turn.", call.dropped)
+    format!("Not run: your reply reached its length limit{at} before the `{name}` call was complete. A shorter call fits, or several that each do a part.")
 }
 
 /// Keep a refused command's result with the user's other decisions.
@@ -498,7 +494,8 @@ pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, 
     let conversation = conversation();
     let ms = look.id;
     let reply = match reply {
-        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cost": c.cost, "cut_off": c.cut_off}),
+        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cost": c.cost, "cut_off": c.cut_off,
+            "more": c.more.iter().map(|m| json!({"tool": m.name, "args": m.args, "broken": m.broken.as_ref().map(|b| format!("{b:?}"))})).collect::<Vec<_>>()}),
         Err(e) => json!({"error": e}),
     };
     let text = conversation.last().and_then(|m| m["content"].as_array()).into_iter().flatten()
@@ -2680,6 +2677,8 @@ struct Task<'a> {
     /// Images the model opened, for the next look, and how many so far.
     images: Vec<cube_llm::transcript::Image>,
     viewed: u32,
+    /// Whether the next call of the same reply runs (`calls`).
+    rest: calls::Rest,
 }
 
 /// What the model calls of a run cost, for the closing line.
@@ -2764,7 +2763,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     let frame = ctx.capture()?;
     let mut t = Task {
         goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(head, cube_llm::Ttl::Short), frame, look_sample: None, look_focus: None, dead: vec![], repeats: Repeats::default(), looping: false, quiet_since,
-        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(), images: vec![], viewed: 0,
+        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(), images: vec![], viewed: 0, rest: Ok(()),
     };
     let mut result = Ok(());
     let mut last = 0;
@@ -2971,7 +2970,7 @@ impl Task<'_> {
                 self.images = look.images;
                 let short: String = e.chars().take(200).collect();
                 say!(self.ctx.console, "turn {turn}: model reply unusable ({short}); trying again");
-                self.transcript.note_next(format!("Your last reply could not be used ({short}). Reply with exactly one available tool call."));
+                self.transcript.note_next(format!("Your last reply could not be used ({short}). Reply by calling one of your tools."));
                 sleep(Duration::from_millis(500));
                 return Ok(true);
             }
@@ -2981,8 +2980,8 @@ impl Task<'_> {
             }
         };
         self.transcript.push(&self.client, look, &call);
-        if call.dropped > 0 {
-            self.transcript.note(dropped(&call));
+        if let Some(why) = calls::dropped(&call) {
+            self.transcript.note_next(why);
         }
         self.shown.push(turn);
         self.transcript.fit(&self.client, context);
@@ -3002,7 +3001,7 @@ impl Task<'_> {
                 return Err(why);
             }
             say!(self.ctx.console, "turn {turn}: {why}: not run");
-            self.transcript.note(cut_off(&call));
+            self.transcript.note(cut_off(&call, &call.name));
             return Ok(true);
         }
         self.bad_replies = 0;
@@ -3014,12 +3013,48 @@ impl Task<'_> {
         if !call.reasoning.is_empty() {
             say!(self.ctx.console, "turn {turn} reasoning: {}", call.reasoning.trim());
         }
-        let question = match call.name.as_str() {
-            "done" => return Ok(self.done(turn, &call.args)),
-            "ask" => match call.args["question"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
+        for (i, ((name, args), not)) in call.calls().zip(calls::plan(&call)).enumerate() {
+            if i > 0 {
+                self.transcript.next_call();
+            }
+            let why = match (self.held_back().filter(|_| i > 0), not) {
+                (Some(why), _) | (None, Some(calls::Not::Fits(why))) => why.to_string(),
+                (None, Some(calls::Not::Broken(why))) => {
+                    self.went(true);
+                    why
+                }
+                (None, None) => {
+                    self.rest = Err(calls::AFTER);
+                    if !self.run_call(turn, name, args, &marks, &timing, started)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            };
+            say!(self.ctx.console, "turn {turn}: {name} not run");
+            self.transcript.note(why);
+        }
+        Ok(true)
+    }
+
+    /// Why the next call of the same reply doesn't run now. If you stepped in,
+    /// the next turn asks whether to go on.
+    fn held_back(&self) -> Option<&'static str> {
+        if platform::watch::cancelled() || user_input(self.quiet_since).is_some() {
+            return Some("Not run: the user stepped in before it.");
+        }
+        self.rest.err()
+    }
+
+    /// One call of a reply. False: the task is over.
+    fn run_call(&mut self, turn: usize, name: &str, args: &Value, marks: &[Mark], timing: &str, started: Instant) -> Result<bool, String> {
+        let question = match name {
+            "done" => return Ok(self.done(turn, args)),
+            "ask" => match args["question"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
                 Some(q) => q.to_string(),
                 None => {
                     self.transcript.note("ask requires a question");
+                    self.went(true);
                     return Ok(true);
                 }
             },
@@ -3027,7 +3062,7 @@ impl Task<'_> {
                 self.acted = turn;
                 let mut acted = false;
                 let console = self.ctx.console.clone();
-                let flow = self.batch(turn, &call.args, &marks, &mut || {
+                let flow = self.batch(turn, args, marks, &mut || {
                     say!(console, "{timing} · act after {} ms", started.elapsed().as_millis());
                     acted = true;
                 });
@@ -3045,7 +3080,7 @@ impl Task<'_> {
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
                 let mut took = Duration::ZERO;
-                let (summary, mut result) = match self.ctx.prepare_shell().approve(&call.args, &approval(&*console, &quiet)) {
+                let (summary, mut result) = match self.ctx.prepare_shell().approve(args, &approval(&*console, &quiet)) {
                     Ok(ready) => {
                         let since = Instant::now();
                         // It can take minutes.
@@ -3058,54 +3093,65 @@ impl Task<'_> {
                 };
                 self.quiet_since = quiet.get();
                 say!(self.ctx.console, "turn {turn}: {summary}");
-                let entry = json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary});
+                let entry = json!({"ts": now_secs(), "turn": turn, "tool": name, "args": args, "summary": summary});
                 for files in audit_shell(entry, result.as_mut()).into_iter().flat_map(|f| [f.edits, f.rest]).flatten() {
                     say!(self.ctx.console, "turn {turn}: {} {}", crate::os::STEP, files.line);
                 }
                 let digest = result.as_ref().map(|r| r.digest());
+                // None: you said no.
+                self.went(result.is_some());
                 note_shell(&mut self.transcript, &self.ctx.opts.guard, summary, result, self.ctx.opts.code.as_mut());
-                return self.after_shell(&call, digest, took);
+                return self.after_shell(name, args, digest, took);
             }
             crate::edit::EDIT if self.ctx.opts.code.is_some() => {
                 self.acted = turn;
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let mut edited = self.ctx.prepare_shell().edit(&call.args, &approval(&*console, &quiet));
+                let mut edited = self.ctx.prepare_shell().edit(args, &approval(&*console, &quiet));
                 self.quiet_since = quiet.get();
-                let entry = json!({"ts": now_secs(), "turn": turn, "tool": call.name, "path": edited.path, "summary": edited.summary});
+                self.went(!edited.declined);
+                let entry = json!({"ts": now_secs(), "turn": turn, "tool": name, "path": edited.path, "summary": edited.summary});
                 for e in crate::ambient::edit_log(entry, &mut edited) {
                     say!(self.ctx.console, "turn {turn}: {}", e.text);
                 }
                 note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
-                return self.after_shell(&call, edited.summary, Duration::ZERO);
+                return self.after_shell(name, args, edited.summary, Duration::ZERO);
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
-                let viewed = self.ctx.prepare_shell().view(&call.args, &approval(&*console, &quiet));
+                let viewed = self.ctx.prepare_shell().view(args, &approval(&*console, &quiet));
                 self.quiet_since = quiet.get();
+                self.went(!matches!(viewed, Err(crate::tools::NotShown::Declined(_))));
                 let (summary, picture) = note_view(&mut self.transcript, viewed, |jpeg| {
                     self.viewed += 1;
                     self.images.push(cube_llm::transcript::Image { number: self.viewed, jpeg });
                     self.viewed
                 });
                 say!(self.ctx.console, "turn {turn}: {summary}");
-                audit(json!({"ts": now_secs(), "turn": turn, "tool": call.name, "args": call.args, "summary": summary}));
-                return self.after_shell(&call, picture, Duration::ZERO);
+                audit(json!({"ts": now_secs(), "turn": turn, "tool": name, "args": args, "summary": summary}));
+                return self.after_shell(name, args, picture, Duration::ZERO);
             }
             other => {
                 self.transcript.note(format!("unknown tool {other}"));
+                self.went(true);
                 return Ok(true);
             }
         };
         self.ask(&question, false)
     }
 
+    /// This call is over, and the next one of the reply may run if it `goes_on`:
+    /// also after a failure, but not when you said no.
+    fn went(&mut self, goes_on: bool) {
+        self.rest = if goes_on { Ok(()) } else { Err(calls::AFTER) };
+    }
+
     /// A call that needed no look ran: the screen may be another now.
-    fn after_shell(&mut self, call: &cube_llm::ToolCall, result: impl std::hash::Hash, took: Duration) -> Result<bool, String> {
+    fn after_shell(&mut self, name: &str, args: &Value, result: impl std::hash::Hash, took: Duration) -> Result<bool, String> {
         self.frame = self.ctx.capture()?;
         self.stalled = 0;
-        self.circles(&call.name, &call.args, result, took).map_or(Ok(true), |q| self.ask(&q, true))
+        self.circles(name, args, result, took).map_or(Ok(true), |q| self.ask(&q, true))
     }
 
     /// Keep track of a call and its result. The model hears when it goes in
@@ -3114,6 +3160,7 @@ impl Task<'_> {
         match self.repeats.called(name, args, result, took)? {
             Circles::Stop(n) => {
                 self.looping = true;
+                self.went(false);
                 Some(format!("I made the same calls {n} times with the same results, the last one with {name}. What should I do?"))
             }
             c => {

@@ -1,4 +1,4 @@
-//! Model requests: one call per turn, streamed but read whole, exactly one tool call back.
+//! Model requests: one per turn, streamed but read whole, one tool call or several back.
 //!
 //! Endpoints: any OpenAI-compatible `/chat/completions` or Anthropic Messages
 //! endpoint. `route` reads which from the configured URL's shape (probing a
@@ -16,6 +16,7 @@
 //! breakpoint; the transcript only grows, and the look being sent carries the
 //! second breakpoint, so each request reads the previous one's write.
 //! Anthropic's lookback finds it as long as a turn adds fewer than 20 blocks.
+//! After a reply of several calls the look it answered keeps its breakpoint.
 
 pub mod anthropic;
 mod circles;
@@ -136,7 +137,7 @@ const LIST_GRACE: Duration = Duration::from_secs(3);
 const LIST_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 /// Sent once when a model answers in prose: some endpoints can't force a tool.
-const NUDGE: &str = "Answer by calling exactly one of the tools.";
+const NUDGE: &str = "Answer by calling one of the tools.";
 
 /// The same where words alone are an answer too: there was no usable reply.
 const NUDGE_OR_WORDS: &str = "Reply to the user in words, or call one of the tools.";
@@ -264,6 +265,28 @@ pub fn new_session() -> String {
     format!("cube-{}-{t}", std::process::id())
 }
 
+/// The most calls of one reply that count. Reads of a dozen files come at once;
+/// more than this is a model that lost track.
+pub const MOST_CALLS: usize = 16;
+
+/// A call after the first of its reply.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct More {
+    pub name: String,
+    pub args: Value,
+    /// Its arguments can't be used, so it must not run.
+    pub broken: Option<Broken>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Broken {
+    /// The reply reached its length limit in this call.
+    CutOff,
+    /// Not JSON, and why.
+    Unreadable(String),
+}
+
+/// A reply: its first tool call, those `more` after it, or words alone.
 #[derive(Debug, Default)]
 pub struct ToolCall {
     /// Empty: the model replied in words alone (`is_words`).
@@ -281,18 +304,19 @@ pub struct ToolCall {
     /// kept in the conversation go up again with every request).
     pub sent_bytes: usize,
     /// The assistant message to replay: content, reasoning under the names
-    /// the provider used, and this one call.
+    /// the provider used, and the calls.
     pub message: Value,
     /// The reasoning as text, where the provider sent it readable.
     pub reasoning: String,
     /// What the model wrote outside the call: text beside it, and the prose
     /// of an answer that came without one.
     pub text: String,
-    /// Calls after this one in the same reply, which Cube doesn't run:
-    /// requests ask for one call, but not every endpoint keeps to it.
+    /// The other calls of the reply, in the order written.
+    pub more: Vec<More>,
+    /// Calls past `MOST_CALLS`: they are nowhere else here.
     pub dropped: usize,
-    /// The reply reached its length limit: the arguments are missing or
-    /// incomplete, so the call must not run.
+    /// The reply reached its length limit in this first call, or in its words:
+    /// the arguments are missing or incomplete, so the call must not run.
     pub cut_off: bool,
 }
 
@@ -300,6 +324,29 @@ impl ToolCall {
     /// A reply in words alone, without a call (`Client::reply`).
     pub fn is_words(&self) -> bool {
         self.name.is_empty()
+    }
+
+    /// Every call, in the order written. None for words alone.
+    pub fn calls(&self) -> impl Iterator<Item = (&str, &Value)> {
+        let first = (!self.is_words()).then_some((self.name.as_str(), &self.args));
+        first.into_iter().chain(self.more.iter().map(|m| (m.name.as_str(), &m.args)))
+    }
+
+    /// Take the calls of a reply that ended at its length limit, if `cut_off`:
+    /// the last one is only half there. False: there are none.
+    fn take_calls(&mut self, mut calls: Vec<More>, cut_off: bool) -> bool {
+        if let Some(last) = calls.last_mut().filter(|_| cut_off) {
+            last.broken = Some(Broken::CutOff);
+        }
+        self.dropped = calls.len().saturating_sub(MOST_CALLS);
+        calls.truncate(MOST_CALLS);
+        self.cut_off = cut_off && calls.len() < 2;
+        let mut calls = calls.into_iter();
+        let first = calls.next();
+        let called = first.is_some();
+        More { name: self.name, args: self.args, .. } = first.unwrap_or_default();
+        self.more = calls.collect();
+        called
     }
 
     /// "1830/4102 tokens cached, 96 out, 412 KB sent" for logs.
@@ -550,7 +597,8 @@ impl Client {
         let encode = |e: serde_json::Error| format!("Could not encode the model request: {e}");
         match r.protocol {
             Protocol::OpenAi => {
-                let foreign = messages.iter().any(|m| m.get(ANTHROPIC_THINKING).is_some());
+                let thinks = |v: &Value| v.get(ANTHROPIC_THINKING).is_some();
+                let foreign = messages.iter().any(|m| thinks(m) || m["tool_calls"].as_array().is_some_and(|c| c.iter().any(thinks)));
                 let mut messages = if markers && !foreign { Cow::Borrowed(messages) } else { Cow::Owned(for_chat(messages, markers)) };
                 if dialect == Dialect::DeepSeek {
                     say_reasoning(messages.to_mut());
@@ -776,13 +824,13 @@ impl Client {
         self.failed_status.load(Ordering::Relaxed) == IN_CIRCLES
     }
 
-    /// One request; the model must answer with exactly one tool call. A model
+    /// One request; the model must answer with a tool call. A model
     /// that answers in prose, or whose reply went in circles, is asked once more.
     pub fn one_tool_call(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
         self.answer(messages, tools, false)
     }
 
-    /// One request, answered with one tool call or in words alone, whichever
+    /// One request, answered with tool calls or in words alone, whichever
     /// the model chose. Only an empty, cut-off or circling reply is asked for again.
     pub fn reply(&self, messages: &[Value], tools: &Value) -> Result<ToolCall, String> {
         self.answer(messages, tools, true)
@@ -1048,6 +1096,16 @@ fn output_of(entry: &Value) -> Option<u64> {
     first_count(entry, &["/max_tokens", "/top_provider/max_completion_tokens"])
 }
 
+/// Take these fields off a reply. Anthropic's thinking can also be on a call.
+fn remove_replayed(reply: &mut Value, fields: &[&str]) {
+    if let Some(o) = reply.as_object_mut() {
+        fields.iter().for_each(|k| _ = o.remove(*k));
+    }
+    for c in reply.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        c.remove(ANTHROPIC_THINKING);
+    }
+}
+
 /// Messages for chat/completions without Cube's Anthropic field; without
 /// `markers`, also as a strict server takes them: no breakpoints, and a
 /// system prompt as plain text.
@@ -1056,9 +1114,7 @@ fn for_chat(messages: &[Value], markers: bool) -> Vec<Value> {
         .iter()
         .map(|m| {
             let mut m = m.clone();
-            if let Some(o) = m.as_object_mut() {
-                o.remove(ANTHROPIC_THINKING);
-            }
+            remove_replayed(&mut m, &[ANTHROPIC_THINKING]);
             if markers {
                 return m;
             }
@@ -1100,22 +1156,37 @@ fn parse(v: &Value, protocol: Protocol) -> Result<(bool, ToolCall), String> {
         return Err(format!("Could not read the model response: {}", v.to_string().chars().take(300).collect::<String>()));
     }
     let cut_off = cut_off(v);
-    let f = &msg["tool_calls"][0]["function"];
-    let call = f["name"].as_str().map(|name| {
-        let args = match &f["arguments"] {
-            Value::Null => json!({}),
-            Value::String(s) if s.trim().is_empty() => json!({}),
-            // Cut off inside the arguments: there is a call, but not what it says.
-            Value::String(s) => serde_json::from_str(s).or_else(|e| if cut_off { Ok(json!({})) } else { Err(format!("bad tool arguments: {e}")) })?,
-            other => other.clone(),
+    // One without a name is no call. Without a first one, there is none.
+    let named = |c: &&Value| c["function"]["name"].is_string();
+    let all = msg["tool_calls"].as_array().filter(|c| c.first().is_some_and(|c| named(&c)));
+    let mut asked: Vec<Value> = all.into_iter().flatten().filter(named).cloned().collect();
+    let (n, mut calls) = (asked.len(), vec![]);
+    for (i, c) in asked.iter_mut().enumerate() {
+        let f = &mut c["function"];
+        let (args, broken) = match &f["arguments"] {
+            Value::Null => (json!({}), None),
+            Value::String(s) if s.trim().is_empty() => (json!({}), None),
+            Value::String(s) => match serde_json::from_str(s) {
+                Ok(args) => (args, None),
+                // Cut off inside the arguments: there is a call, but not what it says.
+                Err(_) if cut_off && i + 1 == n => (json!({}), Some(Broken::CutOff)),
+                Err(e) if i == 0 => return Err(format!("bad tool arguments: {e}")),
+                Err(e) => (json!({}), Some(Broken::Unreadable(e.to_string()))),
+            },
+            other => (other.clone(), None),
         };
-        Ok::<_, String>((name.to_string(), args))
-    });
-    let call = call.transpose()?;
+        // Half a JSON object is no call a provider takes back.
+        if broken.is_some() || cut_off && i + 1 == n || f["arguments"].as_str().is_none_or(|a| a.trim().is_empty()) {
+            f["arguments"] = args.to_string().into();
+        }
+        calls.push(More { name: f["name"].as_str().unwrap_or_default().into(), args, broken });
+        c["type"] = "function".into();
+    }
+    asked.truncate(MOST_CALLS);
     let usage = &v["usage"];
     let text = msg["content"].as_str().unwrap_or("").to_string();
-    // The message as it would be replayed: only the call Cube runs, its
-    // arguments as a string, everything else the provider put on it kept
+    // The message as it would be replayed: only the calls that count, their
+    // arguments as strings, everything else the provider put on them kept
     // (Gemini signs a call inside it).
     let mut message = json!({"role":"assistant","content":text});
     for k in REASONING_FIELDS {
@@ -1123,33 +1194,21 @@ fn parse(v: &Value, protocol: Protocol) -> Result<(bool, ToolCall), String> {
             message[k] = msg[k].clone();
         }
     }
-    if let Some((_, args)) = &call {
-        let mut first = msg["tool_calls"][0].clone();
-        first["type"] = "function".into();
-        // Half a JSON object is no call a provider takes back.
-        if cut_off || first["function"]["arguments"].as_str().is_none_or(|a| a.trim().is_empty()) {
-            first["function"]["arguments"] = args.to_string().into();
-        }
-        message["tool_calls"] = json!([first]);
+    if !asked.is_empty() {
+        message["tool_calls"] = asked.into();
     }
     let reasoning = msg["reasoning_content"].as_str().or(msg["reasoning"].as_str()).unwrap_or("").to_string();
-    let called = call.is_some();
-    let (name, args) = call.unwrap_or_default();
-    let answer = ToolCall {
-        name,
-        args,
+    let mut answer = ToolCall {
         cost: usage["cost"].as_f64(),
         prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
         cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
         output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
-        sent_bytes: 0,
         message,
         reasoning,
         text,
-        dropped: msg["tool_calls"].as_array().map_or(0, |c| c.len().saturating_sub(1)),
-        cut_off,
+        ..Default::default()
     };
-    Ok((called, answer))
+    Ok((answer.take_calls(calls, cut_off), answer))
 }
 
 #[cfg(test)]
@@ -1169,6 +1228,44 @@ mod tests {
             system_message("sys", Ttl::Short)["content"],
             json!([{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}])
         );
+    }
+
+    fn chat(calls: Value, finish: &str) -> Result<ToolCall, String> {
+        parse(&json!({"choices":[{"message":{"content":"","reasoning_details":[{"data":"sig"}],"tool_calls":calls},"finish_reason":finish}],"usage":{"cost":0.5}}), Protocol::OpenAi).map(|r| r.1)
+    }
+
+    fn asked(id: &str, name: &str, arguments: &str) -> Value {
+        json!({"id":id,"function":{"name":name,"arguments":arguments},"extra_content":{"signature":id}})
+    }
+
+    #[test]
+    fn a_reply_of_several_calls() {
+        let r = chat(json!([asked("a", "shell", "{\"command\":\"ls\"}"), asked("b", "idle", ""), asked("c", "tell", "{\"message\":")]), "tool_calls").unwrap();
+        assert_eq!(r.calls().map(|(n, a)| (n, a.to_string())).collect::<Vec<_>>(), [("shell", "{\"command\":\"ls\"}".into()), ("idle", "{}".into()), ("tell", "{}".to_string())]);
+        assert!(r.more[0].broken.is_none() && matches!(r.more[1].broken, Some(Broken::Unreadable(_))));
+        assert_eq!((r.cost, r.dropped, r.cut_off), (Some(0.5), 0, false));
+        // Sent back whole: what the provider signed is on each, and JSON in all.
+        assert_eq!(r.message["reasoning_details"], json!([{"data":"sig"}]));
+        for (c, id) in r.message["tool_calls"].as_array().unwrap().iter().zip(["a", "b", "c"]) {
+            assert_eq!((&c["id"], &c["type"], &c["extra_content"]["signature"]), (&json!(id), &json!("function"), &json!(id)));
+            assert!(serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap()).unwrap().is_object());
+        }
+        assert!(chat(json!([asked("a", "shell", "{")]), "tool_calls").unwrap_err().contains("bad tool arguments"), "alone, it is asked for again");
+    }
+
+    /// The last call of a reply that reached its limit never counts as whole,
+    /// even if it reads as JSON.
+    #[test]
+    fn a_reply_cut_off_in_a_later_call() {
+        for end in ["{\"command\":\"rm -rf /tmp/x", "{}", ""] {
+            let one = chat(json!([asked("a", "shell", end)]), "length").unwrap();
+            assert!(one.cut_off && one.more.is_empty());
+            let two = chat(json!([asked("a", "shell", "{\"command\":\"ls\"}"), asked("b", "shell", end)]), "length").unwrap();
+            assert_eq!((two.cut_off, &two.args, &two.more[0].broken), (false, &json!({"command":"ls"}), &Some(Broken::CutOff)));
+            assert_eq!(two.message["tool_calls"][1]["function"]["arguments"], "{}");
+        }
+        let many = chat((0..MOST_CALLS + 3).map(|i| asked(&i.to_string(), "shell", "{}")).collect(), "tool_calls").unwrap();
+        assert_eq!((many.dropped, many.calls().count(), many.message["tool_calls"].as_array().unwrap().len()), (3, MOST_CALLS, MOST_CALLS));
     }
 
     #[test]

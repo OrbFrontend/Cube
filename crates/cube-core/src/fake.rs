@@ -15,6 +15,10 @@ use crate::config::Config;
 pub(crate) enum Answer {
     /// A call to this tool, which cost a cent.
     Call(&'static str, Value),
+    /// Calls to these in one reply, for a cent in all.
+    Calls(Vec<(&'static str, Value)>),
+    /// The same, cut off at the length limit in the last one.
+    Cut(Vec<(&'static str, Value)>),
     /// An answer without a call, as a summary is.
     Words(&'static str),
     Refused(u16),
@@ -106,6 +110,21 @@ pub(crate) fn told(request: &Value) -> String {
     out
 }
 
+/// The results of the last reply's calls in a request, checked to be one for
+/// each call and in their order, as providers want it.
+pub(crate) fn results(request: &Value) -> Vec<String> {
+    let all = request["messages"].as_array().unwrap();
+    let mut last = vec![];
+    for (i, m) in all.iter().enumerate().filter(|(_, m)| m["role"] == "assistant") {
+        let ids: Vec<_> = m["tool_calls"].as_array().into_iter().flatten().map(|c| c["id"].clone()).collect();
+        let answers: Vec<_> = all[i + 1..].iter().take_while(|m| m["role"] == "tool").collect();
+        assert_eq!(answers.iter().map(|a| a["tool_call_id"].clone()).collect::<Vec<_>>(), ids);
+        assert!(ids.iter().enumerate().all(|(i, id)| !ids[..i].contains(id)), "{ids:?}");
+        last = answers.iter().map(|a| a["content"].as_str().unwrap().to_string()).collect();
+    }
+    last
+}
+
 /// Wait up to 10 s for `done`.
 pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -147,7 +166,19 @@ fn serve(socket: TcpStream, seen: &Mutex<Vec<Value>>, answer: &dyn Fn(&Value) ->
     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
     seen.lock().unwrap().push(request.clone());
     let message = |m: Value, why: &str| json!({"choices": [{"message": m, "finish_reason": why}], "usage": {"prompt_tokens": 10, "completion_tokens": 1, "cost": 0.01}});
+    // Every call gets the same id: Cube tells them apart.
+    let several = |calls: Vec<(&str, Value)>, cut: bool| {
+        let last = calls.len() - 1;
+        let one = |(i, (name, args)): (usize, (&str, Value))| {
+            let args = args.to_string();
+            let end = if cut && i == last { args.len() - 1 } else { args.len() };
+            json!({"id": "c1", "type": "function", "function": {"name": name, "arguments": args[..end]}})
+        };
+        message(json!({"role": "assistant", "tool_calls": calls.into_iter().enumerate().map(one).collect::<Vec<_>>()}), if cut { "length" } else { "tool_calls" })
+    };
     match answer(&request) {
+        Answer::Calls(calls) => send(200, several(calls, false)),
+        Answer::Cut(calls) => send(200, several(calls, true)),
         Answer::Call(name, args) => {
             let call = json!({"id": "c1", "type": "function", "function": {"name": name, "arguments": args.to_string()}});
             send(200, message(json!({"role": "assistant", "tool_calls": [call]}), "tool_calls"));
