@@ -11,21 +11,29 @@
 
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use futures_lite::StreamExt;
 use serde::de::DeserializeOwned;
+use zbus::connection::Builder;
 use zbus::{Connection, DynamicType, MatchRule, Message, MessageStream, OwnedVariant};
+
+/// How long a call waits for its answer: zbus alone waits for good, and a
+/// program that hangs mustn't take Cube along. Some are started by the call,
+/// which takes a few seconds. A dialog is never waited for in a call: its
+/// answer comes as a signal (`portal::request`).
+pub(crate) const ANSWER: Duration = Duration::from_secs(10);
 
 /// The session bus, connected on first use.
 pub fn session() -> Result<&'static Connection, String> {
     static SESSION: OnceLock<Result<Connection, String>> = OnceLock::new();
-    SESSION.get_or_init(|| zbus::block_on(Connection::session()).map_err(|e| format!("session bus: {e}"))).as_ref().map_err(Clone::clone)
+    SESSION.get_or_init(|| zbus::block_on(Builder::session().method_timeout(ANSWER).build()).map_err(|e| format!("session bus: {e}"))).as_ref().map_err(Clone::clone)
 }
 
 /// The system bus (logind), connected on first use.
 pub fn system() -> Result<&'static Connection, String> {
     static SYSTEM: OnceLock<Result<Connection, String>> = OnceLock::new();
-    SYSTEM.get_or_init(|| zbus::block_on(Connection::system()).map_err(|e| format!("system bus: {e}"))).as_ref().map_err(Clone::clone)
+    SYSTEM.get_or_init(|| zbus::block_on(Builder::system().method_timeout(ANSWER).build()).map_err(|e| format!("system bus: {e}"))).as_ref().map_err(Clone::clone)
 }
 
 /// Call a method and deserialize its reply body.

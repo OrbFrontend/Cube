@@ -89,9 +89,28 @@ fn launcher(cgroup: &str) -> Option<String> {
     (!safe.is_empty()).then_some(safe)
 }
 
+/// When the portal last left a question unanswered (`bus::ANSWER`), if it
+/// hasn't answered one since.
+static SILENT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long a silent portal isn't asked again: the engine asks several times
+/// for each look, and each would wait as long.
+const SILENT_FOR: Duration = Duration::from_secs(300);
+
+fn silent() -> bool {
+    SILENT.lock().unwrap().is_some_and(|t| t.elapsed() < SILENT_FOR)
+}
+
 fn portal_prop(iface: &str, name: &str) -> Option<u32> {
+    if silent() { None } else { ask_portal(iface, name) }
+}
+
+fn ask_portal(iface: &str, name: &str) -> Option<u32> {
     let conn = bus::session().ok()?;
-    bus::get_prop::<u32>(conn, portal::DEST, portal::PATH, &format!("org.freedesktop.portal.{iface}"), name).ok()
+    let asked = Instant::now();
+    let said = bus::get_prop::<u32>(conn, portal::DEST, portal::PATH, &format!("org.freedesktop.portal.{iface}"), name);
+    *SILENT.lock().unwrap() = (said.is_err() && asked.elapsed() >= bus::ANSWER).then(Instant::now);
+    said.ok()
 }
 
 /// Does the desktop's portal offer RemoteDesktop (mouse and keyboard)?
@@ -101,12 +120,17 @@ fn input_offered() -> bool {
 
 /// Does the desktop's portal offer ScreenCast of monitors?
 fn screencast_offered() -> bool {
-    portal_prop("ScreenCast", "AvailableSourceTypes").is_some_and(|t| t & 1 != 0)
+    portal_prop("ScreenCast", "AvailableSourceTypes").is_some_and(shares_monitors)
 }
 
-/// Can Cube see the screen: directly, or through the portal?
+fn shares_monitors(types: u32) -> bool {
+    types & 1 != 0
+}
+
+/// Can Cube see the screen: directly, or through the portal? This is you
+/// checking, so a silent portal is asked too: it may answer again.
 pub(crate) fn capture_offered() -> bool {
-    direct() || screencast_offered()
+    direct() || ask_portal("ScreenCast", "AvailableSourceTypes").is_some_and(shares_monitors)
 }
 
 /// Capture goes straight to the compositor (wlr-screencopy), not the portal.
@@ -135,6 +159,9 @@ fn keep_token(input: bool, devices: u32, monitors: usize) -> bool {
 fn open() -> Result<Session, String> {
     let input = input_offered();
     if !input && !screencast_offered() {
+        if silent() {
+            return Err("this desktop's portal (xdg-desktop-portal) doesn't answer".into());
+        }
         return Err("this desktop's portal offers neither screen sharing nor remote input (is xdg-desktop-portal and a backend for this desktop installed?)".into());
     }
     let kind = if input { "RemoteDesktop" } else { "ScreenCast" };

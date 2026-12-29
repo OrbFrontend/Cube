@@ -854,27 +854,60 @@ enum Install {
 }
 
 struct Perms {
+    key: KeySource,
+    /// None until the first check is done.
+    reach: Option<Reach>,
+    /// The check that runs.
+    checking: Option<mpsc::Receiver<Reach>>,
+}
+
+/// What Cube can reach on this desktop.
+struct Reach {
     ax: bool,
     screen: bool,
     input: bool,
-    key: KeySource,
     /// A command that makes capture cheap (Linux: KWin's screenshot grant).
     capture_fix: Option<String>,
 }
 
-impl Perms {
+impl Reach {
     /// Nothing left to set up.
     fn ready(&self) -> bool {
-        self.ax && self.screen && self.input && self.key != KeySource::Missing && self.capture_fix.is_none()
+        self.ax && self.screen && self.input && self.capture_fix.is_none()
     }
-    fn check(cfg: &Config) -> Self {
-        Self {
-            ax: platform::ax::is_trusted(),
-            screen: platform::session::can_record_screen(),
-            input: platform::session::can_listen_to_input(),
-            key: cfg.api_key().1,
-            capture_fix: platform::session::capture_fix(),
+}
+
+impl Perms {
+    /// Check what Cube can reach, on a thread: on Linux other programs answer
+    /// that, and one that hangs (a portal without a desktop, over SSH) would
+    /// take the screen and the keys along. One check at a time.
+    fn check(&mut self, cfg: &Config) {
+        self.key = cfg.api_key().1;
+        if self.checking.is_some() {
+            return;
         }
+        let (tx, rx) = mpsc::channel();
+        self.checking = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(Reach {
+                ax: platform::ax::is_trusted(),
+                screen: platform::session::can_record_screen(),
+                input: platform::session::can_listen_to_input(),
+                capture_fix: platform::session::capture_fix(),
+            });
+        });
+    }
+
+    /// Take in a check that is done. True when there is something new to draw.
+    fn tend(&mut self) -> bool {
+        let done = match self.checking.as_ref().map(mpsc::Receiver::try_recv) {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => return false,
+            Some(done) => done.ok(),
+        };
+        self.checking = None;
+        let news = done.is_some();
+        self.reach = done.or(self.reach.take());
+        news
     }
 }
 
@@ -1672,6 +1705,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     follow_terminal(cube.clone());
     let mut app = App::new(cube, voice, cfg, log_path);
     app.shared.lock().suggests = true;
+    app.perms.check(&app.cfg);
     app.finder = Finder::new();
     if app.cfg.save_sessions
         && let Some(folder) = cube_core::tools::launched()
@@ -1713,6 +1747,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
             input = true;
         }
         input |= app.tend_offer();
+        input |= app.perms.tend();
         if app.restart.is_some() && app.confirm.is_none() {
             break Ok(app.quit());
         }
@@ -2077,7 +2112,7 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 
 impl App {
     fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
-        let perms = Perms::check(&cfg);
+        let perms = Perms { key: cfg.api_key().1, reach: None, checking: None };
         Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
@@ -3282,7 +3317,7 @@ impl App {
                 self.scroll_log(by);
             }
             KeyCode::Tab => {
-                self.perms = Perms::check(&self.cfg);
+                self.perms.check(&self.cfg);
                 self.setup.take();
                 self.screen = Screen::Settings { sel: 0 };
             }
@@ -3383,7 +3418,7 @@ impl App {
         let dir = match (settings_move(k.code, sel, FIELDS.len()), field) {
             (KeyCode::Esc, _) => return self.screen = Screen::Home,
             (KeyCode::Tab, _) => return self.open_help(Some(at)),
-            (KeyCode::Char('r'), _) => return self.perms = Perms::check(&self.cfg),
+            (KeyCode::Char('r'), _) => return self.perms.check(&self.cfg),
             (KeyCode::Enter, Field::Model(role)) => return self.panel = Some(Panel::new(PanelOf::Model(role))),
             (KeyCode::Enter, Field::Tools) => return self.panel = Some(Panel::new(PanelOf::Tools)),
             (KeyCode::Enter, Field::Security) => return self.panel = Some(Panel::new(PanelOf::Security)),
@@ -4327,22 +4362,27 @@ impl App {
             Span::styled(format!("{mark} "), style.bold())
         };
         let p = &self.perms;
-        let checks = if p.ready() {
-            vec![(true, "Ready".to_string())]
-        } else {
-            vec![
-                (p.ax, cube_core::os::PERM_AX.into()),
-                (p.screen, cube_core::os::PERM_SCREEN.into()),
-                (p.input, cube_core::os::PERM_INPUT.into()),
-                (p.key != KeySource::Missing, p.key.describe()),
-            ]
+        let key = (p.key != KeySource::Missing, p.key.describe());
+        let ready = key.0 && p.reach.as_ref().is_some_and(Reach::ready);
+        let checks = match &p.reach {
+            _ if ready => vec![(true, "Ready".to_string())],
+            None => vec![key],
+            Some(r) => vec![
+                (r.ax, cube_core::os::PERM_AX.into()),
+                (r.screen, cube_core::os::PERM_SCREEN.into()),
+                (r.input, cube_core::os::PERM_INPUT.into()),
+                key,
+            ],
         };
         let mut lines: Vec<Line> = checks.into_iter().map(|(ok, text)| Line::from(vec![mark(ok), Span::raw(text)])).collect();
-        if let Some(cmd) = &p.capture_fix {
+        if p.reach.is_none() {
+            lines.insert(0, Line::styled("Checking what Cube can reach on this desktop…", DIM));
+        }
+        if let Some(cmd) = p.reach.as_ref().and_then(|r| r.capture_fix.as_ref()) {
             lines.insert(2, Line::from(vec![mark(false), Span::raw("Enable direct window capture with this command, then press r: "), Span::styled(cmd.clone(), Style::new().yellow())]));
         }
         // Once ready, it is about apps no check can see.
-        if !p.ready() || cfg!(windows) {
+        if p.reach.is_some() && !ready || cfg!(windows) {
             lines.push(Line::styled(cube_core::os::PERM_NOTE, DIM));
         }
         lines.push(Line::styled(format!("Log: {}", self.log_path), DIM));
@@ -5273,7 +5313,7 @@ mod tests {
         cfg.set_model(Role::Cube, "anthropic/claude-haiku-5.5");
         let mut a = App { screen, ..App::new(cube, voice, cfg, String::new()) };
         // The same setup list whatever this machine allows.
-        a.perms.ax = false;
+        a.perms.reach = Some(Reach { ax: false, screen: true, input: true, capture_fix: None });
         (a, rx)
     }
 
@@ -5940,9 +5980,6 @@ mod tests {
         shows(&render(&a), &["••••••••••••••"], &["secret"]);
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.cfg.api_key().0, "sk-secret-1234");
-        // This machine's capture grant must not decide what fits on screen
-        // (a test binary never has KWin's grant, and its hint takes two rows).
-        a.perms.capture_fix = None;
         let shown = render(&a);
         assert!(shown.contains("Saved (••••1234)") && !shown.contains("secret") && a.perms.key == KeySource::Settings, "{shown}");
         assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("API key saved"), "a new key isn't a new endpoint");
