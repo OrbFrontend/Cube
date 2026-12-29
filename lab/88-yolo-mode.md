@@ -8,7 +8,7 @@ Sometimes a command has to do what the user can do in the terminal, such as look
 - `--dev /dev` is a `/dev` of bwrap's own, with a dozen entries.
 - The record's seccomp filter takes `no_new_privs`, and with that sudo refuses: "The "no new privileges" flag is set".
 
-On a Mac they run under `sandbox-exec`, only to be marked as Cube's (lab 63). Programs that are setuid don't start there, as far as I know; not tried.
+On a Mac they run under `sandbox-exec`, only to be marked as Cube's (lab 63). Programs that are setuid don't start there: `sudo` gives "operation not permitted".
 
 ## What sudo does without a terminal
 
@@ -34,7 +34,13 @@ A user may signal their `sudo`, but not what it runs. SIGKILL to the process gro
 - Its process group stands in for the PID namespace. Stopping sends SIGTERM, then SIGKILL after 2 s. A shell around the command does the same when Cube is gone, however it went: it reads a socket whose other end is Cube's.
 - If processes are left that Cube may not signal, the model is told their group.
 
+## On a Mac
+macOS 27.2.1, sudo 1.9.17p2, the same day. The tests pass. When Cube is killed, a command deaf to SIGTERM is gone after 2 s. Without a sandbox `sudo` starts, and without a terminal or askpass it says so instead of waiting.
+
+`sudo -A` needs no `DISPLAY` there, and it is normally not set. Cube looked for an askpass program only with one, so the model wasn't told of `-A` even with `SUDO_ASKPASS` set. Now it looks on a Mac either way. macOS comes with no such program.
+
 ## Open
 - A process that detaches itself (`setsid`) outlives its command and Cube, as in a terminal.
-- macOS and Windows were only compiled.
+- Windows was only compiled.
+- On the Mac no command ran as root: sudo wants a password there.
 - Not tried live with a model.

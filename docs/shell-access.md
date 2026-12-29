@@ -70,7 +70,7 @@ Some work can’t be done in a sandbox, such as finding out why a device in `/de
 
 **A mistake can cost you any file you own, and with `sudo` the whole system.** Text on your screen or in a file can also mislead the model. Turn the mode off when you’re done.
 
-- **`sudo` with a password** — Commands have no terminal to ask in. On a Linux desktop with an askpass program, such as `ksshaskpass` or `ssh-askpass`, the model can use `sudo -A`: a dialog asks you, and neither Cube nor the model gets the password. sudo asks again for each command. Without such a program, [paste the password in a message](privacy.md#paste-keys-and-passwords). Cube hides it from the model and asks you before each command that uses it.
+- **`sudo` with a password** — Commands have no terminal to ask in. With an askpass program, the model can use `sudo -A`: Cube finds `ssh-askpass` or `ksshaskpass` on a Linux desktop, and `ssh-askpass` on a Mac if you installed one. To use another, set `SUDO_ASKPASS` to its path before you start Cube. Then a dialog asks you, and neither Cube nor the model gets the password. sudo asks again for each command. Without such a program, [paste the password in a message](privacy.md#paste-keys-and-passwords). Cube hides it from the model and asks you before each command that uses it.
 - **Activity** doesn’t list the files a command read or changed. Cube’s own edits still appear.
 - Commands and what they start in the background end as usual. A program that detaches itself keeps running, and so can one that runs as root and ignores the request to stop. Cube then tells the model.
 

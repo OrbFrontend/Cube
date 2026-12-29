@@ -211,11 +211,12 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
 }
 
 /// What asks you for the password of `sudo -A`: a program of your choice, or
-/// one that desktops come with. None: nothing can.
+/// one that desktops come with. None: nothing can. A Mac's dialogs need no
+/// DISPLAY, and it is rarely set there.
 #[cfg(unix)]
 fn askpass() -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if set("DISPLAY").is_none() && set("WAYLAND_DISPLAY").is_none() {
+    if !cfg!(target_os = "macos") && set("DISPLAY").is_none() && set("WAYLAND_DISPLAY").is_none() {
         return None;
     }
     let named = |name: &str| set(name).map(PathBuf::from).filter(|p| p.is_file());
