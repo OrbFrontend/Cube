@@ -1194,8 +1194,13 @@ pub(crate) fn stopped_by(why: &str) -> &str {
 
 /// The security rules' decision for a look at `frame`.
 pub(crate) fn gate(guard: &crate::security::Guard, frame: &Frame, seen: &Observation) -> Gate {
+    decide(!guard.is_empty(), frame, seen)
+}
+
+/// `checked`: there are rules or hidden secrets to look for.
+fn decide(checked: bool, frame: &Frame, seen: &Observation) -> Gate {
     use crate::security::Action;
-    if guard.is_empty() {
+    if !checked {
         return Gate::Send(frame.clone(), String::new());
     }
     // Unread is unchecked: nothing goes out that the rules didn't see.
@@ -4265,9 +4270,10 @@ pub(crate) mod tests {
         // The strongest action wins.
         assert!(matches!(gate(&guard, &frame, &seen(vec![("Key", Action::Redact), ("Card", Action::Hold)], None)), Gate::Hold(w) if w.ends_with("Card")));
         assert!(matches!(gate(&guard, &frame, &seen(vec![("Card", Action::Hold), ("Key", Action::Stop)], None)), Gate::Stop(w) if w.ends_with("Key")));
-        // Unread is unchecked: held. Without rules, OCR failing changes nothing.
+        // Unread is unchecked: held. With nothing to look for, OCR failing changes
+        // nothing. Not by an empty guard: other tests hide secrets in this process.
         assert!(matches!(gate(&guard, &frame, &seen(vec![], Some("no model"))), Gate::Hold(w) if w.contains("no model")));
-        assert!(matches!(gate(&Guard::default(), &frame, &seen(vec![], Some("no model"))), Gate::Send(..)));
+        assert!(matches!(decide(false, &frame, &seen(vec![], Some("no model"))), Gate::Send(..)));
     }
 
     fn zoom_fixture() -> (Ctx, Frame) {

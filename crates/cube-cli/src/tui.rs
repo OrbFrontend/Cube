@@ -1162,6 +1162,9 @@ impl Pane {
     fn key(&mut self, code: KeyCode) -> bool {
         scroll_step(code, self.rows).is_some_and(|by| self.scroll(by))
     }
+    fn wheel(&mut self, down: bool) {
+        self.scroll(wheel_step(down, self.rows));
+    }
     fn range(&self) -> String {
         format!("lines {}–{} of {}", self.top + 1, self.top + self.rows, self.all)
     }
@@ -1991,6 +1994,13 @@ fn panel(title: &str) -> Block<'static> {
 /// one row of the last.
 fn scroll_step(code: KeyCode, rows: usize) -> Option<isize> {
     movement(code, rows.saturating_sub(1).max(1) as isize)
+}
+
+/// How far a turn of the wheel scrolls text in a box of `rows`: three rows, as
+/// in most terminal apps, or fewer in a short box, so none is passed unseen.
+fn wheel_step(down: bool, rows: usize) -> isize {
+    let by = rows.saturating_sub(1).clamp(1, 3) as isize;
+    if down { by } else { -by }
 }
 
 fn movement(code: KeyCode, page: isize) -> Option<isize> {
@@ -3517,35 +3527,45 @@ impl App {
     }
 
     /// The wheel scrolls what it is over. In a list that doesn't fit it moves
-    /// the selection, so what the keys change is always on screen.
+    /// the selection by one, so what the keys change is always on screen.
     fn wheel(&mut self, at: Position, down: bool) {
-        let (key, by) = if down { (KeyEvent::from(KeyCode::Down), 1) } else { (KeyEvent::from(KeyCode::Up), -1) };
-        let modal = asking(&self.shared.lock());
         if self.confirming() {
             if let Some(c) = &self.confirm {
                 let mut pane = if matches!(c.what, Doubt::Update) { self.update_view.borrow_mut() } else { c.pane.borrow_mut() };
-                pane.scroll(by);
+                pane.wheel(down);
             }
             return;
         }
-        let presses = match &self.screen {
-            _ if modal => true,
+        let (approval, question) = asks(&self.shared.lock());
+        if question.is_some() {
+            return self.asked.get_mut().wheel(down);
+        }
+        if let Some(q) = approval {
+            // Only what has been drawn scrolls.
+            if let Some(v) = self.approval.get_mut().as_mut().filter(|v| v.q == q) {
+                v.pane.wheel(down);
+            }
+            return;
+        }
+        let presses = match &mut self.screen {
             Screen::Home => {
                 let now = self.now_view.get_mut();
-                return if now.max() > 0 && now.area.contains(at) { _ = now.scroll(by) } else { self.scroll_log(by) };
+                if now.max() > 0 && now.area.contains(at) {
+                    return now.wheel(down);
+                }
+                let rows = self.log_view.get().rows;
+                return self.scroll_log(wheel_step(down, rows));
             }
-            Screen::Help => self.help.get_mut().max() > 0,
+            Screen::Help => return self.help.get_mut().wheel(down),
+            Screen::Diff(_, pane) => return pane.get_mut().wheel(down),
+            Screen::Agents(p) if p.open.is_some() => return p.log.get_mut().wheel(down),
+            Screen::Update => return self.update_view.get_mut().wheel(down),
             Screen::Sessions(p) => p.rename.is_none(),
-            Screen::Rewind(_) | Screen::Agents(_) | Screen::Diff(..) => true,
-            Screen::Update => {
-                self.update_view.get_mut().scroll(by);
-                return;
-            }
+            Screen::Rewind(_) | Screen::Agents(_) => true,
             Screen::Settings { .. } if self.picker.is_some() => true,
             Screen::Settings { sel, .. } => {
                 if let Some(pane) = [self.about.get_mut(), self.setup.get_mut()].into_iter().find(|p| p.area.contains(at)) {
-                    pane.scroll(by);
-                    return;
+                    return pane.wheel(down);
                 }
                 let (sel, all, list) = match &self.panel {
                     Some(p) => (p.sel, p.rows(&self.cfg), self.opt_list.get_mut()),
@@ -3556,7 +3576,7 @@ impl App {
             }
         };
         if presses {
-            self.key(key);
+            self.key(KeyEvent::from(if down { KeyCode::Down } else { KeyCode::Up }));
         }
     }
 
