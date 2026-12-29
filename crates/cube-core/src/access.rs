@@ -102,9 +102,9 @@ pub struct Levels {
 }
 
 impl Levels {
-    /// Everything on Allow.
-    pub(crate) fn open() -> Self {
-        Self { by: [Level::Allow; 5], ..Self::default() }
+    /// Every privilege on `level`.
+    pub(crate) fn uniform(level: Level) -> Self {
+        Self { by: [level; 5], ..Self::default() }
     }
 
     pub fn get(&self, p: Privilege) -> Level {
@@ -301,7 +301,7 @@ impl Default for Access {
     fn default() -> Self {
         // Where a plan adds to the permissions of your files, they would keep
         // that: tests of other things have no plan there.
-        let levels = if cfg!(all(test, windows)) { Levels::open() } else { Levels::default() };
+        let levels = if cfg!(all(test, windows)) { Levels::uniform(Level::Allow) } else { Levels::default() };
         Self {
             levels,
             also: Also::default(),

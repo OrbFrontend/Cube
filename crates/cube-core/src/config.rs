@@ -423,7 +423,7 @@ impl Config {
     pub fn access(&self, granted: std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::access::Access {
         let in_use = [Role::Cube, Role::Agents].map(|r| self.key_of(r).0);
         crate::access::Access {
-            levels: if self.yolo { crate::access::Levels::open() } else { self.shell_access.clone() },
+            levels: if self.yolo { crate::access::Levels::uniform(crate::access::Level::Allow) } else { self.shell_access.clone() },
             also: self.shell_also.clone(),
             asks_each: self.ask_commands && !crate::access::all_limited() && !self.yolo,
             yolo: self.yolo,

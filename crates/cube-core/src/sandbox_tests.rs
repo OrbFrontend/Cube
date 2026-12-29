@@ -73,12 +73,6 @@ impl World {
     }
 }
 
-fn all(level: Level) -> Levels {
-    let mut l = Levels::default();
-    Privilege::ALL.into_iter().for_each(|p| l.set(p, level));
-    l
-}
-
 fn sh(t: &mut Tools, cmd: &str) -> String {
     run(t, json!({ "command": cmd }))
 }
@@ -385,7 +379,7 @@ fn a_need_that_cannot_be_met_is_not_asked_about() {
 #[test]
 fn on_block_a_need_is_refused_and_nothing_asks() {
     let Some(w) = World::new("off") else { return };
-    let mut t = w.tools_with(Access { levels: all(Level::Block), ..w.access.clone() });
+    let mut t = w.tools_with(Access { levels: Levels::uniform(Level::Block), ..w.access.clone() });
     assert!(sh(&mut t, "echo hi").contains("\nhi\n"), "inside its limits it runs");
     let out = run(&mut t, json!({"command": "touch ran", "needs": ["read ~/Documents"]}));
     assert!(out.starts_with("Not run: ") && out.contains("set “Read personal files” to Block") && !w.project().join("ran").exists(), "{out}");
@@ -845,7 +839,7 @@ fn an_edit_goes_by_the_settings() {
     let mut t = w.tools_with(Access { granted: Arc::default(), ..w.access.clone() });
     assert!(edit_asked(&mut t, edit("~/notes.txt", "decoy"), 's').0.contains("granted all shell permissions"));
     assert!(t.edit(&edit("~/.bashrc", "decoy"), &never).files.is_some());
-    let mut t = w.tools_with(Access { levels: all(Level::Allow), granted: Arc::default(), ..w.access.clone() });
+    let mut t = w.tools_with(Access { levels: Levels::uniform(Level::Allow), granted: Arc::default(), ..w.access.clone() });
     assert!(t.edit(&edit("~/Documents/letter.txt", "dear"), &never).files.is_some());
 }
 

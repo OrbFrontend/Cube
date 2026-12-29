@@ -223,15 +223,14 @@ fn askpass() -> Option<PathBuf> {
 }
 
 /// What commands can do in YOLO mode, for the tool's description.
-#[cfg(windows)]
 pub(crate) fn yolo_facts() -> String {
-    "Runs with all of the user's permissions, in no sandbox.".into()
-}
-
-/// What commands can do in YOLO mode, for the tool's description.
-#[cfg(unix)]
-pub(crate) fn yolo_facts() -> String {
+    if cfg!(windows) {
+        return "Runs with all of the user's permissions, in no sandbox.".into();
+    }
+    #[cfg(unix)]
     let asks = if askpass().is_some() { " `sudo -A` asks the user for it in a dialog: leave time for that in `timeout_s`." } else { "" };
+    #[cfg(not(unix))]
+    let asks = "";
     format!("Runs with all of the user's permissions, in no sandbox: any file, /dev, services, the network and `sudo`. There is no terminal for sudo to read a password from.{asks} `sudo -S` reads it from stdin.")
 }
 
@@ -820,34 +819,19 @@ impl Ready {
     fn unboxed(&self, cmd: &str) -> Launch {
         // Nothing holds its processes but their group, whose number is this
         // shell's. It ends them when Cube is gone: fd 0 is a socket whose other
-        // end is Cube's. SIGTERM first, as in `stop_group`.
-        const INIT: &str = r#"
-            exec 3<&0
-            { read x <&3; trap '' TERM; kill -s TERM -- "-$$"; sleep 2; kill -s KILL -- "-$$"; } >/dev/null 2>&1 &
-            lifeline=$!
-            "$0" "$@" </dev/null 3<&-
-            status=$?
-            { kill -9 $lifeline; wait $lifeline; } 2>/dev/null
-            exit "$status"
-        "#;
+        // end is Cube's. SIGTERM first, as in `stop`.
+        let init = lifeline(r#"trap '' TERM; kill -s TERM -- "-$$"; sleep 2; kill -s KILL -- "-$$""#, "");
         #[cfg(target_os = "linux")]
         let (sh, start) = (shell().1, [shell().1.as_os_str(), "-c".as_ref()]);
         #[cfg(target_os = "macos")]
         let (sh, start) = (Path::new("/bin/sh"), ["/bin/zsh", "-f", "-c"]);
         let mut command = Command::new(sh);
-        command.arg("-c").arg(INIT).args(start).arg(cmd).current_dir(&self.folder);
+        command.arg("-c").arg(&init).args(start).arg(cmd).current_dir(&self.folder);
         command.env_remove("BASH_ENV").env_remove("ENV").envs(self.secrets.iter().map(|s| s.variable()));
         if let Some(asks) = askpass() {
             command.env("SUDO_ASKPASS", asks);
         }
-        Launch {
-            command,
-            #[cfg(target_os = "linux")]
-            plan: None,
-            network: None,
-            named: false,
-            yolo: true,
-        }
+        Launch::new(command, None, None, false, true)
     }
 
     /// The shell running `cmd`, not yet started.
@@ -858,7 +842,7 @@ impl Ready {
         let start = ["/bin/zsh", "-f", "-c", cmd].map(Into::into);
         let mut boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
         boxed.command.envs(self.secrets.iter().map(|s| s.variable()));
-        Ok(Launch { command: boxed.command, network: boxed.door.zip(self.gate.clone()), named: self.named, yolo: false })
+        Ok(Launch::new(boxed.command, None, boxed.door.zip(self.gate.clone()), self.named, false))
     }
 
     #[cfg(target_os = "linux")]
@@ -871,23 +855,31 @@ impl Ready {
         // Signal leftovers on fd 0, a socket whose other end is Cube's. The
         // command itself gets /dev/null. The lifeline reads that socket too:
         // it ends when Cube does, however it does, and then so does everyone.
-        let init = r#"
-            exec 3<&0
-            { read x <&3; kill -9 -1; } >/dev/null 2>&1 &
-            lifeline=$!
-            "$0" "$@" </dev/null 3<&-
-            status=$?
-            { kill -9 $lifeline; wait $lifeline; } 2>/dev/null
-            kill -0 -1 2>/dev/null && printf x >&3
-            exit "$status"
-        "#;
+        let init = lifeline("kill -9 -1", "kill -0 -1 2>/dev/null && printf x >&3");
         let start = [sh.into(), "-c".into(), init.into(), sh.into(), "-c".into(), cmd.into()];
         let boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
         let mut command = boxed.command;
         // In its environment, not its arguments: those every user can read.
         command.env_remove("BASH_ENV").env_remove("ENV").envs(self.secrets.iter().map(|s| s.variable()));
-        Ok(Launch { command, plan: self.plan.clone(), network: boxed.door.zip(self.gate.clone()), named: self.named, yolo: false })
+        Ok(Launch::new(command, self.plan.clone(), boxed.door.zip(self.gate.clone()), self.named, false))
     }
+}
+
+/// A shell around the inner one: a background lifeline ends the group when
+/// fd 0 (Cube's socket) closes, and the inner command's status is kept.
+/// `kill` runs in the lifeline, `after` before exit.
+#[cfg(unix)]
+fn lifeline(kill: &str, after: &str) -> String {
+    format!(r#"
+        exec 3<&0
+        {{ read x <&3; {kill}; }} >/dev/null 2>&1 &
+        lifeline=$!
+        "$0" "$@" </dev/null 3<&-
+        status=$?
+        {{ kill -9 $lifeline; wait $lifeline; }} 2>/dev/null
+        {after}
+        exit "$status"
+    "#)
 }
 
 #[cfg(unix)]
@@ -922,6 +914,22 @@ struct Launch {
     named: bool,
     /// It is in no sandbox (`Ready::unboxed`).
     yolo: bool,
+}
+
+#[cfg(unix)]
+impl Launch {
+    fn new(command: Command, plan: Option<Arc<Plan>>, network: Option<(platform::sandbox::Door, Arc<Gate>)>, named: bool, yolo: bool) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = plan;
+        Self {
+            command,
+            #[cfg(target_os = "linux")]
+            plan,
+            network,
+            named,
+            yolo,
+        }
+    }
 }
 
 /// Run until the timeout or `halt`, and stop the command's processes before returning.
@@ -1091,47 +1099,44 @@ fn group_left(pgid: libc::pid_t) -> bool {
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(2);
 
+/// Whether `pgid` is empty within `GRACE`. A waited-for child counts as
+/// one of them, so it is reaped first.
+#[cfg(unix)]
+fn wait_gone(child: &mut Child, pgid: libc::pid_t) -> bool {
+    let end = Instant::now() + GRACE;
+    loop {
+        let _ = child.try_wait();
+        if !group_left(pgid) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// End the process group of `child`, and say whether there was anyone but it.
 /// We can't signal what sudo runs as root, but sudo passes SIGTERM on. Killed
 /// at once, it would leave that running (lab 88).
 #[cfg(unix)]
-fn stop_group(child: &mut Child, timed_out: bool) -> bool {
-    let pgid = child.id() as libc::pid_t;
-    // SAFETY: plain calls. The group is the child's own (`setsid`).
-    let signal = |s| unsafe { libc::killpg(pgid, s) == 0 };
-    let ended = |child: &mut Child, within: Duration| {
-        let end = Instant::now() + within;
-        loop {
-            // Not waited for, it would count as one of them.
-            let _ = child.try_wait();
-            if !group_left(pgid) {
-                return true;
-            }
-            if Instant::now() >= end {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
-    let any = signal(libc::SIGTERM);
-    if any && !ended(child, GRACE) && signal(libc::SIGKILL) {
-        ended(child, GRACE);
-    }
-    if timed_out {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    any
-}
-
-#[cfg(unix)]
 fn stop(child: &mut Child, timed_out: bool, leftovers: Option<UnixStream>, yolo: bool) -> bool {
+    let pgid = child.id() as libc::pid_t;
     if yolo {
-        return stop_group(child, timed_out);
+        // SAFETY: plain calls. The group is the child's own (`setsid`).
+        let signal = |s| unsafe { libc::killpg(pgid, s) == 0 };
+        let any = signal(libc::SIGTERM);
+        if any && !wait_gone(child, pgid) && signal(libc::SIGKILL) {
+            wait_gone(child, pgid);
+        }
+        if timed_out {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return any;
     }
     // After a normal exit the shell is reaped, so a successful kill
     // means there were other processes in its group.
-    let pgid = child.id() as libc::pid_t;
     #[cfg(target_os = "linux")]
     if timed_out {
         stop_namespace(pgid);
@@ -1344,7 +1349,7 @@ impl Tools {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let (dir, mut t) = Self::in_temp(&format!("cube-yolo-{}", COUNT.fetch_add(1, Ordering::Relaxed)), false);
         let mut cfg = crate::config::Config { yolo: true, ask_commands: true, ..Default::default() };
-        Privilege::ALL.into_iter().for_each(|p| cfg.shell_access.set(p, Level::Block));
+        cfg.shell_access = crate::access::Levels::uniform(Level::Block);
         t.access = cfg.access(Arc::default());
         (dir, t)
     }
@@ -1379,14 +1384,7 @@ pub(crate) fn no_bwrap() -> bool {
 fn started(program: &str, args: &[&str]) -> Launch {
     let mut c = Command::new(program);
     c.args(args);
-    Launch {
-        command: c,
-        #[cfg(target_os = "linux")]
-        plan: None,
-        network: None,
-        named: false,
-        yolo: false,
-    }
+    Launch::new(c, None, None, false, false)
 }
 
 #[cfg(all(test, unix))]
