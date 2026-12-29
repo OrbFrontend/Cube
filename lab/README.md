@@ -109,6 +109,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [87-several-calls.md](87-several-calls.md): Cube ran only the first tool call of a reply. Now all run, in order, also after one fails, until one is declined or has a result to read first. The rules, and what saved conversations and the prompt cache needed
 - [88-yolo-mode.md](88-yolo-mode.md): why sudo and `/dev` didn't work even with everything on Allow, what sudo and sudo-rs do without a terminal, and commands in no sandbox: how they are stopped, root's included. On Windows: what works, and downloads for which Defender ends Cube
 - [89-cube-inside-an-app.md](89-cube-inside-an-app.md): a GUI that carries `cube` and starts it with `cube ambient --app`: how it ends with the GUI, settings and sessions over the socket, one place for settings that the TUI and apps both change. The macOS grants still need a signed build
+- [90-a-gui-in-the-tuis-place.md](90-a-gui-in-the-tuis-place.md): what the TUI could do and an app on the socket couldn't: going back, compacting, changed lines, agents' logs, reasoning, models. Also whose window counts as Cube's own when an app started it
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

@@ -2874,7 +2874,7 @@ mod tests {
         let root = Temp::new(&format!("subagent-{name}"));
         let (h, rx) = channel();
         let link = Link::without_gesture(&h, rx);
-        link.open(&Config { save_sessions: true, ..Config::default() }, &Start { paused: false, session: Session::New, root: root.clone() });
+        link.open(&Config { save_sessions: true, ..Config::default() }, &Start { paused: false, session: Session::New, root: root.clone(), app: None });
         h.pause.set(false, "test");
         link.agents.enter();
         link.agents.configure(cfg, None);

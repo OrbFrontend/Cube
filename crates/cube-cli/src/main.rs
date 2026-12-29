@@ -384,7 +384,7 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     a.no_options()?;
     let cfg = config::Config::load();
     if app {
-        return for_an_app(cfg, &a.rest.join(" "), ambient::Start { paused, session, ..Default::default() });
+        return for_an_app(cfg, &a.rest.join(" "), ambient::Start { paused, session, app: platform::session::parent_pid(), ..Default::default() });
     }
     if let Some(e) = cfg.not_ready() {
         return Err(e);

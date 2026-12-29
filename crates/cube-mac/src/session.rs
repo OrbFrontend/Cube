@@ -61,16 +61,27 @@ pub fn capture_fix() -> Option<String> {
     None
 }
 
+/// The process that started Cube. None: it is gone, or was the system itself.
+pub fn parent_pid() -> Option<i32> {
+    i32::try_from(std::os::unix::process::parent_id()).ok().filter(|p| *p > 1)
+}
+
+/// Whether Cube was started in a terminal, wherever its input and output go.
+fn in_a_terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
+}
+
 /// The terminal Cube runs in: on macOS, the app in front when Cube starts
 /// (the process tree doesn't lead to it through launchd).
 /// A Cube restarted by an update gets it in `TERMINAL`: another app may be in
-/// front by then.
+/// front by then. One that no terminal started (an app did, or a login item)
+/// can't take the app in front for its own: there it is what started Cube.
 pub fn terminal_pid() -> Option<i32> {
     let me = std::process::id() as i32;
     let told = std::env::var(TERMINAL).ok().and_then(|p| p.parse().ok());
     let windows = crate::screen::windows();
     let usable = |p: &i32| *p > 0 && *p != me && windows.iter().any(|w| w.pid == *p);
-    told.filter(usable).or_else(|| crate::ax::frontmost_pid().ok().filter(usable))
+    told.filter(usable).or_else(|| if in_a_terminal() { crate::ax::frontmost_pid().ok().filter(usable) } else { parent_pid() })
 }
 
 /// The variable that tells a restarted Cube its terminal's process id.

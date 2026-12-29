@@ -13,14 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cube_core::ambient::{self, Board, Character, Entry, Frontend, Handle, Kind, Shared, State};
+use cube_core::ambient::{self, Board, Character, Entry, Frontend, Handle, IfBusy, Kind, Shared, State};
 use cube_core::clock;
-use cube_core::config::{Config, KeySource};
+use cube_core::config::{Config, KeySource, Role};
+use cube_core::diff::{self, FileDiff};
+use cube_core::folders;
 use cube_core::reach::Reach as Permissions;
 use cube_core::sessions;
 use cube_core::subagent::{Doing, Status};
+use cube_core::tools;
 use serde_json::{Value, json};
 
 use crate::settings::Settings;
@@ -117,7 +120,28 @@ fn keep_open_at(path: PathBuf, reach: Reach) -> Door {
 /// How many activity entries a new client gets.
 const BACKLOG: usize = 100;
 
-/// Everything in `Shared` but the log, as one line; and the version of the settings.
+/// What a state waits for, and when it goes on if nothing else happens.
+fn waits(st: &State) -> Value {
+    // To the second: the same moment reads the same at each look.
+    let ms = |at: &Instant| clock::ms_at(*at).div_ceil(1000) * 1000;
+    match st {
+        State::HeldUntil { until, .. } => json!({"for": "other", "text": until}),
+        State::Spacing(at) => json!({"for": "next_look", "at": ms(at)}),
+        State::Yielding(IfBusy::Waits) => json!({"for": "quiet"}),
+        State::Yielding(IfBusy::ChecksAt(at)) => json!({"for": "quiet", "at": ms(at)}),
+        State::Yielding(IfBusy::LooksOnChange) => json!({"for": "change"}),
+        State::Yielding(IfBusy::DropsSteps) => json!({"for": "quiet_to_act"}),
+        _ => Value::Null,
+    }
+}
+
+/// Tokens a conversation takes, and how many it may.
+fn context(c: Option<(u64, u64)>) -> Value {
+    c.map_or(Value::Null, |(used, most)| json!({"used": used, "most": most}))
+}
+
+/// Everything in `Shared` but the log and the reasoning, as one line; and the
+/// version of the settings.
 fn status(s: &Shared, settings: u64) -> Value {
     let (state, detail) = match s.shown_state() {
         State::Starting => ("starting", None),
@@ -161,7 +185,7 @@ fn status(s: &Shared, settings: u64) -> Value {
             Doing::Ended(Status::Failed) => ("failed", None),
             Doing::Ended(_) => ("stopped", None),
         };
-        json!({"name": a.name, "task": a.task, "state": state, "detail": detail, "since": clock::time(a.since), "turns": a.turns, "cost": a.cost})
+        json!({"name": a.name, "task": a.task, "state": state, "detail": detail, "since": clock::time(a.since), "turns": a.turns, "cost": a.cost, "context": context(a.context)})
     }).collect();
     let computer = s.computer.as_ref().map(|c| json!({"agent": c.agent, "why": c.why, "since": c.since, "waiting": c.waiting}));
     // One from another day has its date first; `clock` is the time alone.
@@ -171,10 +195,13 @@ fn status(s: &Shared, settings: u64) -> Value {
     json!({
         "type": "status",
         "protocol": PROTOCOL,
-        "session": {"id": id, "title": title},
+        "session": {"id": id, "title": title, "new": s.is_new()},
         "settings": settings,
         "state": state,
         "detail": detail,
+        "waits": waits(&s.shown_state()),
+        "folder": s.folder,
+        "context": context(s.context),
         "front": s.front,
         "target": s.target,
         "note": s.note,
@@ -200,9 +227,14 @@ fn status(s: &Shared, settings: u64) -> Value {
 
 /// Entries of a session opened again are no news: apps would say them, or
 /// act them out, as if they had just happened. Their numbers are skipped.
-/// Reasoning isn't for them either.
+/// Reasoning is only for those that ask for it.
 fn news((_, e): &(u64, &Entry)) -> bool {
     !e.restored && e.kind != Kind::Thought
+}
+
+/// Whether the app `id` asked for the model's reasoning.
+fn reasons(cube: &Handle, id: u64) -> bool {
+    cube.frontends.lock().unwrap().iter().any(|f| f.id == id && f.reasoning)
 }
 
 fn log_line(seq: u64, e: &Entry) -> Value {
@@ -217,7 +249,73 @@ fn log_line(seq: u64, e: &Entry) -> Value {
         // For an app with a voice of its own.
         line["spoken"] = json!(cube_voice::spoken::words(&e.text));
     }
+    if e.more.is_some() || e.diff.is_some() {
+        // They can be long: `entry` asks for them.
+        line["details"] = json!(true);
+    }
     line
+}
+
+/// A change of a file, its lines as `diff -u` has them.
+fn file_line(d: &FileDiff) -> Value {
+    let lines = d.lines.map(|(added, removed)| json!({"added": added, "removed": removed}));
+    json!({"path": d.path, "what": d.what.label(), "lines": lines, "text": d.text, "cut": d.cut, "why": d.why})
+}
+
+/// An entry with all there is to it.
+fn whole_line(seq: u64, e: &Entry) -> Value {
+    let mut line = log_line(seq, e);
+    line["at"] = json!(e.at);
+    line["more"] = json!(e.more);
+    line["files"] = json!(e.diff.as_ref().map(|d| d.files.iter().map(file_line).collect::<Vec<_>>()));
+    line["unlisted"] = json!(e.diff.as_ref().map_or(0, |d| d.more));
+    line
+}
+
+/// What was changed in this session, by file: `/diff` in the TUI.
+fn changes(cube: &Handle) -> Value {
+    let (edits, _) = cube.edits();
+    let unlisted: usize = edits.iter().filter_map(|e| e.diff.as_ref()).map(|d| d.more).sum();
+    let made = |e: &Entry| (e.at, e.clock.clone(), e.agent.clone());
+    let all = edits.iter().flat_map(|e| e.diff.iter().flat_map(|d| &d.files).map(move |d| (made(e), d.clone())));
+    let files = diff::by_file(all).into_iter().map(|f| {
+        let changes = f.changes.iter().map(|((at, clock, agent), d)| {
+            let mut one = file_line(d);
+            (one["at"], one["clock"], one["agent"]) = (json!(at), json!(clock), json!(agent));
+            one
+        });
+        json!({"path": f.path, "what": f.what().label(), "changes": changes.collect::<Vec<_>>()})
+    });
+    json!({"type": "changes", "session": cube.session().0, "files": files.collect::<Vec<_>>(), "unlisted": unlisted})
+}
+
+/// What a background agent did, less what the app had: `of` and `next` are
+/// from the last answer.
+fn agent_log(v: &Value, cube: &Handle, reasoning: bool) -> Result<Value, String> {
+    let name = v["name"].as_str().ok_or("needs the agent's \"name\"")?;
+    let (of, next) = (v["of"].as_u64().unwrap_or(0), v["next"].as_u64().unwrap_or(0));
+    let log = cube.agent_log(name, (of, next));
+    if log.of == 0 {
+        return Err(format!("there is no agent {name:?} in this session"));
+    }
+    let from = if of == log.of { next.max(log.start) } else { log.start };
+    let shown = (from..).zip(&log.new).filter(|(_, e)| reasoning || e.kind != Kind::Thought);
+    let entries: Vec<Value> = shown.map(|(n, e)| whole_line(n, e)).collect();
+    let thinking = log.thinking.filter(|_| reasoning).map(|e| e.text);
+    Ok(json!({"type": "agent_log", "name": name, "of": log.of, "entries": entries, "next": from + log.new.len() as u64, "thinking": thinking}))
+}
+
+/// The models at the endpoint in use, Cube's or the agents'. The endpoint may
+/// take long to say, so `read` has this on a thread of its own.
+fn models(v: &Value, settings: &Settings) -> Result<Option<Value>, String> {
+    let agents = v["agents"].as_bool() == Some(true);
+    let role = if agents { Role::Agents } else { Role::Cube };
+    let cfg = settings.now().0;
+    let key = cfg.key_of(role).0;
+    // An endpoint may say the key back, and apps never hear one.
+    let hidden = |e: String| if key.trim().is_empty() { e } else { e.replace(key.trim(), "…") };
+    let models = cfg.client_of(role).list_models().map_err(hidden)?;
+    Ok(Some(json!({"type": "models", "agents": agents, "endpoint": cfg.endpoint_of(role), "models": models})))
 }
 
 /// The longest persona, in characters: the model reads it again at every look.
@@ -304,8 +402,8 @@ fn permissions() -> Result<Value, String> {
 
 /// The open session's log as far as Cube has it, what came before it was
 /// opened here included.
-fn history(s: &Shared) -> Value {
-    let entries = s.entries_from(0).filter(|(_, e)| e.kind != Kind::Thought).map(|(n, e)| {
+fn history(s: &Shared, reasoning: bool) -> Value {
+    let entries = s.entries_from(0).filter(|(_, e)| reasoning || e.kind != Kind::Thought).map(|(n, e)| {
         let mut line = log_line(n, e);
         line["at"] = json!(e.at);
         line
@@ -339,7 +437,12 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
             peer.name = name.map_or(NO_NAME.into(), |n| n.chars().take(NAME).collect());
             let mut apps = cube.frontends.lock().unwrap();
             apps.retain(|f| f.id != peer.id);
-            apps.push(Frontend { id: peer.id, pid, shows, character, speaks });
+            let reasoning = v["reasoning"].as_bool() == Some(true);
+            apps.push(Frontend { id: peer.id, pid, shows, character, speaks, reasoning });
+            if reasoning {
+                // What the model thinks now goes out at once.
+                cube.shared.touch();
+            }
             return Ok(Some(json!({"type": "welcome", "protocol": PROTOCOL, "id": peer.id})));
         }
         "say" if v["run"].as_bool() == Some(true) => {
@@ -359,7 +462,39 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         "pause" => _ = cube.pause.set(true, &peer.name),
         "resume" => _ = cube.pause.set(false, &peer.name),
         "forget" => cube.new_session()?,
-        "history" => return Ok(Some(history(&cube.shared.lock()))),
+        "history" => {
+            let reasoning = reasons(cube, peer.id);
+            return Ok(Some(history(&cube.shared.lock(), reasoning)));
+        }
+        "entry" => {
+            let seq = v["seq"].as_u64().ok_or("needs the entry's \"seq\"")?;
+            let reasoning = reasons(cube, peer.id);
+            let s = cube.shared.lock();
+            let found = s.entries_from(seq).next().filter(|(n, e)| *n == seq && (reasoning || e.kind != Kind::Thought));
+            let (n, e) = found.ok_or_else(|| format!("entry {seq} isn't in the log any more"))?;
+            let mut line = whole_line(n, e);
+            line["type"] = json!("entry");
+            return Ok(Some(line));
+        }
+        "changes" => return Ok(Some(changes(cube))),
+        "agent_log" => return agent_log(&v, cube, reasons(cube, peer.id)).map(Some),
+        "compact" if cube.pause.is_on() => return Err("Cube is paused: resume it first".into()),
+        "compact" => cube.compact(v["focus"].as_str().map(str::trim).filter(|f| !f.is_empty()))?,
+        "folder" => {
+            let typed = v["path"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or("needs the folder's \"path\"")?;
+            if !cube.shared.lock().is_new() {
+                return Err("the folder can only change in a new session: send \"forget\" first".into());
+            }
+            cube.work_in(&folders::resolve(typed, &tools::launched().unwrap_or_default())?)?;
+        }
+        "rewind" if v["look"].is_null() => {
+            let points: Vec<Value> = cube.shared.lock().rewind_points.iter().map(|p| json!({"look": p.look, "clock": p.clock, "texts": p.texts})).collect();
+            return Ok(Some(json!({"type": "rewind", "points": points})));
+        }
+        "rewind" => {
+            let look = v["look"].as_u64().filter(|l| cube.shared.lock().rewind_points.iter().any(|p| p.look == *l));
+            cube.rewind(look.ok_or("the conversation can't go back there: ask for the points again")?)?;
+        }
         "sessions" => {
             let open = cube.session().0;
             let all: Vec<Value> = cube.sessions().into_iter().map(|s| {
@@ -431,6 +566,22 @@ fn refusal(line: &str, why: String) -> Value {
     e
 }
 
+/// What a client hears of `line`, if anything: what came of it, with the
+/// `request` it gave, so that it can tell its answers apart. A line with one
+/// always gets an answer.
+fn answered(line: &str, request: &Value, came: Result<Option<Value>, String>) -> Option<Value> {
+    let request = Some(request).filter(|r| r.is_string() || r.is_number());
+    let mut answer = match came {
+        Ok(Some(v)) => v,
+        Ok(None) => request.map(|_| json!({"type": "done"}))?,
+        Err(why) => refusal(line, why),
+    };
+    if let Some(r) = request {
+        answer["request"] = r.clone();
+    }
+    Some(answer)
+}
+
 /// How often `Shared` is checked for news.
 const POLL: Duration = Duration::from_millis(50);
 /// How many messages may wait for a client that reads slowly; past
@@ -470,6 +621,8 @@ struct Client {
     seen: u64,
     /// The last status it was sent.
     status: String,
+    /// When the reasoning it is being sent began, and how many bytes it has.
+    thought: (u64, usize),
 }
 
 impl Client {
@@ -481,6 +634,18 @@ impl Client {
             sock::close(&self.stream);
         }
         sent
+    }
+
+    /// What the model thought since the last time, as a line.
+    fn thinking(&mut self, now: Option<&Entry>) -> String {
+        let Some(e) = now else {
+            self.thought = (0, 0);
+            return String::new();
+        };
+        let had = Some(self.thought).filter(|(at, had)| *at == e.at && *had > 0).and_then(|(_, had)| e.text.get(had..));
+        self.thought = (e.at, e.text.len());
+        let (text, new) = had.map_or((e.text.as_str(), true), |t| (t, false));
+        if text.is_empty() { String::new() } else { json!({"type": "thinking", "new": new, "text": text}).to_string() + "\n" }
     }
 }
 
@@ -494,7 +659,7 @@ fn start(path: &Path, reach: Reach) -> Result<Serving, String> {
     let (clients, stop): (Clients, Arc<AtomicBool>) = Default::default();
     {
         let (reach, clients, stop) = (reach.clone(), clients.clone(), stop.clone());
-        std::thread::spawn(move || send_news(&reach.cube.shared, &reach.settings, &clients, &stop));
+        std::thread::spawn(move || send_news(&reach.cube, &reach.settings, &clients, &stop));
     }
     let accepting = {
         let (clients, stop) = (clients.clone(), stop.clone());
@@ -541,13 +706,13 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
             let s = reach.cube.shared.lock();
             let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).filter(news).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
             let now = status(&s, reach.settings.version()).to_string() + "\n";
-            let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone() };
+            let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone(), thought: (0, 0) };
             if c.send(now + &backlog) {
                 cs.push(c);
             }
         }
         let (clients, reach) = (clients.clone(), reach.clone());
-        std::thread::spawn(move || read(stream, Peer { id, pid, name: NO_NAME.into() }, &reach, &clients));
+        std::thread::spawn(move || read(stream, Peer { id, pid, name: NO_NAME.into() }, &reach, clients));
     }
 }
 
@@ -563,7 +728,8 @@ fn write(mut stream: Stream, queued: std::sync::mpsc::Receiver<String>) {
 
 /// Every `POLL`: what changed in `Shared`, to every client, until Cube
 /// stops serving.
-fn send_news(shared: &Board, settings: &Settings, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
+fn send_news(cube: &Handle, settings: &Settings, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
+    let shared: &Board = &cube.shared;
     let mut version = 0u64;
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(POLL);
@@ -573,15 +739,24 @@ fn send_news(shared: &Board, settings: &Settings, clients: &Mutex<Vec<Client>>, 
         if cs.is_empty() || shared.version() == version {
             continue;
         }
+        let reasoning: Vec<u64> = cube.frontends.lock().unwrap().iter().filter(|f| f.reasoning).map(|f| f.id).collect();
         let s = shared.lock();
         version = shared.version();
         let now = status(&s, settings.version()).to_string() + "\n";
         let from = cs.iter().map(|c| c.seen).min().unwrap_or(0);
-        let lines: Vec<(u64, String)> = s.entries_from(from).filter(news).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
+        let thoughts = !reasoning.is_empty();
+        let fresh = s.entries_from(from).filter(|(_, e)| !e.restored && (thoughts || e.kind != Kind::Thought));
+        let lines: Vec<(u64, bool, String)> = fresh.map(|(n, e)| (n, e.kind == Kind::Thought, log_line(n, e).to_string() + "\n")).collect();
+        let thinking = s.thinking.entry().filter(|_| thoughts).cloned();
         let end = s.log_end();
         drop(s);
         cs.retain_mut(|c| {
-            let news: String = lines.iter().filter(|(n, _)| *n >= c.seen).map(|(_, l)| l.as_str()).collect();
+            let reasons = reasoning.contains(&c.id);
+            let mut news: String = lines.iter().filter(|(n, thought, _)| *n >= c.seen && (reasons || !thought)).map(|(.., l)| l.as_str()).collect();
+            if reasons {
+                // After the log: what it thought before is there in whole.
+                news += &c.thinking(thinking.as_ref());
+            }
             c.seen = end;
             let out = if now != c.status { format!("{now}{news}") } else { news };
             c.status.clone_from(&now);
@@ -602,9 +777,9 @@ fn next_line(r: &mut impl BufRead) -> Option<Result<String, String>> {
 }
 
 /// One client's commands, until it goes.
-fn read(stream: Stream, mut peer: Peer, reach: &Reach, clients: &Mutex<Vec<Client>>) {
+fn read(stream: Stream, mut peer: Peer, reach: &Reach, clients: Clients) {
     let id = peer.id;
-    let answer = |v: Value| {
+    let answer = move |clients: &Mutex<Vec<Client>>, v: Value| {
         if let Some(c) = clients.lock().unwrap().iter().find(|c| c.id == id) {
             c.send(v.to_string() + "\n");
         }
@@ -614,18 +789,22 @@ fn read(stream: Stream, mut peer: Peer, reach: &Reach, clients: &Mutex<Vec<Clien
         let line = match line {
             Ok(l) => l,
             Err(e) => {
-                answer(json!({"type": "error", "text": e}));
+                answer(&clients, json!({"type": "error", "text": e}));
                 break;
             }
         };
         if line.trim().is_empty() {
             continue;
         }
-        match handle(&line, &mut peer, reach) {
-            Ok(Some(v)) => answer(v),
-            Ok(None) => {}
-            Err(e) => answer(refusal(&line, e)),
+        let v: Value = serde_json::from_str(&line).unwrap_or_default();
+        if v["type"] == "models" {
+            // What the app sends meanwhile, a pause say, doesn't wait for it.
+            let (settings, clients) = (reach.settings.clone(), clients.clone());
+            std::thread::spawn(move || answered(&line, &v["request"], models(&v, &settings)).into_iter().for_each(|a| answer(&clients, a)));
+            continue;
         }
+        let came = handle(&line, &mut peer, reach);
+        answered(&line, &v["request"], came).into_iter().for_each(|a| answer(&clients, a));
     }
     reach.cube.frontends.lock().unwrap().retain(|f| f.id != id);
     // Dropping it ends its writer once the queue is written.
@@ -729,6 +908,76 @@ mod tests {
         assert!(h["entries"][0]["at"].as_u64().unwrap() > 0 && h["next"] == 3 && h["session"].is_string());
     }
 
+    /// What an app needs in the TUI's place. Only what can be done is sent on:
+    /// asking the engine for more would leave the session first.
+    #[test]
+    fn an_app_goes_back_compacts_and_moves() {
+        use ambient::Cmd;
+        let (r, rx) = reach();
+        let mut peer = Peer { id: 1, pid: None, name: "Chat".into() };
+        let mut send = |v: Value| {
+            let line = v.to_string();
+            answered(&line, &v["request"], handle(&line, &mut peer, &r))
+        };
+        r.cube.shared.lock().rewind_points = vec![ambient::RewindPoint { look: 7, clock: "14:02:11".into(), texts: vec!["hi".into()] }];
+        assert_eq!(send(json!({"type": "rewind"})).unwrap()["points"], json!([{"look": 7, "clock": "14:02:11", "texts": ["hi"]}]));
+        let no = send(json!({"type": "rewind", "look": 8, "request": "a"})).unwrap();
+        assert!(no["type"] == "error" && no["request"] == "a" && rx.try_recv().is_err(), "{no}");
+        assert_eq!(send(json!({"type": "rewind", "look": 7, "request": 2})), Some(json!({"type": "done", "request": 2})));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Rewind { look: 7, .. })));
+        assert_eq!(send(json!({"type": "compact", "focus": "the plan"})), None, "nobody asked for an answer");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Compact(Some(f))) if f == "the plan"));
+        r.cube.pause.set(true, "test");
+        assert_eq!(send(json!({"type": "compact"})).unwrap()["type"], "error");
+        let here = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(send(json!({"type": "folder", "path": here.join("cube-no-such-folder")})).unwrap()["type"], "error");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(send(json!({"type": "folder", "path": here})), None);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::WorkIn(_))));
+        r.cube.shared.lock().said.push(("14:02:11".into(), "hi".into()));
+        assert_eq!(send(json!({"type": "folder", "path": here})).unwrap()["type"], "error", "the model was told where it works");
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Reasoning goes, as it comes, to the app that asks for it and to no
+    /// other; what an entry leaves out can be asked for.
+    #[test]
+    fn reasoning_and_details_are_for_those_who_ask() {
+        let path = a_path("reasoning");
+        let (r, _rx) = reach();
+        let serving = start(&path, r.clone()).unwrap();
+        let (mut gui, pet) = (sock::connect(&path).unwrap(), sock::connect(&path).unwrap());
+        let (mut to_gui, mut to_pet) = (lines(&gui), lines(&pet));
+        assert_eq!(to_pet().unwrap()["type"], "status");
+        gui.write_all(b"{\"type\":\"hello\",\"reasoning\":true}\n").unwrap();
+        while to_gui().unwrap()["type"] != "welcome" {}
+        let mut hear = |kind: &str| std::iter::repeat_with(|| to_gui().unwrap()).find(|v| v["type"] == kind).unwrap();
+        r.cube.shared.lock().thinking.add("First ");
+        assert_eq!(hear("thinking"), json!({"type": "thinking", "new": true, "text": "First "}));
+        r.cube.shared.lock().thinking.add("this.");
+        assert_eq!(hear("thinking"), json!({"type": "thinking", "new": false, "text": "this."}));
+        let edits = json!({"files": [{"path": "src/a.rs", "what": "changed", "lines": [1, 0], "text": "@@ -1 +1,2 @@\n+new"}]});
+        {
+            let mut s = r.cube.shared.lock();
+            s.push_log(Entry::new(ambient::clock(), Kind::Thought, "First this."));
+            s.push_log(Entry { diff: Some(Arc::new(serde_json::from_value(edits).unwrap())), ..Entry::new(ambient::clock(), Kind::Edit, "changed src/a.rs +1") });
+        }
+        assert_eq!(hear("log")["kind"], "thought");
+        let edit = hear("log");
+        assert!(edit["details"] == true && !edit.to_string().contains("@@"), "{edit}");
+        gui.write_all(format!("{}\n", json!({"type": "entry", "seq": edit["seq"], "request": 1})).as_bytes()).unwrap();
+        let whole = hear("entry");
+        assert!(whole["request"] == 1 && whole["files"][0]["text"].as_str().unwrap().ends_with("+new"), "{whole}");
+        gui.write_all(b"{\"type\":\"changes\"}\n").unwrap();
+        let all = hear("changes");
+        assert_eq!((&all["files"][0]["path"], &all["files"][0]["changes"][0]["lines"]), (&json!("src/a.rs"), &json!({"added": 1, "removed": 0})));
+        let heard = std::iter::repeat_with(|| to_pet().unwrap()).find(|v| v["type"] != "status").unwrap();
+        assert_eq!(heard["kind"], "edits", "the first the pet hears of any of it");
+        drop(serving);
+        #[cfg(unix)]
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn a_line_too_long_ends_the_connection() {
         let long = "x".repeat(MAX_LINE as usize + 10);
@@ -811,7 +1060,7 @@ mod tests {
         let stuck = (0..100).find_map(|_| listener.accept().unwrap()).unwrap();
         let mut writer = stuck.try_clone().unwrap();
         let (out, _queued) = sync_channel::<String>(1);
-        let c = Client { id: 1, stream: stuck, out, seen: 0, status: String::new() };
+        let c = Client { id: 1, stream: stuck, out, seen: 0, status: String::new(), thought: (0, 0) };
         assert!(c.send("one\n".into()));
         // What the system holds for it fills up, and the write gives up.
         let late = std::time::Instant::now();

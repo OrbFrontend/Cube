@@ -139,6 +139,11 @@ pub fn left_running() -> Vec<String> {
 
 pub fn leave_running() {}
 
+/// The process that started Cube. None: it is gone, or was the system itself.
+pub fn parent_pid() -> Option<i32> {
+    i32::try_from(std::os::unix::process::parent_id()).ok().filter(|p| *p > 1)
+}
+
 /// The terminal Cube runs in: the nearest ancestor process with a window.
 /// (macOS uses the app in front at start; on Linux the process tree knows.)
 /// Only which processes have windows matters, not where: on the generic

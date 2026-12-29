@@ -1014,6 +1014,14 @@ pub fn home_pid() -> Option<i32> {
     if over_ssh() { None } else { platform::session::terminal_pid() }
 }
 
+/// The same for a Cube that the process `app` started as a part of itself:
+/// told, not guessed, as `app` may have no window yet. Without a desktop
+/// there is nothing to be at home in.
+pub(crate) fn home_in(app: Option<i32>) -> Option<i32> {
+    let desktop = || platform::session::screen_unavailable().is_some() || ax::frontmost_pid().is_ok();
+    app.filter(|_| !over_ssh() && desktop()).or_else(home_pid)
+}
+
 /// Whether you use this Cube from another computer.
 pub fn over_ssh() -> bool {
     ["SSH_CONNECTION", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some())

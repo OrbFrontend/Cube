@@ -132,8 +132,8 @@ use crate::worktree::{self, Made};
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Info,
-    /// What the model thought before it answered. Only for the TUI: not
-    /// saved, nor sent to apps.
+    /// What the model thought before it answered. For the TUI, and apps that
+    /// ask for it (`Frontend::reasoning`): not saved.
     Thought,
     Look,
     Idle,
@@ -889,6 +889,8 @@ pub struct Frontend {
     pub character: Option<Character>,
     /// It says Cube's replies aloud itself: Cube's own voice stays quiet.
     pub speaks: bool,
+    /// It shows the model's reasoning, which apps don't get otherwise.
+    pub reasoning: bool,
 }
 
 /// What every frontend holds (the TUI, `cube ambient`, the voice, each
@@ -1288,11 +1290,14 @@ pub struct Start {
     pub session: Session,
     /// Where sessions are kept: `sessions` in the settings folder.
     pub root: PathBuf,
+    /// The app Cube is a part of (`cube ambient --app`), which stands where
+    /// the terminal does otherwise (`agent::home_in`).
+    pub app: Option<i32>,
 }
 
 impl Default for Start {
     fn default() -> Self {
-        Self { paused: false, session: Session::Last, root: sessions::root() }
+        Self { paused: false, session: Session::Last, root: sessions::root(), app: None }
     }
 }
 
@@ -1630,7 +1635,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
     secrets::use_rules(&cfg.rules());
     link.open(&cfg, start);
     let mut shown = String::new();
-    while let Err(e) = run_engine(cfg.clone(), link, start.paused) {
+    while let Err(e) = run_engine(cfg.clone(), link, start) {
         {
             let mut s = link.shared.lock();
             s.state = State::Unavailable(e.clone());
@@ -2314,14 +2319,14 @@ impl Wake {
     }
 }
 
-fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String> {
+fn run_engine(cfg: Config, link: &Link, start: &Start) -> Result<(), String> {
     // Without a key or a model nothing would work: don't start capture (and
     // its screen-sharing dialog) for that.
     if let Some(e) = cfg.not_ready() {
         return Err(e);
     }
     let client = link.client(&cfg);
-    let home = agent::home_pid();
+    let home = agent::home_in(start.app);
     if !watch::start() {
         link.log_status(Kind::Error, "Input monitoring is unavailable. Check desktop setup.");
     }
@@ -2336,7 +2341,7 @@ fn run_engine(cfg: Config, link: &Link, start_paused: bool) -> Result<(), String
     e.install(parked);
     // With nothing said yet there's nothing to pause: Cube holds until you speak.
     let said = !e.said().is_empty();
-    if start_paused && said {
+    if start.paused && said {
         link.pause.set(true, STARTUP);
     }
     e.paused = link.pause.is_on();
@@ -3610,10 +3615,11 @@ impl Engine<'_> {
 
     /// Why `pid` is Cube's own (its terminal, a connected app), if it is.
     fn own(&self, pid: i32) -> Option<&'static str> {
-        if Some(pid) == self.home || pid == std::process::id() as i32 {
-            Some(TERMINAL_IN_FRONT)
-        } else if self.link.app_pids().contains(&pid) {
+        // First: an app that started Cube is its home as well.
+        if self.link.app_pids().contains(&pid) {
             Some(APP_IN_FRONT)
+        } else if Some(pid) == self.home || pid == std::process::id() as i32 {
+            Some(TERMINAL_IN_FRONT)
         } else {
             None
         }
@@ -5707,7 +5713,7 @@ mod tests {
 
     fn started_with(cfg: &Config, root: &std::path::Path, session: Session, paused: bool) -> (Handle, Link) {
         let (h, link) = linked();
-        link.open(cfg, &Start { paused, session, root: root.into() });
+        link.open(cfg, &Start { paused, session, root: root.into(), app: None });
         (h, link)
     }
 
@@ -7068,7 +7074,7 @@ mod tests {
         h.quit();
         let cfg = Config { settings_only: true, ..Config::default() };
         let root = Temp::new("ambient-waits");
-        run_until_quit(cfg, &link, &Start { paused: true, session: Session::Last, root: root.clone() });
+        run_until_quit(cfg, &link, &Start { paused: true, session: Session::Last, root: root.clone(), app: None });
         assert!(matches!(h.shared.lock().state, State::Unavailable(_)));
         assert!(matches!(link.next_cmd(), Some(Cmd::Say(t, ..)) if t == "open my mail"));
         assert!(matches!(link.next_cmd(), Some(Cmd::Run(Some(t), ..)) if t == "now"));

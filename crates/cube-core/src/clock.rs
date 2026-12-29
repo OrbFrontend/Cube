@@ -13,7 +13,7 @@ pub(crate) fn ms_of(t: SystemTime) -> u64 {
 }
 
 /// `at`, past or future, in ms since 1970.
-pub(crate) fn ms_at(at: Instant) -> u64 {
+pub fn ms_at(at: Instant) -> u64 {
     let (now, ms) = (Instant::now(), |d: Duration| d.as_millis() as u64);
     if at > now { now_ms() + ms(at - now) } else { now_ms().saturating_sub(ms(now - at)) }
 }

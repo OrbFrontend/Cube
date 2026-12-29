@@ -191,6 +191,8 @@ fn contract() {
     let _: Option<String> = session::capture_fix();
     // The terminal Cube runs in, when the platform can tell (else the app in front at start).
     let _: Option<i32> = session::terminal_pid();
+    // The process that started Cube, unless it is gone or the system itself.
+    let _: Option<i32> = session::parent_pid();
     // Post a desktop notification without waiting for it.
     let _: () = session::notify("title", "text");
     // Cube is quitting: end every wait on a desktop dialog, now and later.

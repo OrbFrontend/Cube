@@ -106,6 +106,13 @@ pub fn capture_fix() -> Option<String> {
     None
 }
 
+/// The process that started Cube. None: it is gone.
+pub fn parent_pid() -> Option<i32> {
+    let (me, procs) = (std::process::id() as i32, win::processes());
+    let parent = procs.iter().find(|p| p.0 == me)?.1;
+    procs.iter().any(|p| p.0 == parent).then_some(parent).filter(|p| *p > 0)
+}
+
 /// The terminal Cube runs in: the window that owns this console (Windows
 /// Terminal parents its pseudo-console window to its own), else the nearest
 /// ancestor process with an app window.
