@@ -19,6 +19,8 @@ pub(crate) enum Answer {
     Calls(Vec<(&'static str, Value)>),
     /// The same, cut off at the length limit in the last one.
     Cut(Vec<(&'static str, Value)>),
+    /// A call to this tool that begins like this, and never ends.
+    Writing(&'static str, String),
     /// An answer without a call, as a summary is.
     Words(&'static str),
     Refused(u16),
@@ -188,6 +190,11 @@ fn serve(socket: TcpStream, seen: &Mutex<Vec<Value>>, answer: &dyn Fn(&Value) ->
             let event = json!({"choices": [{"delta": {"reasoning_content": "Wait, let me check the button again. "}}]});
             let _ = write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
             while write!(socket, "data: {event}\n\n").is_ok() {}
+        }
+        Answer::Writing(name, begins) => {
+            let piece = |args: &str| json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": name, "arguments": args}}]}}]});
+            let _ = write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: {}\n\n", piece(&begins));
+            while write!(socket, "data: {}\n\n", piece("x")).is_ok() {}
         }
         Answer::Refused(status) => send(status, json!({"error": {"message": "refused for a test"}})),
         // Until the caller hangs up.

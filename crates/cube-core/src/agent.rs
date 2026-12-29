@@ -481,7 +481,7 @@ pub(crate) fn save_look(look: &Look, conversation: impl FnOnce() -> Vec<Value>, 
     let conversation = conversation();
     let ms = look.id;
     let reply = match reply {
-        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cost": c.cost, "cut_off": c.cut_off,
+        Ok(c) => json!({"tool": c.name, "args": c.args, "reasoning": c.reasoning, "text": c.text, "output_tokens": c.output_tokens, "cost": c.cost, "cut_off": c.cut_off, "stopped": c.stopped,
             "more": c.more.iter().map(|m| json!({"tool": m.name, "args": m.args, "broken": m.broken.as_ref().map(|b| format!("{b:?}"))})).collect::<Vec<_>>()}),
         Err(e) => json!({"error": e}),
     };
@@ -2938,6 +2938,7 @@ impl Task<'_> {
         let messages = self.transcript.messages(&self.client, &self.system, &look);
         self.repeats.look(started);
         let t0 = Instant::now();
+        self.client.stop_doomed(self.ctx.opts.code.as_ref().map(|t| t.doomed()));
         let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
         drop(messages);
         if let Some(notice) = self.client.take_notice() {
@@ -2981,7 +2982,8 @@ impl Task<'_> {
             say!(self.ctx.console, "{timing}");
         }
         self.usage.model_ms += model_ms;
-        self.usage.add(call.cost, call.prompt_tokens, call.cached_tokens);
+        // One Cube stopped says nothing of its cost: the provider may still.
+        self.usage.add(call.cost.or(call.stopped.then_some(0.0)), call.prompt_tokens, call.cached_tokens);
 
         if call.cut_off {
             self.bad_replies += 1;

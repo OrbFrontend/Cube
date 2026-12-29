@@ -7,17 +7,19 @@ use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result};
 use serde_json::{Value, json};
 
 use crate::circles::Circles;
-use crate::cut_off;
 use crate::route::Protocol;
+use crate::written::Written;
+use crate::{Doomed, cut_off};
 
 /// Read a reply to its end. `begun` is called at every sign that the model
 /// is answering: a ping or a comment isn't one, since OpenRouter sends those
 /// for a provider that never answers. `thought` gets each piece of reasoning.
+/// Once a call is `doomed`, the rest of the reply isn't read.
 /// A server that doesn't stream answers in JSON, passed on as it came.
-pub(crate) fn read(body: impl Read, protocol: Protocol, begun: impl Fn(), thought: impl Fn(&str)) -> Result<String> {
+pub(crate) fn read(body: impl Read, protocol: Protocol, begun: impl Fn(), thought: impl Fn(&str), doomed: Option<&Doomed>) -> Result<String> {
     match protocol {
-        Protocol::OpenAi => join(body, Chat { message: json!({"role":"assistant"}), ..Default::default() }, begun, thought),
-        Protocol::Anthropic => join(body, Messages::default(), begun, thought),
+        Protocol::OpenAi => join(body, Chat { message: json!({"role":"assistant"}), ..Default::default() }, begun, thought, doomed),
+        Protocol::Anthropic => join(body, Messages::default(), begun, thought, doomed),
     }
 }
 
@@ -31,6 +33,15 @@ pub(crate) fn went_in_circles(v: &Value) -> bool {
     v["stop_reason"] == CIRCLES
 }
 
+/// Set on a reply that ended within a call that was `Doomed`.
+const STOPPED: &str = "cube_stopped";
+
+/// Whether Cube ended this reply within its last call, whose arguments go only
+/// as far as they were read. Nothing says what it cost.
+pub(crate) fn was_stopped(v: &Value) -> bool {
+    v[STOPPED] == true
+}
+
 /// A reply in the making.
 trait Parts {
     fn add(&mut self, event: &Value);
@@ -40,17 +51,44 @@ trait Parts {
     /// Whether the model said it is done. A server that closes early can
     /// look like a normal end.
     fn whole(&self) -> bool;
+    /// The name of each call so far and its arguments as written. The last
+    /// one may go on.
+    fn calls(&self) -> Vec<(&str, &str)>;
+    /// End the reply in its last call, with these arguments.
+    fn stop(&mut self, args: &Value);
     fn finish(self) -> Result<Value>;
+}
+
+/// The call being written, by its place in the reply.
+#[derive(Default)]
+struct Watched {
+    calls: usize,
+    last: Written,
+}
+
+impl Watched {
+    /// The arguments so far of a call that can't work any more.
+    fn stops(&mut self, calls: &[(&str, &str)], doomed: &Doomed) -> Option<Value> {
+        if calls.len() != self.calls {
+            *self = Self { calls: calls.len(), ..Self::default() };
+        }
+        let ((name, args), before) = calls.split_last()?;
+        let args = self.last.read_on(args)?;
+        let read = |(name, args): (&str, &str)| Some((name.to_string(), if args.trim().is_empty() { json!({}) } else { serde_json::from_str(args).ok()? }));
+        // One before it that isn't whole may still change what this one meets.
+        let all = before.iter().copied().chain([(*name, &*args)]).map(read).collect::<Option<Vec<_>>>()?;
+        doomed(&all).then(|| all.into_iter().next_back().unwrap_or_default().1)
+    }
 }
 
 fn invalid(e: String) -> Error {
     Error::new(ErrorKind::InvalidData, e)
 }
 
-fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl Fn(&str)) -> Result<String> {
+fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl Fn(&str), doomed: Option<&Doomed>) -> Result<String> {
     let mut body = BufReader::new(body);
     let (mut line, mut events, mut done) = (vec![], false, false);
-    let mut circles = Circles::default();
+    let (mut circles, mut watched) = (Circles::default(), Watched::default());
     loop {
         line.clear();
         match body.read_until(b'\n', &mut line) {
@@ -92,6 +130,13 @@ fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl
                 return Ok(json!({"choices":[{"message":{"role":"assistant"}}],"content":[],"stop_reason":CIRCLES}).to_string());
             }
             parts.add(&event);
+            if let Some(args) = doomed.and_then(|d| watched.stops(&parts.calls(), d)) {
+                eprintln!("The call the model is writing can't work: stopped reading it.");
+                parts.stop(&args);
+                let mut reply = parts.finish()?;
+                reply[STOPPED] = true.into();
+                return Ok(reply.to_string());
+            }
         }
     }
     if !done && !parts.whole() {
@@ -170,6 +215,17 @@ impl Parts for Messages {
 
     fn whole(&self) -> bool {
         text(&self.message["stop_reason"]).is_some()
+    }
+
+    fn calls(&self) -> Vec<(&str, &str)> {
+        self.blocks.iter().zip(&self.inputs).filter(|(b, _)| b["type"] == "tool_use").map(|(b, input)| (b["name"].as_str().unwrap_or(""), input.as_str())).collect()
+    }
+
+    fn stop(&mut self, args: &Value) {
+        if let Some(i) = self.blocks.iter().rposition(|b| b["type"] == "tool_use") {
+            self.inputs[i] = args.to_string();
+        }
+        set(&mut self.message, &json!({"stop_reason":"tool_use"}));
     }
 
     fn finish(mut self) -> Result<Value> {
@@ -274,6 +330,17 @@ impl Parts for Chat {
         !self.finish.is_null()
     }
 
+    fn calls(&self) -> Vec<(&str, &str)> {
+        self.calls.iter().map(|c| ["name", "arguments"].map(|k| c["function"][k].as_str().unwrap_or("")).into()).collect()
+    }
+
+    fn stop(&mut self, args: &Value) {
+        if let Some(call) = self.calls.last_mut() {
+            call["function"]["arguments"] = args.to_string().into();
+        }
+        self.finish = "tool_calls".into();
+    }
+
     fn finish(mut self) -> Result<Value> {
         for call in &mut self.calls {
             // Only a stream's pieces have one.
@@ -298,7 +365,7 @@ mod tests {
     }
 
     fn whole(body: &str, protocol: Protocol) -> Value {
-        serde_json::from_str(&read(body.as_bytes(), protocol, || {}, |_| {}).unwrap()).unwrap()
+        serde_json::from_str(&read(body.as_bytes(), protocol, || {}, |_| {}, None).unwrap()).unwrap()
     }
 
     fn messages(input: &[&str], stop: &str) -> Vec<Value> {
@@ -331,7 +398,7 @@ mod tests {
         let half = ["{\"text\":\"h"];
         let got = whole(&sse(&messages(&half, "max_tokens")), Protocol::Anthropic);
         assert!(cut_off(&got) && got["content"][1]["input"] == json!({}));
-        assert!(read(sse(&messages(&half, "tool_use")).as_bytes(), Protocol::Anthropic, || {}, |_| {}).is_err());
+        assert!(read(sse(&messages(&half, "tool_use")).as_bytes(), Protocol::Anthropic, || {}, |_| {}, None).is_err());
     }
 
     #[test]
@@ -380,11 +447,32 @@ mod tests {
     fn a_reply_without_its_end_is_no_reply() {
         let events = messages(&["{}"], "tool_use");
         for n in 1..events.len() - 2 {
-            assert_eq!(read(sse(&events[..n]).as_bytes(), Protocol::Anthropic, || {}, |_| {}).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(read(sse(&events[..n]).as_bytes(), Protocol::Anthropic, || {}, |_| {}, None).unwrap_err().kind(), ErrorKind::UnexpectedEof);
         }
         let chat = sse(&[json!({"choices":[{"delta":{"content":"Hel"},"finish_reason":null}]})]);
-        assert!(read(chat.as_bytes(), Protocol::OpenAi, || {}, |_| {}).is_err());
-        assert!(read(&b": PROCESSING\n\n"[..], Protocol::OpenAi, || {}, |_| {}).is_err());
+        assert!(read(chat.as_bytes(), Protocol::OpenAi, || {}, |_| {}, None).is_err());
+        assert!(read(&b": PROCESSING\n\n"[..], Protocol::OpenAi, || {}, |_| {}, None).is_err());
+    }
+
+    /// It ends where the second call can't work any more: the first is whole,
+    /// and of the second there is what was read.
+    #[test]
+    fn a_doomed_call_ends_the_reply() {
+        let doomed: Doomed = std::sync::Arc::new(|calls| calls.len() == 2 && calls[0].1 == json!({"text":"hi"}) && calls[1].1["old"] == "b");
+        let [first, second] = [&["{\"text\":", "\"hi\"}"][..], &["{\"path\":\"a", "\",\"old\":\"b\"", ",\"with\":\"never read"]];
+        let mut m = messages(first, "tool_use");
+        m.truncate(m.len() - 2);
+        m.push(json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"u","name":"edit","input":{}}}));
+        m.extend(second.iter().map(|p| json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":p}})));
+        let piece = |i: usize, name: &str, p: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":name,"function":{"name":name,"arguments":p}}]}}]});
+        let chat: Vec<_> = first.iter().map(|p| piece(0, "tell", p)).chain(second.iter().map(|p| piece(1, "edit", p))).collect();
+        for (events, protocol) in [(m, Protocol::Anthropic), (chat, Protocol::OpenAi)] {
+            let got: Value = serde_json::from_str(&read(sse(&events).as_bytes(), protocol, || {}, |_| {}, Some(&doomed)).unwrap()).unwrap();
+            let (called, reply) = crate::parse(&got, protocol).unwrap();
+            assert!(called && was_stopped(&got) && !reply.cut_off);
+            assert_eq!(reply.calls().collect::<Vec<_>>(), [("tell", &json!({"text":"hi"})), ("edit", &json!({"path":"a","old":"b"}))]);
+            assert_eq!(reply.message["tool_calls"][1]["function"]["arguments"], "{\"path\":\"a\",\"old\":\"b\"}", "what is sent back is JSON");
+        }
     }
 
     #[test]

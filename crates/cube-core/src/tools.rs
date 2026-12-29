@@ -280,6 +280,11 @@ impl Tools {
         Self { folder: workdir.clone(), workdir, used: false, access, own_tmp: false, saved: Saved::default() }
     }
 
+    /// The same folders and access, for a look at what a call would meet.
+    pub(crate) fn as_now(&self) -> Self {
+        Self { workdir: self.workdir.clone(), folder: self.folder.clone(), used: self.used, access: self.access.clone(), own_tmp: self.own_tmp, saved: Saved::default() }
+    }
+
     /// Commands may do what `access` says.
     pub fn with(mut self, access: Access) -> Self {
         self.access = access;

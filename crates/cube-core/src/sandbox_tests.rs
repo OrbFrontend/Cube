@@ -681,7 +681,7 @@ fn edits_follow_the_same_rules() {
     let Some(w) = World::new("edits") else { return };
     let mut t = w.tools();
     let text = |p: &str| std::fs::read_to_string(w.home.join(p)).unwrap();
-    let edit = |p: &str, old: &str, new: &str| json!({"path": p, "edits": [{"old": old, "new": new}], "why": "to tidy"});
+    let edit = |p: &str, old: &str, new: &str| json!({"path": p, "replace": [{"old": old, "with": new}], "why": "to tidy"});
 
     // In the project, also in folders that aren't there yet.
     let main = w.project().join("src/main.rs");
@@ -692,11 +692,18 @@ fn edits_follow_the_same_rules() {
     assert_eq!(files.edits.unwrap().line, "changed src/main.rs +1 −1");
     assert_eq!(files.diff.unwrap().files[0].text, "@@ -1,1 +1,1 @@\n-fn main() {}\n+fn main() { run() }\n");
     assert_eq!((text("project/src/main.rs").as_str(), crate::testing::mode(&main)), ("fn main() { run() }\n", 0o750));
-    assert!(t.edit(&json!({"path": "a/b/new.rs", "content": "mod x;"}), &never).files.is_some());
+    assert!(t.edit(&json!({"path": "a/b/new.rs", "text": "mod x;"}), &never).files.is_some());
     assert_eq!(text("project/a/b/new.rs"), "mod x;");
-    assert!(t.edit(&json!({"path": "a/b/new.rs", "content": ""}), &never).summary.contains("there already"));
+    assert!(t.edit(&json!({"path": "a/b/new.rs", "text": ""}), &never).summary.contains("there already"));
     assert!(t.edit(&edit("src", "a", "b"), &never).summary.contains("a folder"));
     assert!(t.edit(&edit("src/none.rs", "a", "b"), &never).summary.contains("there is no file"));
+
+    // One still being written is stopped where it can't work, but says nothing
+    // of a file that is closed.
+    let half = |p: &str| [(crate::edit::EDIT.to_string(), json!({"path": p, "replace": [{"old": "not there"}]}))];
+    assert!(t.doomed()(&half("src/main.rs")) && !t.doomed()(&half("~/notes.txt")));
+    let said = t.edit(&half("~/notes.txt")[0].1, &never).summary;
+    assert!(said.contains("`with`") && !said.contains("in the file"), "{said}");
 
     // Elsewhere it asks, for that file, and shows the change.
     symlink(w.home.join("notes.txt"), w.project().join("link.txt")).unwrap();
@@ -710,15 +717,15 @@ fn edits_follow_the_same_rules() {
     assert!(edit_asked(&mut t, edit("link.txt", "decoy", "my"), 'y').0.contains("changed at line 1"));
     assert_eq!(text("notes.txt"), "my notes");
     assert!(w.project().join("link.txt").is_symlink(), "the link stays");
-    assert!(edit_asked(&mut t, json!({"path": "~/Documents/new/a.txt", "content": "x"}), 'n').1.starts_with("Create this file?"));
+    assert!(edit_asked(&mut t, json!({"path": "~/Documents/new/a.txt", "text": "x"}), 'n').1.starts_with("Create this file?"));
     assert!(!w.home.join("Documents/new").exists());
     // Not silently in the private folder that stands for it.
-    assert!(edit_asked(&mut t, json!({"path": "~/.config/app/new.conf", "content": "x"}), 'y').1.contains(".config/app/new.conf"));
+    assert!(edit_asked(&mut t, json!({"path": "~/.config/app/new.conf", "text": "x"}), 'y').1.contains(".config/app/new.conf"));
     assert_eq!(text(".config/app/new.conf"), "x");
 
     // You see all that you allow, though the log would leave some of it out.
     let long: String = (0..900).map(|i| format!("export V{i}=1\n")).collect::<String>() + &" ".repeat(900) + "run-this";
-    let (_, question) = edit_asked(&mut t, json!({"path": "~/.envrc", "content": long}), 'n');
+    let (_, question) = edit_asked(&mut t, json!({"path": "~/.envrc", "text": long}), 'n');
     assert!(question.contains("\n+export V899=1\n") && question.contains("run-this") && !question.contains('…'));
 
     // Whether a text is in a closed file is told only once you let it in.
@@ -731,12 +738,12 @@ fn edits_follow_the_same_rules() {
     for path in ["~/.config/cube/config.json", "own/config.json"] {
         assert!(t.edit(&edit(path, "decoy", "x"), &never).summary.contains("always closed"), "{path}");
     }
-    assert!(t.edit(&json!({"path": "own/new.json", "content": "x"}), &never).summary.contains("always closed"));
+    assert!(t.edit(&json!({"path": "own/new.json", "text": "x"}), &never).summary.contains("always closed"));
     assert_eq!(text(".config/cube/config.json"), "decoy settings");
     if !MAC {
         // The commands' own `/tmp`.
         let name = format!("cube-edit-{}", std::process::id());
-        assert!(t.edit(&json!({"path": format!("/tmp/{name}"), "content": "x"}), &never).files.is_some());
+        assert!(t.edit(&json!({"path": format!("/tmp/{name}"), "text": "x"}), &never).files.is_some());
         assert!(private(&w.work()).join("tmp").join(&name).exists() && !Path::new("/tmp").join(&name).exists());
     }
 }
@@ -759,7 +766,7 @@ fn an_edit_leaves_instructions_and_cube_alone() {
         assert_eq!(opened, (500, 0));
     });
     let mut t = w.tools();
-    let edit = |p: &str, old: &str| json!({"path": p, "edits": [{"old": old, "new": "mine"}]});
+    let edit = |p: &str, old: &str| json!({"path": p, "replace": [{"old": old, "with": "mine"}]});
     let (_, question) = edit_asked(&mut t, edit("AGENTS.md", "rules"), 'n');
     assert!(question.contains("AGENTS.md"), "{question}");
     assert!(t.edit(&edit("other.md", "rules"), &never).summary.contains("another name of a file that is closed"));
@@ -774,7 +781,7 @@ fn an_edit_leaves_instructions_and_cube_alone() {
 #[test]
 fn an_edit_goes_by_the_settings() {
     let Some(w) = World::new("edit-levels") else { return };
-    let edit = |p: &str, old: &str| json!({"path": p, "edits": [{"old": old, "new": "x"}]});
+    let edit = |p: &str, old: &str| json!({"path": p, "replace": [{"old": old, "with": "x"}]});
     let mut access = w.access.clone();
     access.levels.set(Privilege::Write, Level::Block);
     let mut t = w.tools_with(access);
@@ -783,7 +790,7 @@ fn an_edit_goes_by_the_settings() {
     // Each command asks, so each edit does.
     let mut t = w.tools_with(Access { asks_each: true, granted: Arc::default(), ..w.access.clone() });
     let scopes = RefCell::new(vec![]);
-    let declined = t.edit(&json!({"path": "src/new.rs", "content": "x"}), &|scope, q| { scopes.borrow_mut().push((scope == ApprovalScope::ShellCommand, q.to_string())); 'n' });
+    let declined = t.edit(&json!({"path": "src/new.rs", "text": "x"}), &|scope, q| { scopes.borrow_mut().push((scope == ApprovalScope::ShellCommand, q.to_string())); 'n' });
     assert!(declined.declined && !w.project().join("src/new.rs").exists());
     assert!(scopes.borrow()[0].0 && scopes.borrow()[0].1.contains("src/new.rs"), "{scopes:?}");
     // For the session: the next ones don't ask.
@@ -800,7 +807,7 @@ fn an_edit_cannot_be_led_astray() {
     let Some(w) = World::new("edit-race") else { return };
     let mut t = w.tools();
     let rc = w.home.join(".bashrc");
-    let args = json!({"path": "~/.bashrc", "edits": [{"old": "decoy", "new": "x"}]});
+    let args = json!({"path": "~/.bashrc", "replace": [{"old": "decoy", "with": "x"}]});
     let done = t.edit(&args, &|_, _| { std::fs::write(&rc, "decoy, and more").unwrap(); 'y' });
     assert!(done.summary.contains("changed meanwhile"), "{}", done.summary);
     assert_eq!(std::fs::read_to_string(&rc).unwrap(), "decoy, and more");

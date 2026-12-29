@@ -10,10 +10,13 @@
 //!
 //! The file is changed in place: its permissions, its owner and its links
 //! stay. So do its line ends, whichever the model writes.
+//!
+//! A call that can't work is stopped while the model writes it
+//! (`Tools::doomed`), not once it is whole.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use platform::sandbox::{Place, Plan, canonical, resolved};
 use serde_json::{Value, json};
@@ -22,7 +25,7 @@ use crate::access::{self, Access, Level, Need, Privilege};
 use crate::ambient::ApprovalScope;
 use crate::diff::{FileDiff, Room, State, What};
 use crate::files::Files;
-use crate::tools::{Ask, GRANTED, NAME as SHELL, Tools, visible_path, why};
+use crate::tools::{Ask, GRANTED, NAME as SHELL, Tools, VIEW, visible_path, why};
 
 /// The tool's name, as the model calls it. It comes with the shell and isn't a
 /// setting: a command could do the same.
@@ -33,17 +36,21 @@ const MOST: usize = 8 << 20;
 /// Lines named in a result.
 const NAMED: usize = 8;
 
+/// The arguments are in alphabetical order, as some providers sort them. The
+/// names are chosen so that this is also the order to write them in: the file
+/// before what is replaced in it, and the old text before the new, so that
+/// `Tools::doomed` can tell as early as possible.
 pub fn schema(access: &Access) -> Value {
     let asks = [Privilege::Write, Privilege::Read].iter().any(|p| access::limited(*p).is_ok() && access.levels.get(*p) == Level::Ask);
     let mut tool = json!({"type":"function","function":{"name":EDIT,
-        "description":format!("Change a text file by replacing exact text, or create one. Changes the files that `{SHELL}` can change{}. All edits are made, or none.", if asks { "; for others the user is asked" } else { "" }),
+        "description":format!("Change a text file by replacing exact text, or create one. Changes the files that `{SHELL}` can change{}. All replacements are made, or none.", if asks { "; for others the user is asked" } else { "" }),
         "parameters":{"type":"object","required":["path"],"properties":{
+            "all":{"type":"boolean","description":"Replace every match of each `old`"},
             "path":{"type":"string","minLength":1,"description":format!("Absolute, or relative to where the next `{SHELL}` command starts")},
             // All keys inside are required: optional ones come out garbled (lab 50).
-            "edits":{"type":"array","minItems":1,"description":"Each `old` is matched against the file as it is now, and must be there exactly once.","items":{
-                "type":"object","required":["old","new"],"properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}}},
-            "all":{"type":"boolean","description":"Replace every match of each `old`"},
-            "content":{"type":"string","description":"Instead of `edits`: the text of a new file"}}}}});
+            "replace":{"type":"array","minItems":1,"description":"Each `old` is matched against the file as it is now, and must be there exactly once.","items":{
+                "type":"object","required":["old","with"],"properties":{"old":{"type":"string","minLength":1},"with":{"type":"string"}}}},
+            "text":{"type":"string","description":"Instead of `replace`: the text of a new file"}}}}});
     if asks {
         tool["function"]["parameters"]["properties"]["why"] = json!({"type":"string","description":"If the user will be asked: briefly why"});
     }
@@ -79,28 +86,28 @@ struct Target {
 static WRITING: Mutex<()> = Mutex::new(());
 
 fn read_args(args: &Value) -> Result<(&str, Change), String> {
-    let named = args["path"].as_str().filter(|p| !p.trim().is_empty()).ok_or_else(|| format!("`path` is missing. `{EDIT}` takes `path`, and `edits` or `content`"))?;
+    let named = args["path"].as_str().filter(|p| !p.trim().is_empty()).ok_or_else(|| format!("`path` is missing. `{EDIT}` takes `path`, and `replace` or `text`"))?;
     // Some models write the list as a text.
-    let parsed = args["edits"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let edits = match parsed.as_ref().unwrap_or(&args["edits"]) {
+    let parsed = args["replace"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let edits = match parsed.as_ref().unwrap_or(&args["replace"]) {
         Value::Null => vec![],
         Value::Array(all) => all.iter().collect(),
         one => vec![one],
     };
     // Then it would be no text, and an approval couldn't show it.
-    if args["content"].as_str().is_some_and(|t| t.contains('\0')) || edits.iter().any(|e| e["new"].as_str().is_some_and(|t| t.contains('\0'))) {
+    if args["text"].as_str().is_some_and(|t| t.contains('\0')) || edits.iter().any(|e| e["with"].as_str().is_some_and(|t| t.contains('\0'))) {
         return Err("a text can't have a zero byte in it".into());
     }
-    match (&args["content"], edits.is_empty()) {
+    match (&args["text"], edits.is_empty()) {
         (Value::String(text), true) => Ok((named, Change::Create(text.clone()))),
         (Value::Null, false) => {
-            let one = |e: &Value| Some((e["old"].as_str().filter(|o| !o.is_empty())?.to_string(), e["new"].as_str()?.to_string()));
-            let all = edits.into_iter().map(one).collect::<Option<Vec<_>>>().ok_or("each of `edits` takes `old`, the text to replace, and `new`")?;
+            let one = |e: &Value| Some((e["old"].as_str().filter(|o| !o.is_empty())?.to_string(), e["with"].as_str()?.to_string()));
+            let all = edits.into_iter().map(one).collect::<Option<Vec<_>>>().ok_or("each of `replace` takes `old`, the text to replace, and `with`")?;
             Ok((named, Change::Replace(all, args["all"].as_bool().unwrap_or(false))))
         }
-        (Value::Null, true) => Err("it takes `edits`, or `content` for a new file".into()),
-        (Value::String(_), false) => Err("it takes `edits` or `content`, not both".into()),
-        _ => Err("`content` takes a text".into()),
+        (Value::Null, true) => Err("it takes `replace`, or `text` for a new file".into()),
+        (Value::String(_), false) => Err("it takes `replace` or `text`, not both".into()),
+        _ => Err("`text` takes a text".into()),
     }
 }
 
@@ -116,20 +123,66 @@ impl Tools {
         }
     }
 
+    /// Tells of a call the model still writes whether it can't work any more,
+    /// by where commands start and what they may do now.
+    pub(crate) fn doomed(&self) -> cube_llm::Doomed {
+        let now = Mutex::new(self.as_now());
+        Arc::new(move |calls| {
+            let Some(((_, args), before)) = calls.split_last().filter(|((name, _), _)| name == EDIT) else { return false };
+            let mut now = now.lock().unwrap_or_else(|e| e.into_inner());
+            let file = |args: &Value| args["path"].as_str().map(|p| resolved(&now.path_of(p)).to_string_lossy().to_lowercase());
+            // The calls before it run first: none may change what it meets.
+            let stays = |(name, other): &(String, Value)| name == VIEW || name == EDIT && file(other) != file(args);
+            before.iter().all(stays) && now.misfit(args).is_some()
+        })
+    }
+
+    /// Why a call that ends before its last `with`, or where `text` begins,
+    /// can't work however it goes on. Not whether `old` is there more than
+    /// once, since `all` may still come. Nor anything of a file that is closed:
+    /// what is wrong with the edit says what is in it.
+    fn misfit(&mut self, args: &Value) -> Option<String> {
+        let named = args["path"].as_str().filter(|p| !p.trim().is_empty())?;
+        let edits = args["replace"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let olds = edits.iter().map(|e| e["old"].as_str().filter(|o| !o.is_empty())).collect::<Option<Vec<_>>>()?;
+        let half = match edits.last() {
+            Some(e) => !e["with"].is_string(),
+            None => args.get("text").is_some_and(Value::is_null) && args["replace"].is_null(),
+        };
+        if !half {
+            return None;
+        }
+        let mut fits = || {
+            let path = self.path_of(named);
+            self.make_workdir()?;
+            let plan = self.access.plan(&[], &self.workdir)?;
+            let Target { at, extra } = self.place(&path, plan.as_ref())?;
+            there(&at, olds.is_empty())?;
+            if olds.is_empty() || !extra.is_empty() {
+                return Ok(());
+            }
+            let old = read(&at, plan.as_ref())?;
+            let (text, utf8) = decoded(&old)?;
+            if !utf8 && !olds.iter().all(|o| o.is_ascii()) {
+                return Err(not_utf8());
+            }
+            olds.iter().enumerate().try_for_each(|(n, from)| written_as(&text, from).map(drop).ok_or_else(|| missing(&text, from, n, olds.len())))
+        };
+        let why: String = fits().err()?;
+        Some(format!("{why}. The call was read only up to there: write all of it again"))
+    }
+
     /// None: approval didn't come through.
     fn try_edit(&mut self, args: &Value, ask: &Ask) -> Result<Option<(String, Files)>, String> {
+        if let Some(why) = self.misfit(args) {
+            return Err(why);
+        }
         let (named, change) = read_args(args)?;
         let path = self.path_of(named);
         self.make_workdir()?;
         let plan = self.access.plan(&[], &self.workdir)?;
         let Target { at, extra } = self.place(&path, plan.as_ref())?;
-        match (std::fs::symlink_metadata(&at), &change) {
-            (Ok(m), _) if m.is_dir() => return Err("it is a folder".into()),
-            (Ok(m), _) if !m.is_file() => return Err("it isn't a regular file".into()),
-            (Ok(_), Change::Create(_)) => return Err("it is there already. Change it with `edits`".into()),
-            (Err(_), Change::Replace(..)) => return Err(format!("there is no file {}. `content` makes a new one", at.display())),
-            _ => {}
-        }
+        there(&at, matches!(change, Change::Create(_)))?;
         let made = match &change {
             Change::Create(text) => Ok((None, text.clone().into_bytes(), format!("created, {}", lines(text.lines().count())))),
             Change::Replace(edits, all) => read(&at, plan.as_ref()).and_then(|old| replaced(&old, edits, *all).map(|(new, what)| (Some(old), new, what))),
@@ -222,6 +275,17 @@ fn secret_named(change: &Change) -> Option<String> {
     texts.into_iter().find_map(|t| crate::secrets::named(t).ok()?.first().map(|s| s.name.clone()))
 }
 
+/// Whether a file is there to change, or none to `create` one.
+fn there(at: &Path, create: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(at) {
+        Ok(m) if m.is_dir() => Err("it is a folder".into()),
+        Ok(m) if !m.is_file() => Err("it isn't a regular file".into()),
+        Ok(_) if create => Err("it is there already. Change it with `replace`".into()),
+        Err(_) if !create => Err(format!("there is no file {}. `text` makes a new one", at.display())),
+        _ => Ok(()),
+    }
+}
+
 fn lines(n: usize) -> String {
     if n == 1 { "1 line".into() } else { format!("{n} lines") }
 }
@@ -266,38 +330,62 @@ fn create(at: &Path, text: &[u8]) -> Result<(), String> {
     })
 }
 
-/// `old` with the edits made, and what the model hears of it.
-fn replaced(old: &[u8], edits: &[(String, String)], all: bool) -> Result<(Vec<u8>, String), String> {
-    if old.contains(&0) {
+/// A file's text, and whether it is UTF-8. In another encoding, each byte
+/// stands for itself.
+fn decoded(file: &[u8]) -> Result<(String, bool), String> {
+    if file.contains(&0) {
         return Err(format!("it isn't a text file. Use `{SHELL}`"));
     }
-    // In another encoding, each byte stands for itself.
-    let (text, utf8) = match std::str::from_utf8(old) {
+    Ok(match std::str::from_utf8(file) {
         Ok(t) => (t.to_string(), true),
-        Err(_) => (old.iter().map(|b| *b as char).collect(), false),
-    };
+        Err(_) => (file.iter().map(|b| *b as char).collect(), false),
+    })
+}
+
+fn not_utf8() -> String {
+    format!("it isn't UTF-8, so only plain ASCII can be replaced. Use `{SHELL}`")
+}
+
+fn to_windows(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// `from` as it is in `text`: as written, else with the file's line ends.
+fn written_as(text: &str, from: &str) -> Option<String> {
+    let ways = [|s: &str| s.to_string(), to_windows, |s: &str| s.replace("\r\n", "\n")];
+    ways.into_iter().map(|way| way(from)).find(|f| text.contains(f.as_str()))
+}
+
+/// What the model hears when number `n` of `count` replacements isn't in `text`.
+fn missing(text: &str, from: &str, n: usize, count: usize) -> String {
+    format!("{}`old` isn't in the file{}", which(n, count), close(text, from))
+}
+
+fn which(n: usize, count: usize) -> String {
+    if count > 1 { format!("edit {}: ", n + 1) } else { String::new() }
+}
+
+/// `old` with the edits made, and what the model hears of it.
+fn replaced(old: &[u8], edits: &[(String, String)], all: bool) -> Result<(Vec<u8>, String), String> {
+    let (text, utf8) = decoded(old)?;
     if !utf8 && !edits.iter().all(|(o, n)| o.is_ascii() && n.is_ascii()) {
-        return Err(format!("it isn't UTF-8, so only plain ASCII can be replaced. Use `{SHELL}`"));
+        return Err(not_utf8());
     }
     let ends = text.matches("\r\n").count();
     let windows = 2 * ends > text.matches('\n').count();
-    let to_windows = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
     let mut spots: Vec<(usize, usize, usize, String)> = vec![];
     for (n, (from, to)) in edits.iter().enumerate() {
-        let which = if edits.len() > 1 { format!("edit {}: ", n + 1) } else { String::new() };
-        let with_windows = to_windows(from);
-        // As written, else with the file's line ends.
-        let (from, to) = if text.contains(from.as_str()) {
-            (from.clone(), if windows && !from.contains('\n') { to_windows(to) } else { to.clone() })
-        } else if ends > 0 && text.contains(&with_windows) {
-            (with_windows, to_windows(to))
-        } else if from.contains("\r\n") && text.contains(&from.replace("\r\n", "\n")) {
-            (from.replace("\r\n", "\n"), to.replace("\r\n", "\n"))
-        } else {
-            return Err(format!("{which}`old` isn't in the file{}", close(&text, from)));
+        let which = which(n, edits.len());
+        let there = written_as(&text, from).ok_or_else(|| missing(&text, from, n, edits.len()))?;
+        let to = match there == *from {
+            true if windows && !from.contains('\n') => to_windows(to),
+            true => to.clone(),
+            false if there.contains("\r\n") => to_windows(to),
+            false => to.replace("\r\n", "\n"),
         };
+        let from = there;
         if from == to {
-            return Err(format!("{which}`old` and `new` are the same"));
+            return Err(format!("{which}`old` and `with` are the same"));
         }
         let mut found: Vec<usize> = text.match_indices(&from).map(|(i, _)| i).collect();
         if !all {
@@ -396,6 +484,47 @@ mod tests {
         assert!(change(b"a b c", &[("b c", ""), ("a b", "")], false).unwrap_err().contains("edits 1 and 2 replace the same text"));
     }
 
+    /// Stopped only where nothing the model may still write could save it. The
+    /// half that is there then changes nothing, and says why.
+    #[test]
+    fn a_call_that_cannot_work_is_doomed_while_it_is_written() {
+        let dir = crate::testing::Temp::new("edit-doomed");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(dir.join("a"), "one\r\ntwo\r\none\r\n").unwrap();
+        let mut access = Access { asks_each: false, ..Access::default() };
+        Privilege::ALL.into_iter().for_each(|p| access.levels.set(p, Level::Allow));
+        let mut t = Tools::later(dir.to_path_buf(), true).with(access);
+        let call = |args: Value| (EDIT.to_string(), args);
+        let half = |file: &str, old: &str| call(json!({"path": file, "replace": [{"old": "two", "with": "2"}, {"old": old, "with": null}]}));
+        for (args, why) in [
+            (half("a", "three").1, "edit 2: `old` isn't in the file"),
+            (half("b", "one").1, "there is no file"),
+            (json!({"path": "a", "text": null}), "there already"),
+        ] {
+            assert!(t.doomed()(&[call(args.clone())]), "{args}");
+            let done = t.edit(&args, &|_, _| panic!("it asks"));
+            assert!(done.files.is_none() && done.summary.contains(why) && done.summary.contains("write all of it again"), "{}", done.summary);
+        }
+        for args in [
+            half("a", "one\ntwo").1,
+            // More than once, but `all` may follow.
+            half("a", "one").1,
+            json!({"path": "a", "replace": [{"old": null}]}),
+            // Null in full, beside what is replaced.
+            json!({"path": "a", "replace": [{"old": "two", "with": "2"}], "text": null}),
+            json!({"path": "b", "text": null}),
+            json!({"replace": [{"old": "three"}]}),
+        ] {
+            assert!(!t.doomed()(&[call(args.clone())]), "{args}");
+        }
+        // The calls before it run first, and may make it work.
+        let last = half("a", "three");
+        for (before, stops) in [(half("a", "one"), false), ((SHELL.to_string(), json!({})), false), (half("b", "one"), true), ((VIEW.to_string(), json!({"path": "a"})), true)] {
+            assert_eq!(t.doomed()(&[before.clone(), last.clone()]), stops, "{before:?}");
+        }
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"one\r\ntwo\r\none\r\n");
+    }
+
     #[test]
     fn line_ends_and_encodings_stay() {
         assert_eq!(change(b"a\r\nb\r\nc", &[("a\nb", "x\ny\nz")], false).unwrap(), b"x\r\ny\r\nz\r\nc");
@@ -409,9 +538,9 @@ mod tests {
 
     #[test]
     fn a_call_is_read_before_anything_is_done() {
-        let bad = [json!({}), json!({"path": "a"}), json!({"path": "a", "edits": []}), json!({"path": "a", "edits": [{"old": "", "new": "x"}]}), json!({"path": "a", "edits": [{"old": "x"}]}), json!({"path": "a", "content": "x\0"}), json!({"path": "a", "content": "x", "edits": [{"old": "x", "new": "y"}]})];
+        let bad = [json!({}), json!({"path": "a"}), json!({"path": "a", "replace": []}), json!({"path": "a", "replace": [{"old": "", "with": "x"}]}), json!({"path": "a", "replace": [{"old": "x"}]}), json!({"path": "a", "text": null}), json!({"path": "a", "text": "x\0"}), json!({"path": "a", "text": "x", "replace": [{"old": "x", "with": "y"}]})];
         assert!(bad.iter().all(|args| read_args(args).is_err()));
-        let text = json!({"path": "a", "edits": "[{\"old\": \"x\", \"new\": \"y\"}]"});
+        let text = json!({"path": "a", "replace": "[{\"old\": \"x\", \"with\": \"y\"}]"});
         assert!(matches!(read_args(&text), Ok(("a", Change::Replace(e, false))) if e.len() == 1), "a list written as a text");
     }
 }

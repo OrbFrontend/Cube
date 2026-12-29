@@ -400,9 +400,9 @@ fn edits_follow_the_same_rules() {
     let w = World::new("edits");
     let mut t = w.tools();
     let never = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
-    let edit = |p: PathBuf, old: &str| json!({"path": p, "edits": [{"old": old, "new": "x"}]});
-    assert!(t.edit(&json!({"path": "src/main.rs", "edits": [{"old": "{}", "new": "{ run() }"}]}), &never).files.is_some());
-    assert!(t.edit(&json!({"path": r"a\b\new.rs", "content": "mod x;"}), &never).files.is_some());
+    let edit = |p: PathBuf, old: &str| json!({"path": p, "replace": [{"old": old, "with": "x"}]});
+    assert!(t.edit(&json!({"path": "src/main.rs", "replace": [{"old": "{}", "with": "{ run() }"}]}), &never).files.is_some());
+    assert!(t.edit(&json!({"path": r"a\b\new.rs", "text": "mod x;"}), &never).files.is_some());
     assert_eq!(std::fs::read_to_string(w.project().join(r"a\b\new.rs")).unwrap(), "mod x;");
     // Elsewhere, also by a link and in other letter case.
     junction(&w.project().join("docs"), &w.home.join("Documents"));

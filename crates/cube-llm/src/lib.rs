@@ -26,6 +26,7 @@ mod refused;
 pub mod route;
 mod stream;
 pub mod transcript;
+mod written;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -211,6 +212,11 @@ fn nudge(reply: &ToolCall, ask: &str) -> String {
 /// A stop flag's test, as `with_halt` takes it.
 type Halt = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Whether the last of these calls, by name and arguments, can't work whatever
+/// the model still writes of it. A text it has only begun is null. As
+/// `Client::stop_doomed` takes it.
+pub type Doomed = Arc<dyn Fn(&[(String, Value)]) -> bool + Send + Sync>;
+
 /// Who hears the reasoning of a tool call, as `with_thoughts` takes it.
 type Thoughts = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
@@ -243,6 +249,7 @@ pub struct Client {
     /// Like `abort`, with its own answer: Cube paused, the task cancelled.
     halt: Option<(Halt, String)>,
     thoughts: Option<Thoughts>,
+    doomed: Option<Doomed>,
     /// What to tell the user of a setting that isn't sent as it is, until it is
     /// taken (`take_notice`), and what was told last.
     notice: Mutex<(Option<String>, Option<String>)>,
@@ -321,6 +328,9 @@ pub struct ToolCall {
     /// The reply reached its length limit in this first call, or in its words:
     /// the arguments are missing or incomplete, so the call must not run.
     pub cut_off: bool,
+    /// Cube ended the reply in its last call, which couldn't work (`Doomed`).
+    /// What it cost is unknown then, also where the provider tells.
+    pub stopped: bool,
 }
 
 impl ToolCall {
@@ -412,6 +422,7 @@ impl Client {
             abort: Default::default(),
             halt: None,
             thoughts: None,
+            doomed: None,
             notice: Default::default(),
             failed_status: AtomicU16::new(0),
         }
@@ -453,6 +464,12 @@ impl Client {
     pub fn with_thoughts(mut self, hear: impl Fn(Option<&str>) + Send + Sync + 'static) -> Self {
         self.thoughts = Some(Arc::new(hear));
         self
+    }
+
+    /// End the replies to come in a call that is `doomed`, asked while it is
+    /// written, on another thread. The call is there as far as it was read.
+    pub fn stop_doomed(&mut self, doomed: Option<Doomed>) {
+        self.doomed = doomed;
     }
 
     /// What the user should know of the requests since it was last asked: the
@@ -665,6 +682,8 @@ impl Client {
                 }
             };
             hear(None);
+            // For prose no call is run, and one can hold the piece asked for.
+            let doomed = self.doomed.clone().filter(|_| !prose);
             let res = self.exchange(give_up, |t| hear(Some(t)), move |http, thought| {
                 let mut req = http.post(&url).header("Content-Type", "application/json");
                 for (k, v) in headers {
@@ -675,7 +694,7 @@ impl Client {
                 if status >= 400 {
                     return resp.body_mut().read_to_string().map(|t| (status, t));
                 }
-                let reply = stream::read(resp.body_mut().as_reader(), protocol, || _ = seen.set(start.elapsed()), thought)?;
+                let reply = stream::read(resp.body_mut().as_reader(), protocol, || _ = seen.set(start.elapsed()), thought, doomed.as_ref())?;
                 Ok((status, reply))
             })?;
             match res {
@@ -872,6 +891,7 @@ impl Client {
         let ask = if words { NUDGE_OR_WORDS } else { NUDGE };
         let (v, protocol, mut sent) = self.request(messages, tools, false)?;
         let circled = stream::went_in_circles(&v);
+        let mut stopped = stream::was_stopped(&v);
         let (mut called, mut reply) = parse(&v, protocol)?;
         if circled && !called || !complete(called, &reply) {
             eprintln!("{} answered without {}; asking again.", self.model, if words { "a complete reply" } else { "a tool call" });
@@ -894,6 +914,7 @@ impl Client {
                 }
                 return Err(format!("{} repeated the same passage over and over, so its reply was stopped", self.model));
             }
+            stopped = stream::was_stopped(&v);
             let second;
             (called, second) = parse(&v, protocol)?;
             // A reply that was stopped never got to say what it cost.
@@ -916,7 +937,7 @@ impl Client {
             let text: String = reply.text.chars().take(300).collect();
             return Err(format!("{} answered without a tool call: {text}", self.model));
         }
-        Ok(ToolCall { sent_bytes: sent, ..reply })
+        Ok(ToolCall { sent_bytes: sent, stopped, ..reply })
     }
 
     /// A summary, or another `piece`, answered in words. It is sent like any look, down to the

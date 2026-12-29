@@ -4357,6 +4357,7 @@ impl Engine<'_> {
         self.repeats.look(started);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
+        self.client.stop_doomed(self.ctx.opts.code.as_ref().map(|t| t.doomed()));
         let (result, context) = self.client.call_for_look(&messages, &tools, !self.client.options.must_call());
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
@@ -4442,13 +4443,17 @@ impl Engine<'_> {
             self.transcript.note_next(why);
         }
         self.link.agents.spent(call.cost);
-        if call.cost.is_none() && !self.warned_cost {
+        // One that was stopped doesn't say, whatever the provider does.
+        let cost_unknown = call.cost.is_none() && !call.stopped;
+        if cost_unknown && !self.warned_cost {
             self.warned_cost = true;
             self.link.log(Kind::Error, format!("{} doesn’t report what calls cost: spending isn’t counted, and the hourly budget can’t hold Cube", self.client.endpoint));
         }
         {
             let mut s = self.link.shared.lock();
-            s.cost_unknown = call.cost.is_none();
+            if !call.stopped {
+                s.cost_unknown = cost_unknown;
+            }
             s.looks += usize::from(looked);
             s.note = call.args["note"].as_str().unwrap_or("").to_string();
         }
@@ -5853,11 +5858,11 @@ mod tests {
     }
 
     fn creates(path: PathBuf) -> (&'static str, Value) {
-        (EDIT, json!({"path": path, "content": "1\n"}))
+        (EDIT, json!({"path": path, "text": "1\n"}))
     }
 
     fn changes(path: PathBuf, old: &str) -> (&'static str, Value) {
-        (EDIT, json!({"path": path, "edits": [{"old": old, "new": "2"}]}))
+        (EDIT, json!({"path": path, "replace": [{"old": old, "with": "2"}]}))
     }
 
     /// The results the model reads in its next turn.
@@ -5882,6 +5887,25 @@ mod tests {
         let r = results(&mut e, &fake);
         assert!(r[0].contains("created, 1 line") && r[1].contains("changed at line 1") && r[2].contains("a"), "{r:?}");
         assert!(r[3].contains("created") && r[4].contains("isn't in the file") && r[5].contains("changed at line 1") && r[6].contains("only on its own"), "{r:?}");
+    }
+
+    /// The model is told at once, and that the reply has no cost doesn't mean
+    /// that the provider never tells.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_edit_that_cannot_work_is_stopped_while_it_is_written() {
+        let make = |w: &PathBuf| {
+            std::fs::write(w.join("a"), "1\n").unwrap();
+            let path = json!(w.join("a"));
+            Answer::Writing(EDIT, format!(r#"{{"path":{path},"replace":[{{"old":"none","with":""#))
+        };
+        calls!(root, h, link, e, fake, work, "doomed", make);
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert_eq!((fake.asked().len(), e.unread_result, h.shared.lock().cost_unknown), (1, true, false));
+        let r = results(&mut e, &fake);
+        assert!(r.len() == 1 && r[0].contains("`old` isn't in the file") && r[0].contains("read only up to there"), "{r:?}");
+        assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "1\n");
+        assert!(!texts(&h).iter().any(|t| t.contains("report what calls cost")), "{:?}", texts(&h));
     }
 
     /// You write while a command runs: it goes on, and what was to follow it
@@ -6203,10 +6227,10 @@ mod tests {
         takes(&mut e, h.say("use host b"));
         reads(&mut e, EDIT);
         e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
-        e.edit_file(&json!({"path": file, "edits": [{"old": "nothing", "new": "x"}]}), &mut None, 0);
+        e.edit_file(&json!({"path": file, "replace": [{"old": "nothing", "with": "x"}]}), &mut None, 0);
         assert!(h.edits().0.is_empty() && texts(&h).last().unwrap().contains("not done: `old` isn't in the file"));
         reads(&mut e, EDIT);
-        e.edit_file(&json!({"path": file, "edits": [{"old": "host = a", "new": "host = b"}]}), &mut None, 0);
+        e.edit_file(&json!({"path": file, "replace": [{"old": "host = a", "with": "host = b"}]}), &mut None, 0);
         assert!(e.unread_result && request(&e).contains("changed at line 1"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("host = b\nlogin = {value}\n"));
         e.save();

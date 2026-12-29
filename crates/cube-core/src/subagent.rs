@@ -2084,6 +2084,7 @@ impl Worker {
         let messages = self.transcript.messages(&self.client, &self.system, look);
         let t0 = Instant::now();
         self.screen.repeats.look(t0);
+        self.client.stop_doomed(self.ctx.opts.code.as_ref().map(|t| t.doomed()));
         let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
@@ -2105,7 +2106,7 @@ impl Worker {
                 self.transcript.fit(&self.client, context);
                 self.hub.spent(call.cost);
                 // Where Cube's calls go too, it says so itself.
-                if call.cost.is_none() && !self.warned_cost && self.cfg.endpoint_of(Role::Agents) != self.cfg.endpoint() {
+                if call.cost.is_none() && !call.stopped && !self.warned_cost && self.cfg.endpoint_of(Role::Agents) != self.cfg.endpoint() {
                     self.warned_cost = true;
                     self.log(Kind::Error, format!("{} doesn’t report what calls cost: what agents spend there isn’t counted, and the hourly budget can’t hold them", self.client.endpoint));
                 }
@@ -3052,7 +3053,7 @@ mod tests {
     #[ignore = "requires permission to bind a loopback socket"]
     fn an_agents_calls_of_one_reply() {
         let elsewhere = crate::testing::Temp::closed("subagent-elsewhere");
-        let at = |name: &str| (EDIT, json!({"path": elsewhere.join(name), "content": "1"}));
+        let at = |name: &str| (EDIT, json!({"path": elsewhere.join(name), "text": "1"}));
         let replies = [
             vec![at("a"), (DONE, json!({"success": true, "summary": "too early"})), at("b")],
             vec![at("c"), at("a"), at("d")],
