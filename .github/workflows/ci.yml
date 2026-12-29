@@ -42,7 +42,7 @@ jobs:
       - run: cargo test --workspace
       # The always-on loop and the background agents against a model on this
       # machine. They are ignored by default, as they open a loopback socket.
-      - run: cargo test -p cube-core --lib -- --ignored subagent:: ambient:: --skip replay_look
+      - run: 'cargo test -p cube-core --lib -- --ignored subagent:: ambient:: --skip replay_look'
 
   licenses:
     runs-on: ubuntu-latest
