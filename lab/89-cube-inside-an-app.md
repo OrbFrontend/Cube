@@ -25,7 +25,21 @@ A plain `cube ambient` whose settings an app breaks (its key removed) now waits 
 | stdin and stderr closed: exit 0 in 0.06 s, saved, socket gone | ✅ |
 | a second `--app` | ends, "Another Cube has the app socket" ✅ |
 
+## On a Mac
+macOS 27.2.1, the same day. The workspace's tests pass, and all rows above with the real binary, a `HOME` of its own and a fake model on loopback.
+
+| | |
+|---|---|
+| stdin and stderr closed: exit 0, socket gone | 0.13 s ✅ |
+| the app killed with SIGKILL: Cube and its socket gone | 0.12 s ✅ |
+| plain `cube ambient`, its key removed by an app | `unavailable`, still running ✅ |
+| `cube update` in a signed `NAME.app/Contents/MacOS` | refuses, signature still valid ✅ |
+
+**Whose grants count.** An app signed ad hoc, opened with `open` from a terminal that has Accessibility and Input Monitoring, started the `cube` inside it. macOS names the app as the process responsible for it, and `permissions` gave the app's grants (none), not the terminal's.
+
+`tests/app.rs` runs on Linux only, so on a Mac this was a script.
+
 ## Not tested
-- macOS: that grants to a signed app reach the `cube` it starts. It follows from the rule in lab/README.md (the responsible process), but only a signed build shows it.
-- Windows and macOS were checked with clippy only, `--app` ran on neither.
-- A real GUI. The client was a script.
+- macOS: that Cube works once the app is granted something. The app above had no grants, and there was no Developer ID to sign with, so whether grants outlast a new build is open too.
+- Windows was checked with clippy only, `--app` didn't run there.
+- A real GUI. The clients were a script and a small program without windows.
