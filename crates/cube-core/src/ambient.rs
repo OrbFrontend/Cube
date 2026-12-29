@@ -6220,6 +6220,9 @@ mod tests {
         shows(h.edits().0, request(&e));
         reopen!(root, h, link, e);
         shows(h.edits().0, request(&e));
+        // Windows lets nobody read the lock of an open session.
+        drop(e);
+        drop((h, link));
         let saved: Vec<PathBuf> = walk(&root);
         assert!(saved.iter().any(|p| p.ends_with("history.jsonl")));
         assert!(saved.iter().filter(|p| **p != file).all(|p| !String::from_utf8_lossy(&std::fs::read(p).unwrap()).contains(value)));

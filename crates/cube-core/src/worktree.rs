@@ -89,8 +89,9 @@ impl Planned {
             None => Made::Declined,
             Some(r) if r.worked() && self.at.is_dir() => Made::Yes(if self.inside.is_dir() { self.inside.clone() } else { self.at.clone() }),
             Some(r) => {
-                // Stopped halfway, git leaves files that look deleted.
-                let left = if self.at.exists() { format!(". An incomplete one is left at {}: remove it (`git worktree remove -f -f`) and its branch, and don't work in it", self.at.display()) } else { String::new() };
+                // Stopped halfway, git leaves files that look deleted. Stopped
+                // sooner, it refuses to remove a folder whose data isn't whole.
+                let left = if self.at.exists() { format!(". An incomplete one is left at {}: delete that folder, then run `git worktree remove -f -f` with its path and delete its branch. Don't work in it", self.at.display()) } else { String::new() };
                 Made::No(format!("the worktree {} couldn't be made: {}{left}", self.name, r.brief()))
             }
         };
@@ -153,6 +154,10 @@ mod tests {
         let (Made::No(why), ..) = p.make(tools, &|_, _| 'y', &began) else { panic!("made") };
         let _ = std::fs::remove_dir_all(root.join("../cube-worktree-half-work"));
         assert!(why.contains(&*p.at.to_string_lossy()) && plan("fix", &root).is_err(), "{why}");
+        // As if stopped before git had written all its data: then only what
+        // the model is told to do works.
+        let _ = std::fs::remove_file(root.join(".git/worktrees/fix/HEAD"));
+        std::fs::remove_dir_all(&p.at).unwrap();
         git(&root, &["worktree", "remove", "-f", "-f", ".cube/worktrees/fix"]);
         git(&root, &["branch", "-D", "fix"]);
         assert!(plan("fix", &root).is_ok());
