@@ -428,6 +428,8 @@ mod tests {
     fn a_long_command_runs_from_a_file() {
         let dir = std::env::temp_dir().join(format!("cube-shell-long-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // As PowerShell names it: TEMP can have a short name in it (`RUNNER~1`).
+        let dir = sandbox::canonical(&dir).unwrap();
         let sh = |cmd: &str| run(None, cmd, &dir, Duration::from_secs(60), &|| false).unwrap();
         let text = "caf\u{e9} \u{2713} ".repeat(5_000);
         let (line, file) = launch(&format!("'{text}'"), &std::env::temp_dir()).unwrap();
