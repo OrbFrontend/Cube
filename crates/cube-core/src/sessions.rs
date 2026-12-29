@@ -1300,7 +1300,7 @@ impl AgentStore {
     /// Save what changed since the last time; `whole` after a summary.
     pub(crate) fn save(&mut self, transcript: &mut Transcript, state: &AgentState, whole: bool) {
         let Some(dir) = self.dir.clone() else { return };
-        let saved = if whole || self.files.wants_checkpoint() {
+        let saved = if whole || transcript.wants_checkpoint() || self.files.wants_checkpoint() {
             self.files.checkpoint(&dir, &transcript.checkpoint(), fields(state))
         } else {
             self.files.save(&dir, transcript.take_changes(), fields(state))

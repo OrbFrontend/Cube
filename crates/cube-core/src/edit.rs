@@ -64,7 +64,9 @@ pub struct Edited {
     pub path: String,
     /// For the model and the logs: "src/a.rs → changed at line 3".
     pub summary: String,
-    /// What it changed. None: nothing.
+    /// Whether it changed the file.
+    pub changed: bool,
+    /// What it changed, until that is logged.
     pub files: Option<Files>,
     /// Approval didn't come through.
     pub declined: bool,
@@ -141,15 +143,30 @@ fn read_args(args: &Value) -> Result<(&str, Change), String> {
     }
 }
 
+/// Whether a call that worked did what one that `failed` was to do: it names
+/// the same file, and replaces no less in it. Fewer replacements may be only
+/// the ones that fit, with the rest still to come.
+pub(crate) fn makes_up_for(args: &Value, failed: &Value) -> bool {
+    let path = |a: &Value| a["path"].as_str().map(|p| p.trim().to_string());
+    // Some models write the list as a text.
+    let count = |a: &Value| match &a["replace"] {
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).map_or(1, |all| all.len()),
+        Value::Array(all) => all.len(),
+        Value::Null => 0,
+        _ => 1,
+    };
+    path(args).is_some_and(|p| Some(p) == path(failed)) && (args["text"].is_string() || count(args) >= count(failed))
+}
+
 impl Tools {
     /// Change or make the file a call names, as a command could.
     pub fn edit(&mut self, args: &Value, ask: &Ask) -> Edited {
         let named = visible_path(Path::new(args["path"].as_str().unwrap_or("").trim()));
         let path = if named.is_empty() { "a file".into() } else { named };
         match self.try_edit(args, ask) {
-            Ok(Some((what, files))) => Edited { summary: format!("{path} → {what}"), path, files: Some(files), declined: false },
-            Ok(None) => Edited { summary: format!("Edit {path} → skipped"), path, files: None, declined: true },
-            Err(why) => Edited { summary: format!("Edit {path} → not done: {why}"), path, files: None, declined: false },
+            Ok(Some((what, files))) => Edited { summary: format!("{path} → {what}"), path, changed: true, files: Some(files), declined: false },
+            Ok(None) => Edited { summary: format!("Edit {path} → skipped"), path, changed: false, files: None, declined: true },
+            Err(why) => Edited { summary: format!("Edit {path} → not done: {why}"), path, changed: false, files: None, declined: false },
         }
     }
 
@@ -562,6 +579,19 @@ mod tests {
         assert!(!t.doomed()(EDIT, &args, None));
         args["replace"][0]["with"] = "2".into();
         assert!(t.edit(&args, &|_, _| panic!("it asks")).files.is_some());
+    }
+
+    #[test]
+    fn a_retry_makes_up_for_no_more_than_it_does() {
+        let call = |path: &str, n: usize| json!({"path": path, "replace": vec![json!({"old": "a", "with": "b"}); n]});
+        let text = |path: &str| json!({"path": path, "text": "a"});
+        assert!(makes_up_for(&call("a", 2), &call("a", 2)) && makes_up_for(&call("a", 3), &json!({"path": "a ", "replace": [{"old": "x"}]})));
+        assert!(!makes_up_for(&call("a", 1), &call("a", 2)) && !makes_up_for(&call("a", 1), &call("b", 1)));
+        assert!(makes_up_for(&call("a", 1), &text("a")), "it was there already");
+        assert!(makes_up_for(&text("a"), &call("a", 2)), "it wasn't there");
+        let written = json!({"path": "a", "replace": call("a", 2)["replace"].to_string()});
+        assert!(!makes_up_for(&call("a", 1), &written) && makes_up_for(&written, &call("a", 2)));
+        assert!(!makes_up_for(&call("a", 1), &json!({})) && !makes_up_for(&json!({}), &json!({})));
     }
 
     /// What was found before isn't looked for again, and nothing is stopped

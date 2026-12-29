@@ -8,7 +8,8 @@
 //! rarely: earlier looks lose their screenshot and listing (only the newest
 //! few keep them), and past a token limit the oldest turns are retired into a
 //! rolling summary the model writes itself, as Orb's rolling compression does
-//! (`compact`). Reasoning goes back only to the endpoint and model that wrote
+//! (`compact`). A third changes only its end: a call that did nothing goes once
+//! the next turn made up for it (`redone`). Reasoning goes back only to the endpoint and model that wrote
 //! it, and not at all when the request options say not to keep it.
 //!
 //! Size is counted in tokens. The provider's count of the last request is
@@ -184,6 +185,9 @@ pub struct Look {
     pub images: Vec<Image>,
     /// Names this look: its saved copy, and what a caller keeps about it.
     pub id: u128,
+    /// `text` says something no other look will, such as a wake that came due.
+    /// Not saved.
+    pub news: bool,
 }
 
 /// A line or paragraph of the summary, and how many turns it stands for.
@@ -277,6 +281,47 @@ impl Call {
     fn is_words(&self) -> bool {
         !self.reply["tool_calls"].is_array()
     }
+
+    /// The id of the call whose result `open` is.
+    fn open_id(&self) -> &str {
+        self.begun.checked_sub(1).and_then(|i| self.more.get(i)).map_or(&self.id, |a| &a.id)
+    }
+
+    /// Take out one of several calls, all of them over, and its result. False:
+    /// it stays, as the provider put something on it, or on the reasoning for
+    /// it, that it may want back.
+    fn remove(&mut self, i: usize) -> bool {
+        let only = |v: &Value, keys: &[&str]| v.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
+        let call = &self.reply["tool_calls"][i];
+        let signed = self.reply["reasoning_details"].as_array().is_some_and(|all| all.iter().any(|d| d["id"] == call["id"]));
+        if signed || self.more.is_empty() || !only(call, &["id", "type", "index", "function"]) || !only(&call["function"], &["name", "arguments"]) {
+            return false;
+        }
+        let gone = self.reply["tool_calls"].as_array_mut().expect("it has calls").remove(i);
+        self.reply_chars = self.reply_chars.saturating_sub(gone.to_string().len() + 1);
+        let also = self.more.remove(i.saturating_sub(1));
+        if i == 0 {
+            (self.id, self.result) = (also.id, also.result);
+        }
+        self.begun = self.more.len();
+        let left = self.reply["tool_calls"].as_array().into_iter().flatten().map(|c| (c["function"]["name"].as_str().unwrap_or_default(), arguments(c)));
+        self.line = one_line(&left.map(|(name, args)| said(name, &args)).collect::<Vec<_>>().join(", then "), LINE_CHARS);
+        true
+    }
+}
+
+/// The arguments of a call in a reply.
+fn arguments(call: &Value) -> Value {
+    match &call["function"]["arguments"] {
+        Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+        other => other.clone(),
+    }
+}
+
+/// A call for the summary, without its steps.
+fn said(name: &str, args: &Value) -> String {
+    let args = args.as_object().into_iter().flatten().filter(|(key, _)| *key != "steps").map(|(key, value)| format!(" {key}={value}"));
+    name.to_string() + &args.collect::<String>()
 }
 
 #[derive(Debug)]
@@ -287,6 +332,9 @@ struct Turn {
     /// The tokens of the look's pasted images.
     pasted: u64,
     call: Call,
+    /// The ids of its calls that did nothing (`note_undone`). Not saved: in a
+    /// conversation from disk they stay.
+    undone: Vec<String>,
 }
 
 /// A turn as saved: without its screenshot and listing.
@@ -330,7 +378,7 @@ impl SavedTurn {
         let images: Vec<_> = self.images.into_iter().map(|number| Image { number, jpeg: Arc::default() }).collect();
         let pasted = SHOT_TOKENS * images.len() as u64;
         let look = Look { preface: self.preface, text: self.text, zoomed: self.zoomed, number: self.number, detail, images, id: self.id.into(), ..Look::default() };
-        Turn { look, shot: 0, pasted, call: self.call }
+        Turn { look, shot: 0, pasted, call: self.call, undone: vec![] }
     }
 }
 
@@ -485,6 +533,8 @@ pub struct Transcript {
     counted: Option<(u64, u64)>,
     /// Changes not saved yet, for one that is (`keep_changes`).
     changes: Option<Vec<Value>>,
+    /// `redone` took something out since the last checkpoint.
+    replaced: bool,
 }
 
 /// The reasoning fields Cube replays, all of them.
@@ -525,7 +575,7 @@ fn look_message(head: Option<&str>, next: &[String], look: &Look, marker: Option
 
 impl Transcript {
     pub fn new(head: impl Into<String>, ttl: Ttl) -> Self {
-        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, context: CONTEXT, counted: None, changes: None }
+        Self { head: head.into(), earlier: Earlier::default(), ttl, turns: vec![], next: vec![], calls: 0, limit: CONTEXT - REPLY, context: CONTEXT, counted: None, changes: None, replaced: false }
     }
 
     /// Size the conversation for the context set in the client's Request
@@ -641,17 +691,13 @@ impl Transcript {
             strip_reasoning(&mut sent);
         }
         let reply_chars = sent.to_string().len();
-        let said = |(name, args): (&str, &Value)| {
-            let args = args.as_object().into_iter().flatten().filter(|(key, _)| *key != "steps").map(|(key, value)| format!(" {key}={value}"));
-            name.to_string() + &args.collect::<String>()
-        };
-        let line = if words { format!("replied: {}", call.text) } else { call.calls().map(said).collect::<Vec<_>>().join(", then ") };
+        let line = if words { format!("replied: {}", call.text) } else { call.calls().map(|(name, args)| said(name, args)).collect::<Vec<_>>().join(", then ") };
         let size = |j: &[u8]| jpeg_size(j).map_or(SHOT_TOKENS, |(w, h)| Vision::of(client).tokens(w, h));
         let shot = look.jpeg.as_deref().map_or(0, size);
         let pasted = look.images.iter().map(|i| size(&i.jpeg)).sum();
         let by = (client.endpoint.clone(), client.model.clone());
         let made = Call { reply, reply_chars, by, id, line: one_line(&line, LINE_CHARS), result: vec![], done: false, more, begun: 0 };
-        self.turns.push(Turn { look, shot, pasted, call: made });
+        self.turns.push(Turn { look, shot, pasted, call: made, undone: vec![] });
         self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
             self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
@@ -668,6 +714,53 @@ impl Transcript {
     /// when space runs short.
     pub fn note_user(&mut self, line: impl Into<String>) {
         self.result(line.into(), true);
+    }
+
+    /// Why the last call did nothing at all. Once another makes up for it, both
+    /// can go (`redone`).
+    pub fn note_undone(&mut self, line: impl Into<String>) {
+        self.note(line);
+        if let Some(t) = self.turns.last_mut().filter(|t| !t.call.is_words()) {
+            t.undone.push(t.call.open_id().to_string());
+        }
+    }
+
+    /// The last call did what a call that did nothing was meant to: `was` knows
+    /// that one by its name and arguments. If it is in the turn before, it goes,
+    /// with its result, and so do those before it that it was itself to make up
+    /// for. The other calls of its reply stay. Without any, the whole reply
+    /// goes, and the last one takes its place after the look it answered: up to
+    /// there the next request is as the cache has it.
+    ///
+    /// It stays where something else would be lost: more was said in its result,
+    /// the look in between has more than the time, or it isn't clear which of
+    /// several it was.
+    pub fn redone(&mut self, was: impl Fn(&str, &Value) -> bool) {
+        while self.drop_undone(&was) {
+            self.replaced = true;
+        }
+    }
+
+    fn drop_undone(&mut self, was: &impl Fn(&str, &Value) -> bool) -> bool {
+        let [.., before, last] = &mut self.turns[..] else { return false };
+        let calls = before.call.reply["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let undone = |c: &Value| before.undone.iter().any(|id| c["id"] == **id) && was(c["function"]["name"].as_str().unwrap_or_default(), &arguments(c));
+        let mut found = calls.iter().enumerate().filter(|(_, c)| undone(c)).map(|(i, _)| i);
+        let (Some(i), None) = (found.next(), found.next()) else { return false };
+        if before.call.results().nth(i).is_none_or(|(_, lines)| lines.len() != 1) {
+            return false;
+        }
+        if calls.len() > 1 {
+            return before.call.remove(i);
+        }
+        let look = &last.look;
+        if look.news || look.zoomed || look.jpeg.is_some() || !look.preface.is_empty() || !look.images.is_empty() {
+            return false;
+        }
+        let last = self.turns.pop().expect("there are two");
+        let before = self.turns.last_mut().expect("there were two");
+        (before.call, before.undone) = (last.call, last.undone);
+        true
     }
 
     fn result(&mut self, text: String, user: bool) {
@@ -723,7 +816,7 @@ impl Transcript {
     /// Queue what changes from now on for `take_changes`: every method that
     /// adds to the conversation does so itself, so none can be missed.
     /// `compact`, `rewind_to`, `clear` and `head` replace what is there: after those,
-    /// save a `checkpoint`.
+    /// save a `checkpoint`. `redone` may, and then `wants_checkpoint` says so.
     pub fn keep_changes(&mut self) {
         self.changes.get_or_insert_default();
     }
@@ -740,11 +833,17 @@ impl Transcript {
         self.changes.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// The changes don't tell all that changed: save a `checkpoint`.
+    pub fn wants_checkpoint(&self) -> bool {
+        self.replaced
+    }
+
     /// The whole conversation as saved, without its screenshots and listings,
     /// the system prompt and tools, or the provider's token count. The changes
     /// queued so far are in it.
     pub fn checkpoint(&mut self) -> Value {
         self.take_changes();
+        self.replaced = false;
         let saved = Checkpoint {
             head: self.head.clone(),
             earlier: self.earlier.clone(),
@@ -1283,6 +1382,137 @@ mod tests {
         // The last request ended at the first look: it can be read from there.
         let marks = |v: &Value| v.to_string().matches("cache_control").count();
         assert_eq!((marks(&b["system"]), marks(&turns[0]), marks(&turns[1]), marks(&turns[2])), (1, 1, 0, 1));
+    }
+
+    /// A reply that edits these files.
+    fn edits(calls: &[(&str, &str)]) -> ToolCall {
+        let asked = |(id, path): &(&str, &str)| json!({"id":id,"type":"function","function":{"name":"edit_file","arguments":json!({"path":path}).to_string()}});
+        let message = json!({"role":"assistant","content":"","reasoning_content":format!("for {}", calls[0].0),"tool_calls":calls.iter().map(asked).collect::<Vec<_>>()});
+        let more = calls[1..].iter().map(|(_, path)| crate::More { name: "edit_file".into(), args: json!({"path":path}), broken: None }).collect();
+        ToolCall { name: "edit_file".into(), args: json!({"path":calls[0].1}), message, more, ..ToolCall::default() }
+    }
+
+    /// Look `n`, without a screenshot, and a reply with these calls: id, file
+    /// and whether it works.
+    fn edited(t: &mut Transcript, n: usize, calls: &[(&str, &str, bool)]) {
+        let c = client("m");
+        let l = Look { text: format!("Now {n}."), id: n as u128, ..Look::default() };
+        edited_after(t, &c, l, calls);
+    }
+
+    fn edited_after(t: &mut Transcript, c: &Client, l: Look, calls: &[(&str, &str, bool)]) {
+        t.push(c, l, &edits(&calls.iter().map(|(id, path, _)| (*id, *path)).collect::<Vec<_>>()));
+        for (i, (_, path, works)) in calls.iter().enumerate() {
+            if i > 0 {
+                t.next_call();
+            }
+            if *works {
+                t.redone(|name, args| name == "edit_file" && args["path"] == *path);
+                t.note("changed");
+            } else {
+                t.note_undone("not done");
+            }
+        }
+        t.finish();
+    }
+
+    fn ids(t: &Transcript) -> Vec<String> {
+        let m = t.messages(&client("m"), "sys", &Look::default());
+        let asked: Vec<_> = m.iter().flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()).map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(answers(&m).into_iter().map(|a| a.0).collect::<Vec<_>>(), asked, "each call has its result");
+        asked
+    }
+
+    #[test]
+    fn a_call_that_did_nothing_goes_once_it_is_made_up_for() {
+        let c = client("m");
+        let mut t = Transcript::new("", Ttl::Short);
+        t.keep_changes();
+        t.checkpoint();
+        let said = Look { preface: "FROM THE USER (new):\nedit it".into(), text: "Now 1.".into(), id: 1, ..Look::default() };
+        let sent = t.messages(&c, "sys", &said);
+        edited_after(&mut t, &c, said, &[("a", "f", false)]);
+        edited(&mut t, 2, &[("b", "f", false)]);
+        assert!(ids(&t) == ["a", "b"] && !t.wants_checkpoint());
+        let size = t.tokens();
+        edited(&mut t, 3, &[("c", "f", true)]);
+        assert!(ids(&t) == ["c"] && t.wants_checkpoint() && t.tokens() < size);
+        let m = t.messages(&c, "sys", &Look::default());
+        // The breakpoint is on the newest look.
+        let text = |m: &Value| m["content"][0]["text"].clone();
+        assert!(m[0] == sent[0] && text(&m[1]) == text(&sent[1]) && m[2]["role"] == "assistant", "what was sent then is still how it starts");
+        assert!(m[2].to_string().contains("for c") && !json!(m).to_string().contains("not done"));
+        assert_eq!(t.looks().map(|l| l.id).collect::<Vec<_>>(), [1]);
+        let saved = reread(&t.checkpoint(), &[]);
+        assert!(ids(&saved) == ["c"] && !t.wants_checkpoint());
+    }
+
+    #[test]
+    fn only_the_failed_call_of_several_goes() {
+        let mut t = Transcript::new("", Ttl::Short);
+        edited(&mut t, 1, &[("a", "f", false), ("b", "g", true), ("c", "h", false)]);
+        edited(&mut t, 2, &[("d", "h", true)]);
+        assert_eq!(ids(&t), ["a", "b", "d"]);
+        assert!(!t.turns[0].call.line.contains("\"h\"") && t.unfinished().is_none(), "{}", t.turns[0].call.line);
+        // The first, whose place the next one takes.
+        let mut t = Transcript::new("", Ttl::Short);
+        edited(&mut t, 1, &[("a", "f", false), ("b", "g", true)]);
+        edited(&mut t, 2, &[("c", "f", true)]);
+        assert_eq!(ids(&t), ["b", "c"]);
+        // All of them, one after the other.
+        let mut t = Transcript::new("", Ttl::Short);
+        edited(&mut t, 1, &[("a", "f", false), ("b", "g", false)]);
+        edited(&mut t, 2, &[("c", "f", true), ("d", "g", true)]);
+        assert_eq!((ids(&t), t.turns.len()), (vec!["c".to_string(), "d".into()], 1));
+    }
+
+    #[test]
+    fn a_failed_call_stays_where_more_would_be_lost() {
+        let c = client("m");
+        let after = |first: &[(&str, &str, bool)], noted: bool, l: Look| {
+            let mut t = Transcript::new("", Ttl::Short);
+            t.push(&c, Look::default(), &edits(&first.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>()));
+            for i in 0..first.len() {
+                if i > 0 {
+                    t.next_call();
+                }
+                t.note_undone("not done");
+            }
+            if noted {
+                t.note("You go in circles.");
+            }
+            t.finish();
+            edited_after(&mut t, &c, l, &[("z", "f", true)]);
+            ids(&t).len() + usize::from(t.wants_checkpoint())
+        };
+        let one = [("a", "f", false)];
+        let plain = Look::default;
+        assert_eq!(after(&one, false, plain()), 2, "dropped, and to be saved whole");
+        assert_eq!(after(&one, true, plain()), 2, "both there");
+        for l in [Look { preface: "hi".into(), ..plain() }, Look { news: true, ..plain() }, look(2), Look { images: vec![Image { number: 1, jpeg: Arc::default() }], ..plain() }] {
+            assert_eq!(after(&one, false, l), 2, "both there");
+        }
+        assert_eq!(after(&[("a", "f", false), ("b", "f", false)], false, plain()), 3, "which of them?");
+        // Something else came in between.
+        let mut t = Transcript::new("", Ttl::Short);
+        edited(&mut t, 1, &[("a", "f", false)]);
+        edited(&mut t, 2, &[("b", "g", true)]);
+        edited(&mut t, 3, &[("c", "f", true)]);
+        assert_eq!(ids(&t), ["a", "b", "c"]);
+        // The provider signed the call, or its reasoning names it.
+        for signed in [json!({"extra_content":{"signature":"s"}}), json!({"reasoning_details":[{"type":"reasoning.encrypted","id":"a"}]})] {
+            let mut t = Transcript::new("", Ttl::Short);
+            let mut call = edits(&[("a", "f"), ("b", "g")]);
+            let on = if signed["extra_content"].is_object() { &mut call.message["tool_calls"][0] } else { &mut call.message };
+            on.as_object_mut().unwrap().extend(signed.as_object().unwrap().clone());
+            t.push(&c, plain(), &call);
+            t.note_undone("not done");
+            t.next_call();
+            t.note("changed");
+            t.finish();
+            edited(&mut t, 2, &[("c", "f", true)]);
+            assert_eq!(ids(&t), ["a", "b", "c"], "{signed}");
+        }
     }
 
     #[test]

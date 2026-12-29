@@ -3139,7 +3139,7 @@ impl Engine<'_> {
     /// Save what changed since the last time.
     fn save(&mut self) {
         let state = self.state();
-        if self.link.store(|s| s.wants_checkpoint()) {
+        if self.transcript.wants_checkpoint() || self.link.store(|s| s.wants_checkpoint()) {
             let whole = self.transcript.checkpoint();
             self.link.store(|s| s.checkpoint(&whole, state));
         } else {
@@ -4911,7 +4911,7 @@ impl Engine<'_> {
             }
             return;
         }
-        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
+        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, args, &edited);
         if !edited.declined {
             self.read_result(shot, view);
         }
@@ -5571,6 +5571,7 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
         jpeg: Some(jpeg),
         images: vec![],
         id: agent::look_id(),
+        news: woke.is_some(),
     }
 }
 
@@ -5596,6 +5597,7 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&st
     } else {
         "Go on from the result above."
     };
+    let news = woke.is_some();
     let woke = woke.map(|w| format!(" {w}.")).unwrap_or_default();
     let desktop = if why.starts_with(LENT) && on.contains(&"computer") {
         " Call computer if you need it yourself: you take it from the agent after its batch, and see the screen on your next look."
@@ -5613,6 +5615,7 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&st
         text: format!("Now {}.{woke} {why}: no screenshot.{desktop}{works} {then}", clock()),
         detail: windows.map(|w| format!("Open windows: {w}")).unwrap_or_default(),
         id: agent::look_id(),
+        news,
         ..Default::default()
     }
 }
@@ -6007,6 +6010,42 @@ mod tests {
         // The next reply told its cost, and what is known stays the least it was.
         let s = h.shared.lock();
         assert!(s.spent_partial && !s.cost_unknown && (s.spent_total - 0.01).abs() < 1e-9);
+    }
+
+    /// The next request has only the edit that worked, after what you said, and
+    /// so does the session on disk. The log still shows both.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_failed_edit_goes_once_the_next_one_works() {
+        cube!(root, h, link, e, "edit-again", New);
+        link.pause.set(false, "test");
+        // First: this makes the session's folder.
+        takes(&mut e, h.say("go"));
+        let file = e.work.join("a");
+        std::fs::create_dir_all(&e.work).unwrap();
+        std::fs::write(&file, "1\n").unwrap();
+        let (n, at) = (std::sync::atomic::AtomicUsize::new(0), file.clone());
+        let fake = Fake::new(move |_| match n.fetch_add(1, Ordering::SeqCst) {
+            0 => Answer::Writing(EDIT, format!(r#"{{"path":{},"replace":[{{"old":"none","with":""#, json!(at))),
+            1 => Answer::Calls(vec![changes(at.clone(), "1")]),
+            _ => Answer::Words("ok"),
+        });
+        e.apply(fake.with_agents());
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(results(&mut e, &fake)[0].contains("isn't in the file"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "2\n");
+        let r = results(&mut e, &fake);
+        assert!(r.len() == 1 && r[0].contains("changed at line 1"), "{r:?}");
+        let asked = fake.asked();
+        let last = asked.last().unwrap();
+        assert!(fake::turn(last) == 1 && fake::told(last).contains("] go") && !last.to_string().contains("isn't in the file"), "{last}");
+        assert!(texts(&h).iter().any(|t| t.contains("not done")) && texts(&h).iter().any(|t| t.starts_with("changed ")), "{:?}", texts(&h));
+        e.save();
+        assert_eq!(link.store(|s| s.trouble()), None);
+        let turns = e.transcript.looks().count();
+        reopen!(root, h, link, e);
+        assert_eq!((e.transcript.looks().count(), turns), (2, 2));
+        assert!(!request(&e).contains("isn't in the file") && request(&e).contains("changed at line 1"));
     }
 
     /// You write while a command runs: it goes on, and what was to follow it

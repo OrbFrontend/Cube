@@ -395,9 +395,17 @@ pub(crate) fn note_view(transcript: &mut Transcript, viewed: Result<(String, Arc
     (summary, picture)
 }
 
-/// The same of a change to a file.
-pub(crate) fn note_edit(transcript: &mut Transcript, guard: &crate::security::Guard, edited: &crate::edit::Edited) {
-    transcript.note(guard.scrub(&edited.summary).0);
+/// The same of a change to a file, as `args` ask for it. One that failed goes
+/// from the conversation once the next turn makes the change.
+pub(crate) fn note_edit(transcript: &mut Transcript, guard: &crate::security::Guard, args: &Value, edited: &crate::edit::Edited) {
+    let summary = guard.scrub(&edited.summary).0;
+    if !edited.changed && !edited.declined {
+        return transcript.note_undone(summary);
+    }
+    if edited.changed {
+        transcript.redone(|name, failed| name == crate::edit::EDIT && crate::edit::makes_up_for(args, failed));
+    }
+    transcript.note(summary);
     if edited.declined {
         transcript.note_user("Approval did not come through. Do not make this change, by a command either.");
     }
@@ -2956,6 +2964,7 @@ impl Task<'_> {
             jpeg: Some(jpeg),
             images: std::mem::take(&mut self.images),
             id: look_id(),
+            news: false,
         };
         let messages = self.transcript.messages(&self.client, &self.system, &look);
         self.repeats.look(started);
@@ -3128,7 +3137,7 @@ impl Task<'_> {
                 for e in crate::ambient::edit_log(entry, &mut edited) {
                     say!(self.ctx.console, "turn {turn}: {}", e.text);
                 }
-                note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
+                note_edit(&mut self.transcript, &self.ctx.opts.guard, args, &edited);
                 return self.after_shell(name, args, edited.summary, Duration::ZERO);
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => {
