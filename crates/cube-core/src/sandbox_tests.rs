@@ -749,6 +749,15 @@ fn an_edit_leaves_instructions_and_cube_alone() {
     write(&w.project().join("target/cube"), "binary");
     w.access.places.cube = Some(w.project().join("target/cube"));
     std::fs::hard_link(&rules, w.project().join("other.md")).unwrap();
+    // It opens by its own name while the other one is in use, and by no other.
+    let (other, done) = (w.project().join("other.md"), std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) { _ = std::fs::metadata(&other) });
+        let opens = |name: &str| (0..500).filter(|_| crate::access::open_there(&w.project().join(name)).is_ok()).count();
+        let opened = (opens("AGENTS.md"), opens("agents.md"));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(opened, (500, 0));
+    });
     let mut t = w.tools();
     let edit = |p: &str, old: &str| json!({"path": p, "edits": [{"old": old, "new": "mine"}]});
     let (_, question) = edit_asked(&mut t, edit("AGENTS.md", "rules"), 'n');

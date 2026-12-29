@@ -1937,7 +1937,48 @@ fn itself(at: &Path, how: &mut std::fs::OpenOptions, flags: i32) -> std::io::Res
         return Err(std::io::Error::last_os_error());
     }
     let len = path.iter().position(|b| *b == 0).unwrap_or(path.len());
-    if path[..len] == *at.as_os_str().as_bytes() { Ok(file) } else { Err(replaced()) }
+    if path[..len] == *at.as_os_str().as_bytes() || is_a_name_of(at, &file)? { Ok(file) } else { Err(replaced()) }
+}
+
+/// Whether `at` is one of several names of `file`, letter case included. The
+/// system tells only one of them, whichever was used last. A folder has just
+/// one, and lists the names in it as they are.
+#[cfg(target_os = "macos")]
+fn is_a_name_of(at: &Path, file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata()?;
+    let (Some(up), Some(name)) = (at.parent(), at.file_name()) else { return Ok(false) };
+    if !m.is_file() || m.nlink() < 2 {
+        return Ok(false);
+    }
+    // Read through what was opened: the path may lead elsewhere by now.
+    let folder = itself(up, std::fs::OpenOptions::new().read(true), libc::O_DIRECTORY)?;
+    if folder.metadata()?.dev() != m.dev() {
+        return Ok(false);
+    }
+    let fd = folder.into_raw_fd();
+    // SAFETY: the descriptor is ours alone. The list takes it over, and
+    // closes it, unless there is none.
+    let list = unsafe { libc::fdopendir(fd) };
+    if list.is_null() {
+        let e = std::io::Error::last_os_error();
+        // SAFETY: still ours, and not used again.
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut found = false;
+    while !found {
+        // SAFETY: the list is open, and an entry is used only until the next
+        // is read. Its name ends with a zero.
+        let Some(entry) = (unsafe { libc::readdir(list).as_ref() }) else { break };
+        let named = unsafe { std::ffi::CStr::from_ptr(entry.d_name.as_ptr()) };
+        found = entry.d_ino == m.ino() && named.to_bytes() == name.as_bytes();
+    }
+    // SAFETY: closed once, and not used again.
+    unsafe { libc::closedir(list) };
+    Ok(found)
 }
 
 /// The same file, to read and to change it in place: so its permissions, its
