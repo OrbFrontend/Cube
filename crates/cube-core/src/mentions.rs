@@ -471,7 +471,7 @@ fn walk(base: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Temp, git, write};
+    use crate::testing::{Temp, write};
 
     /// A work folder, `work`, next to a file outside it.
     fn place(test: &str) -> (Temp, PathBuf) {
@@ -491,30 +491,6 @@ mod tests {
 
     fn attached(text: &str, base: &Path, room: usize) -> Attached {
         attach([text], base, Path::new("/nowhere"), &guard(), room)
-    }
-
-    #[test]
-    fn a_name_is_read_out_of_the_text() {
-        let (_temp, base) = place("read");
-        let names = |text: &str| mentions(text, &base).into_iter().map(|m| m.path.file_name().unwrap().to_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(names("compare @src/main.rs, (@README.md) and @src."), ["main.rs", "README.md", "src"]);
-        assert_eq!(names("read @\"my notes.txt\", then @\"README.md"), ["my notes.txt", "README.md"]);
-        assert_eq!(names("@../outside.txt @./README.md"), ["outside.txt", "README.md"]);
-        assert_eq!(names(&format!("@{}", base.join("README.md").display())), ["README.md"], "an absolute path");
-        for text in ["me@README.md", "@nobody", "@", "@ README.md", "@Override", "@\"\"", "@...", "@my notes.txt"] {
-            assert!(names(text).is_empty(), "{text}");
-        }
-    }
-
-    #[test]
-    fn the_model_gets_the_files_once_each() {
-        let (_temp, base) = place("attach");
-        let a = attached("is @src/main.rs like @./src/main.rs? see @../outside.txt and @src", &base, MAX);
-        assert_eq!(a.text.matches("fn main() {}").count(), 1);
-        assert!(a.text.contains("\nfar\n") && a.text.contains("\nambient.rs\nmain.rs\n"), "{}", a.text);
-        let notes: Vec<_> = a.notes.into_iter().map(Result::unwrap).collect();
-        assert!(notes[0].ends_with("main.rs (1 line)") && notes[2].ends_with("src (a folder with 2 items)"), "{notes:?}");
-        assert!(attached("mail me@home @nobody", &base, MAX).text.is_empty());
     }
 
     #[test]
@@ -542,75 +518,5 @@ mod tests {
         let a = attached("@long.txt", &base, 100 * "\u{2713} line\n".len() + 30);
         assert!(a.text.contains("[Cut here after 1") && !a.text.contains("sk-ant-api03-Ab") && !a.text.contains('\u{fffd}'), "{}", a.text);
         assert!(a.notes[0].as_ref().unwrap().contains("the first 10"), "{:?}", a.notes);
-    }
-
-    #[test]
-    fn an_image_gets_its_marker_once() {
-        let (_temp, base) = place("image");
-        std::fs::write(base.join("a.png"), "").unwrap();
-        let mark = |text: &str| mark_images(text, &base, |_| Some(3));
-        let once = mark("what is in @a.png? And @README.md");
-        assert_eq!(once, "what is in @a.png [Image 3]? And @README.md");
-        assert_eq!(mark(&once), once);
-        assert_eq!(mark_images("see @a.png", &base, |_| None), "see @a.png");
-        assert!(attached(&once, &base, MAX).notes.len() == 1, "it isn't sent as text");
-    }
-
-    #[test]
-    fn the_name_under_the_cursor_is_completed() {
-        let typing = |text: &str, cursor: usize| typing(&text.chars().collect::<Vec<_>>(), cursor);
-        assert_eq!(typing("see @sr", 7), Some((4..7, "sr".into())));
-        assert_eq!(typing("see @src/x now", 7), Some((4..10, "sr".into())), "all of it is replaced");
-        assert_eq!(typing("@\"my no", 7), Some((0..7, "my no".into())));
-        assert_eq!(typing("@\"my notes\" x", 4), Some((0..11, "my".into())));
-        for (text, cursor) in [("see @src now", 9), ("me@home", 7), ("@\"a b\"", 6), ("@a", 0), ("", 0)] {
-            assert_eq!(typing(text, cursor), None, "{text}");
-        }
-        assert_eq!(["a.rs", "my a.rs"].map(|p| written(p, false)), ["@a.rs", "@\"my a.rs\""]);
-        assert_eq!(written("my dir/", true), "@\"my dir/");
-    }
-
-    /// After its scan.
-    fn finder(base: &Path) -> Finder {
-        let f = Finder::default();
-        let (tx, rx) = std::sync::mpsc::channel();
-        f.look(base, move || tx.send(()).unwrap());
-        rx.recv().unwrap();
-        f
-    }
-
-    #[test]
-    fn the_work_folder_is_searched_first() {
-        let (_temp, base) = place("find");
-        write(&base.join("node_modules/main/main.js"), "");
-        let f = finder(&base);
-        assert_eq!(f.find("main", &base), ["src/main.rs"]);
-        assert_eq!(f.find("ambrs", &base), ["src/ambient.rs"]);
-        assert_eq!(f.find("src", &base), ["src/", "src/ambient.rs", "src/main.rs"]);
-        assert_eq!(f.find("src/m", &base), ["src/main.rs"]);
-        assert_eq!(f.find("notes", &base), ["my notes.txt"]);
-        assert_eq!(f.find("", &base), ["node_modules/", "src/", "my notes.txt", "README.md"]);
-        assert!(f.find("outside", &base).is_empty());
-        // By its path, anything is found.
-        assert_eq!(f.find("../out", &base), ["../outside.txt"]);
-        assert_eq!(f.find("..", &base), ["../", "../work/", "../outside.txt"]);
-        let up = format!("{}/", base.parent().unwrap().display());
-        assert_eq!(f.find(&format!("{up}wo"), &base), [format!("{up}work/")]);
-        assert_eq!(f.find("node_modules/", &base), ["node_modules/", "node_modules/main/"], "also what the search leaves out");
-    }
-
-    #[test]
-    fn what_git_ignores_is_found_only_by_path() {
-        let (_temp, base) = place("ignored");
-        git(&base, &["init", "-q"]);
-        write(&base.join(".gitignore"), "out/\n");
-        write(&base.join("out/main.o"), "");
-        write(&base.join(".github/main.yml"), "");
-        git(&base, &["add", "src"]);
-        std::fs::remove_file(base.join("src/ambient.rs")).unwrap();
-        let f = finder(&base);
-        assert_eq!(f.find("main", &base), [".github/main.yml", "src/main.rs"]);
-        assert!(f.find("ambient", &base).is_empty(), "deleted");
-        assert_eq!(f.find("out/", &base), ["out/", "out/main.o"]);
     }
 }

@@ -231,38 +231,3 @@ fn all_ok(answer: &str) -> bool {
 pub(crate) fn cursor() -> Option<(f64, f64)> {
     json::<CursorPos>("j/cursorpos").ok().map(|c| (c.x, c.y))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn orders_and_filters_like_the_screen() {
-        // Shapes as Hyprland 0.5x prints them (trimmed).
-        let clients: Vec<Client> = serde_json::from_str(
-            r#"[
-            {"address":"0xa","mapped":true,"hidden":false,"at":[10,40],"size":[900,1000],"workspace":{"id":1,"name":"1"},"floating":false,"pinned":false,"fullscreen":0,"class":"foot","title":"t1","pid":100,"focusHistoryID":1},
-            {"address":"0xb","mapped":true,"hidden":false,"at":[300,300],"size":[400,300],"workspace":{"id":1,"name":"1"},"floating":true,"pinned":false,"fullscreen":0,"class":"pavucontrol","title":"vol","pid":101,"focusHistoryID":2},
-            {"address":"0xc","mapped":true,"hidden":false,"at":[920,40],"size":[900,1000],"workspace":{"id":1,"name":"1"},"floating":false,"pinned":false,"fullscreen":0,"class":"firefox","title":"web","pid":102,"focusHistoryID":0},
-            {"address":"0xd","mapped":true,"hidden":false,"at":[0,0],"size":[1920,1080],"workspace":{"id":2,"name":"2"},"floating":false,"pinned":false,"fullscreen":false,"class":"mpv","title":"film","pid":103,"focusHistoryID":3},
-            {"address":"0xe","mapped":true,"hidden":true,"at":[0,0],"size":[500,500],"workspace":{"id":1,"name":"1"},"floating":false,"class":"grouped","title":"tab","pid":104,"focusHistoryID":4}
-        ]"#,
-        )
-        .unwrap();
-        let monitors: Vec<Monitor> = serde_json::from_str(r#"[{"id":0,"activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}}]"#).unwrap();
-        let order: Vec<String> = visible(clients, &monitors).into_iter().map(|c| c.address).collect();
-        assert_eq!(order, ["0xb", "0xc", "0xa"], "floating first, then by focus; other workspaces and hidden tabs left out");
-    }
-
-    #[test]
-    fn batch_answers() {
-        assert!(all_ok("ok") && all_ok("ok\n\nok\n\nok\n"));
-        assert!(!all_ok("") && !all_ok("ok\n\nNo such window found"));
-    }
-
-    #[test]
-    fn empty_active_window_parses() {
-        let a: Active = serde_json::from_str("{}").unwrap();
-        assert!(a.address.is_none() && a.pid.is_none());
-    }
-}

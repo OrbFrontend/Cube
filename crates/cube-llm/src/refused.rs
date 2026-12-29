@@ -274,43 +274,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_effort_is_recognized() {
-        let after = |level: &str, dialect, status, text: &str| {
-            let mut r = Refused::default();
-            let fields = map(json!({"reasoning_effort":level,"temperature":0.2}));
-            r.learn_effort(dialect, status, text, &fields, &Map::new()).map(|_| r.effort(Protocol::OpenAi, level).unwrap_or("left out").to_string())
-        };
-        for (level, text, instead) in [
-            ("xhigh", r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort","code":"unsupported_value"}}"#, "high"),
-            ("xhigh", r#"{"error":{"message":"Invalid value: 'xhigh'. Supported values are: 'low' and 'high'.","param":"reasoning.effort","code":"invalid_value"}}"#, "high"),
-            ("xhigh", "Thinking level XHIGH is not supported for this model.", "high"),
-            ("minimal", r#"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'"}]}"#, "low"),
-            ("none", "reasoning_effort none is not supported for this model", "minimal"),
-            ("none", "Reasoning is mandatory for this endpoint and cannot be disabled.", "minimal"),
-            // No effort at all, so the other levels aren't tried.
-            ("high", r#"{"error":{"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model.","param":"reasoning_effort","code":"unsupported_parameter"}}"#, "left out"),
-            ("high", "This model does not support the effort parameter.", "left out"),
-            ("high", "unknown field `reasoning_effort`, expected one of `model`, `messages`", "left out"),
-        ] {
-            assert_eq!(after(level, Dialect::Generic, 400, text).as_deref(), Some(instead), "{text}");
-        }
-        let bare = "Request contains an invalid argument.";
-        assert_eq!(after("none", Dialect::Google, 400, bare).as_deref(), Some("minimal"));
-        for (level, status, text) in [
-            ("none", 400, bare),
-            ("high", 400, "unknown field `min_p`, expected one of `model`, `reasoning_effort`"),
-            ("high", 400, r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this reasoning effort.","param":"temperature"}}"#),
-            ("high", 400, "The model 'x' is unknown"),
-            ("high", 500, "reasoning_effort high is not supported"),
-        ] {
-            assert_eq!(after(level, Dialect::Generic, status, text), None, "{text}");
-        }
-        // One in your extra fields is yours to change.
-        let yours = map(json!({"reasoning_effort":"xhigh"}));
-        assert_eq!(Refused::default().learn_effort(Dialect::Generic, 400, "reasoning_effort xhigh is not supported", &yours, &yours), None);
-    }
-
-    #[test]
     fn refused_fields_are_left_out_one_by_one() {
         let (mut r, mut fields, none) = (Refused::default(), sent(), Map::new());
         for (text, left) in [

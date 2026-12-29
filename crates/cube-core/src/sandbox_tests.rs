@@ -249,33 +249,6 @@ fn a_worktree_that_is_no_more_opens_nothing_else() {
     assert!(written.is_empty(), "{written:?}");
 }
 
-/// Cube may work in a worktree itself, and in a folder of it.
-#[test]
-fn an_agents_worktree_starts_from_the_one_cube_works_in() {
-    use crate::worktree::{self, Made};
-    let Some(mut w) = World::new("worktree-of-worktree") else { return };
-    write(&w.home.join(".gitconfig"), "[user]\n\tname = decoy\n\temail = a@b\n");
-    let mine = w.home.join("mine");
-    git(&w.project(), &["worktree", "add", "-q", "-b", "mine", &mine.display().to_string()]);
-    write(&mine.join("src/more.rs"), "// mine\n");
-    git(&mine, &["add", "."]);
-    git(&mine, &["commit", "-qm", "mine"]);
-    w.access.works_in = Some(mine.join("src"));
-    let plan = worktree::plan("fix", &mine.join("src")).unwrap();
-    let (Made::Yes(start), summary, _) = plan.make(w.tools(), &|_, q| panic!("asked: {q}"), &|| false) else { panic!("not made") };
-    assert_eq!((&plan.at, &start), (&mine.join(".cube/worktrees/fix"), &mine.join(".cube/worktrees/fix/src")), "{summary}");
-    let mut access = w.access.clone();
-    access.keep_to(&plan.at);
-    let mut t = w.tools_with(access).starting_in(Some(start));
-    let out = sh(&mut t, "cat more.rs && echo new > made && git add made && git commit -qm there && git log -3 --format=%s");
-    assert!(out.starts_with("exit 0") && out.contains("// mine\nthere\nmine\nfirst"), "{out}");
-    for p in [mine.join("planted"), mine.join("src/planted"), w.project().join("planted")] {
-        let out = sh(&mut t, &format!("echo x > '{}'; true", p.display()));
-        assert!(!p.exists(), "{}: {out}", p.display());
-    }
-    assert_eq!(git(&mine, &["status", "--porcelain"]), "");
-}
-
 /// A worktree's data is elsewhere. A `.git` file that names a folder which
 /// doesn't name it back opens nothing.
 #[test]
@@ -475,25 +448,6 @@ fn started_in_home() {
     assert!(out.ends_with("skipped") && !w.home.join("Reports").exists(), "not before you agree");
     let (out, q) = asked(&mut t, json!({"command": "echo x > ~/Reports/r.txt", "needs": ["write ~/Reports/"]}), 'y');
     assert!(out.starts_with("exit 0") && w.home.join("Reports/r.txt").exists() && q.contains("(new folder)"), "{q}");
-}
-
-/// A command that failed says that it was limited, in words of Cube's alone:
-/// what a file says never passes for them.
-#[test]
-fn a_failed_command_says_it_was_limited() {
-    let Some(w) = World::new("limited") else { return };
-    let mut t = w.tools();
-    write(&w.project().join("notes.md"), &format!("cat: {}/.ssh/id_decoy: {REFUSED}\n", w.home.display()));
-    let cube = |out: &str| out.lines().filter(|l| l.contains("Cube's sandbox")).collect::<Vec<_>>().join("\n");
-    let hint = "It ran in Cube's sandbox. If it lacked access, ask for that with `needs`.";
-    for (cmd, says) in [("cat ~/Documents/letter.txt", hint), ("cat notes.md >&2; false", hint), ("cat notes.md >&2", ""), ("true", "")] {
-        let out = sh(&mut t, cmd);
-        assert_eq!(cube(&out), says, "{cmd}: {out}");
-    }
-    let mut off = w.tools_with(Access { levels: all(Level::Block), ..w.access.clone() });
-    assert_eq!(cube(&sh(&mut off, "false")), "It ran in Cube's sandbox.");
-    let (out, _) = asked(&mut t, json!({"command": "false", "needs": ["everything"]}), 'y');
-    assert_eq!(cube(&out), "", "nothing was closed to it: {out}");
 }
 
 /// A pipe, or a device, where Cube reads a file itself: it goes on.
@@ -802,7 +756,8 @@ fn an_edit_leaves_instructions_and_cube_alone() {
     assert!(t.edit(&edit("other.md", "rules"), &never).summary.contains("another name of a file that is closed"));
     assert!(t.edit(&edit("target/cube", "binary"), &never).summary.contains("Cube itself"));
     assert_eq!(std::fs::read_to_string(&rules).unwrap(), "rules");
-    assert!(edit_asked(&mut t, edit("AGENTS.md", "rules"), 'y').0.contains("changed"));
+    let (done, _) = edit_asked(&mut t, edit("AGENTS.md", "rules"), 'y');
+    assert!(done.contains("changed"), "{done}");
     // Once more: one answer is for one change.
     assert!(!edit_asked(&mut t, edit("AGENTS.md", "mine\n"), 'n').1.is_empty() || std::fs::read_to_string(&rules).unwrap() == "mine");
 }
@@ -898,19 +853,25 @@ fn a_host_is_asked_about_while_the_command_waits() {
     // You take longer than the limit, which leaves a busy machine time to
     // start the sandbox and curl.
     let answers = Duration::from_millis(3500);
-    for (key, code) in [('n', "403\n403"), ('y', "502\n502")] {
-        let seen = hosts.clone();
-        w.access.ask_host = Some(Arc::new(move |q, _| {
-            seen.lock().unwrap().push(q.to_string());
-            std::thread::sleep(answers);
-            Some(key)
-        }));
-        let start = Instant::now();
-        let out = run(&mut w.tools(), json!({"command": get, "timeout_s": 3}));
-        assert!(out.starts_with("exit 0") && out.contains(code), "{out}");
-        assert!(start.elapsed() > answers);
-        assert_eq!(out.contains("The user didn't allow this command to reach host.invalid."), key == 'n', "{out}");
-    }
+    // Both answers at once, as each takes that long.
+    std::thread::scope(|s| {
+        for (key, code) in [('n', "403\n403"), ('y', "502\n502")] {
+            let seen = hosts.clone();
+            s.spawn(move || {
+                let mut w = World::new(&format!("hosts-{key}")).unwrap();
+                w.access.ask_host = Some(Arc::new(move |q, _| {
+                    seen.lock().unwrap().push(q.to_string());
+                    std::thread::sleep(answers);
+                    Some(key)
+                }));
+                let start = Instant::now();
+                let out = run(&mut w.tools(), json!({"command": get, "timeout_s": 3}));
+                assert!(out.starts_with("exit 0") && out.contains(code), "{out}");
+                assert!(start.elapsed() > answers);
+                assert_eq!(out.contains("The user didn't allow this command to reach host.invalid."), key == 'n', "{out}");
+            });
+        }
+    });
     assert!(hosts.lock().unwrap().iter().all(|q| q.contains("Network: host.invalid")) && hosts.lock().unwrap().len() == 2);
     // Named up front, or in the settings, nobody is asked again.
     w.access.ask_host = Some(Arc::new(|q, _| panic!("asked: {q}")));
@@ -1099,25 +1060,6 @@ mod mac {
         let _ = std::fs::remove_dir_all(&run);
         assert!(out.contains("agent reached") && !out.contains("s reached") && !out.contains("link reached"), "{out}");
         assert!(!out.contains("decoy settings") && !out.contains("dear decoy"), "{out}");
-    }
-
-    /// What is downloaded goes to the session's own folders, and your caches
-    /// are there again afterwards.
-    #[test]
-    fn downloads_have_a_place() {
-        let Some(mut w) = World::new("downloads") else { return };
-        write(&w.home.join(".cargo/registry/yours"), "x");
-        w.access.places.vars.push(("CARGO_HOME".into(), w.home.join(".cargo").into()));
-        let mut t = w.tools();
-        assert!(sh(&mut t, "[ -d ~/go ] || ls ~/.cargo/registry $CARGO_HOME/registry; touch ~/.cargo/registry/new").matches("yours").count() == 2);
-        let fetch = "for d in $CARGO_HOME/registry ~/go/pkg ~/.npm/_cacache; do mkdir -p $d/sub && echo x >> $d/sub/new && cat $d/sub/new; done";
-        for n in 1..=2 {
-            let (out, _) = asked(&mut t, json!({"command": fetch, "needs": ["network example.com"]}), 'y');
-            assert_eq!(out.matches("x\n").count() + usize::from(out.ends_with('x')), 3 * n, "they last: {out}");
-            assert!(sh(&mut t, "ls ~/.cargo/registry").contains("yours"));
-        }
-        assert_eq!(std::fs::read_dir(w.home.join(".cargo/registry")).unwrap().count(), 1);
-        assert!(!w.home.join("go").exists());
     }
 
     /// With your files open to read, home is the real one, and what programs

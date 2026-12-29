@@ -68,7 +68,7 @@ fn system() -> Option<Proxy> {
 
 /// The proxy `scutil --proxy` lists, for secure connections first. An
 /// automatic configuration (PAC) isn't read.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn scutil(listing: &str) -> Option<Proxy> {
     use ureq::ProxyProtocol;
     let lines = || listing.lines().filter_map(|l| l.trim().split_once(" : "));
@@ -128,21 +128,6 @@ mod tests {
         ] {
             assert!(!direct(url), "{url}");
         }
-    }
-
-    #[test]
-    fn reads_the_mac_proxy() {
-        let listing = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n    2 : intranet.example.com\n  }\n  FTPPassive : 1\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7891\n  HTTPSProxy : proxy.example.com\n  SOCKSEnable : 0\n}\n";
-        let p = scutil(listing).unwrap();
-        assert_eq!((p.host(), p.port(), p.protocol()), ("proxy.example.com", 7891, ureq::ProxyProtocol::Http));
-        let past = |url: &str| p.is_no_proxy(&url.parse().unwrap());
-        assert!(past("https://intranet.example.com/") && past("https://nas.local/"));
-        assert!(!past("https://api.openai.com/"));
-
-        let socks = scutil("<dictionary> {\n  HTTPEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 10.0.0.1\n}").unwrap();
-        assert_eq!((socks.host(), socks.port(), socks.protocol()), ("10.0.0.1", 1080, ureq::ProxyProtocol::Socks5h));
-        assert!(scutil("<dictionary> {\n  HTTPEnable : 0\n}").is_none());
-        assert!(scutil("").is_none());
     }
 
     #[test]

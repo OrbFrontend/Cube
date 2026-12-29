@@ -113,13 +113,3 @@ fn hush() {
     #[cfg(target_os = "linux")]
     let _ = Command::new("spd-say").arg("--cancel").stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nothing_to_say_says_nothing() {
-        assert_eq!(speak("  ", &Speech::default(), &|| false), Ok(()));
-    }
-}

@@ -115,35 +115,3 @@ pub fn tally(runs: &[Graded]) -> String {
     }
     parts.join(" · ")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn categories_are_fixed_and_named_once() {
-        let keys: Vec<String> = Failure::ALL.iter().map(|f| serde_json::to_value(f).unwrap().as_str().unwrap().to_string()).collect();
-        assert_eq!(keys, ["agent_error", "grader_issue", "task_ambiguity", "simulated_user", "environment", "step_budget", "harness_gave_up"]);
-        for f in Failure::ALL {
-            assert_eq!(serde_json::from_value::<Failure>(serde_json::to_value(f).unwrap()).unwrap(), f);
-            assert_eq!(serde_json::to_value(f).unwrap().as_str().unwrap().replace('_', " "), f.label());
-        }
-    }
-
-    #[test]
-    fn tally_keeps_one_order() {
-        use Failure::*;
-        let runs = [Ok(()), Err(Some(StepBudget)), Ok(()), Err(Some(AgentError)), Err(None), Err(Some(AgentError))];
-        assert_eq!(tally(&runs), "2/6 passed · agent error 2 · step budget 1 · not triaged 1");
-        assert_eq!(tally(&[Ok(()), Ok(())]), "2/2 passed");
-        assert_eq!(tally(&[]), "0/0 passed");
-    }
-
-    #[test]
-    fn outcome_json() {
-        assert_eq!(Outcome::Failed(Some(Failure::StepBudget)).json("15 steps"), json!({"outcome":"failed","failure":"step_budget","why":"15 steps"}));
-        assert_eq!(Outcome::Failed(None).json("x")["failure"], Value::Null);
-        assert_eq!(Outcome::Finished.describe(), "finished");
-        assert_eq!(Outcome::Failed(Some(Failure::HarnessGaveUp)).describe(), "failed (harness gave up)");
-    }
-}

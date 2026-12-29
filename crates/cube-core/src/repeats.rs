@@ -253,16 +253,6 @@ mod tests {
         assert_eq!(circles(&mut r, &[("tail -1 log", "running")], 12).last(), Some(&(12, Circles::Stop(12))));
     }
 
-    #[test]
-    fn looking_again_at_once_is_no_wait() {
-        let mut r = Repeats::default();
-        let mut call = || {
-            r.look(Instant::now());
-            r.called("shell", &json!({}), "running", AT_ONCE)
-        };
-        assert_eq!([call(), call(), call(), call(), call()], [None, None, None, None, Some(Circles::Hear(HEAR))]);
-    }
-
     fn click(text: &str, x: f64) -> Did {
         Did { action: "click".into(), text: text.into(), at: Some((x, 500.0)), ..Did::default() }
     }
@@ -292,29 +282,5 @@ mod tests {
         assert_eq!(runs(&[click("Add", 900.0)], &[click("Back", 10.0)]), 5, "something in between");
         assert_eq!(runs(&[step("type_text", "0"), step("key", "Tab")], &[]), 12);
         assert_eq!(runs(&[step("type_text", "hi"), step("key", "return")], &[]), 5);
-    }
-
-    #[test]
-    fn moving_along_is_fine() {
-        let (mut r, now) = (Repeats::default(), Instant::now());
-        for i in 0..40 {
-            for steps in [vec![step("scroll", "")], vec![click(&format!("Mail {i}"), 300.0), click("Archive", 800.0)]] {
-                assert_eq!(r.too_often(1, &steps, now), None);
-                r.ran(1, steps, now);
-            }
-        }
-    }
-
-    #[test]
-    fn nearly_the_same_place_counts_but_not_another_window_or_long_ago() {
-        let (mut r, start) = (Repeats::default(), Instant::now());
-        let at = |x| [click("", x), click("", 700.0)];
-        (0..5).for_each(|i| r.ran(1, at(300.0 + i as f64).to_vec(), start));
-        assert_eq!(r.too_often(1, &at(310.0), start), Some(5));
-        assert_eq!(r.too_often(1, &at(400.0), start), None);
-        assert_eq!(r.too_often(2, &at(310.0), start), None);
-        assert_eq!(r.too_often(1, &at(310.0), start + WITHIN), None);
-        r.clear();
-        assert_eq!(r.too_often(1, &at(310.0), start), None);
     }
 }

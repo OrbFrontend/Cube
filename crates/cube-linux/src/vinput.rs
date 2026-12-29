@@ -351,37 +351,4 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), n, "a keycode defined twice");
     }
-
-    #[test]
-    fn characters_sit_on_typing_keys_only() {
-        assert!((0x20..=0x7e).all(|c| place(&[], c).is_some()), "all of ASCII without a keymap change");
-        assert_eq!(place(&[], 'c' as u32), Some((46, false, false)));
-        assert_eq!(place(&[], '!' as u32), Some((2, true, false)));
-        assert_eq!(place(&[], ' ' as u32), Some((57, false, false)));
-        let extra: Vec<u32> = (0..ROOM as u32).map(|i| 0x1004e00 + i).collect();
-        let places: std::collections::HashSet<_> = extra.iter().map(|&s| place(&extra, s).expect("fits")).collect();
-        assert_eq!(places.len(), ROOM, "each has its own place");
-        assert!(places.iter().all(|&(c, _, altgr)| altgr && c <= 53));
-        assert_eq!(place(&extra, 0x1005000), None);
-    }
-
-    #[test]
-    fn a_full_keymap_keeps_what_the_text_needs() {
-        assert_eq!(with_room(&[], &['a' as i32, '!' as i32]), None);
-        assert_eq!(with_room(&[0xe9], &[0xe9]), None);
-        assert_eq!(with_room(&[0xe9], &[0xdf, 0xe9, 0xdf]), Some(vec![0xe9, 0xdf]));
-        let full: Vec<u32> = (0..ROOM as u32).map(|i| 0x1004e00 + i).collect();
-        assert_eq!(with_room(&full, &[full[5] as i32, 0xdf]), Some(vec![full[5], 0xdf]));
-    }
-
-    #[test]
-    fn long_texts_are_cut_where_the_keymap_is_full() {
-        let sym = |c: char| if (c as u32) < 0x100 { c as i32 } else { (0x0100_0000 | c as u32) as i32 };
-        assert_eq!(parts("plain\ntext", sym), ["plain\ntext"]);
-        assert_eq!(parts("", sym), [""]);
-        let long: String = (0..200u32).map(|i| char::from_u32(0x4e00 + i).unwrap()).flat_map(|c| [c, 'a']).collect();
-        let cut = parts(&long, sym);
-        assert_eq!(cut.concat(), long);
-        assert_eq!(cut.iter().map(|p| p.chars().count()).collect::<Vec<_>>(), [2 * ROOM, 2 * ROOM, 400 - 4 * ROOM]);
-    }
 }

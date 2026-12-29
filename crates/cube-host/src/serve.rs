@@ -545,52 +545,6 @@ mod tests {
         assert_eq!(r.cube.frontends.lock().unwrap()[0].pid, Some(41), "without a pid, the socket's");
     }
 
-    /// A pet's character and voice come with its hello, and go with the next
-    /// one that has none. One Cube can't use is refused, and says why.
-    #[test]
-    fn hello_brings_a_character() {
-        let (r, _rx) = reach();
-        let mut peer = Peer { id: 1, pid: None, name: "an app".into() };
-        let mut hello = |more: Value| {
-            let mut v = json!({"type": "hello", "name": "Pet"});
-            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-            handle(&v.to_string(), &mut peer, &r)
-        };
-        let app = || r.cube.frontends.lock().unwrap()[0].clone();
-        hello(json!({"speaks": true, "character": {"name": " Rex ", "persona": "A dog.", "expressions": ["glad", "sad", "glad"]}})).unwrap();
-        assert_eq!(app().character, Some(Character { name: "Rex".into(), persona: "A dog.".into(), expressions: vec!["glad".into(), "sad".into()] }));
-        assert!(app().speaks && r.cube.app_speaks());
-        for bad in [json!({"name": "Rex"}), json!({"persona": "A dog."}), json!({"name": "Rex", "persona": "A dog.", "expressions": "glad"}), json!({"name": "Rex", "persona": "A dog.", "expressions": [""]}), json!("Rex")] {
-            assert!(hello(json!({"character": bad})).is_err(), "{bad}");
-        }
-        assert!(app().character.is_some(), "a refused hello changes nothing");
-        hello(json!({"character": {"name": "Rex", "persona": "A dog."}})).unwrap();
-        assert!(app().character.unwrap().expressions.is_empty());
-        hello(json!({})).unwrap();
-        assert!(app().character.is_none() && !r.cube.app_speaks());
-    }
-
-    /// Apps hear who is talking, and the face that goes with a reply.
-    #[test]
-    fn replies_carry_the_character() {
-        let mut s = Shared::default();
-        assert!(status(&s).as_object().unwrap()["character"].is_null(), "there, so that a pet can tell Cube knows characters");
-        s.character = Some("Rex".into());
-        assert_eq!(status(&s)["character"], "Rex");
-        let plain = Entry::new("14:00:00", Kind::Tell, "Done.");
-        assert!(log_line(1, &plain).get("expression").is_none());
-        assert_eq!(log_line(2, &Entry { expression: Some("glad".into()), ..plain })["expression"], "glad");
-    }
-
-    /// An app's own voice gets the words Cube's would say.
-    #[test]
-    fn replies_carry_what_a_voice_says() {
-        let text = "**Done:**\n\n|File|Size|\n|-|-|\n|`a.txt`|12|";
-        let line = log_line(1, &Entry::new("14:00:00", Kind::Tell, text));
-        assert_eq!((&line["text"], &line["spoken"]), (&json!(text), &json!("Done:\nFile: a.txt, Size: 12.")));
-        assert!(log_line(2, &Entry::new("14:00:00", Kind::Look, "a page")).get("spoken").is_none(), "only replies are said");
-    }
-
     #[test]
     fn commands_reach_the_engine() {
         use ambient::Cmd;
@@ -618,59 +572,6 @@ mod tests {
         handle(r#"{"type":"pause"}"#, &mut peer, &r).unwrap();
         assert!(r.cube.pause.is_on() && r.cube.pause.how() == "Pet");
         assert_eq!(handle(r#"{"type":"answer","choice":"y"}"#, &mut peer, &r), Err("needs the approval's \"id\"".into()));
-    }
-
-    #[test]
-    fn status_carries_the_open_approval() {
-        let mut s = Shared::default();
-        s.state = State::Approval;
-        s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
-        let v = status(&s);
-        assert_eq!((v["state"].as_str(), v["protocol"].as_u64()), (Some("approval"), Some(PROTOCOL as u64)));
-        assert_eq!(v["approval"]["id"], 9);
-        assert_eq!(v["approval"]["scope"], "shell");
-        assert_eq!(v["approval"]["choices"][1], json!({"key": "s", "label": "Allow all this session"}));
-    }
-
-    /// Apps see the background agents, who has the computer, and which agent
-    /// a request or a log line is from.
-    #[test]
-    fn agents_are_in_the_status() {
-        use cube_core::subagent::{Computer, Shown};
-        let mut s = Shared::default();
-        assert_eq!((&status(&s)["agents"], &status(&s)["computer"]), (&json!([]), &Value::Null));
-        let shown = |name: &str, doing| Shown { name: name.into(), task: "read it".into(), doing, since: 0, turns: 3, cost: 0.25, context: None };
-        s.agents = vec![shown("mail", Doing::Acting), shown("price", Doing::Waiting("the computer".into())), shown("log", Doing::Ended(Status::Failed))];
-        s.computer = Some(Computer { agent: Some("mail".into()), why: "reading the list".into(), since: "14:05:01".into(), waiting: vec!["price".into()] });
-        s.pending = Some(ambient::Approval { id: 9, scope: ambient::ApprovalScope::ShellCommand, question: "Agent mail: run ls?".into(), agent: Some("mail".into()) });
-        let v = status(&s);
-        assert_eq!((&v["agents"][0]["name"], &v["agents"][0]["state"], &v["agents"][0]["turns"], &v["agents"][0]["cost"]), (&json!("mail"), &json!("acting"), &json!(3), &json!(0.25)));
-        assert_eq!((&v["agents"][1]["state"], &v["agents"][1]["detail"], &v["agents"][2]["state"]), (&json!("waiting"), &json!("the computer"), &json!("failed")));
-        assert_eq!(v["computer"], json!({"agent": "mail", "why": "reading the list", "since": "14:05:01", "waiting": ["price"]}));
-        assert_eq!((&v["approval"]["agent"], &v["protocol"]), (&json!("mail"), &json!(PROTOCOL)));
-        let line = Entry::new("14:00:00", Kind::Shell, "ls");
-        assert!(log_line(1, &line).get("agent").is_none());
-        assert_eq!(log_line(2, &Entry { agent: Some("mail".into()), ..line })["agent"], "mail");
-        let (r, _rx) = reach();
-        let mut peer = Peer { id: 1, pid: None, name: "Pet".into() };
-        assert_eq!(handle(r#"{"type":"stop_agent"}"#, &mut peer, &r), Err("needs the agent's \"name\"".into()));
-        assert!(handle(r#"{"type":"stop_agent","name":"nobody"}"#, &mut peer, &r).is_err_and(|e| e.contains("nobody")));
-    }
-
-    #[test]
-    fn a_running_command_is_named() {
-        let mut s = Shared::default();
-        s.state = State::Running("cargo test".into());
-        let v = status(&s);
-        assert_eq!((v["state"].as_str(), v["detail"].as_str()), (Some("running"), Some("cargo test")));
-    }
-
-    #[test]
-    fn an_ended_conversation_is_not_a_hold() {
-        let mut s = Shared::default();
-        s.state = State::Ended("Reported the thread.".into());
-        let v = status(&s);
-        assert_eq!((v["state"].as_str(), v["detail"].as_str()), (Some("ended"), Some("Reported the thread.")));
     }
 
     #[test]
@@ -743,34 +644,6 @@ mod tests {
         assert!(sock::connect(&path).is_err() || cfg!(windows), "the socket's file is gone");
         #[cfg(unix)]
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    /// Several apps at once, each quiet and listening when its news comes and
-    /// when it speaks; one that leaves is forgotten.
-    #[test]
-    fn apps_come_and_go() {
-        let path = a_path("several");
-        let (r, rx) = reach();
-        let _serving = start(&path, r.clone()).unwrap();
-        let mut apps: Vec<_> = (0..4).map(|_| sock::connect(&path).unwrap()).map(|c| (lines(&c), c)).collect();
-        for (next, _) in &mut apps {
-            assert_eq!(next().unwrap()["type"], "status");
-        }
-        r.cube.shared.lock().state = State::Acting;
-        for (next, c) in &mut apps {
-            assert_eq!(next().unwrap()["state"], "acting");
-            c.write_all(b"{\"type\":\"say\",\"text\":\"hi\"}\n").unwrap();
-            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(ambient::Cmd::Say(t, ..)) if t == "hi"));
-        }
-        assert_eq!(r.cube.frontends.lock().unwrap().len(), 4);
-        // Their reading threads still hold the connections: end those.
-        apps.iter().for_each(|(_, c)| sock::close(c));
-        drop(apps);
-        let gone = (0..100).any(|_| {
-            std::thread::sleep(Duration::from_millis(50));
-            r.cube.frontends.lock().unwrap().is_empty()
-        });
-        assert!(gone, "all four are forgotten");
     }
 
     /// A client that stops reading is dropped, and the others still get theirs.

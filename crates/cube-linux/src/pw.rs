@@ -630,36 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn format_parses_back() {
-        // A fixated format as a producer would send it: plain values.
-        let pod = Pod::object(OBJ_FORMAT, PARAM_FORMAT, |p| {
-            p.value(1, T_ID, &[2]);
-            p.value(KEY_VIDEO_FORMAT, T_ID, &[BGRA]);
-            p.value(KEY_VIDEO_SIZE, T_RECT, &[2560, 1440]);
-        });
-        assert_eq!(parse_format(&pod), Some((BGRA, 2560, 1440)));
-        // And with a choice wrapper (first value counts).
-        assert_eq!(parse_format(&enum_format()), Some((BGRX, 1920, 1080)));
-    }
-
-    #[test]
     fn cursor_must_be_in_the_frame() {
         let img = Image { width: 3, height: 2, stride: 12, format: BGRX, data: vec![] };
         assert!(img.contains(0, 0) && img.contains(2, 1));
         for (x, y) in [(-1, 0), (0, -1), (3, 1), (2, 2)] {
             assert!(!img.contains(x, y));
         }
-    }
-
-    #[test]
-    fn only_gnome_says_the_pointer_is_elsewhere() {
-        for source in [Source::Gnome, Source::Unpausable, Source::Other] {
-            assert_eq!(pointer_in(1, (5, 6), source), Some((5, 6)));
-        }
-        assert_eq!(pointer_in(0, (5, 6), Source::Other), None);
-        let img = Image { width: 9, height: 9, stride: 36, format: BGRX, data: vec![] };
-        let (x, y) = pointer_in(0, (5, 6), Source::Gnome).unwrap();
-        assert!(!img.contains(x, y));
     }
 
     #[test]

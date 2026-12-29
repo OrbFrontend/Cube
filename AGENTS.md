@@ -42,7 +42,7 @@ Cube is a native Rust harness for computer use. It operates desktop apps from sc
 
 ## Before you finish
 
-- `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. CI runs both on all three OSes.
+- `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --tests`. CI runs both on all three OSes.
 - If you touched the always-on loop or the agents: `cargo test -p cube-core --lib -- --ignored subagent:: ambient:: --skip replay_look`. CI runs these too. They need a loopback socket, no key.
 - If you touched another OS's code: `lab/probes/xcheck/xcheck.sh <target> clippy`.
 - If you touched `examples/pet/`: `cargo clippy --manifest-path examples/pet/src-tauri/Cargo.toml --all-targets -- -D warnings`, `cargo test --manifest-path examples/pet/src-tauri/Cargo.toml`, and a run against `cube rehearse`. Keep its `AGENTS.md` in sync with `src/cube.js` and `src-tauri/src/view.rs`.

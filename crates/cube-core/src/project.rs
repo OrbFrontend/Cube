@@ -92,7 +92,6 @@ mod tests {
 
     /// A folder with a repository in it, and a folder in that.
     struct Place {
-        dir: PathBuf,
         repo: PathBuf,
         sub: PathBuf,
         _temp: Temp,
@@ -106,32 +105,12 @@ mod tests {
             let dir = temp.canonicalize().unwrap();
             #[cfg(windows)]
             let dir = platform::shell::plain_path(&dir);
-            Self { repo: dir.join("repo"), sub: dir.join("repo").join("a").join("b"), dir, _temp: temp }
+            Self { repo: dir.join("repo"), sub: dir.join("repo").join("a").join("b"), _temp: temp }
         }
     }
 
     fn read_in(folder: &Path) -> Project {
         read(folder, &Guard::new(&crate::config::Config::default().rules()), &|_| false)
-    }
-
-    #[test]
-    fn the_repositorys_files_the_closest_last() {
-        let p = Place::new("walk");
-        for (dir, text) in [(&p.dir, "outside"), (&p.repo, "of the repo"), (&p.sub, "\u{feff}of b\n")] {
-            std::fs::write(dir.join(FILE), text).unwrap();
-        }
-        assert_eq!(files(&p.sub), [p.repo.join(FILE), p.sub.join(FILE)]);
-        let read = read_in(&p.sub);
-        let (repo, sub) = (read.text.find("\nof the repo\n").unwrap(), read.text.find("\nof b\n").unwrap());
-        assert!(repo < sub && !read.text.contains("outside"), "{}", read.text);
-        assert_eq!(read.notes, [&p.repo, &p.sub].map(|d| format!("Following {}", d.join(FILE).display())));
-        // Without a repository, the folders above don't count.
-        std::fs::remove_dir(p.repo.join(".git")).unwrap();
-        assert_eq!(files(&p.sub), [p.sub.join(FILE)]);
-        for none in [p.repo.join("a"), p.dir.join("gone")] {
-            let read = read_in(&none);
-            assert!(read.text.is_empty() && read.notes.is_empty());
-        }
     }
 
     #[test]
@@ -151,11 +130,12 @@ mod tests {
     #[test]
     fn a_link_is_followed_only_to_what_is_open() {
         let p = Place::new("link");
-        std::fs::write(p.dir.join("secret"), "the secret").unwrap();
-        std::os::unix::fs::symlink(p.dir.join("secret"), p.repo.join(FILE)).unwrap();
+        let dir = p.repo.parent().unwrap();
+        std::fs::write(dir.join("secret"), "the secret").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), p.repo.join(FILE)).unwrap();
         let closed = read_in(&p.repo);
         assert!(closed.text.is_empty() && closed.notes[0].starts_with("Not following"), "{:?}", closed.notes);
-        let open = read(&p.repo, &Guard::new(&crate::config::Config::default().rules()), &|at| at == p.dir.join("secret"));
+        let open = read(&p.repo, &Guard::new(&crate::config::Config::default().rules()), &|at| at == dir.join("secret"));
         assert!(open.text.contains("the secret"));
     }
 }

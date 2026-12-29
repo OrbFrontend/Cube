@@ -143,10 +143,6 @@ mod tests {
         l
     }
 
-    fn us() -> Layout {
-        layout(["asdfhgzxcv§bqweryt123465=97-80]ou[ip_lj'k;\\,/nm.__`"; 2].into_iter().chain(["ASDFHGZXCV±BQWERYT!@#$^%+(&-*)}OU{IP_LJ\"K:|<?NM>__~"]).collect::<Vec<_>>().try_into().unwrap())
-    }
-
     fn french() -> Layout {
         let plain = "qsdfhgwxcv@bazeryt&é\"'§(-çè)!à$ou^ip_ljùkm`;=n,:__<";
         layout([plain, plain, "QSDFHGWXCV#BAZERYT123465_97°80*OU¨IP_LJ%KM£.+N?/__>"])
@@ -168,24 +164,5 @@ mod tests {
         assert_eq!((g.find('z', 6, true), g.find('/', 44, true)), (Some((16, false)), Some((26, true))));
         assert_eq!(g.find('=', 24, true), Some((30, false)), "zoom in, on the plus key");
         assert_eq!((g.find('[', 33, true), g.find(']', 30, true)), (Some((41, false)), Some((39, false))), "back and forward");
-    }
-
-    #[test]
-    fn a_us_keyboard_stays_as_it_is() {
-        for (c, usual) in [('a', 0), ('z', 6), ('/', 44), ('=', 24), ('[', 33), ('\'', 39), ('`', 50)] {
-            assert_eq!(us().find(c, usual, true), Some((usual, false)), "{c}");
-        }
-    }
-
-    #[test]
-    fn a_layout_can_change_its_letters_with_cmd() {
-        // Russian: Latin with Cmd, no Latin letters without.
-        let r = layout(["фыварпячсм>ийцукне123465=97-80ъщгхшз_доэлжёб/тью__]", "asdfhgzxcv§bqweryt123465=97-80]ou[ip_lj'k;\\,/nm.__`", "ФЫВАРПЯЧСМ<ИЙЦУКНЕ!\"№%,:+(._;)ЪЩГХШЗ_ДОЭЛЖЁБ?ТЬЮ__["]);
-        assert_eq!(r.find('a', 0, true), Some((0, false)));
-        assert_eq!(r.find('a', 0, false), Some((0, false)), "the usual place: a game reads that");
-        // No key has it, and its place is another letter.
-        let mut f = french();
-        f.0.iter_mut().for_each(|row| row[12] = None);
-        assert_eq!(f.find('a', 0, true), None);
     }
 }

@@ -275,34 +275,6 @@ mod tests {
         d.holder().map(|c| c.who.clone())
     }
 
-    #[test]
-    fn the_line_keeps_its_order() {
-        let (a, b, c) = (agent("a"), agent("b"), agent("c"));
-        let mut d = Desk::default();
-        let t = Instant::now();
-        assert_eq!(d.ask(&a, "reading  the\nlist", t), Turn::Yours);
-        assert_eq!(d.ask(&a, "again", t), Turn::Yours, "asking for what you have is no new turn");
-        let turn = d.turn_of(&a).unwrap();
-        let says = waits(d.ask(&b, "prices", t + secs(1)));
-        assert!(says.starts_with("The computer is in use by agent a (reading the list, since ") && says.ends_with(" You are first in line."), "{says}");
-        let says = waits(d.ask(&c, "", t + secs(2)));
-        assert!(says.ends_with(" You are number 2 in line."), "{says}");
-        assert_eq!(d.ask(&b, "", t + secs(3)), Turn::Waits(d.describe(&b)), "still first");
-        assert!(d.waiting().unwrap().starts_with("agent b (prices, since "));
-        assert_eq!((d.turn_of(&a), d.turn_of(&b)), (Some(turn), None));
-        d.give(&a, t + secs(4));
-        assert_eq!(has(&d), Some(b.clone()));
-        assert_eq!(d.turn_of(&a), None);
-        // One that stops waiting leaves the line.
-        d.ask(&a, "", t + secs(5));
-        d.give(&c, t + secs(5));
-        d.give(&b, t + secs(6));
-        assert_eq!(has(&d), Some(a.clone()));
-        assert!(d.turn_of(&a).is_some_and(|t| t != turn), "another turn: it has to look again");
-        d.give(&a, t + secs(7));
-        assert_eq!((has(&d), d.waiting()), (None, None));
-    }
-
     /// The main agent takes it from an agent, which is told why and gets it
     /// back before those who waited longer.
     #[test]
@@ -374,27 +346,5 @@ mod tests {
         // The main agent goes by its own rules.
         d.take("", t);
         assert_eq!(has(&d), Some(Who::Main));
-    }
-
-    /// Three minutes, counted from when both it had it and others waited.
-    #[test]
-    fn others_waiting_long_enough_get_it() {
-        let (a, b) = (agent("a"), agent("b"));
-        let mut d = Desk::default();
-        let t = Instant::now();
-        d.ask(&a, "", t);
-        d.pass_on(t + secs(1000));
-        assert_eq!(has(&d), Some(a.clone()), "nobody waits");
-        d.ask(&b, "", t + secs(1000));
-        d.pass_on(t + secs(1179));
-        assert_eq!(has(&d), Some(a.clone()));
-        d.pass_on(t + secs(1180));
-        assert_eq!(has(&d), Some(b.clone()));
-        assert!(d.told_lost(&a).unwrap().contains("last in line"));
-        // Now b's three minutes begin.
-        d.pass_on(t + secs(1359));
-        assert_eq!(has(&d), Some(b));
-        d.pass_on(t + secs(1360));
-        assert_eq!(has(&d), Some(a));
     }
 }

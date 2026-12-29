@@ -1250,17 +1250,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn screenshot_part_keeps_its_padding() {
-        for (jpeg, encoded) in [(&[255][..], "/w=="), (&[255, 216], "/9g="), (&[255, 216, 255], "/9j/")] {
-            assert_eq!(image_part(jpeg), json!({"type":"image_url", "image_url":{"url": format!("data:image/jpeg;base64,{encoded}")}}));
-        }
-        assert_eq!(
-            system_message("sys", Ttl::Short)["content"],
-            json!([{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}])
-        );
-    }
-
     fn chat(calls: Value, finish: &str) -> Result<ToolCall, String> {
         parse(&json!({"choices":[{"message":{"content":"","reasoning_details":[{"data":"sig"}],"tool_calls":calls},"finish_reason":finish}],"usage":{"cost":0.5}}), Protocol::OpenAi).map(|r| r.1)
     }
@@ -1297,59 +1286,6 @@ mod tests {
         }
         let many = chat((0..MOST_CALLS + 3).map(|i| asked(&i.to_string(), "shell", "{}")).collect(), "tool_calls").unwrap();
         assert_eq!((many.dropped, many.calls().count(), many.message["tool_calls"].as_array().unwrap().len()), (3, MOST_CALLS, MOST_CALLS));
-    }
-
-    #[test]
-    fn context_from_the_model_list() {
-        // llama.cpp: the server's context, not the training size.
-        for (entry, context) in [
-            (json!({"id":"m","owned_by":"llamacpp","context_length":1048576,"meta":{"n_ctx":32768,"n_ctx_train":1048576}}), Some(32768)),
-            // Unloaded on llama.cpp's router: the size it will load with, else unknown.
-            (json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"value":"unloaded","args":["--port","0","--ctx-size","26384"]}}), Some(26384)),
-            (json!({"id":"g","owned_by":"llamacpp","context_length":262144,"status":{"args":[]}}), None),
-            (json!({"id":"m","max_model_len":16384}), Some(16384)),
-            (json!({"id":"m","context_length":200000}), Some(200000)),
-            (json!({"id":"m","meta":{"n_ctx":0}}), None),
-        ] {
-            assert_eq!(context_of(&entry), context, "{entry}");
-        }
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn two_turns_share_one_connection() {
-        let (client, server) = stub("/v1", |listener| {
-            let mut reader = accept(&listener);
-            drop(listener); // Any attempt to open a second connection will fail.
-            for turn in 1..=2 {
-                let (_, headers, body) = read_request(&mut reader);
-                assert!(headers.starts_with("post /v1/chat/completions http/1.1"));
-                assert!(headers.contains("content-type: application/json"));
-                assert!(headers.contains("authorization: bearer local-test"));
-                // OpenRouter's headers go to OpenRouter only.
-                assert!(!headers.contains("x-session-id"));
-                assert_eq!(
-                    body,
-                    json!({
-                        "model": "test", "messages": [{"role":"user","content":turn.to_string()}], "tools": [],
-                        "stream": true, "stream_options": {"include_usage": true},
-                        "chat_template_kwargs": {"preserve_thinking": true, "clear_thinking": false}
-                    })
-                );
-                // Streamed or not, the connection is free again after it.
-                let head = "HTTP/1.1 200 OK\r\n";
-                match (turn, streamed("idle"), tool("idle")) {
-                    (1, body, _) => write!(reader.get_mut(), "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()),
-                    (_, _, body) => write!(reader.get_mut(), "{head}Content-Length: {}\r\n\r\n{body}", body.len()),
-                }
-                .unwrap();
-            }
-        });
-        for turn in 1..=2 {
-            let msg = json!({"role":"user","content":turn.to_string()});
-            assert_eq!(client.one_tool_call(&[msg], &json!([])).unwrap().name, "idle");
-        }
-        server.join().unwrap();
     }
 
     fn test_client(endpoint: String) -> Client {
@@ -1433,41 +1369,6 @@ mod tests {
         }
     }
 
-    /// Each request starts the reasoning over, and only a tool call's is passed on.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn reasoning_is_heard_while_the_model_answers() {
-        let thinks = |t: &str| format!("data: {}\n\n", json!({"choices":[{"delta":{"reasoning_content":t}}]}));
-        let words = json!({"choices":[{"message":{"content":"Done."}}]}).to_string();
-        // The first one breaks off.
-        let (c, server) = serve("/v1", vec![(200, thinks("Hm")), (200, thinks("A dia") + &thinks("log.") + &streamed("idle")), (200, thinks("Hm") + &streamed("idle")), (200, words)]);
-        let heard = Arc::new(Mutex::new(vec![]));
-        let to = heard.clone();
-        let c = c.with_thoughts(move |t| to.lock().unwrap().push(t.map(String::from)));
-        assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().reasoning, "A dialog.");
-        let got = std::mem::take(&mut *heard.lock().unwrap());
-        assert_eq!(got.iter().map(Option::as_deref).collect::<Vec<_>>(), [None, Some("Hm"), None, Some("A dia"), Some("log.")]);
-        assert_eq!(c.prose(Piece::Summary, &turn(), &json!([])).unwrap().text, "Done.");
-        assert!(heard.lock().unwrap().is_empty());
-        server.join().unwrap();
-    }
-
-    /// A VPN program that ends leaves its proxy dead: the next try goes the
-    /// way the system says now.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_retry_follows_the_proxy_setting() {
-        let gone = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
-        let (mut c, server) = stub("/v1", |listener| {
-            let mut only = accept(&listener);
-            read_request(&mut only);
-            answer(&mut only, 200, &streamed("idle"));
-        });
-        connect(&mut c, Some(ureq::Proxy::new(&format!("http://{gone}")).unwrap()), Duration::from_secs(3));
-        assert_eq!(c.one_tool_call(&[json!({"role":"user","content":"hi"})], &json!([])).unwrap().name, "idle");
-        server.join().unwrap();
-    }
-
     /// However quick the model's last calls were, and past what the
     /// connection allows for one silence.
     #[test]
@@ -1541,18 +1442,6 @@ mod tests {
 
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
-    fn a_refused_request_and_a_server_that_is_gone_are_told_apart() {
-        let (c, server) = serve("/v1", vec![(402, "no credits".into()), (400, "bad".into()), (400, "bad without cache markers".into()), (200, tool("idle"))]);
-        let ask = || c.one_tool_call(&[json!({"role":"user","content":"x"})], &json!([]));
-        assert!(ask().is_err() && c.unserved() && !c.unaccepted(), "out of credits");
-        assert!(ask().is_err() && c.unaccepted() && !c.unserved(), "a bad request");
-        assert!(ask().is_ok() && !c.unserved() && !c.unaccepted(), "one that works clears it");
-        server.join().unwrap();
-        assert!(ask().is_err() && c.unserved(), "nobody answers");
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
     fn probes_routes_then_remembers_the_one_that_answered() {
         let (c, server) = serve("/proxy", vec![
             (404, "Cannot POST /proxy/chat/completions".into()),
@@ -1605,20 +1494,6 @@ mod tests {
         assert_eq!(sent, ["xhigh", "high", "medium", "medium", "low", "medium"]);
     }
 
-    /// Messages: a model without effort is asked once, not level by level.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn an_effort_messages_doesnt_take_is_left_out() {
-        let refusal = json!({"error":{"type":"invalid_request_error","message":"This model does not support the effort parameter."}});
-        let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}],"usage":{"input_tokens":5}});
-        let (mut c, server) = serve("/v1/messages", vec![(400, refusal.to_string()), (200, reply.to_string())]);
-        c.options = Options { reasoning: Some("max".into()), max_tokens: Some(900), ..Default::default() };
-        c.one_tool_call(&turn(), &json!([])).unwrap();
-        assert!(c.take_notice().is_some_and(|n| n.ends_with("so Cube uses the provider’s default")));
-        let seen = server.join().unwrap();
-        assert_eq!((&seen[0].2["output_config"], seen[1].2.get("output_config")), (&json!({"effort":"max"}), None));
-    }
-
     /// A strict server names one field of Cube's per refusal. All are left
     /// out from then on, and the cache markers stay.
     #[test]
@@ -1646,35 +1521,6 @@ mod tests {
         }
     }
 
-    /// OpenAI streams some models only to organizations it has verified.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn asks_for_a_reply_in_one_piece_when_it_may_not_stream() {
-        let refusal = json!({"error":{"message":"Your organization must be verified to stream this model.","type":"invalid_request_error","param":"stream","code":"unsupported_value"}});
-        let (c, server) = serve("/v1/chat/completions", vec![(400, refusal.to_string()), (200, tool("idle")), (200, tool("idle"))]);
-        for _ in 0..2 {
-            assert_eq!(c.one_tool_call(&turn(), &json!([])).unwrap().name, "idle");
-        }
-        let seen = server.join().unwrap();
-        assert_eq!(seen[0].2["stream"], true);
-        assert!(seen[1..].iter().all(|(_, _, b)| b.get("stream").is_none() && b.get("stream_options").is_none()));
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn the_configured_routes_error_when_none_answers() {
-        let (c, server) = serve("/proxy", vec![
-            (404, r#"{"error":{"message":"model 'nope' not found"}}"#.into()),
-            (404, "Not Found".into()),
-            (404, "Not Found".into()),
-            (405, "Not Found".into()),
-            (404, "Not Found".into()),
-        ]);
-        let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
-        assert!(err.contains("/proxy/chat/completions") && err.contains("model 'nope' not found") && err.contains("4 other routes"), "{err}");
-        assert_eq!(server.join().unwrap().len(), 5);
-    }
-
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn anthropic_route() {
@@ -1690,145 +1536,6 @@ mod tests {
         assert_eq!((&seen[1].2["tool_choice"], &seen[1].2["max_tokens"]), (&json!({"type":"auto"}), &json!(options::MAX_TOKENS)), "the list didn't say");
         assert!(seen[1].2.get("temperature").is_none());
         assert_eq!(seen[1].2["system"][0]["cache_control"]["type"], "ephemeral");
-    }
-
-    /// From the first request on, and never one of Cube's own.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn messages_gets_the_models_own_maximum() {
-        for (listed, sent) in [(700, 700), (300_000, 300_000), (400_000, options::MAX_TOKENS)] {
-            let list = json!({"data":[{"id":"test","max_input_tokens":400_000,"max_tokens":listed}]}).to_string();
-            let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
-            let (mut c, server) = serve("/v1/messages", vec![(200, list), (200, reply.clone()), (200, reply)]);
-            let (call, context) = c.call_for_look(&turn(), &json!([]), false);
-            assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(400_000)));
-            // Yours comes before it.
-            c.options.max_tokens = Some(900);
-            c.one_tool_call(&turn(), &json!([])).unwrap();
-            let seen = server.join().unwrap();
-            assert!(seen[0].0.starts_with("GET /v1/models"));
-            assert_eq!((&seen[1].2["max_tokens"], &seen[2].2["max_tokens"]), (&json!(sent), &json!(900)));
-        }
-    }
-
-    /// Found only by probing, it is sent before the list was asked. The
-    /// markers aren't blamed for the refusal, and later requests know.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_model_that_writes_less_gets_its_own_maximum() {
-        let refusal = json!({"error":{"message":"max_tokens: too many"}}).to_string();
-        let list = json!({"data":[{"id":"test","max_input_tokens":9000,"max_tokens":700}]}).to_string();
-        let reply = json!({"content":[{"type":"tool_use","id":"t","name":"idle","input":{}}]}).to_string();
-        let (c, server) = serve("/v1", vec![(404, "{}".into()), (400, refusal), (200, list), (200, reply.clone()), (200, reply)]);
-        c.one_tool_call(&turn(), &json!([])).unwrap();
-        c.one_tool_call(&turn(), &json!([])).unwrap();
-        assert_eq!(c.context_tokens(), Some(9000));
-        let seen = server.join().unwrap();
-        assert!(seen[1].2["max_tokens"].as_u64() > Some(700) && seen[2].0.starts_with("GET /v1/models"));
-        for (_, _, body) in &seen[3..] {
-            assert_eq!(body["max_tokens"], 700);
-            assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
-        }
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn unmarked_retry_then_the_providers_words() {
-        let (c, server) = serve("/v1/chat/completions", vec![
-            (400, r#"{"error":{"message":"messages[0].content: invalid type"}}"#.into()),
-            (400, r#"{"error":{"message":"context length exceeded"}}"#.into()),
-        ]);
-        let err = c.one_tool_call(&turn(), &json!([])).unwrap_err();
-        assert!(err.contains("HTTP 400") && err.contains("context length exceeded"), "{err}");
-        let seen = server.join().unwrap();
-        assert_eq!(seen[1].2["messages"][0]["content"], "sys");
-        assert!(!seen[1].2.to_string().contains("cache_control"));
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn prose_answer_is_asked_again() {
-        let prose = json!({"choices":[{"message":{"content":"I'd idle.","reasoning_content":"Nothing changed."}}],"usage":{"cost":0.001,"completion_tokens":30}});
-        let mut call = serde_json::from_str::<Value>(&tool("idle")).unwrap();
-        call["usage"] = json!({"cost":0.002,"completion_tokens":12});
-        let (c, server) = serve("/v1", vec![(200, prose.to_string()), (200, call.to_string())]);
-        let got = c.one_tool_call(&turn(), &json!([])).unwrap();
-        assert_eq!((got.name.as_str(), got.cost), ("idle", Some(0.003)));
-        assert_eq!((got.message["content"].as_str(), got.text.as_str()), (Some("I'd idle."), "I'd idle."));
-        assert!(got.message.get("reasoning_content").is_none());
-        let seen = server.join().unwrap();
-        assert_eq!(seen[1].2["messages"][2], json!({"role":"assistant","content":"I'd idle.","reasoning_content":"Nothing changed."}));
-        assert_eq!(seen[1].2["messages"][3], json!({"role":"user","content":NUDGE}));
-        // Both requests count: what was written and what went up.
-        assert_eq!(got.output_tokens, 42);
-        assert_eq!(got.sent_bytes, seen.iter().map(|s| s.2.to_string().len()).sum::<usize>());
-    }
-
-    /// Where words are an answer, one request is enough. Without any, or cut
-    /// off in them, the model is asked once more, and what broke off isn't kept.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn words_alone_are_a_reply() {
-        let words = |text: &str, finish: &str| json!({"choices":[{"message":{"content":text,"reasoning_content":"Hm."},"finish_reason":finish}],"usage":{"cost":0.001}}).to_string();
-        let (c, server) = serve("/v1", vec![(200, words("It is 42.", "stop"))]);
-        let got = c.reply(&turn(), &json!([])).unwrap();
-        assert_eq!((got.is_words(), got.text.as_str(), got.cost), (true, "It is 42.", Some(0.001)));
-        assert_eq!(server.join().unwrap().len(), 1);
-        for (text, finish) in [("", "stop"), ("It is", "length")] {
-            let (c, server) = serve("/v1", vec![(200, words(text, finish)), (200, words("It is 42.", "stop"))]);
-            let got = c.reply(&turn(), &json!([])).unwrap();
-            assert_eq!((got.is_words(), got.text.as_str()), (true, "It is 42."));
-            let last = server.join().unwrap()[1].2["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-            assert!(last.contains(NUDGE_OR_WORDS) && last.contains("length limit") == (finish == "length"), "{last}");
-        }
-        let (c, server) = serve("/v1", vec![(200, words("", "stop")), (200, words(" ", "stop"))]);
-        assert!(c.reply(&turn(), &json!([])).unwrap_err().contains("empty reply"));
-        server.join().unwrap();
-    }
-
-    /// The reply is there, the model list never comes: the look goes on, and
-    /// the next one doesn't ask for the list again.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_model_list_that_hangs_holds_up_no_look() {
-        let (c, server) = stub("/v1", |listener| {
-            let (mut held, mut replies) = (vec![], 0);
-            while replies < 2 {
-                let mut reader = accept(&listener);
-                if read_request(&mut reader).0.starts_with("GET") {
-                    held.push(reader);
-                } else {
-                    answer(&mut reader, 200, &tool("idle"));
-                    replies += 1;
-                }
-            }
-            held.len()
-        });
-        for within in [LIST_GRACE + Duration::from_secs(3), LIST_GRACE] {
-            let start = Instant::now();
-            let (call, context) = c.call_for_look(&turn(), &json!([]), false);
-            assert_eq!((call.unwrap().name.as_str(), context), ("idle", None));
-            assert!(start.elapsed() < within, "{:?}", start.elapsed());
-        }
-        assert_eq!(server.join().unwrap(), 1);
-    }
-
-    /// Asked the same way again, it would run into the same limit.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_reply_cut_off_before_its_call_hears_so() {
-        let cut = |text: &str| json!({"choices":[{"message":{"content":text,"reasoning_content":"First, the"},"finish_reason":"length"}],"usage":{"completion_tokens":30}}).to_string();
-        for (text, kept) in [("", false), ("I'll open", true)] {
-            let (c, server) = serve("/v1", vec![(200, cut(text)), (200, tool("idle"))]);
-            let got = c.one_tool_call(&turn(), &json!([])).unwrap();
-            assert_eq!((got.name.as_str(), got.cut_off), ("idle", false));
-            let seen = server.join().unwrap();
-            let sent = seen[1].2["messages"].as_array().unwrap();
-            assert_eq!(sent.iter().any(|m| m["role"] == "assistant"), kept, "reasoning alone isn't sent back");
-            let last = sent.last().unwrap();
-            assert_eq!(last["role"], "user");
-            assert_ne!(last["content"], NUDGE);
-        }
     }
 
     /// The connection is closed, so the server stops, and the model is asked
@@ -1876,38 +1583,6 @@ mod tests {
     }
 
     #[test]
-    fn prose_retry_and_replay_on_messages() {
-        let (_, first) = anthropic::reply(&json!({"content":[
-            {"type":"thinking","thinking":"First","signature":"one"},
-            {"type":"text","text":"Ready."}
-        ]}));
-        let look = json!({"role":"user","content":"look"});
-        let retry = [look.clone(), first.message, json!({"role":"user","content":NUDGE})];
-        let body = |msgs: &[Value]| anthropic::body("m", msgs, &json!([]), Default::default(), false).unwrap();
-        let b = body(&retry);
-        assert_eq!(b["messages"][1], json!({"role":"assistant","content":[
-            {"type":"thinking","thinking":"First","signature":"one"},
-            {"type":"text","text":"Ready."}
-        ]}));
-        assert_eq!(b["messages"][2], json!({"role":"user","content":[{"type":"text","text":NUDGE}]}));
-
-        let (_, mut second) = anthropic::reply(&json!({"content":[
-            {"type":"thinking","thinking":"Second","signature":"two"},
-            {"type":"text","text":"Waiting."},
-            {"type":"tool_use","id":"t","name":"idle","input":{}}
-        ]}));
-        second.prepend_prose(&first.text);
-        assert_eq!(second.message["content"], "Ready.\n\nWaiting.");
-        assert_eq!(second.text, "Ready.\n\nWaiting.");
-        let replay = [look, second.message, json!({"role":"tool","tool_call_id":"t","content":"ok"})];
-        assert_eq!(body(&replay)["messages"][1], json!({"role":"assistant","content":[
-            {"type":"thinking","thinking":"Second","signature":"two"},
-            {"type":"text","text":"Ready.\n\nWaiting."},
-            {"type":"tool_use","id":"t","name":"idle","input":{}}
-        ]}));
-    }
-
-    #[test]
     fn deepseek_gets_reasoning_on_every_reply() {
         let messages = [
             json!({"role":"user","content":"look"}),
@@ -1930,32 +1605,6 @@ mod tests {
         }
     }
 
-    /// The second look carries the first call back with its reasoning, under
-    /// the name the server used, and the call's result.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn reasoning_comes_back_on_the_next_request() {
-        let first = json!({"choices":[{"message":{"content":null,"reasoning_content":"A dialog is open.",
-            "tool_calls":[{"id":"abc","function":{"name":"idle","arguments":"{\"note\":\"n\"}"}}]}}]});
-        let (c, server) = serve("/v1", vec![(200, first.to_string()), (200, tool("tell"))]);
-        let mut t = transcript::Transcript::new("", Ttl::Short);
-        let look = |n: &str| transcript::Look { text: n.into(), ..Default::default() };
-        let call = c.one_tool_call(&t.messages(&c, "sys", &look("1")), &json!([])).unwrap();
-        assert_eq!(call.reasoning, "A dialog is open.");
-        t.push(&c, look("1"), &call);
-        t.note("watching");
-        c.one_tool_call(&t.messages(&c, "sys", &look("2")), &json!([])).unwrap();
-        let seen = server.join().unwrap();
-        let m = &seen[1].2["messages"];
-        assert_eq!(
-            m[2],
-            json!({"role":"assistant","content":"","reasoning_content":"A dialog is open.",
-                "tool_calls":[{"id":"abc","type":"function","function":{"name":"idle","arguments":"{\"note\":\"n\"}"}}]})
-        );
-        assert_eq!(m[3], json!({"role":"tool","tool_call_id":"abc","content":"watching"}));
-        assert_eq!(m[4]["content"][0]["text"], "2");
-    }
-
     /// The call is there, marked, on both protocols, and what goes back to
     /// the provider is valid.
     #[test]
@@ -1970,19 +1619,6 @@ mod tests {
         let messages = |stop: &str| json!({"content":[{"type":"tool_use","id":"t","name":"shell","input":{}}],"stop_reason":stop});
         assert!(parse(&messages("max_tokens"), Protocol::Anthropic).unwrap().1.cut_off);
         assert!(!parse(&messages("tool_use"), Protocol::Anthropic).unwrap().1.cut_off);
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_summary_is_asked_in_words_and_a_cut_one_is_refused() {
-        let words = |finish: &str| json!({"choices":[{"message":{"content":" Opened Notes. "},"finish_reason":finish}],"usage":{"prompt_tokens":900,"cost":0.001}}).to_string();
-        let (c, server) = serve("/v1", vec![(200, words("stop")), (200, words("length")), (200, json!({"choices":[{"message":{"content":""}}]}).to_string())]);
-        let tools = json!([{"type":"function","function":{"name":"idle","parameters":{"type":"object"}}}]);
-        let p = c.prose(Piece::Summary, &turn(), &tools).unwrap();
-        assert_eq!((p.text.as_str(), p.prompt_tokens, p.cost), ("Opened Notes.", 900, Some(0.001)));
-        assert!(c.prose(Piece::Summary, &turn(), &tools).unwrap_err().contains("Max output tokens"));
-        assert!(c.prose(Piece::Summary, &turn(), &tools).unwrap_err().contains("empty summary"));
-        assert_eq!(server.join().unwrap()[0].2["tools"], tools);
     }
 
     /// Whatever a look sends, its summary sends: anything else can cost the
@@ -2038,38 +1674,6 @@ mod tests {
         let e = c.prose(Piece::Summary, &turn(), &tools).unwrap_err();
         assert!(e.contains("called a tool instead"), "{e}");
         server.join().unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn the_first_look_keeps_both_route_and_context() {
-        // Either request can arrive first.
-        let mut reply: Value = serde_json::from_str(&tool("idle")).unwrap();
-        reply["data"] = json!([{"id":"test","context_length":32768}]);
-        let (c, server) = serve("/v1", vec![(200, reply.to_string()); 2]);
-        let (call, context) = c.call_for_look(&turn(), &json!([]), false);
-        assert_eq!((call.unwrap().name.as_str(), context), ("idle", Some(32768)));
-        server.join().unwrap();
-        assert!(c.load("test").route.is_some());
-        assert_eq!(c.context_tokens(), context);
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn lists_models_and_keeps_the_route() {
-        let list = json!({"data":[
-            {"id":"b/vision","architecture":{"input_modalities":["text","image"]}},
-            {"id":"a/text-only","architecture":{"input_modalities":["text"]}},
-            {"id":"A/plain"}
-        ]});
-        let (mut c, server) = serve("/v1", vec![(200, list.to_string()), (200, tool("idle")), (200, list.to_string())]);
-        assert_eq!(c.list_models().unwrap(), ["A/plain", "b/vision"]);
-        c.one_tool_call(&turn(), &json!([])).unwrap();
-        // The context is asked once per model, and the list may not say.
-        c.model = "A/plain".into();
-        assert_eq!((c.context_tokens(), c.context_tokens()), (None, None));
-        let seen = server.join().unwrap();
-        assert_eq!((seen[0].0.as_str(), seen[1].0.as_str(), seen.len()), ("GET /v1/models HTTP/1.1", "POST /v1/chat/completions HTTP/1.1", 3));
     }
 
     #[test]

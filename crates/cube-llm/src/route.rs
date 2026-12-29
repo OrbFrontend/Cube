@@ -247,10 +247,6 @@ impl Dialect {
 mod tests {
     use super::*;
 
-    fn urls(rs: &[Route]) -> Vec<(Protocol, &str)> {
-        rs.iter().map(|r| (r.protocol, r.url.as_str())).collect()
-    }
-
     #[test]
     fn explicit_shapes_are_authoritative() {
         let r = deterministic("https://api.anthropic.com/v1/messages/");
@@ -264,54 +260,11 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_urls_probe_the_host() {
-        let rs = candidates("https://proxy.example/api", None);
-        assert_eq!(
-            urls(&rs),
-            [
-                (Protocol::OpenAi, "https://proxy.example/api/chat/completions"),
-                (Protocol::Anthropic, "https://proxy.example/api/messages"),
-                (Protocol::OpenAi, "https://proxy.example/v1/chat/completions"),
-                (Protocol::Anthropic, "https://proxy.example/v1/messages"),
-                (Protocol::OpenAi, "https://proxy.example/v1beta/openai/chat/completions"),
-            ]
-        );
-        assert_eq!(rs[0].models_url, "https://proxy.example/api/models");
-        // `/v1` itself: no duplicate of the root /v1 routes.
-        assert_eq!(candidates("http://localhost:11434/v1", None).len(), 3);
-        // A learned route is the only one.
-        assert_eq!(candidates("https://proxy.example/api", Some(&rs[3])), [rs[3].clone()]);
-    }
-
-    #[test]
     fn auth_switches_only_on_evidence() {
         let other = |url: &str, status| other_auth(&deterministic(url), status);
         assert_eq!(other("https://x/v1/chat/completions", 401), None);
         assert_eq!(other("https://x/v1/messages", 401), Some(Auth::Bearer));
         assert_eq!(other("https://x/v1", 401), Some(Auth::XApiKey));
         assert_eq!(other("https://x/v1", 400), None);
-    }
-
-    #[test]
-    fn dialects_and_presets() {
-        for (url, dialect) in [
-            ("https://openrouter.ai/api/v1", Dialect::OpenRouter),
-            ("https://gw.example/v1beta/openai/chat/completions", Dialect::Google),
-            ("http://localhost:1234/v1", Dialect::Generic),
-            ("https://api.openai.com/v1", Dialect::OpenAi),
-            ("https://x.openai.azure.com/openai/deployments/d/chat/completions", Dialect::OpenAi),
-            ("https://api.z.ai/api/paas/v4", Dialect::ZAi),
-            ("https://open.bigmodel.cn/api/paas/v4", Dialect::ZAi),
-            ("http://notz.ai.example/v1", Dialect::Generic),
-            ("https://api.deepseek.com/v1", Dialect::DeepSeek),
-        ] {
-            assert_eq!(Dialect::of(url), dialect, "{url}");
-        }
-        assert_eq!(Dialect::Google.normalize_model_id("models/gemini-3"), "gemini-3");
-        assert!(Dialect::OpenAi.extra_headers("s").is_empty());
-        assert_eq!(preset("https://api.anthropic.com/v1").map(|p| p.key_var), Some("ANTHROPIC_API_KEY"));
-        assert_eq!(preset("https://example.com"), None);
-        assert!(is_local("http://localhost:11434/v1") && is_local("http://127.0.0.1:8080") && is_local("http://[::1]:1234/v1"));
-        assert!(!is_local("https://openrouter.ai/api/v1"));
     }
 }

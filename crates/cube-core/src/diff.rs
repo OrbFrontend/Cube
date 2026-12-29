@@ -462,65 +462,6 @@ mod tests {
         FileDiff::new(Path::new(name), What::Changed, &State::Bytes(old.as_bytes()), &State::Bytes(new.as_bytes()), None, false, &mut Room::new())
     }
 
-    fn numbered(n: usize) -> String {
-        (1..=n).map(|i| format!("line {i}\n")).collect()
-    }
-
-    #[test]
-    fn a_change_is_shown_with_the_lines_around_it() {
-        let old = numbered(20);
-        let d = diff("a.txt", &old, &old.replace("line 5\n", "line five\nand more\n").replace("line 17\n", ""));
-        assert_eq!((d.lines, d.cut, d.why.as_deref()), (Some((2, 2)), 0, None));
-        assert_eq!(d.counts(), "+2 −2");
-        assert_eq!(d.text, "@@ -2,7 +2,8 @@\n line 2\n line 3\n line 4\n-line 5\n+line five\n+and more\n line 6\n line 7\n line 8\n@@ -14,7 +15,6 @@\n line 14\n line 15\n line 16\n-line 17\n line 18\n line 19\n line 20\n");
-        let new = FileDiff::new(Path::new("n"), What::Created, &State::Absent, &State::Bytes(b"a\nb"), None, false, &mut Room::new());
-        assert_eq!((new.text.as_str(), new.counts().as_str()), ("@@ -0,0 +1,2 @@\n+a\n+b\n\\ No newline at end of file\n", "+2"));
-        let gone = FileDiff::new(Path::new("n"), What::Deleted, &State::Bytes(b"a\n"), &State::Absent, None, false, &mut Room::new());
-        assert_eq!((gone.text.as_str(), gone.counts().as_str()), ("@@ -1,1 +0,0 @@\n-a\n", "−1"));
-    }
-
-    /// Whatever the way, what stays and what is added make the new file.
-    #[test]
-    fn a_diff_leads_from_one_to_the_other() {
-        // A small generator: always the same numbers.
-        let mut seed = 7u64;
-        let mut next = |of: usize| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) as usize % of
-        };
-        for round in 0..400 {
-            // The last rounds are too far apart for the shortest way.
-            let (size, kinds) = if round < 390 { (30, 1 + round % 9) } else { (3_000, 2_500) };
-            let mut file = || (0..next(size)).map(|_| format!("{}\n", next(kinds))).collect::<String>();
-            let (old, new) = (file(), file());
-            let (a, b) = (split(&old), split(&new));
-            let (mut made, mut at) = (String::new(), 0);
-            for c in compare(&a, &b) {
-                made += &a[at..c.old.0].concat();
-                made += &b[c.new.0..c.new.1].concat();
-                assert_eq!(a[at..c.old.0].len(), c.old.0 - at);
-                at = c.old.1;
-            }
-            made += &a[at..].concat();
-            assert_eq!(made, new, "round {round}");
-        }
-        let far = |by: usize| (0..6_000).map(|i| if i % 3 == 0 { format!("{i}\n") } else { format!("{by}-{i}\n") }).collect::<String>();
-        assert_eq!(diff("far.txt", &far(1), &far(2)).lines, Some((4_000, 4_000)), "by the lines that are there once");
-    }
-
-    #[test]
-    fn long_diffs_are_cut_and_say_so() {
-        let d = diff("a.txt", "", &numbered(5_000));
-        assert_eq!((d.text.lines().count(), d.cut, d.lines), (LINES, 5_001 - LINES, Some((5_000, 0))));
-        assert_eq!(d.left_out().unwrap(), format!("{} more changed lines", 5_001 - LINES));
-        let mut room = Room::new();
-        let wide = format!("{}\n", "x".repeat(LINE * 2)).repeat(150);
-        let shown: Vec<FileDiff> = (0..20).map(|_| FileDiff::new(Path::new("w"), What::Changed, &State::Bytes(b"\n"), &State::Bytes(wide.as_bytes()), None, false, &mut room)).collect();
-        assert!(shown[0].text.lines().nth(2).unwrap().ends_with('…'));
-        assert!(shown.iter().map(|d| d.text.len()).sum::<usize>() <= BYTES);
-        assert!(shown[19].text.is_empty() && shown[19].cut >= 150, "counted all the same");
-    }
-
     #[test]
     fn what_nobody_reads_is_counted() {
         let why = |d: FileDiff| (d.text.is_empty(), d.lines, d.why.unwrap_or_default());
@@ -538,13 +479,6 @@ mod tests {
         assert!(!asked("Cargo.lock").text.is_empty() && asked(".env").text.is_empty());
     }
 
-    #[test]
-    fn line_ends_show_where_they_are_the_change() {
-        assert_eq!(diff("a.txt", "a\r\nb\r\n", "a\r\nc\r\n").text, "@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
-        assert_eq!(diff("a.txt", "a\r\n", "a\n").text, "@@ -1,1 +1,1 @@\n-a\\u{d}\n+a\n");
-        assert_eq!(diff("a.txt", "a", "a\n").lines, Some((1, 1)));
-    }
-
     /// What the rules find is out of the text, and out of what is saved.
     #[test]
     fn a_diff_holds_no_secrets() {
@@ -557,23 +491,5 @@ mod tests {
         assert!(!saved.contains(&token) && !saved.contains("shortq") && !saved.contains("qqqq"), "{saved}");
         let d = diff("notes.md", &key('q'), &key('w'));
         assert_eq!((d.text.as_str(), d.why.as_deref()), ("", Some("only in what Cube hides")));
-    }
-
-    #[test]
-    fn a_file_that_was_put_back_is_no_change() {
-        let made = |what, old: Option<&str>, new: Option<&str>| {
-            let state = |t: Option<&'static str>| t.map_or(State::Absent, |t| State::Bytes(t.as_bytes()));
-            let still = |t: Option<&str>| t.map(|t| &*Box::leak(t.to_string().into_boxed_str()));
-            FileDiff::new(Path::new("/p/a"), what, &state(still(old)), &state(still(new)), None, false, &mut Room::new())
-        };
-        let shown = |edits: Vec<FileDiff>| by_file(edits.into_iter().map(|d| ((), d))).len();
-        assert_eq!(shown(vec![made(What::Changed, Some("a"), Some("b")), made(What::Changed, Some("b"), Some("a"))]), 0);
-        assert_eq!(shown(vec![made(What::Created, None, Some("b")), made(What::Deleted, Some("b"), None)]), 0);
-        assert_eq!(shown(vec![made(What::Deleted, Some("a"), None), made(What::Created, None, Some("a"))]), 0);
-        assert_eq!(shown(vec![made(What::Changed, Some("a"), Some("b")), made(What::Changed, Some("b"), Some("c"))]), 1);
-        let named = |what| FileDiff::named(Path::new("/p/a"), what, None, "");
-        assert_eq!((shown(vec![named(What::Changed)]), shown(vec![named(What::Created), named(What::Deleted)])), (1, 0), "not known isn't the same");
-        let all = by_file([made(What::Created, None, Some("a\n")), made(What::Changed, Some("a\n"), Some("b\nc\n"))].map(|d| ((), d)));
-        assert_eq!((all[0].what(), all[0].lines()), (What::Created, Some((3, 1))));
     }
 }

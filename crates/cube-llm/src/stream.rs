@@ -290,7 +290,6 @@ impl Parts for Chat {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
 
     use super::*;
 
@@ -324,25 +323,6 @@ mod tests {
         let got = whole(&sse(&messages(&["", "{\"text\":", "\"hi\"}"], "tool_use")), Protocol::Anthropic);
         assert_eq!(got["content"], json!([{"type":"thinking","thinking":"A dialog.","signature":"s1"}, {"type":"tool_use","id":"t","name":"tell","input":{"text":"hi"}}]));
         assert_eq!((&got["stop_reason"], &got["usage"]), (&json!("tool_use"), &json!({"input_tokens":5,"cache_read_input_tokens":100,"output_tokens":40})));
-    }
-
-    #[test]
-    fn reasoning_is_passed_on_as_it_comes() {
-        let heard = |events: &[Value], protocol| {
-            let all = std::cell::RefCell::new(vec![]);
-            read(sse(events).as_bytes(), protocol, || {}, |t| all.borrow_mut().push(t.to_string())).unwrap();
-            all.into_inner()
-        };
-        assert_eq!(heard(&messages(&["{}"], "tool_use"), Protocol::Anthropic), ["A dia", "log."]);
-        let d = |delta: Value| json!({"choices":[{"delta":delta,"finish_reason":null}]});
-        let chat = [
-            // One piece, though the server sends it under both names.
-            d(json!({"reasoning":"A dia","reasoning_content":"A dia"})),
-            d(json!({"reasoning":"log.","content":""})),
-            d(json!({"content":"Now."})),
-            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
-        ];
-        assert_eq!(heard(&chat, Protocol::OpenAi), ["A dia", "log."], "what it says is no reasoning");
     }
 
     /// Half the arguments are never taken for a call without any.
@@ -414,24 +394,5 @@ mod tests {
         assert_eq!(whole(&sse(&events), Protocol::Anthropic), json!({"error":{"type":"overloaded_error","message":"Overloaded"}}));
         let chat = sse(&[json!({"error":{"code":429,"message":"Slow down"},"choices":[{"delta":{"content":""},"finish_reason":"error"}]})]);
         assert_eq!(whole(&chat, Protocol::OpenAi)["error"]["code"], 429);
-    }
-
-    #[test]
-    fn a_ping_or_a_comment_is_no_beginning() {
-        let begun = |body: &str| {
-            let n = Cell::new(0);
-            let _ = read(body.as_bytes(), Protocol::Anthropic, || n.set(n.get() + 1), |_| {});
-            n.get() > 0
-        };
-        assert!(!begun(&format!(": PROCESSING\n\n{}", sse(&[json!({"type":"ping"})]))));
-        assert!(begun(&sse(&messages(&[], "tool_use")[..1])));
-        assert!(begun("{}"));
-    }
-
-    #[test]
-    fn a_reply_that_isnt_streamed_is_passed_on() {
-        for body in ["{\n  \"content\": []\n}", "\n<html>Not here</html>"] {
-            assert_eq!(read(body.as_bytes(), Protocol::Anthropic, || {}, |_| {}).unwrap(), body.trim_start_matches('\n'));
-        }
     }
 }

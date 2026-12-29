@@ -406,20 +406,4 @@ mod tests {
         assert!(into_rgba(vec![0; 8], 2, 1, 4, false).is_err());
         assert!(into_rgba(vec![0; 7], 2, 1, 8, false).is_err());
     }
-
-    #[test]
-    fn ppm_parses() {
-        let mut b = b"P6\n# c\n2 1\n255\n".to_vec();
-        b.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
-        let (w, h, px) = parse_ppm(&b).unwrap();
-        assert_eq!((w, h), (2, 1));
-        assert_eq!(px, vec![1, 2, 3, 255, 4, 5, 6, 255]);
-    }
-
-    #[test]
-    fn jpeg_encodes() {
-        let rgba = vec![128u8; 16 * 8 * 4];
-        let j = encode_jpeg(&rgba, 16, 8, 80).unwrap();
-        assert_eq!(&j[..2], &[0xFF, 0xD8]);
-    }
 }

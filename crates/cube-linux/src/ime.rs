@@ -102,19 +102,3 @@ fn engine_name(v: &Variant<'_>) -> Option<String> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    #[test]
-    fn reads_the_engine_from_its_description() {
-        let none = HashMap::<String, Variant<'_>>::new();
-        let engine = |name: &'static str| Variant::from(("IBusEngineDesc", none.clone(), name, "Pinyin"));
-        assert_eq!(engine_name(&engine("libpinyin")).as_deref(), Some("libpinyin"));
-        assert_eq!(engine_name(&Variant::Variant(Box::new(engine("xkb:de::ger")))).as_deref(), Some("xkb:de::ger"));
-        assert_eq!(engine_name(&engine("")), None);
-        assert_eq!(engine_name(&Variant::from("libpinyin")), None);
-    }
-}

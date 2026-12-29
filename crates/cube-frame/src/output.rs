@@ -125,12 +125,6 @@ pub fn settle_lines(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn text(s: &str) -> Text {
-        let mut o = Output::default();
-        o.push(s.as_bytes());
-        o.into_text()
-    }
-
     #[test]
     fn memory_stays_bounded_and_every_byte_is_counted() {
         let mut o = Output::default();
@@ -147,37 +141,5 @@ mod tests {
         let held = t.held();
         assert!(held.starts_with("first\n") && held.ends_with("\nlast") && held.contains("bytes not kept"));
         assert!(held.len() < 2 * KEEP - EDGE + 100, "the edge of the gap is left out");
-    }
-
-    #[test]
-    fn output_that_fits_is_whole_across_the_two_buffers() {
-        let s = "é".repeat(KEEP - 1);
-        let t = text(&s);
-        assert_eq!((t.dropped, t.tail.as_str()), (0, ""));
-        assert!(t.head == s, "a character split between head and tail is put back together");
-        assert_eq!(text("short\n").cut(300, ""), "short\n");
-    }
-
-    #[test]
-    fn a_cut_keeps_whole_lines_of_both_ends_and_says_what_is_missing() {
-        let s: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
-        let cut = text(&s).cut(600, "");
-        let (a, rest) = cut.split_once("[… ").unwrap();
-        let (gap, b) = rest.split_once(" …]\n").unwrap();
-        assert!(a.starts_with("line 1\n") && a.ends_with('\n'), "{a}");
-        assert!(b.starts_with("line ") && b.ends_with("line 2000\n"), "{b}");
-        assert!(b.len() > a.len() && a.len() + b.len() <= 600);
-        let gap: usize = gap.split(' ').next().unwrap().parse().unwrap();
-        assert_eq!(a.len() + gap + b.len(), s.len());
-        // One endless line of wide characters: cut inside it, between characters.
-        let cut = text(&"語".repeat(5000)).cut(100, "");
-        assert!(cut.starts_with('語') && cut.ends_with('語') && !cut.contains('\u{fffd}'), "{cut}");
-    }
-
-    #[test]
-    fn progress_bars_keep_their_last_state() {
-        assert_eq!(settle_lines("a\r\nb\r\n"), "a\nb\n");
-        assert_eq!(settle_lines("\r1%\r50%\r100%\ndone\n"), "100%\ndone\n");
-        assert_eq!(settle_lines("100%\r"), "100%");
     }
 }

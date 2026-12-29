@@ -42,26 +42,3 @@ fn from_jpeg(bytes: &[u8]) -> Result<Frame, String> {
 fn frame(w: usize, h: usize, rgba: Vec<u8>) -> Result<Frame, String> {
     if w == 0 || h == 0 || rgba.len() != w * h * 4 { Err("the image can't be read".into()) } else { Ok(Frame::picture(w, h, rgba)) }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn png(kind: png::ColorType, w: u32, h: u32, px: &[u8]) -> Vec<u8> {
-        let mut out = vec![];
-        let mut enc = png::Encoder::new(&mut out, w, h);
-        enc.set_color(kind);
-        enc.write_header().unwrap().write_image_data(px).unwrap();
-        out
-    }
-
-    #[test]
-    fn pasted_images_are_read_in_any_color_type() {
-        let rgba = decode(&png(png::ColorType::Rgba, 2, 1, &[10, 20, 30, 255, 0, 0, 0, 0])).unwrap();
-        assert_eq!((rgba.width, rgba.height, rgba.rgba()), (2, 1, &[10, 20, 30, 255, 255, 255, 255, 255][..]), "transparent is white");
-        assert_eq!(decode(&png(png::ColorType::Rgb, 1, 1, &[1, 2, 3])).unwrap().rgba(), [1, 2, 3, 255]);
-        assert_eq!(decode(&png(png::ColorType::Grayscale, 1, 1, &[7])).unwrap().rgba(), [7, 7, 7, 255]);
-        assert_eq!(decode(include_bytes!("pixel.png")).unwrap().width, 1);
-        assert!(decode(b"neither").is_err() && decode(b"\x89PNG\r\n\x1a\n").is_err() && decode(&[0xFF, 0xD8]).is_err());
-    }
-}

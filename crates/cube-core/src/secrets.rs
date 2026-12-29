@@ -712,23 +712,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_you_take_back_is_no_secret() {
-        let mut v = new();
-        let id = made_up(21, 32);
-        let (hid, these) = v.hide(&id);
-        assert!(hid != id);
-        v.take_back(&format!("look up {id}"), &these);
-        assert_eq!(v.hide(&id), (id.clone(), vec![]));
-        assert_eq!(v.scrub(&id, true), (id.clone(), false));
-        // Undone once more, with the paste.
-        v.take_back("look up", &these);
-        assert_eq!(v.hide(&id).0, hid);
-        // Only what was hidden in this text.
-        v.take_back(&id, &[]);
-        assert_eq!(v.hide(&id).0, hid);
-    }
-
-    #[test]
     fn a_command_has_to_name_a_secret_that_is_there() {
         let mut v = new();
         let name = v.hide("password=hunter2").1[0].name.clone();

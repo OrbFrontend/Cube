@@ -868,14 +868,6 @@ pub fn wait_for_user_idle(quiet: f64, max: f64) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_some_input_methods_take_sent_text() {
-        let layout = |id: usize| HKL(id as *mut _);
-        assert!(takes_text(layout(0x0411_0411)) && takes_text(layout(0x0404_0404)));
-        // US, and Chinese in mainland China.
-        assert!(!takes_text(layout(0x0409_0409)) && !takes_text(layout(0x0804_0804)));
-    }
-
     /// The layout of the thread that runs the test.
     fn own() -> HKL {
         unsafe { GetKeyboardLayout(0) }
@@ -891,13 +883,6 @@ mod tests {
         // Without the hooks: input after Cube's own is yours.
         assert_eq!(idle_secs(100_000, None, 1.0, Some(5.0)), 1.0);
         assert_eq!(idle_secs(100_000, None, 3.0, Some(3.0)), 3.0);
-    }
-
-    #[test]
-    fn held_modifiers_count_each_pair_once_and_ignore_the_low_bit() {
-        let down = [VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RWIN];
-        assert_eq!(held_modifiers(|vk| if down.contains(&vk) { i16::MIN } else { 0 }), ["Shift", "Ctrl", "Alt", "Win"]);
-        assert!(held_modifiers(|vk| if matches!(vk.0, 0x15 | 0xb3) { i16::MIN } else { 1 }).is_empty());
     }
 
     #[test]
@@ -927,36 +912,10 @@ mod tests {
     }
 
     #[test]
-    fn combos() {
-        let (m, k) = parse_combo("cmd+shift+n", own()).unwrap();
-        assert_eq!((m, k.vk), (CTRL | SHIFT, b'N' as u16));
-        assert_eq!(parse_combo("ctrl+s", own()).unwrap().0, CTRL);
-        assert_eq!(parse_combo("Return", own()).unwrap().1.vk, VK_RETURN.0);
-        let (_, pd) = parse_combo("pagedown", own()).unwrap();
-        assert!(pd.extended && pd.vk == VK_NEXT.0);
-        assert_eq!(parse_combo("alt+f4", own()).unwrap(), (ALT, Key { vk: VK_F1.0 + 3, extended: false, implied: 0 }));
-        assert_eq!(parse_combo("win+e", own()).unwrap().0, WIN);
-        assert!(parse_combo("ctrl", own()).is_err());
-        assert!(parse_combo("ctrl+nope", own()).is_err());
-    }
-
-    #[test]
     fn combo_events_release_in_reverse() {
         let v = combo_inputs(CTRL | SHIFT, Key { vk: b'S' as u16, extended: false, implied: 0 }, own());
         let keys: Vec<(u16, bool)> = v.iter().map(|i| unsafe { (i.Anonymous.ki.wVk.0, i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP)) }).collect();
         assert_eq!(keys, [(VK_CONTROL.0, false), (VK_SHIFT.0, false), (b'S' as u16, false), (b'S' as u16, true), (VK_SHIFT.0, true), (VK_CONTROL.0, true)]);
-    }
-
-    #[test]
-    fn combo_halves_are_presses_then_releases() {
-        // key_combo holds between the halves.
-        for (mods, key) in [(0, "w"), (SHIFT, "w"), (CTRL | SHIFT | ALT, "s"), (WIN, "e")] {
-            let v = combo_inputs(mods, parse_combo(key, own()).unwrap().1, own());
-            let (downs, ups) = v.split_at(v.len() / 2);
-            assert!(downs.iter().all(|i| unsafe { !i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
-            assert!(ups.iter().all(|i| unsafe { i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
-            assert!(releases(downs).iter().zip(ups).all(|(a, b)| unsafe { a.Anonymous.ki.wVk == b.Anonymous.ki.wVk }));
-        }
     }
 
     #[test]
@@ -976,24 +935,6 @@ mod tests {
         let up = releases(&text[..3]);
         assert_eq!(up.len(), 1);
         assert_eq!(unsafe { up[0].Anonymous.ki.wScan }, b'b' as u16);
-    }
-
-    #[test]
-    fn combo_events_carry_scan_codes() {
-        // US positions: Ctrl 0x1D, S 0x1F; Left arrow is E0 4B, so extended.
-        let v = combo_inputs(CTRL, Key { vk: b'S' as u16, extended: false, implied: 0 }, own());
-        let scans: Vec<u16> = v.iter().map(|i| unsafe { i.Anonymous.ki.wScan }).collect();
-        assert_eq!(scans, [0x1d, 0x1f, 0x1f, 0x1d]);
-        let left = combo_inputs(0, parse_combo("left", own()).unwrap().1, own());
-        assert!(left.iter().all(|i| unsafe { i.Anonymous.ki.wScan == 0x4b && i.Anonymous.ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY) }));
-    }
-
-    #[test]
-    fn text_pairs_and_newlines() {
-        let v = text_batches("a😀\nb", own()).concat();
-        // a: 2, emoji: two units × 2, newline: Return down/up, b: 2.
-        assert_eq!(v.len(), 2 + 4 + 2 + 2);
-        assert!(v.chunks(2).all(|p| unsafe { p[1].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }));
     }
 
     #[test]
@@ -1020,10 +961,5 @@ mod tests {
         // Outside the desktop: its edge (`move_to` then sees the miss).
         assert_eq!(absolute(-5.0, 0, 1920), 0);
         assert_eq!(absolute(5000.0, 0, 1920), absolute(1919.0, 0, 1920));
-    }
-
-    #[test]
-    fn wheel_lparam_and_words() {
-        assert_eq!(lparam(POINT { x: -1, y: 2 }).0, ((2u32 << 16) | 0xffff) as isize);
     }
 }

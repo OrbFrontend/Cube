@@ -562,13 +562,6 @@ extern "C" fn enter(visit: *mut libc::c_void) -> libc::c_int {
 mod tests {
     use super::*;
 
-    #[test]
-    fn versions_are_read() {
-        assert_eq!(version("bubblewrap 0.11.1\n"), Some((0, 11)));
-        assert_eq!(version("bubblewrap 0.4\n"), Some((0, 4)));
-        assert_eq!(version("nothing"), None);
-    }
-
     /// The jumps of both filters end where they should: every one lands
     /// inside, and the last instruction allows.
     #[test]

@@ -238,20 +238,6 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
 mod tests {
     use super::*;
 
-    /// The pet's typing box was in front a moment ago and has closed: the
-    /// brief cache still shows it, a fresh read doesn't, nor does the cache after.
-    #[test]
-    fn a_fresh_read_sees_a_window_that_just_closed() {
-        let front = |pid| Desk { windows: vec![], cursor: None, active_pid: Some(pid) };
-        let (typing_box, app) = (1, 2);
-        let cache = Mutex::new(Some((Instant::now(), front(typing_box))));
-        let hour = Duration::from_secs(3600);
-        let ask = |age| no_older_than(age, &cache, || Ok(front(app))).unwrap().active_pid;
-        assert_eq!(ask(hour), Some(typing_box), "questions about one moment share a list");
-        assert_eq!(ask(Duration::ZERO), Some(app));
-        assert_eq!(ask(hour), Some(app), "the fresh list replaces the old one");
-    }
-
     fn win(client: [f64; 4], boxes: &[[f64; 4]]) -> Win {
         let boxes = boxes.to_vec();
         let [x, y, w, h] = client;

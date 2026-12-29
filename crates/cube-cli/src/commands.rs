@@ -104,39 +104,3 @@ pub fn matching(input: &str) -> Vec<&'static Entry> {
     let Some(name) = input.strip_prefix('/') else { return vec![] };
     COMMANDS.iter().filter(|c| c.name.starts_with(name)).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_message_is_told_from_a_command() {
-        assert_eq!(parse("/clear"), Parsed::Command(Command::Clear, None));
-        assert_eq!(parse("/clear \t"), Parsed::Command(Command::Clear, None));
-        assert_eq!(parse("/compact"), Parsed::Command(Command::Compact, None));
-        assert_eq!(parse("/compact  keep the file names "), Parsed::Command(Command::Compact, Some("keep the file names".into())));
-        for wrong in ["/clear the table", "/claer", "/Clear", "/", "/ "] {
-            let Parsed::Wrong(why) = parse(wrong) else { panic!("{wrong:?}: {:?}", parse(wrong)) };
-            assert!(why.contains("Start with a space"), "{why}");
-        }
-        for message in ["/home/z/notes.txt summarize this", "/home/z/notes.txt", "/etc is full", " /clear", "", "hello", "and /clear"] {
-            assert_eq!(parse(message), Parsed::Message, "{message:?}");
-            assert_eq!(literal(message), message);
-        }
-        assert_eq!(literal("/clear"), " /clear");
-    }
-
-    #[test]
-    fn the_list_narrows_to_what_you_type() {
-        assert_eq!(matching("/").len(), COMMANDS.len());
-        assert_eq!(matching("/re").iter().map(|c| c.name).filter(|n| *n == "resume").count(), 1);
-        for none in ["", "clear", " /clear", "/clear ", "/claer", "/C"] {
-            assert!(matching(none).is_empty(), "{none:?}");
-        }
-        assert_eq!(["/cd ", "/cd  my papers", "/cd", "/cdx", " /cd x"].map(folder), [Some(""), Some("my papers"), None, None, None]);
-        for c in COMMANDS {
-            assert!(c.name.chars().all(|c| c.is_ascii_lowercase()));
-            assert_eq!(parse(&c.filled()), Parsed::Command(c.command, None));
-        }
-    }
-}

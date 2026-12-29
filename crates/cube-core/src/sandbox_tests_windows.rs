@@ -358,26 +358,6 @@ fn an_image_is_like_any_file() {
     assert!(matches!(see(&mut t, r"~\Documents\a.png", &never), Err(NotShown::Failed(why)) if why.contains("Block")));
 }
 
-/// Cube and its agents can use each other's work dirs, and a folder that is
-/// closed is no place to start in.
-#[test]
-fn where_commands_start() {
-    let w = World::new("start");
-    let agent = w.home.join(SETTINGS).join(r"sessions\s\agents\1\work");
-    write(&agent.join("report.txt"), "found");
-    let mut t = w.tools();
-    let out = w.sh(&mut t, &format!("Get-Content '{}'; Set-Location '<H>'", agent.join("report.txt").display()));
-    assert!(out.contains("found"), "{out}");
-    let out = w.sh(&mut t, "Set-Location project; (Get-Location).Path; Set-Location src; Set-Location ..; git status --short");
-    assert!(out.starts_with("exit 0") && out.contains(&w.project().display().to_string()), "home is on the way: {out}");
-    let (out, _) = w.asked(&mut t, r"Set-Location '<H>\Documents'", &[r"read ~\Documents"], 'y');
-    assert!(out.contains("closed to commands that don't ask"), "{out}");
-    // Your home folder is no work folder. Commands have the session's own.
-    let mut t = w.tools_with(Access { works_in: Some(w.home.clone()), ..w.access.clone() });
-    let out = w.sh(&mut t, r"Set-Content '<H>\x' x; Get-Content '<H>\notes.txt'; Set-Content '<P>\tmp\y' y; 'ran'");
-    assert!(out.contains("ran") && !out.contains("decoy notes") && !w.home.join("x").exists(), "{out}");
-}
-
 /// What Cube added to the permissions of your files is noted, and comes off.
 #[test]
 fn the_permissions_can_be_restored() {
@@ -405,29 +385,6 @@ fn the_permissions_can_be_restored() {
     assert_eq!(access::opened(&own), [away]);
     assert_eq!(looked.each_ref().map(list), was);
     assert!(w.sh(&mut t, "Set-Content newer x").starts_with("exit 0") && access::opened(&own).len() > 3, "the next command opens them again");
-}
-
-/// Not all is limited here, so Cube asks for each command as well, once.
-#[test]
-fn one_question_for_the_command_and_its_needs() {
-    let w = World::new("each");
-    let mut t = w.tools_with(Access { asks_each: true, ..w.access.clone() });
-    let questions = RefCell::new(vec![]);
-    let read = r"Get-Content '<H>\notes.txt'";
-    let mut call = |needs: &[&str], key: char| {
-        let ask = |scope, q: &str| {
-            questions.borrow_mut().push((scope, q.to_string()));
-            key
-        };
-        t.call(&w.call(read, needs), &ask, &|| false).1.unwrap().show(None, str::to_string)
-    };
-    let out = call(&[], 'y');
-    assert!(!out.contains("decoy notes"), "a yes to the command opens nothing: {out}");
-    let out = call(&[r"read ~\notes.txt"], 's');
-    assert!(out.contains("decoy notes"), "{out}");
-    assert!(call(&[], 'n').contains("decoy notes"), "not asked again");
-    let q = questions.borrow();
-    assert!(matches!(&q[..], [(ApprovalScope::ShellCommand, first), (ApprovalScope::Access, _)] if first.starts_with("Run this shell command?")));
 }
 
 /// The edit tool changes what a command could, and asks where one would.

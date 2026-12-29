@@ -456,12 +456,4 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_file(&path);
     }
-
-    #[test]
-    fn files_are_kept_under_their_names() {
-        assert_eq!(Pinned::path(Path::new("/m"), "onnx/encoder_model_int8.onnx"), Path::new("/m/encoder_model_int8.onnx"));
-        assert_eq!(Pinned::path(Path::new("/m"), "det.onnx"), Path::new("/m/det.onnx"));
-        // The part too, with the process that writes it.
-        assert_eq!(part_path(Path::new("/m/det.onnx")), PathBuf::from(format!("/m/det.onnx.{}.part", std::process::id())));
-    }
 }

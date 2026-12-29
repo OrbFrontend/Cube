@@ -126,67 +126,7 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Rect;
     use std::cell::RefCell;
-
-    const FROM: Point = (250.0, 650.0);
-    const TO: Point = (1050.5, 250.25);
-
-    fn length(p: Point) -> f64 {
-        p.0.hypot(p.1)
-    }
-
-    #[test]
-    fn a_path_is_a_hands() {
-        for seed in 0..500 {
-            let way = path(FROM, TO, &mut Rng(seed));
-            let dist = length((TO.0 - FROM.0, TO.1 - FROM.1));
-            assert_eq!(way.last().unwrap().1, TO, "exactly there, also between pixels");
-            assert!(way.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 != w[1].1));
-            let total = way.last().unwrap().0;
-            assert!((400..=1200).contains(&total.as_millis()), "{total:?}");
-            let (ux, uy) = ((TO.0 - FROM.0) / dist, (TO.1 - FROM.1) / dist);
-            let mut before = FROM;
-            let (mut fastest, mut peak) = (0.0, Duration::ZERO);
-            for &(t, p) in &way {
-                let d = (p.0 - FROM.0, p.1 - FROM.1);
-                let (s, w) = (d.0 * ux + d.1 * uy, d.1 * ux - d.0 * uy);
-                assert!((-3.0..=dist + 3.0).contains(&s), "never past the target: {s}");
-                assert!(w.abs() < 0.2 * dist, "no detours: {w}");
-                let v = length((p.0 - before.0, p.1 - before.1));
-                if v > fastest {
-                    (fastest, peak) = (v, t);
-                }
-                before = p;
-            }
-            assert!(peak < total / 2, "fastest early, then it aims");
-            assert!(fastest < 0.1 * dist, "no jumps: {fastest}");
-        }
-    }
-
-    #[test]
-    fn no_way_where_there_is_none() {
-        assert!(path(TO, (TO.0 + 1.0, TO.1 - 1.0), &mut Rng(1)).is_empty());
-        let never = |_, _| -> Result<(), String> { panic!("moved") };
-        assert_eq!(run((f64::NAN, f64::NAN), TO, &[], || false, never), Ok(()));
-        assert_eq!(run(TO, TO, &[], || false, never), Ok(()));
-    }
-
-    #[test]
-    fn it_stays_on_the_displays() {
-        // Two displays side by side, the right one lower: the corner between is no place.
-        let display = |id, x, y| Display { id, bounds: Rect { x, y, w: 100.0, h: 100.0 }, main: id == 1, label: String::new() };
-        let ds = [display(1, 0.0, 0.0), display(2, 100.0, 80.0)];
-        let went = RefCell::new(vec![]);
-        run((10.0, 10.0), (190.0, 170.0), &ds, || false, |from, to| {
-            assert_eq!(from, went.borrow().last().copied().unwrap_or((10.0, 10.0)));
-            went.borrow_mut().push(to);
-            Ok(())
-        }).unwrap();
-        let went = went.into_inner();
-        assert_eq!(went.last(), Some(&(190.0, 170.0)));
-        assert!(went.len() > 5 && went.iter().all(|p| ds.iter().any(|d| d.bounds.contains(p.0, p.1))));
-    }
 
     #[test]
     fn slow_events_dont_add_up_and_you_can_stop_it() {

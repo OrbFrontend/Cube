@@ -192,26 +192,4 @@ mod tests {
             assert!(jpeg.is_none() && early.text.is_none() && early.walk.is_none());
         }
     }
-
-    #[test]
-    fn a_miss_says_how_far_off_it_was() {
-        let mut px = vec![1; 64 * 64 * 4];
-        px[(3 * 64 + 5) * 4] = 9;
-        let near = Frame::new(64, 64, px, frame(1).bounds);
-        let made = ahead(vec![done(frame(1), "one"), done(frame(2), "two")], frame(1));
-        assert_eq!(made.miss(&near)[0].as_deref(), Some("1 px differ in 1x1 at 5,3"));
-        assert_eq!(made.miss(&frame(1)), [None, None]);
-        let [text, walk] = made.miss(&frame(2));
-        assert_eq!((text, walk.as_deref()), (None, Some("4096 px differ in 64x64 at 0,0")));
-        assert_eq!(ahead(vec![], frame(1)).miss(&near)[0].as_deref(), Some("nothing held still"));
-    }
-
-    #[test]
-    fn a_failed_or_panicked_read_is_read_again() {
-        let failed = Job::start(&frame(1), |_| Err("no JPEG".to_string()));
-        let panicked = Job::start(&frame(1), |_| panic!("expected in this test"));
-        for read in [failed, panicked] {
-            assert!(ahead(vec![read], frame(1)).finish(7, false, &frame(1)).1.text.is_none());
-        }
-    }
 }

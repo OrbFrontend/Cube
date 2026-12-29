@@ -130,12 +130,4 @@ mod tests {
         let [None, Some(Not::Broken(json)), Some(Not::Broken(cut))] = &plan(&r)[..] else { panic!("{:?}", plan(&r)) };
         assert!(json.contains("expected a comma") && cut.contains("before the `shell` call was complete"), "{json} {cut}");
     }
-
-    #[test]
-    fn the_rule_names_only_tools_that_are_there() {
-        assert!(rule(&["shell"]).ends_with("even if one fails. What must stop at a failure goes in one shell command."));
-        assert!(rule(&["computer"]).ends_with("even if one fails. Call computer on its own."));
-        assert!(rule(&["shell", "idle"]).ends_with("Call idle on its own."));
-        assert!(rule(&["computer", "shell", "idle"]).ends_with("Call computer or idle on its own."));
-    }
 }

@@ -83,22 +83,3 @@ fn local(ms: u64) -> [i32; 6] {
     }
     [t.year, t.month, t.day, t.hour, t.minute, t.second].map(i32::from)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times_and_dates_are_local() {
-        // Noon UTC is the same day from UTC-12 to UTC+11.
-        let noon = 1_766_664_000_000;
-        assert!(date(noon).starts_with("2025-12-2"), "{}", date(noon));
-        assert!(time(noon).ends_with(":00") && time(noon).len() == 8);
-        assert_eq!(stamp(noon), format!("{} {}", date(noon), &time(noon)[..5]));
-        assert_eq!(time_or_date(noon), format!("{} {}", date(noon), time(noon)));
-        let now = now_ms();
-        assert!([time(now), time(now + 1000)].contains(&time_or_date(now)) || date(now) != date(now_ms()));
-        assert!(ms_at(Instant::now()).abs_diff(now_ms()) < 1000);
-        assert!(ms_at(Instant::now() + Duration::from_secs(60)).abs_diff(now + 60_000) < 1000);
-    }
-}

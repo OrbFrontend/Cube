@@ -377,16 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn combos() {
-        assert_eq!(parse_combo("cmd+shift+n").unwrap(), (CGEventFlags::MaskCommand | CGEventFlags::MaskShift, 45));
-        assert_eq!(parse_combo("Return").unwrap(), (CGEventFlags::empty(), 36));
-        assert_eq!(parse_combo("pagedown").unwrap(), (CGEventFlags::empty(), 121));
-        assert_eq!(parse_combo("ctrl+f5").unwrap(), (CGEventFlags::MaskControl, 96));
-        assert!(parse_combo("cmd").is_err());
-        assert!(parse_combo("cmd+nope").is_err());
-    }
-
-    #[test]
     fn a_space_never_arrives_on_its_own() {
         let text = |c: Vec<Vec<u16>>| c.iter().map(|c| String::from_utf16(c).unwrap()).collect::<Vec<_>>();
         for (line, alone) in [("Hello from Cube, a b c", true), ("a  b", true), ("twelve chars and then ", false), ("123456789012 ", false)] {

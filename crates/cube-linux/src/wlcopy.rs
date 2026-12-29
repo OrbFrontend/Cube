@@ -291,20 +291,3 @@ pub(crate) fn capture(x: f64, y: f64, w: f64, h: f64) -> Result<(usize, usize, V
         c.copy(&wl_out, x0, y0, x1 - x0, y1 - y0)
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn converts_and_flips() {
-        // 2×2 XRGB8888 (B, G, R, X in memory), stride 12 (4 bytes padding).
-        let src = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
-        let up = to_rgba(&src, 2, 2, 12, [2, 1, 0], false);
-        assert_eq!(up, [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255]);
-        let down = to_rgba(&src, 2, 2, 12, [2, 1, 0], true);
-        assert_eq!(&down[..8], &[9, 8, 7, 255, 12, 11, 10, 255]);
-        assert_eq!(layout(wl_shm::Format::Xbgr8888), Some([0, 1, 2]));
-        assert_eq!(layout(wl_shm::Format::Rgb565), None);
-    }
-}

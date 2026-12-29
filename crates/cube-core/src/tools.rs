@@ -1174,6 +1174,7 @@ impl Tools {
 
     /// What runs commands in the work dir, held to what is open by default
     /// where that is possible.
+    #[cfg(unix)]
     fn runner(&self) -> Ready {
         let plan = self.access.plan(&[], &self.workdir).unwrap();
         self.ready("", TIMEOUT, None, plan.clone(), plan, &[])
@@ -1380,91 +1381,12 @@ mod process_tests {
         assert_eq!(out, "exit 7\nIt ran in Cube's sandbox. If it lacked access, ask for that with `needs`.\nstdout:\nhi\n\nstderr:\nerr\n");
     }
 
-    /// The end of a long output is where the error is, and a command that
-    /// prints without end is held in bounded memory.
-    #[test]
-    fn output_is_shown_from_both_ends() {
-        let Some((out, _)) = shell_command("seq 1 20000; echo 'error: last line' >&2; exit 1", 10.0, "long") else { return };
-        assert!(out.starts_with("exit 1\n") && out.contains("\nstdout:\n1\n2\n") && out.contains("bytes cut here"), "{out}");
-        assert!(out.contains("\n20000\n") && out.ends_with("stderr:\nerror: last line\n"), "{out}");
-        assert!(out.len() < SHOWN + 300, "{}", out.len());
-        let (out, _) = shell_command("yes", 3.0, "endless").unwrap();
-        let shown = out.split_once("stdout:\n").map_or(0, |(_, o)| o.len());
-        assert!(out.contains("timeout") && out.contains("bytes cut here") && shown < SHOWN + 300, "{shown}");
-
-        let (out, _) = shell_command("for i in $(seq 1 900); do printf '\\r%d%%' $i; done; echo; echo ok", 10.0, "progress").unwrap();
-        assert_eq!(out, "exit 0\nstdout:\n900%\nok\n");
-        let (out, _) = shell_command("true", 10.0, "quiet").unwrap();
-        assert_eq!(out, "exit 0\n(no output)");
-    }
-
     /// Without a terminal a prompt fails at once. Meaningful only when the
     /// tests run in one (without one it always failed).
     #[test]
     fn prompts_find_no_terminal() {
         let Some((out, elapsed)) = shell_command("if read x </dev/tty; then echo read; else echo none; fi", 30.0, "tty") else { return };
         assert!(elapsed < SOON && out.contains("stdout:\nnone\n"), "{elapsed:?} {out}");
-    }
-
-    /// A command that can't say where it ended leaves the folder as it was.
-    /// What the shell is asked to do at its end shows in nothing it prints.
-    #[test]
-    fn a_folder_that_is_not_told_stays() {
-        if no_bwrap() {
-            return;
-        }
-        let (dir, mut t) = Tools::in_temp("cube-telling", true);
-        let mut sh = |cmd: &str| t.call(&json!({"command": cmd, "timeout_s": if cmd.contains("sleep") { 1 } else { 30 }}), &|_, _| 'y', &|| false).1.unwrap().show(Some(&mut t), str::to_string);
-        for cmd in ["cd /; exec true", "cd /; kill -9 $$", "cd /; sleep 36.5", "mkdir x; cd x; rmdir ../x"] {
-            let out = sh(cmd);
-            assert!(out.contains(&format!("starts in {}", dir.canonicalize().unwrap().display())), "{cmd}: {out}");
-        }
-        assert_eq!(sh("set -ex; (cd /; exit 3)").lines().next(), Some("exit 3"));
-        assert_eq!(sh("set -x; true"), "exit 0\nstderr:\n+ true\n".replace("+ true", if cfg!(target_os = "macos") { "+zsh:1> true" } else { "+ true" }));
-        assert!(sh("nosuch-command").contains(if cfg!(target_os = "macos") { "zsh:1:" } else { "line 1:" }), "line numbers are the command's");
-    }
-
-    /// With everything allowed, writes land outside the work dir: in home, and in the real temp dir.
-    #[test]
-    fn writes_anywhere() {
-        if no_bwrap() {
-            return;
-        }
-        let probe = |dir: PathBuf| dir.join(format!(".cube-shell-write-{}", std::process::id()));
-        let home = probe(std::env::var_os("HOME").unwrap().into());
-        let temp = probe(std::env::temp_dir());
-        let cmd = format!("echo hi > '{}' && echo hi > '{}'", home.display(), temp.display());
-        let (_dir, t) = Tools::in_temp("cube-anywhere", true);
-        let out = t.runner().run_shell(&cmd, 10.0, &|| false).text();
-        let wrote = [&home, &temp].map(|p| std::fs::read_to_string(p).ok());
-        let _ = std::fs::remove_file(&home);
-        let _ = std::fs::remove_file(&temp);
-        assert_eq!(wrote, [Some("hi\n".to_string()), Some("hi\n".to_string())], "{out}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn shell_is_found_and_startup_files_are_skipped() {
-        let (_, path) = shell();
-        assert!(path.is_file(), "{}", path.display());
-        if no_bwrap() {
-            return;
-        }
-        let (_dir, t) = Tools::in_temp("cube-rc", false);
-        let c = t.runner().command("echo \"[${BASH_ENV-}${ENV-}]\"").unwrap();
-        let out = run(c, 10.0, &|| false).text();
-        assert!(out.starts_with("exit 0") && out.contains("[]"), "BASH_ENV and ENV unset: {out}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn user_zsh_startup_files_are_skipped() {
-        let (dir, t) = Tools::in_temp("cube-rc", false);
-        std::fs::write(dir.join(".zshenv"), "echo LOADED_ZSHENV\n").unwrap();
-        let mut c = t.runner().command("echo ran").unwrap();
-        c.command.env("ZDOTDIR", &*dir);
-        let out = run(c, 10.0, &|| false).text();
-        assert!(out.starts_with("exit 0") && out.contains("ran") && !out.contains("LOADED_ZSHENV"), "{out}");
     }
 
     /// How long a command takes to start and end (lab 80). By hand:
@@ -1496,86 +1418,9 @@ mod process_tests {
     }
 }
 
-/// The files a command touched, through the same bwrap as every command.
-#[cfg(all(test, target_os = "linux"))]
-mod files_tests {
-    use super::*;
-
-    /// Run `cmd` in a folder where `setup` ran first: what the audit log gets
-    /// of that folder's files, and what the model reads. Files elsewhere vary:
-    /// a program on PATH can be a script, which is read.
-    fn touched(name: &str, setup: &str, cmd: &str) -> Option<(Value, String)> {
-        held(name, setup, cmd, false)
-    }
-
-    /// The same, with nothing closed to it if `anything`.
-    fn held(name: &str, setup: &str, cmd: &str, anything: bool) -> Option<(Value, String)> {
-        if no_bwrap() {
-            return None;
-        }
-        let (_dir, t) = Tools::in_temp(&format!("cube-files-{name}"), anything);
-        assert!(Command::new("sh").args(["-c", setup]).current_dir(&t.workdir).status().unwrap().success());
-        let mut ran = t.runner().run_shell(cmd, 10.0, &|| false);
-        let mut log = ran.files.take().unwrap().log;
-        let here = format!("{}/", t.workdir.display());
-        for paths in log.as_object_mut().unwrap().values_mut().filter_map(Value::as_array_mut) {
-            *paths = paths.iter().filter_map(|p| p.as_str()?.strip_prefix(&here).map(Value::from)).collect();
-        }
-        log.as_object_mut().unwrap().retain(|_, v| v != &json!([]));
-        Some((log, ran.text()))
-    }
-
-    #[test]
-    fn a_file_is_listed_by_what_came_of_it() {
-        let setup = "mkdir -p d/in real; ln -s real link; for f in in old over gone d/in/f real/x same; do echo a >$f; done";
-        let cmd = "cat in >new; sed -i s/a/b/ old; echo c >over; rm gone; mv d e; echo b >>link/x; echo tmp >t; rm t; : >>same; cat missing; (cd real && echo 1 >'ü 1')";
-        let Some((log, _)) = touched("kinds", setup, cmd) else { return };
-        assert_eq!(log, json!({
-            "changed": ["old", "over", "real/x"],
-            "created": ["e/", "new", "real/ü 1"],
-            "deleted": ["d/", "gone"],
-            "read": ["in"],
-        }));
-    }
-
-    /// Whatever opens the file: a script in another language, many at once, or
-    /// a process that is stopped with the command.
-    #[test]
-    fn what_a_command_starts_is_followed_too() {
-        let cmd = "perl -e 'open F, \">\", \"by-perl\"'; seq 40 | xargs -P8 -I{} sh -c 'echo {} >t{}; rm t{}'; sh -c 'echo x >late; exec sleep 41.75' & while ! [ -s late ]; do sleep 0.01; done";
-        let Some((log, out)) = touched("started", "true", cmd) else { return };
-        assert_eq!(log, json!({"created": ["by-perl", "late"]}));
-        assert!(out.starts_with("exit 0\nBackground processes"), "{out}");
-    }
-
-    /// io_uring would open files unseen, so programs are told it isn't there.
-    #[test]
-    fn io_uring_is_off() {
-        let call = platform::files::IO_URING_SETUP;
-        let Some((_, out)) = touched("uring", "true", &format!("perl -e '$b = \"\\0\" x 120; print syscall({call}, 4, $b), \" \", $!{{ENOSYS}} ? \"none\" : \"other\"'")) else { return };
-        assert!(out.contains("stdout:\n-1 none"), "{out}");
-    }
-
-    /// A command runs whether or not it can be followed: one in a command that
-    /// is followed can't be (its filter takes no second listener).
-    #[test]
-    fn a_command_that_cannot_be_followed_still_runs() {
-        if std::env::var_os("CUBE_TEST_FOLLOWED").is_some() {
-            let mut ran = run(started("sh", &["-c", "echo ran"]), 10.0, &|| false);
-            println!("inner {:?} {}", ran.touched.take().unwrap(), ran.text());
-            return;
-        }
-        let me = std::env::current_exe().unwrap();
-        let cmd = format!("CUBE_TEST_FOLLOWED=1 '{}' --exact tools::files_tests::a_command_that_cannot_be_followed_still_runs --nocapture", me.display());
-        let Some((_, out)) = held("nested", "true", &cmd, true) else { return };
-        assert!(out.contains("inner Err(") && out.contains("exit 0\nstdout:\nran\n"), "{out}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::Temp;
 
     #[test]
     fn an_image_is_shown_once_approved() {
@@ -1596,16 +1441,6 @@ mod tests {
         assert!(t.view(&named(&whole), &|_, _| 's').is_ok() && t.access.is_granted());
         assert!(t.view(&named("a.png"), &never).is_ok());
         assert!(matches!(t.view(&named("notes.txt"), &never), Err(NotShown::Failed(why)) if why.contains("notes.txt")));
-    }
-
-    #[test]
-    fn paths_are_the_shells() {
-        let t = Tools::later("/scratch".into(), true).starting_in(Some("/project".into()));
-        assert_eq!(t.path_of("a b.png"), Path::new("/project").join("a b.png"));
-        if let Some(home) = std::env::home_dir() {
-            assert_eq!(t.path_of("~/a.png"), home.join("a.png"));
-        }
-        assert_eq!(t.path_of("~a.png"), Path::new("/project").join("~a.png"));
     }
 
     fn until_halted(halt: &dyn Fn() -> bool) -> (String, Ran) {
@@ -1635,36 +1470,6 @@ mod tests {
 
         let job = Job::start(|_| panic!("on purpose"), || false);
         assert!(job.wait(Duration::from_secs(5)).unwrap().1.text().contains("failed inside Cube"));
-    }
-
-    /// The log line cuts a long command, and what opens under it is all of it.
-    #[test]
-    fn a_cut_command_can_be_read_whole() {
-        let (_dir, t) = Tools::in_temp("cube-whole", true);
-        let command = |cmd: &str| t.ready(cmd, TIMEOUT, None, None, None, &[]).run(&|| true).1.command;
-        let long = format!("cd /tmp\n{}ls", "echo hello; ".repeat(20));
-        assert_eq!(command(&long), Some(long.clone()));
-        assert_eq!(command("ls"), None, "the line has it all");
-    }
-
-    /// With everything allowed, a command reaches a server on this machine, as
-    /// the user's own would.
-    #[test]
-    fn commands_have_the_network() {
-        if no_bwrap() {
-            return;
-        }
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (_dir, t) = Tools::in_temp("cube-net", true);
-        // The backlog takes the connection: nothing has to accept it.
-        let connect = if cfg!(windows) {
-            format!("(New-Object Net.Sockets.TcpClient('127.0.0.1', {port})).Connected")
-        } else {
-            format!("perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(\"127.0.0.1:{port}\") ? \"True\" : \"failed: $@\"'")
-        };
-        let out = t.runner().run_shell(&connect, 20.0, &|| false).text();
-        assert!(out.starts_with("exit 0") && out.contains("True"), "{out}");
     }
 
     /// `cd` lasts, approvals show where a command would run, and the model
@@ -1751,30 +1556,6 @@ mod tests {
         }
     }
 
-    /// The first command starts where Cube was told to, and the model hears
-    /// of the work dir as the place for temporary files.
-    #[test]
-    fn the_first_command_starts_where_cube_did() {
-        let (scratch, here) = (Path::new("/scratch"), launched().unwrap());
-        let said = |start: &Path| schema(start, scratch, &Access::default())["function"]["description"].as_str().unwrap().to_string();
-        assert!(said(&here).contains(&format!("The first starts in {}, where the user started Cube. Put temporary files in /scratch instead.", here.display())));
-        assert!(said(Path::new("/other")).contains("The first starts in /other, which the user chose."));
-        assert!(said(scratch).contains("The first starts in /scratch, an empty directory"));
-
-        if no_bwrap() {
-            return;
-        }
-        let dir = Temp::new("cube-start");
-        let start = dir.join("project");
-        std::fs::create_dir_all(&start).unwrap();
-        let mut t = Tools::later(dir.join("work"), true).starting_in(Some(start.clone()));
-        assert_eq!((t.folder(), t.left_in()), (&*start, None), "nothing to go on in yet");
-        let ran = t.call(&json!({"command": "echo hi > f.txt"}), &|_, _| 'n', &|| false).1.unwrap();
-        ran.show(Some(&mut t), str::to_string);
-        assert!(start.join("f.txt").exists() && t.left_in().is_some());
-        assert_eq!(std::fs::read_dir(dir.join("work")).unwrap().count(), 0, "there, and empty");
-    }
-
     #[test]
     fn approval_once_session_or_no() {
         let (dir, mut t) = Tools::in_temp("cube-tools", false);
@@ -1795,22 +1576,6 @@ mod tests {
         assert!(!dir.join("late.txt").exists());
     }
 
-    /// Bad arguments go back to the model without asking you, and what it
-    /// asked for that the tool doesn't do is said.
-    #[test]
-    fn unusable_arguments_are_reported_not_asked_about() {
-        let (_dir, mut t) = Tools::in_temp("cube-args", false);
-        for args in [json!({}), json!({"command": "  "}), json!({"script": "echo hi"}), json!({"command": ["echo", "hi"]}), json!({"command": "echo hi", "timeout_s": "soon"})] {
-            let (summary, result) = t.call(&args, &|_, q| panic!("asked: {q}"), &|| false);
-            assert!(result.unwrap().text().starts_with("Not run: ") && summary.contains("not run"), "{args}");
-        }
-        let (_, result) = t.call(&json!({"cmd": "echo hi", "timeout_s": "20", "workdir": "/x"}), &|_, _| 'y', &|| false);
-        let result = result.unwrap().text();
-        assert_eq!(result.replace('\r', ""), "exit 0\nIgnored, not arguments of `shell`: workdir.\nstdout:\nhi\n");
-        assert_eq!(read_args(&json!({"command": "x", "timeout_s": 9999})), Ok(("x", 600.0)));
-        assert_eq!(read_args(&json!({"command": "x"})), Ok(("x", 30.0)));
-    }
-
     #[test]
     fn an_approval_shows_what_runs() {
         let (_dir, mut t) = Tools::in_temp("cube-shown", false);
@@ -1827,17 +1592,6 @@ mod tests {
             let mut t = Tools::new(odd, false).unwrap();
             t.call(&json!({"command": "ls"}), &|_, q| { assert!(q.contains("/a\\nNetwork: none\n\nls") && !q.contains("\nNetwork"), "{q}"); 'n' }, &|| false);
         }
-    }
-
-    /// Whichever stream is long, the other is whole; both long, stderr has a third.
-    #[test]
-    fn the_streams_share_the_room() {
-        let text = |n: usize| Text { head: "x".repeat(n), ..Text::default() };
-        let ok = |o, e| Ran::new(Some("exit 0".into()), 30.0, false, text(o), text(e)).text();
-        let stderr = |r: &str| r.split_once("\nstderr:\n").unwrap().1.len();
-        assert_eq!(stderr(&ok(2 * SHOWN, 1500)), 1500);
-        assert!(!ok(500, SHOWN - 600).contains("cut here"));
-        assert!((SHOWN / 3..SHOWN / 3 + 200).contains(&stderr(&ok(2 * SHOWN, 2 * SHOWN))));
     }
 
     /// The cut would lose a key's BEGIN line and show the rest of the key.

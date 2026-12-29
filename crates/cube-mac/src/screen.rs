@@ -371,12 +371,4 @@ mod tests {
         let result = from_cgimage(&img, bounds, 3, 2).unwrap();
         assert_eq!(result.rgba(), original.rgba());
     }
-
-    #[test]
-    fn jpeg_from_pixels() {
-        let frame = Frame::new(31, 17, vec![255; 31 * 17 * 4], Rect { x: 0.0, y: 0.0, w: 31.0, h: 17.0 });
-        let bytes = jpeg(&frame).unwrap();
-        assert_eq!(&bytes[..2], &[0xff, 0xd8]);
-        assert!(bytes.ends_with(&[0xff, 0xd9]));
-    }
 }

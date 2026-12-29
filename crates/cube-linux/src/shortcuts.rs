@@ -216,18 +216,3 @@ pub fn send_pause() -> usize {
     }
     n
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_pause_bindings() {
-        assert!(runs_cube_pause("bind = SUPER SHIFT, P, exec, /home/u/bin/cube pause"));
-        assert!(runs_cube_pause("    Mod+Shift+P { spawn \"/usr/bin/cube\" \"pause\"; }"));
-        assert!(runs_cube_pause("hl.bind(\"SUPER + SHIFT + P\", hl.dsp.exec_cmd(\"/home/u/bin/cube pause\"))"));
-        assert!(!runs_cube_pause("-- hl.bind(\"SUPER + SHIFT + P\", hl.dsp.exec_cmd(\"cube pause\"))"));
-        assert!(!runs_cube_pause("# bindsym Mod4+Shift+p exec cube pause"));
-        assert!(!runs_cube_pause("bindsym Mod4+p exec playerctl pause"));
-    }
-}

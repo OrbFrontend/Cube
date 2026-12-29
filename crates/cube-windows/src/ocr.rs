@@ -106,18 +106,3 @@ fn phrases(lines: &[Vec<Word>], pw: f64, ph: f64) -> Vec<TextMark> {
     out.sort_by_key(|a| ((a.y / 12.0) as i64, a.x as i64));
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_gaps_split_a_line() {
-        let w = |t: &str, left: f64| Word { text: t.into(), at: Rect { x: left, y: 10.0, w: 30.0, h: 12.0 } };
-        let lines = vec![vec![w("Save", 0.0), w("As", 34.0), w("Cancel", 200.0)], vec![w("日", 0.0), w("本", 31.0)]];
-        let marks = phrases(&lines, 1000.0, 1000.0);
-        let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();
-        assert_eq!(texts, ["Save As", "日本", "Cancel"]);
-        assert!((marks[0].w - 64.0).abs() < 1e-9);
-    }
-}

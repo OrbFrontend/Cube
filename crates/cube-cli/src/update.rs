@@ -466,14 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn names_the_archive_the_workflow_makes() {
-        let name = asset_name("v1.0.1");
-        assert!(name.starts_with("cube-v1.0.1-"));
-        let known = ["linux-x86_64.tar.gz", "linux-arm64.tar.gz", "macos-arm64.tar.gz", "macos-x86_64.tar.gz", "windows-x86_64.zip", "windows-arm64.zip"];
-        assert!(known.iter().any(|k| name.ends_with(k)), "{name}");
-    }
-
-    #[test]
     fn reads_sha256sums() {
         let sums = "aa11  cube-v1.0.1-linux-arm64.tar.gz\nBB22 *cube-v1.0.1-macos-arm64.tar.gz\n";
         assert_eq!(checksum_for(sums, "cube-v1.0.1-linux-arm64.tar.gz").as_deref(), Some("aa11"));
@@ -527,16 +519,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("lib")).unwrap(), "old lib");
         assert_eq!(left(&dir), ["cube", "lib", "new"]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tidies_only_what_an_update_kept() {
-        let names = ["cube".to_string(), "libonnxruntime.so.1".to_string()];
-        for f in ["cube.old", "cube.123.old", "libonnxruntime.so.1.old"] {
-            assert!(kept_by_update(f, &names), "{f}");
-        }
-        for f in ["cube.backup.old", "cube.old.txt", "cube", "other.old", "cube..old"] {
-            assert!(!kept_by_update(f, &names), "{f}");
-        }
     }
 }

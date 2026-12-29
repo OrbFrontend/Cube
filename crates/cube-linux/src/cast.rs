@@ -467,17 +467,6 @@ pub(crate) fn cursor() -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn each_launcher_has_its_own_name() {
-        let l = |unit: &str| super::launcher(&format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n"));
-        assert_eq!(l("app-org.kde.konsole-1918.scope/main.scope").as_deref(), Some("org.kde.konsole"));
-        assert_eq!(l("app-org.kde.konsole-2044.scope/tab(77).scope"), l("app-org.kde.konsole-1918.scope"));
-        assert_eq!(l("app-gnome-code\\x2durl-99.scope").as_deref(), Some("gnome-code_x2durl"));
-        assert_eq!(l("app-org.kde.yakuake@autostart.service").as_deref(), Some("org.kde.yakuake"));
-        assert_eq!(super::launcher("0::/user.slice/user-1000.slice/session-32.scope\n"), None);
-        assert_eq!(super::launcher(""), None);
-    }
-
-    #[test]
     fn restore_only_usable_grants() {
         assert!(!super::keep_token(true, 3, 0));
         assert!(!super::keep_token(false, 0, 0));

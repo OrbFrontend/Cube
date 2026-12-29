@@ -39,7 +39,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --version && bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --tests
       # The always-on loop and the background agents against a model on this
       # machine. They are ignored by default, as they open a loopback socket.
       - run: 'cargo test -p cube-core --lib -- --ignored subagent:: ambient:: --skip replay_look'

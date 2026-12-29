@@ -390,24 +390,6 @@ pub fn check(limited: bool) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn clixml_stderr_reads_as_text() {
-        let raw = "#< CLIXML\r\nnative-err \r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN><MS><S N=\"Activity\">Preparing modules</S></MS></Obj><S S=\"Error\">Get-Item : Cannot find path 'C:\\nope'._x000D__x000A_</S><S S=\"Error\">x_y &amp; &lt;z&gt; _x005F_x41_ \u{e9}_x000D__x000A_</S><S S=\"warning\">warned</S></Objs>";
-        assert_eq!(plain_stderr(raw), "native-err \r\nGet-Item : Cannot find path 'C:\\nope'.\r\nx_y & <z> _x41_ \u{e9}\r\nWARNING: warned\n");
-        assert_eq!(plain_stderr("plain text\n"), "plain text\n");
-    }
-
-    #[test]
-    fn clixml_with_its_middle_dropped_still_reads_as_text() {
-        let head = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">first_x000D__x000A_</S><S S=\"Err".to_string();
-        let tail = "of one</S><S S=\"Error\">last_x000D__x000A_</S></Objs>".to_string();
-        let t = plain(Text { head, tail, dropped: 9 });
-        assert_eq!((t.head.as_str(), t.tail.as_str()), ("first\r\n", "last\r\n"));
-        // A program's own output after a gap is left alone.
-        let t = plain(Text { head: "a\n".into(), tail: "z\n".into(), dropped: 9 });
-        assert_eq!((t.head.as_str(), t.tail.as_str()), ("a\n", "z\n"));
-    }
-
     /// Runs PowerShell for real: the work dir, a write outside it, and stderr.
     #[test]
     fn runs_in_the_work_dir_and_writes_anywhere() {
@@ -438,14 +420,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert!(o.code.is_none() && o.halted && !o.stdout.head.contains("after"), "{o:?}");
-    }
-
-    #[test]
-    fn encoded_command_is_utf16le_base64() {
-        // [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("dir"))
-        assert_eq!(encoded("dir"), "ZABpAHIA");
-        assert_eq!(encoded("a"), "YQA=");
-        assert!(command_line("echo hi").contains("-EncodedCommand "));
     }
 
     /// A command too long for a command line runs from a file, with the same

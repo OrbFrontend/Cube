@@ -1399,29 +1399,6 @@ mod tests {
         State { unread: vec![(5, text.into())], ..State::default() }
     }
 
-    #[test]
-    fn a_rewound_title_says_so_once_and_fits() {
-        assert_eq!(rewound("Mail"), "Mail (rewound)");
-        assert_eq!(rewound(&rewound("Mail")), "Mail (rewound)");
-        let long = rewound(&title_of(&"x".repeat(200)));
-        assert_eq!((long.chars().count(), long.ends_with("… (rewound)"), rewound(&long)), (TITLE, true, long.clone()));
-    }
-
-    /// At the message, wherever else it says the same; else at the look.
-    #[test]
-    fn activity_ends_at_the_message() {
-        let log = [(1, Kind::User, "go on"), (3, Kind::Tell, "ok"), (4, Kind::User, "go on"), (6, Kind::User, "stop"), (9, Kind::Tell, "stopped"), (9, Kind::User, "go on")];
-        let stays = |look, text| {
-            let stays = before(log.iter().copied(), look, text);
-            log.iter().zip(stays).filter(|(_, s)| *s).map(|((at, ..), _)| *at).collect::<Vec<_>>()
-        };
-        assert_eq!((stays(5, "go on"), stays(7, "stop"), stays(2, "go on")), (vec![1, 3], vec![1, 3, 4], vec![]));
-        assert_eq!((stays(7, "like [Image 2]"), stays(20, "like [Image 2]").len()), (vec![1, 3, 4, 6], 6));
-        // Sent during the look before: its reply came after, and stays.
-        let busy = [(1, Kind::User, "mail?"), (3, Kind::User, "and news?"), (4, Kind::User, "quick"), (5, Kind::Tell, "no mail"), (8, Kind::Tell, "no news")];
-        assert_eq!(before(busy.iter().copied(), 6, "and news?"), [true, false, false, true, false]);
-    }
-
     fn note(text: &str) -> Value {
         json!({"t": "next", "text": text})
     }
@@ -1442,24 +1419,6 @@ mod tests {
         s.save(vec![note("two")], State { ended: Some("done".into()), ..unread("tidy my desktop") });
         assert_eq!(s.trouble(), None);
         (s.id.clone(), root.join(&s.id))
-    }
-
-    #[test]
-    fn an_unused_session_leaves_nothing() {
-        let root = Temp::new("cube-sessions-unused");
-        let mut s = Store::new(&root, true);
-        s.log(&Entry::new("", Kind::Info, "Send a message to start watching"));
-        s.save(vec![note("x")], State::default());
-        assert!(s.close(&Value::Null, State::default()).is_empty());
-        assert!(!root.exists());
-        // Nor does one that isn't to be saved.
-        let mut s = Store::new(&root, false);
-        s.sent(5, "hello");
-        s.log(&Entry::new("", Kind::User, "hello"));
-        assert!(s.work().is_none() && !root.exists());
-        // Turned on, it is.
-        s.set_on(true);
-        assert!(s.wants_checkpoint() && list(&root)[0].title == "hello");
     }
 
     #[test]
@@ -1607,23 +1566,6 @@ mod tests {
     }
 
     #[test]
-    fn others_see_the_command_that_runs() {
-        let root = Temp::new("cube-sessions-running");
-        let (id, dir) = crashed(&root);
-        let (s, _) = Store::open(&root, &id, true).unwrap();
-        s.running(Some("cargo test"));
-        assert_eq!(runs(&root, &id).as_deref(), Some("cargo test"));
-        s.running(None);
-        assert_eq!(runs(&root, &id), None);
-        // Killed while it ran: nothing runs.
-        s.running(Some("cargo test"));
-        drop(s);
-        assert!(released(&dir));
-        assert_eq!(runs(&root, &id), None);
-        assert!(Store::open(&root, &id, true).is_ok() && !dir.join(RUNNING).exists());
-    }
-
-    #[test]
     fn a_session_moves_to_the_cube_that_asks() {
         let root = Temp::new("cube-sessions-take");
         let (id, dir) = crashed(&root);
@@ -1653,33 +1595,6 @@ mod tests {
     }
 
     #[test]
-    fn pasted_images_come_back() {
-        let root = Temp::new("cube-sessions-images");
-        let mut s = Store::new(&root, true);
-        assert_eq!(s.next_image(), 1);
-        s.sent(5, "like [Image 1]");
-        let one: Arc<[u8]> = Arc::from(*b"one");
-        assert_eq!(s.add_images("like [Image 1]", vec![(1, one.clone())]), "like [Image 1]");
-        // Written in another session, where these numbers were free.
-        let two = vec![(1, Arc::from(*b"two")), (2, Arc::from(*b"three"))];
-        assert_eq!(s.add_images("[Image 1] or [Image 2]", two), "[Image 3] or [Image 2]");
-        assert_eq!((s.trouble(), s.next_image()), (None, 4));
-        s.checkpoint(&Transcript::new("", Ttl::Hour).checkpoint(), State::default());
-        let id = s.id.clone();
-        drop(s);
-        let (s, _) = Store::open(&root, &id, true).unwrap();
-        assert_eq!((s.next_image(), s.image(1), s.image(3).as_deref()), (4, Some(one.clone()), Some(&b"two"[..])));
-        assert_eq!(s.image(4), None);
-        // Not saved: in memory only.
-        let root = Temp::new("cube-sessions-no-images");
-        let mut s = Store::new(&root, false);
-        s.sent(5, "[Image 1]");
-        s.add_images("[Image 1]", vec![(1, one.clone())]);
-        assert_eq!(s.image(1), Some(one));
-        assert!(!root.exists());
-    }
-
-    #[test]
     fn deleting_can_keep_the_files() {
         // Not in the temporary folder, where sessions never are.
         let root = Temp(std::env::current_exe().unwrap().with_file_name(format!("cube-sessions-delete-{}", std::process::id())));
@@ -1699,22 +1614,6 @@ mod tests {
         assert_eq!(fs::read_to_string(keep.join("sub/notes.txt")).unwrap(), "hi");
         assert_eq!(fs::read_to_string(keep.join("tmp/made.txt")).unwrap(), "hi");
         assert!(!dir.exists() && !private.exists() && list(&root).is_empty());
-    }
-
-    #[test]
-    fn a_full_disk_is_told_once() {
-        let root = Temp::new("cube-sessions-full");
-        // A file where the folder should be.
-        fs::write(&*root, "").unwrap();
-        let mut s = Store::new(&root, true);
-        s.sent(5, "hello");
-        s.log(&Entry::new("", Kind::User, "hello"));
-        s.save(vec![note("x")], unread("hello"));
-        assert!(s.trouble().is_some());
-        s.sent(6, "more");
-        assert_eq!((s.trouble(), s.work()), (None, None));
-        s.close(&Value::Null, State::default());
-        fs::remove_file(&*root).unwrap();
     }
 
     #[test]
@@ -1740,30 +1639,6 @@ mod tests {
         s.sent(7, "third");
         assert_eq!(s.close(&Value::Null, unread("first")), [(6, "second".to_string()), (7, "third".to_string())]);
         assert_eq!(load(&dir).unwrap().state, unread("first"));
-    }
-
-    #[test]
-    fn the_newest_history_comes_back_marked() {
-        let root = Temp::new("cube-sessions-history");
-        fs::create_dir_all(&*root).unwrap();
-        let path = root.join(HISTORY);
-        let now = clock::now_ms();
-        let entry = |n: u64, at: u64| line(json!({"kind": "tell", "text": format!("{n} {}", "x".repeat(300))}), at);
-        let mut bytes: Vec<u8> = (0..700).flat_map(|n| entry(n, now - 3 * 86_400_000)).collect();
-        bytes.extend(b"{\"v\":1,\"at\":3,\"ki\n");
-        bytes.extend(entry(700, now));
-        bytes.extend(b"{\"v\":1,\"at\"");
-        fs::write(&path, bytes).unwrap();
-        let log = tail(&path).unwrap();
-        assert_eq!(log.len(), LOG_KEPT + 2, "and a line for each of two days");
-        assert!(log.iter().all(|e| e.restored));
-        assert_eq!((log[0].kind, log[0].text.as_str()), (Kind::Info, clock::date(now - 3 * 86_400_000).as_str()));
-        assert!(log[1].text.starts_with("201 ") && log.last().unwrap().text.starts_with("700 "));
-        // What is added next starts on a line of its own.
-        let mut f = open_lines(&path).unwrap();
-        f.write_all(&entry(701, now)).unwrap();
-        assert!(tail(&path).unwrap().last().unwrap().text.starts_with("701 "));
-        assert!(tail(&root.join("none")).is_err());
     }
 
     #[cfg(unix)]

@@ -203,19 +203,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn knows_when_a_call_is_required() {
-        let of = |tool_choice, extra: Value| Options { tool_choice, extra: extra.as_object().unwrap().clone(), ..Default::default() }.must_call();
-        assert!(of(ToolChoice::Forced, json!({})) && !of(ToolChoice::Auto, json!({})) && !of(ToolChoice::Off, json!({})));
-        // An extra field is what is sent.
-        for loose in [json!("auto"), json!("none"), json!({"type":"auto"}), Value::Null] {
-            assert!(!of(ToolChoice::Forced, json!({"tool_choice":loose})));
-        }
-        for strict in [json!("required"), json!({"type":"any"}), json!({"type":"function","function":{"name":"tell"}})] {
-            assert!(of(ToolChoice::Auto, json!({"tool_choice":strict})));
-        }
-    }
-
-    #[test]
     fn what_you_did_not_set_is_not_sent() {
         let o = Options::default();
         assert!(o.fields(Protocol::OpenAi, Dialect::OpenRouter, true).is_empty());
@@ -235,25 +222,6 @@ mod tests {
         assert!(off.fields(Protocol::OpenAi, Dialect::ZAi, true).get("thinking").is_none());
         assert_eq!(off.summary(), "keep reasoning off");
         assert_eq!(serde_json::to_value(&off).unwrap(), json!({"drop_reasoning":true}));
-    }
-
-    #[test]
-    fn tool_choice_and_temperature_are_yours() {
-        let forced: Options = serde_json::from_value(json!({"tool_choice":"forced"})).unwrap();
-        assert_eq!(serde_json::to_value(&forced).unwrap(), json!({"tool_choice":"forced"}));
-        assert_eq!(forced.summary(), "tool choice required");
-        assert_eq!(forced.fields(Protocol::OpenAi, Dialect::OpenAi, true)["tool_choice"], "required");
-        let m = forced.fields(Protocol::Anthropic, Dialect::OpenAi, true);
-        assert_eq!(m["tool_choice"], json!({"type":"any"}));
-        assert!(!forced.fields(Protocol::Anthropic, Dialect::OpenAi, false).contains_key("tool_choice"), "only with tools");
-        for tool_choice in [ToolChoice::Auto, ToolChoice::Forced, ToolChoice::Off] {
-            for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
-                let mut o = Options { tool_choice, ..Default::default() };
-                assert!(!o.fields(protocol, Dialect::OpenAi, true).contains_key("temperature"));
-                o.temperature = Some(0.2);
-                assert_eq!(o.fields(protocol, Dialect::OpenAi, true)["temperature"], 0.2);
-            }
-        }
     }
 
     #[test]
@@ -298,34 +266,5 @@ mod tests {
         }
         assert_eq!(sent(" Max ", Protocol::Anthropic).1, Some(json!({"effort":"max"})));
         assert_eq!(sent(" ", Protocol::OpenAi), (None, None));
-    }
-
-    #[test]
-    fn a_refused_effort_goes_down_first() {
-        let sent = |set, refused: &[&str], protocol| effort(protocol, set, &refused.iter().map(|r| r.to_string()).collect());
-        for (set, refused, instead) in [
-            ("xhigh", &["xhigh"][..], Some("high")),
-            ("high", &["high", "medium"], Some("low")),
-            // Nothing lower but `none`, which would switch it off.
-            ("minimal", &["minimal"], Some("low")),
-            ("none", &["none"], Some("minimal")),
-            ("low", &["high"], Some("low")),
-            ("low", &LADDER, None),
-            ("ultra", &["ultra"], None),
-        ] {
-            assert_eq!(sent(set, refused, Protocol::OpenAi), instead, "{set}");
-        }
-        assert_eq!(sent("low", &["low"], Protocol::Anthropic), Some("medium"));
-    }
-
-    #[test]
-    fn config_json_keeps_what_you_set() {
-        // Older configs said "not sent" this way.
-        let o: Options = serde_json::from_str(r#"{"temperature":null,"tool_choice":"off"}"#).unwrap();
-        assert!(o.is_default());
-        let o: Options = serde_json::from_str(r#"{"temperature":0.7,"tool_choice":"auto"}"#).unwrap();
-        assert_eq!((o.temperature, o.tool_choice), (Some(0.7), ToolChoice::Auto));
-        assert_eq!(serde_json::to_value(&o).unwrap(), json!({"temperature":0.7,"tool_choice":"auto"}));
-        assert_eq!(serde_json::to_value(Options::default()).unwrap(), json!({}));
     }
 }

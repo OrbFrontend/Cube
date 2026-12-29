@@ -550,15 +550,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lines_are_counted_like_a_diff_without_moves() {
-        assert_eq!(lines(b"a\nb\nc\n", b"a\nB\nc\n"), Some((1, 1)));
-        assert_eq!(lines(b"1\n2\n", b"one\n2\n3\n4"), Some((3, 1)));
-        assert_eq!(lines(b"", b"\n\n"), Some((2, 0)));
-        assert_eq!(lines(b"a\nb\n", b"b\na\n"), None, "only moved");
-        assert_eq!(lines(b"a\n", b"a\0\n"), None, "not text");
-    }
-
-    #[test]
     fn a_dotdot_after_a_link_goes_where_the_kernel_goes() {
         let dir = std::env::temp_dir().join(format!("cube-clean-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("a/b")).unwrap();

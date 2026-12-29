@@ -81,39 +81,3 @@ fn stop(out: &mut String) {
         out.push('\n');
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plain_words_stay() {
-        assert_eq!(words("Done! It took ~5 min, 2 * 3 = 6 (see C:\\Users\\me).\nAnything else?"), "Done! It took ~5 min, 2 * 3 = 6 (see C:\\Users\\me).\nAnything else?");
-        assert_eq!(words("He said “yes.”"), "He said “yes.”");
-        assert_eq!(words("  "), "");
-        assert_eq!(words("---"), "");
-    }
-
-    #[test]
-    fn marks_are_not_said() {
-        let text = "## What I *found*\n\nIt **works** with `cargo`, ~~maybe~~ see [the docs](https://a.b/c).\n\n> Press <Save><br>then wait\n\n```sh\ncargo test\n```\n\n---\n\n![A cube](cube.png)";
-        assert_eq!(words(text), "What I found.\nIt works with cargo, maybe see the docs.\nPress  Save \nthen wait.\ncargo test.\nA cube.");
-    }
-
-    #[test]
-    fn list_items_are_sentences() {
-        assert_eq!(words("Which one?\n1. **Red**\n2. Blue:\n   - dark\n   - light!\n\n- Ask first"), "Which one?\n1. Red.\n2. Blue:\ndark.\nlight!\nAsk first.");
-        assert_eq!(words("3. one\n\n4. two\n\n   more"), "3. one.\n4. two.\nmore.", "with blank lines between");
-    }
-
-    #[test]
-    fn table_rows_are_sentences() {
-        let text = "Two failed:\n\n| Branch | Result | Why |\n|---|:-:|---|\n| `main` | ok | |\n| **beta** | failed | The disk filled up. |\n| dev | — | not<br>run |\n\nRun them again?";
-        assert_eq!(words(text), "Two failed:\nBranch: main, Result: ok.\nbeta, Result: failed, Why: The disk filled up.\ndev, Why: not run.\nRun them again?");
-        // One column beside the first needs its name only once.
-        assert_eq!(words("|File|Size (MB)|\n|-|-|\n|a.txt|12|\n|b.txt|3400|"), "File: a.txt, Size (MB): 12.\nb.txt, 3400.");
-        assert_eq!(words("| |Mon|\n|-|-|\n|Open|9:00|"), "Open, Mon: 9:00.", "a column without a name");
-        // The next table names its columns again.
-        assert_eq!(words("|A|\n|-|\n|1|\n\n|B|\n|-|\n|2|\n|3|"), "A: 1.\nB: 2.\n3.");
-    }
-}

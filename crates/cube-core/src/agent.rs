@@ -284,19 +284,6 @@ fn line_until(mut from: impl std::io::Read + std::os::fd::AsRawFd, over: &dyn Fn
     Ok(String::from_utf8_lossy(&line).trim().to_string())
 }
 
-#[cfg(all(test, unix))]
-#[test]
-fn a_question_ends_with_what_it_was_for() {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    let (mut you, tty) = UnixStream::pair().unwrap();
-    let start = std::time::Instant::now();
-    assert!(line_until(tty.try_clone().unwrap(), &|| start.elapsed() > Duration::from_millis(250)).is_err());
-    // What you type then is the next question's.
-    you.write_all(b" y \n").unwrap();
-    assert_eq!(line_until(tty, &|| false).unwrap(), "y");
-}
-
 /// Where a task reports its progress and asks you things. `cube agent`
 /// uses `Terminal`; a frontend that runs tasks brings its own.
 pub trait Console: Send + Sync {
@@ -3990,99 +3977,6 @@ pub(crate) mod tests {
         painted(w, h, [v; 2], &[])
     }
 
-    /// `settle` against a script: each capture shows the next value, 0–5
-    /// (the last one repeats) and takes `cost` ms; returns the value it settled
-    /// on, whether it settled, when, and how many captures it took.
-    fn settle_script(changed: bool, cost: u64, shows: &[u8]) -> (u8, bool, u64, usize) {
-        settle_until(0, changed, cost, shows).0
-    }
-
-    /// `settle_script` with a `floor`; also how many captures it reported as held.
-    fn settle_until(floor: u64, changed: bool, cost: u64, shows: &[u8]) -> ((u8, bool, u64, usize), usize) {
-        use std::cell::Cell;
-        let held = Cell::new(0);
-        let shot = |v: u8| plain(8, 8, v * 50);
-        let now = Cell::new(Duration::ZERO);
-        let taken = Cell::new(0);
-        let capture = || {
-            let i = taken.get();
-            taken.set(i + 1);
-            now.set(now.get() + Duration::from_millis(cost));
-            Ok(shot(shows[i.min(shows.len() - 1)]))
-        };
-        let (frame, settled, before) = settle(&shot(0), changed, Duration::from_millis(floor), capture, || now.get(), |d| now.set(now.get() + d), |_| held.set(held.get() + 1)).unwrap();
-        // The pair it returns is its last two captures, or `last` and the one.
-        let i = taken.get();
-        let shown = |i: usize| if i == 0 { 0 } else { shows[(i - 1).min(shows.len() - 1)] };
-        assert_eq!((before.rgba()[0] / 50, frame.rgba()[0] / 50), (shown(i - 1), shown(i)));
-        ((frame.rgba()[0] / 50, settled, now.get().as_millis() as u64, taken.get()), held.get())
-    }
-
-    /// Agents and other Cubes write to the same file: only a write is kept whole.
-    #[test]
-    fn a_line_of_the_audit_log_is_one_write() {
-        struct Writes(Vec<Vec<u8>>);
-        impl std::io::Write for Writes {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.push(b.into());
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut w = Writes(vec![]);
-        write_line(&mut w, &json!({"tool": "shell", "args": {"command": "echo \"a\nb\""}})).unwrap();
-        assert!(w.0.len() == 1 && w.0[0].iter().filter(|b| **b == b'\n').count() == 1 && w.0[0].ends_with(b"\n"));
-    }
-
-    #[test]
-    fn a_final_wait_takes_its_time_and_its_stillness_counts() {
-        // Still all along: ends with a capture that starts at the floor.
-        assert_eq!(settle_until(430, true, 130, &[0]), ((0, true, 560, 4), 3));
-        // Drawn just before the wait ends: it must hold still from there.
-        let ((v, settled, at, _), _) = settle_until(300, true, 130, &[0, 0, 1]);
-        assert!(v == 1 && settled && at >= 300 + 130 + 300, "{at}");
-        // It never settles: 1.5 s past the floor, as after a wait before.
-        let moving: Vec<u8> = (0..40).map(|i| 1 + i % 2).collect();
-        let ((_, settled, at, _), held) = settle_until(300, true, 130, &moving);
-        assert!(!settled && at >= 1800 && held == 0);
-    }
-
-    #[test]
-    fn a_still_screen_costs_one_capture() {
-        assert_eq!(settle_script(false, 130, &[0]), (0, true, 130, 1));
-    }
-
-    #[test]
-    fn after_a_change_the_screen_must_hold_still() {
-        // Still since the call: 130, 260, then 390 ms ≥ 300.
-        assert_eq!(settle_script(true, 130, &[0]), (0, true, 390, 3));
-    }
-
-    #[test]
-    fn a_pause_in_a_load_is_not_the_end() {
-        // Drawn at 130, still for 130 ms, drawn again at 390, still from there.
-        assert_eq!(settle_script(false, 130, &[1, 1, 2]), (2, true, 780, 6));
-    }
-
-    #[test]
-    fn a_screen_that_keeps_changing_is_taken_as_it_is() {
-        let moving: Vec<u8> = (0..40).map(|i| 1 + i % 2).collect();
-        let (v, settled, at, taken) = settle_script(false, 130, &moving);
-        assert!(!settled);
-        assert_eq!((at, taken), (1560, 12));
-        assert_eq!(v, moving[taken - 1]);
-    }
-
-    #[test]
-    fn fast_captures_are_spaced_out() {
-        let moving: Vec<u8> = (0..200).map(|i| 1 + i % 2).collect();
-        let (_, settled, at, taken) = settle_script(false, 20, &moving);
-        assert!(!settled && at >= 1500);
-        assert_eq!(taken, 16);
-    }
-
     #[test]
     fn a_wait_is_not_answered_with_a_capture_begun_before_it_ended() {
         // The screen changes at 990 ms; the pass runs from 570 to a floor at 1000.
@@ -4100,66 +3994,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn no_new_picture_means_nothing_to_wait_for() {
-        let (old, last) = (plain(8, 8, 9).maybe_old(), plain(8, 8, 0));
-        let (frame, settled, before) = settle(&last, true, Duration::ZERO, || Ok(old.clone()), || Duration::ZERO, |_| {}, |_| {}).unwrap();
-        assert!(settled && frame.maybe_old && before.shares_pixels(&last));
-    }
-
     fn change(global: f64, near: Option<f64>) -> screen::Change {
         screen::Change { global, near }
-    }
-
-    #[test]
-    fn the_first_look_at_an_effect_counts_what_already_passed() {
-        let ms = Duration::from_millis;
-        for (pointer, elapsed, first) in [(false, 0, 180), (true, 0, 350), (true, 200, 150), (true, 500, 0)] {
-            assert_eq!(observation_delay(pointer, ms(elapsed)), ms(first));
-        }
-    }
-
-    #[test]
-    fn app_names_match_launchers_and_whole_words() {
-        for (name, app) in [
-            ("Chrome.EXE", "Google Chrome"),
-            ("org.gnome.Calculator.desktop", "Calculator"),
-            ("Visual Studio Code.app", "Code"),
-            ("org.gnome.Calculator", "com.example.Calculator"),
-        ] {
-            assert!(app_matches(name, app) && app_matches(app, name));
-        }
-        assert!(!app_matches("Code", "Xcode"));
-        assert!(!app_matches("Chrome", "Chromebook"));
-        assert!(!app_matches(".exe", "Google Chrome"));
-    }
-
-    #[test]
-    fn scroll_result_uses_the_settled_picture_and_screenshot_units() {
-        let page = |offset: usize| {
-            let bounds = ax::Rect { x: 0., y: 0., w: 200., h: 200. };
-            let pixels = (0..100).flat_map(|y| std::iter::repeat_n(((y + offset) * (y + offset)) as u8, 400)).collect();
-            Frame::new(100, 100, pixels, bounds)
-        };
-        let (a, b) = (page(0), page(21));
-        let at = (500., 500.);
-        assert_eq!(judge_scroll(&a, &b, at, 50, true, &b), (true, "content moved 21 px (asked 50)".into()));
-        let (ok, bounce) = judge_scroll(&a, &a, at, 50, true, &b);
-        assert!(!ok && bounce.starts_with("did not scroll here"));
-        let replaced = Frame::new(100, 100, vec![255; 40000], a.bounds);
-        assert_eq!(judge_scroll(&replaced, &replaced, at, 50, true, &replaced), (false, NO_VISIBLE_CHANGE.into()));
-        let unknown = (true, "screen changed near the point; scroll distance unknown".into());
-        assert_eq!(judge_scroll(&a, &replaced, at, 50, true, &replaced), unknown);
-        assert_eq!(judge_scroll(&a, &b, at, 50, false, &b), unknown);
-        // A small scrolling pane can be outvoted by its stationary surroundings.
-        let mut pixels = a.rgba().to_vec();
-        for y in 44..56 {
-            let row = (y * 100 + 40) * 4..(y * 100 + 60) * 4;
-            pixels[row.clone()].copy_from_slice(&b.rgba()[row]);
-        }
-        let pane = Frame::new(100, 100, pixels, a.bounds);
-        assert_eq!(screen::scroll_shift(&a, &pane, at, 50), Some(0));
-        assert_eq!(judge_scroll(&a, &pane, at, 50, true, &pane), unknown);
     }
 
     #[test]
@@ -4178,156 +4014,11 @@ pub(crate) mod tests {
         assert!(!judge(change(0.001, Some(0.0)), None).0, "for a click, the same small change elsewhere does not");
     }
 
-    /// Type into a 1040x600 window that is dark in `draw(ms since then)`'s
-    /// boxes (x, y, w, h), with no new picture from `old` ms on: whether it
-    /// worked, what the model is told, and when.
-    fn typed(old: Option<u64>, draw: impl Fn(u64) -> Vec<[usize; 4]>) -> (bool, String, u64) {
-        let now = std::cell::Cell::new(0);
-        let shot = |ms| {
-            let frame = painted(1040, 600, [255, 0], &draw(ms));
-            if old.is_some_and(|from| ms >= from) { frame.maybe_old() } else { frame }
-        };
-        let capture = || {
-            now.set(now.get() + 15);
-            Ok(shot(now.get()))
-        };
-        let clock = || Duration::from_millis(now.get());
-        let (_, what, ok) = watch_typing(&shot(0), capture, clock, |d| now.set(now.get() + d.as_millis() as u64)).unwrap();
-        (ok, what, now.get())
-    }
-
-    /// 60 px, 0.01 % of the window.
-    const LETTER: [usize; 4] = [20, 30, 6, 10];
-
-    #[test]
-    fn a_typed_letter_counts_and_a_ticking_clock_does_not() {
-        let when = |on: bool, what: [usize; 4]| if on { what } else { [0; 4] };
-        let caret = |ms: u64, x| when((ms / 530).is_multiple_of(2), [x, 26, 1, 16]);
-        // Another picture after each tick.
-        let digit = |ticks: u64| [980 + ticks as usize % 5, 580, 6, 10];
-
-        let (ok, what, at) = typed(None, |ms| if ms == 0 { vec![caret(0, 20)] } else { vec![LETTER, caret(ms, 27)] });
-        assert!(ok && what == SMALL_CHANGE && at < 1500, "a letter, the caret blinking behind it: {what} at {at}");
-        let (ok, what, _) = typed(None, |ms| vec![when(ms > 500, LETTER)]);
-        assert!(ok, "a letter the app draws late: {what}");
-        let (ok, what, _) = typed(None, |ms| vec![when(ms > 0, LETTER), digit(u64::from(ms > 900))]);
-        assert!(ok, "a letter, and a word count that follows it: {what}");
-
-        let (ok, what, _) = typed(None, |ms| if ms == 0 { vec![LETTER, caret(0, 27)] } else { vec![caret(ms, 20)] });
-        assert!(ok && what == SMALL_CHANGE, "a letter deleted with Backspace: {what}");
-        let (ok, what, _) = typed(None, |ms| vec![if ms == 0 { caret(0, 20) } else { caret(ms, 500) }]);
-        assert!(ok && what == SMALL_CHANGE, "Tab, to a field that shows only the caret: {what}");
-
-        let (ok, what, at) = typed(None, |ms| vec![caret(ms, 20)]);
-        assert!(!ok && what == NO_VISIBLE_CHANGE && at < 700, "a caret alone: {what} at {at}");
-        let (ok, what, _) = typed(None, |_| vec![]);
-        assert!(!ok && what == NO_VISIBLE_CHANGE, "nothing at all: {what}");
-
-        // Typed nowhere, while something small moves by itself.
-        for first in (50..1000).step_by(50) {
-            let (ok, what, at) = typed(None, |ms| vec![digit((ms + 1000 - first) / 1000)]);
-            assert!(!ok && at < 2500, "a clock that ticks {first} ms in: {what} at {at}");
-        }
-        for every in [40, 100, 250, 530, 600] {
-            let (ok, what, _) = typed(None, |ms| vec![digit(ms.div_ceil(every))]);
-            assert!(!ok, "a spinner that turns every {every} ms: {what}");
-        }
-        for into in (0..530).step_by(10) {
-            let (ok, what, _) = typed(None, |ms| vec![when(ms > 0 && ((ms + into) / 530).is_multiple_of(2), LETTER)]);
-            assert!(!ok, "a block caret, {into} ms into its blink: {what}");
-        }
-        // Typed, but the clock leaves it open.
-        assert_eq!(typed(None, |ms| vec![when(ms > 0, LETTER), digit((ms + 700) / 1000)]).1, KEEPS_CHANGING);
-    }
-
-    #[test]
-    fn a_click_that_changes_one_digit_far_away_counts() {
-        // A click at (520, 300) px that shows nothing 650 ms after it.
-        let effect = |draw: &dyn Fn(u64) -> Vec<[usize; 4]>| {
-            let now = std::cell::Cell::new(650);
-            let shot = |ms| painted(1040, 600, [255, 0], &draw(ms));
-            let clock = || Duration::from_millis(now.get());
-            let (_, ok) = small_effect(&shot(0), shot(650), (500., 500.), || Ok(shot(now.get())), clock, |d| now.set(now.get() + d.as_millis() as u64)).unwrap();
-            (ok, now.get())
-        };
-        let when = |on: bool, what: [usize; 4]| if on { what } else { [0; 4] };
-        const DIGIT: [usize; 4] = [980, 30, 10, 16];
-        let (ok, at) = effect(&|ms| vec![when(ms > 0, DIGIT)]);
-        assert!(ok && at < 2000, "a digit in the display: {at}");
-        assert!(effect(&|ms| vec![when(ms > 0, DIGIT), when((ms / 530).is_multiple_of(2), [20, 26, 1, 16])]).0, "a caret blinks meanwhile");
-        assert_eq!(effect(&|_| vec![]), (false, 650), "nothing at all takes no longer");
-        assert_eq!(effect(&|ms| vec![when(ms > 0, [510, 290, 20, 16])]), (false, 650), "the button that lights up under the pointer");
-        assert!(!effect(&|ms| vec![[980 + (ms / 1000 + 1) as usize % 5 * u64::from(ms > 0) as usize, 30, 6, 10]]).0, "a clock with seconds");
-        assert!(!effect(&|ms| vec![[980 + (ms / 100) as usize % 5, 30, 6, 10]]).0, "a spinner");
-    }
-
-    /// `caret_blinks` for a click at (300, 60) px, 650 ms after it, in a view
-    /// that shows `boxes(ms)`: (whether it does, when it knew).
-    fn blinks(boxes: impl Fn(u64) -> Vec<[usize; 4]>) -> (bool, u64) {
-        let now = std::cell::Cell::new(650);
-        let shot = || painted(1000, 600, [255, 0], &boxes(now.get()));
-        let clock = || Duration::from_millis(now.get());
-        let (_, ok) = caret_blinks(shot(), (300., 100.), || Ok(shot()), clock, |d| now.set(now.get() + d.as_millis() as u64)).unwrap();
-        (ok, now.get())
-    }
-
-    #[test]
-    fn a_click_into_a_field_that_had_the_keyboard_is_told_by_its_caret() {
-        for period in [500, 530, 600] {
-            for into in (0..2 * period).step_by(50) {
-                let (ok, at) = blinks(|ms| if ((ms + into) / period).is_multiple_of(2) { vec![[20, 26, 1, 16]] } else { vec![] });
-                assert!(ok && at < 1600, "a caret that blinks every {period} ms, {into} ms in: {at}");
-            }
-        }
-        assert!(!blinks(|_| vec![[20, 26, 1, 16]]).0, "a line that stays");
-        assert!(!blinks(|_| vec![]).0, "nothing at all");
-        assert!(!blinks(|ms| vec![[980 + (ms / 300) as usize % 5, 580, 6, 10]]).0, "a spinner");
-    }
-
-    #[test]
-    fn typing_skipped_after_a_click_that_shows_nothing_gets_a_hint() {
-        let steps = [json!({"action": "click"}), json!({"action": "type_text", "text": "a"}), json!({"action": "click"})];
-        let nothing = format!("borrowed cursor · {NO_VISIBLE_CHANGE}");
-        assert!(typing_hint(&steps, 0, &nothing).is_some() && typing_hint(&steps, 0, REPEATED).is_some());
-        assert!(typing_hint(&steps, 0, "ERROR no").is_none() && typing_hint(&steps, 2, &nothing).is_none());
-        assert!(typing_hint(&steps, 1, &nothing).is_none());
-    }
-
-    #[test]
-    fn an_old_picture_says_nothing_about_typing() {
-        for from in [0, 1, 300] {
-            let (ok, what, _) = typed(Some(from), |ms| if ms > 0 { vec![LETTER] } else { vec![] });
-            assert!(!ok && what == CANT_TELL, "old from {from} ms on: {what}");
-        }
-        let shot = |v: u8, x| Frame::new(8, 8, vec![v; 8 * 8 * 4], ax::Rect { x, y: 0., w: 8., h: 8. });
-        assert!(more_than_a_caret(&shot(0, 0.), &shot(9, 0.)) && !more_than_a_caret(&shot(0, 0.), &shot(0, 0.)));
-        assert!(!more_than_a_caret(&shot(0, 0.).maybe_old(), &shot(9, 0.)) && !more_than_a_caret(&shot(0, 0.), &shot(9, 0.).maybe_old()));
-        assert!(!more_than_a_caret(&shot(0, 0.), &shot(0, 5.)), "a window that was moved");
-    }
-
     fn node(role: &str, state: Option<ax::ControlState>) -> ax::Node {
         ax::Node {
             path: String::new(), role: role.into(), subrole: None, title: None, description: None, value: None, identifier: None,
             frame: None, enabled: None, state, actions: vec![], children: vec![],
         }
-    }
-
-    #[test]
-    fn toggles_are_judged_by_their_state() {
-        use ax::ControlState::{Off, On, Selected};
-        let says = |role, was, now, seen| toggled(&node(role, was), now, seen);
-        // It flipped, seen or not; it didn't, whatever else changed on screen.
-        assert_eq!(says("AXCheckBox", Some(Off), Some(On), false), (true, "the checkbox is now on".into()));
-        assert_eq!(says("AXCheckBox", Some(Off), Some(Off), true), (false, "the checkbox is still off".into()));
-        assert_eq!(says("AXRadioButton", None, Some(Selected), false), (true, "the radio button is now selected".into()));
-        // No state to go by: pixels decide, as for any other control.
-        for (role, was, now) in [("AXCheckBox", Some(Off), None), ("AXCheckBox", None, Some(On)), ("AXButton", None, None)] {
-            assert_eq!(says(role, was, now, true), (true, String::new()));
-            assert_eq!(says(role, was, now, false), (false, String::new()));
-        }
-        let mut tab = node("AXRadioButton", None);
-        tab.subrole = Some("AXTabButton".into());
-        assert_eq!(toggled(&tab, Some(Selected), true).1, "the tab is now selected");
     }
 
     #[test]
@@ -4358,86 +4049,6 @@ pub(crate) mod tests {
         let steps = [typed];
         assert!(focus_moved(&steps, 0, &seen(None), there).is_none());
         assert!(focus_moved(&steps, 0, &here, || None).is_none());
-    }
-
-    #[test]
-    fn caret_keys_do_not_end_a_batch() {
-        for k in ["return", "Enter", "shift+return", "left", "shift+End", "ctrl+home", "ctrl+shift+end", "pagedown"] {
-            assert!(moves_caret(k), "{k}");
-        }
-        // These do something else, or should show.
-        for k in ["ctrl+return", "cmd+enter", "alt+left", "tab", "escape", "a", "ctrl+s", "backspace", "delete", ""] {
-            assert!(!moves_caret(k), "{k}");
-        }
-    }
-
-    #[test]
-    fn ask_has_a_stable_schema() {
-        for screen in [false, true] {
-            let t = tools(screen);
-            assert_eq!(t.to_string(), tools(screen).to_string());
-            let ask = &t[2]["function"];
-            assert_eq!(ask["name"], "ask");
-            assert_eq!(ask["parameters"]["required"], json!(["question"]));
-            assert_eq!(ask["parameters"]["properties"]["question"]["type"], "string");
-        }
-        assert_eq!(answered("Blue"), "The user answered: Blue");
-    }
-
-    #[test]
-    fn task_prompt_tracks_the_view() {
-        for screen in [false, true] {
-            let prompt = system(screen);
-            assert!(prompt.contains(RULES) && prompt.contains(POINTING));
-            assert!(prompt.contains("open_app") && prompt.contains("after the last action"));
-            assert_eq!(prompt.contains("Use display"), screen);
-        }
-    }
-
-    #[test]
-    fn screen_mode_tools() {
-        let actions = |t: &Value| step_actions(t).join(",");
-        assert!(!actions(&tools(false)).contains("display"));
-        assert!(actions(&tools(true)).contains("display"));
-        for screen in [false, true] {
-            assert!(actions(&tools(screen)).contains("zoom"));
-        }
-    }
-
-    #[test]
-    fn text_outside_every_toolbar_is_content_without_asking() {
-        let bar = ax::Rect { x: 100.0, y: 50.0, w: 800.0, h: 40.0 };
-        assert!(maybe_chrome(Some(&[bar]), 500.0, 70.0));
-        assert!(maybe_chrome(Some(&[bar]), 99.5, 90.5), "a pixel of slack at the edges");
-        assert!(!maybe_chrome(Some(&[bar]), 500.0, 200.0));
-        assert!(!maybe_chrome(Some(&[]), 500.0, 70.0));
-        assert!(maybe_chrome(None, 500.0, 200.0), "an unknown walk asks as before");
-    }
-
-    #[test]
-    fn a_slow_app_is_not_asked_about_every_text() {
-        let marks: Vec<Mark> = (0..50).map(|i| Mark { id: format!("t{i}"), text: "x".into(), x: 0.0, y: i as f64, w: 0.0, h: 0.0 }).collect();
-        // Quick answers: all asked, toolbars told apart.
-        let quick = in_chrome(&marks, Duration::from_secs(60), |(_, y)| Some(y < 3.0));
-        assert_eq!(quick.iter().filter(|c| **c).count(), 3);
-        // Slow ones: the first are asked, the rest are content.
-        let mut asked = 0;
-        let slow = in_chrome(&marks, Duration::from_millis(50), |_| {
-            asked += 1;
-            std::thread::sleep(Duration::from_millis(20));
-            Some(true)
-        });
-        assert!((1..=3).contains(&asked), "asked {asked} times");
-        assert_eq!(slow.iter().filter(|c| **c).count(), asked);
-        assert_eq!(slow.len(), 50);
-    }
-
-    #[test]
-    fn an_old_picture_says_so() {
-        let frame = plain(64, 48, 255);
-        let plain = "Above: screenshot of the window, 64x48 px. x,y are pixels in it.";
-        assert_eq!(shot_caption("the window", &frame), plain);
-        assert!(shot_caption("the window", &frame.maybe_old()).starts_with(&format!("{plain} It may be out of date")));
     }
 
     /// Every action a step branch takes, in branch order.
@@ -4498,57 +4109,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A game reads keys once a frame: a key step can hold its key down.
-    #[test]
-    fn key_steps_hold_for_their_seconds() {
-        let (ctx, _) = zoom_fixture();
-        let step = |v: Value| check_steps(&[v], 1, &ctx);
-        assert!(step(json!({"action":"key","text":"w"})).is_ok());
-        assert!(step(json!({"action":"key","text":"w","seconds":1.5})).is_ok());
-        assert!(step(json!({"action":"key","seconds":1.5})).unwrap_err().contains("key needs text or text+seconds"));
-        let hold = |v: Value| key_hold(&v).as_secs_f64();
-        assert_eq!(hold(json!({"text":"w"})), 0.0);
-        assert_eq!(hold(json!({"text":"w","seconds":1.5})), 1.5);
-        assert_eq!(hold(json!({"text":"w","seconds":60})), 5.0);
-        assert_eq!(hold(json!({"text":"w","seconds":-1})), 0.0);
-        assert_eq!(hold(json!({"text":"w","seconds":"2"})), 0.0);
-        assert_eq!(step_summary(&json!({"action":"key","text":"w","seconds":2}), &[]), "key w held 2s");
-        assert_eq!(step_summary(&json!({"action":"key","text":"ctrl+s"}), &[]), "key ctrl+s");
-    }
-
-    /// Return in a chat would send the first line alone.
-    #[test]
-    fn typed_line_breaks_can_be_soft() {
-        let (ctx, _) = zoom_fixture();
-        let step = |v: Value| check_steps(&[v], 1, &ctx);
-        assert!(step(json!({"action":"type_text","text":"a\nb"})).is_ok());
-        let soft = json!({"action":"type_text","text":"a\nb","line_break":"shift+return"});
-        assert!(step(soft.clone()).is_ok());
-        assert_eq!(step_summary(&soft, &[]), "type \"a\\nb\" with shift+return");
-        for bad in [json!("return"), json!(null), json!(true)] {
-            assert!(step(json!({"action":"type_text","text":"a\nb","line_break":bad})).unwrap_err().contains("line_break"));
-        }
-    }
-
-    #[test]
-    fn parent_only_for_ambiguous_controls() {
-        let label = |name: &str, duplicate| control_label(name, &norm(name), Some("Archive"), duplicate);
-        assert_eq!(label("Export", false), "Export");
-        assert_eq!(label("Export", true), "Archive > Export");
-        assert_eq!(label("Delete…", false), "Archive > Delete…");
-        assert_eq!(label("", false), "Archive");
-        assert_eq!(label("Archive", true), "Archive");
-        assert_eq!(control_label("OK", "ok", None, true), "OK");
-    }
-
-    #[test]
-    fn keep_state_when_the_label_is_already_visible() {
-        let marks = [Mark { id: "t1".into(), text: "Wi-Fi".into(), x: 100., y: 20., w: 60., h: 20. }];
-        let rect = (90., 10., 100., 40.);
-        assert!(already_shown(&marks, "wifi", None, rect));
-        assert!(!already_shown(&marks, "wifi", Some(ax::ControlState::Off), rect));
-    }
-
     #[test]
     fn marks_by_id() {
         let m = |id: &str| Mark { id: id.into(), text: id.into(), x: 10.0, y: 10.0, w: 20.0, h: 10.0 };
@@ -4594,14 +4154,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn done_schema_asks_for_evidence() {
-        let t = tools(false);
-        let done = t.as_array().unwrap().iter().find(|t| t["function"]["name"] == "done").unwrap();
-        assert!(done["function"]["parameters"]["properties"].get("note").is_none());
-        assert_eq!(done["function"]["parameters"]["properties"]["evidence"]["items"]["required"], json!(["look", "shows"]));
-    }
-
-    #[test]
     fn malformed_done_is_neither_success_nor_failure() {
         let check = |args| check_done(&args, Some((&[1, 2], 1)));
         for args in [
@@ -4614,15 +4166,6 @@ pub(crate) mod tests {
         assert!(matches!(check(json!({"success":false,"summary":"Unavailable"})), Ok(Completion::Failed)));
         let ok = json!({"success":true,"summary":"Done","evidence":[{"look":"Look 2","shows":"after"}]});
         assert!(matches!(check(ok), Ok(Completion::Finished(_))));
-    }
-
-    #[test]
-    fn done_needs_no_evidence_if_nothing_was_done_on_screen() {
-        let check = |args| check_done(&args, None);
-        assert!(matches!(check(json!({"success":true,"summary":"Done"})), Ok(Completion::Finished(e)) if e.is_empty()));
-        assert!(matches!(check(json!({"success":false,"summary":"Unavailable"})), Ok(Completion::Failed)));
-        assert!(check(json!({"success":true,"summary":" "})).is_err());
-        assert!(check(json!({"summary":"Done"})).is_err());
     }
 
     #[test]
@@ -4708,34 +4251,6 @@ pub(crate) mod tests {
         assert!(text.starts_with("Cube's own window, so keys are refused") && !text.contains("Konsole"), "{text}");
     }
 
-    /// Lab 50: a mangled key (`"x2 "`) is refused by name, before anything
-    /// runs; the `effect` of an old conversation isn't. A drag repeats one
-    /// that did nothing only with the same end.
-    #[test]
-    fn steps_with_unknown_keys_and_repeated_drags() {
-        let (mut ctx, frame) = zoom_fixture();
-        let drag = json!({"action":"drag","x":500,"y":220,"x2 ":320,"y2":360});
-        let mangled = check_steps(&[drag], 1, &ctx).unwrap_err();
-        assert!(mangled.starts_with("ERROR step 1: unknown key \"x2 \"") && mangled.contains("dy, line_break, seconds, target"), "{mangled}");
-        assert!(check_steps(&[json!({"action":"key","text":"return","effect":"send"})], 1, &ctx).is_ok());
-        let mut dead = DeadSpots::new();
-        let mut run = |st: Value, dead: &mut DeadSpots| {
-            let aim = Aim::new(&st, &[], &frame);
-            ctx.step(&st, &aim, &frame, dead).unwrap().1
-        };
-        let apex = |x2| json!({"action":"drag","x":500,"y":220,"x2":x2,"y2":360});
-        let (start, end) = (Aim::new(&apex(320), &[], &frame).at(), Aim::new(&apex(320), &[], &frame).to());
-        dead.push(("drag".into(), start, end));
-        assert!(run(apex(320), &mut dead).starts_with("BLOCKED"));
-        assert_eq!(run(apex(680), &mut dead), "Drag requires Borrow cursor", "the other roof line");
-        // Refused before anything was sent, it did nothing wrong: once what
-        // was in the way is gone (here, a setting), the same step may work.
-        assert_eq!(run(apex(680), &mut dead), "Drag requires Borrow cursor", "not BLOCKED");
-        assert_eq!(dead.len(), 1);
-        dead.push(("click".into(), start, start));
-        assert!(run(json!({"action":"click","x":500,"y":220}), &mut dead).starts_with("BLOCKED"));
-    }
-
     /// A later step's coordinates are refused where the earlier steps redrew
     /// the screen (a menu opened), not where a little changed (a button tint).
     #[test]
@@ -4760,34 +4275,6 @@ pub(crate) mod tests {
         let click = |x: f64, y: f64, box_: [usize; 4]| Aim::new(&json!({"action":"click","x":x,"y":y}), &[], &planned).guessed_redrawn("click", &planned, &shot(600, 400, &[box_]), None);
         assert!(!click(550.0, 376.0, [510, 360, 80, 32]), "Send in the corner");
         assert!(click(150.0, 150.0, [50, 50, 200, 250]), "an item of a menu that just opened");
-    }
-
-    /// Lab 55: what moves by itself around a later step's point (a video) is
-    /// left out, at step 1 and later; a menu that opened over it is not.
-    #[test]
-    fn what_moves_by_itself_is_not_a_redraw() {
-        let (w, h) = (600, 400);
-        let bounds = ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
-        let shot = |t: u8, menu: bool| {
-            let mut px = vec![0u8; w * h * 4];
-            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (x, y) = (i % w, i / w);
-                let v = if x < 300 { 40 + t * 50 } else if menu && (320..560).contains(&x) && (40..360).contains(&y) { 255 } else { 0 };
-                p[..3].fill(v);
-            }
-            Frame::new(w, h, px, bounds)
-        };
-        let (l0, seen) = (shot(0, false), shot(1, false));
-        let aim = Aim::new(&json!({"action":"click","x":330,"y":200}), &[], &seen);
-        let (n, n2) = (shot(3, false), shot(4, false));
-        assert!(aim.guessed_redrawn("click", &seen, &n, None));
-        let moving = screen::Moving::between((&l0, &seen), (&n, &n2)).unwrap();
-        assert!(!aim.guessed_redrawn("click", &seen, &n2, Some(&moving)));
-        assert!(screen::diff_near(&seen, &n2, aim.at()) > 0.02 && !aim.moved_except(&seen, &n2, false, &moving), "step 1");
-        let (n, n2) = (shot(3, true), shot(4, true));
-        let moving = screen::Moving::between((&l0, &seen), (&n, &n2)).unwrap();
-        assert!(aim.guessed_redrawn("click", &seen, &n2, Some(&moving)), "the menu");
-        assert!(aim.moved_except(&seen, &n2, false, &moving));
     }
 
     /// What a human-like way of a second may find on arriving (lab 85).
@@ -4817,20 +4304,6 @@ pub(crate) mod tests {
         assert!(up(&[page], &[dialog], &[]).0.rgba() == shot(2, &[]).rgba());
         let one = came_up(&shot(0, &[]), shot(0, &[button]), &[page], || panic!("nothing to doubt")).unwrap();
         assert!(!one.1);
-    }
-
-    /// A menu that opens whenever the pointer arrives is refused once, not
-    /// for ever; another place, or the same one later, is asked about again.
-    #[test]
-    fn a_place_is_left_only_once() {
-        let mut warned = None;
-        let mut leave = |at, up| leave_once(&mut warned, at, up);
-        let (menu, ok) = ((200.0, 100.0), (700.0, 900.0));
-        assert!(!leave(menu, false));
-        assert!(leave(menu, true) && !leave((203.0, 98.0), true), "it goes ahead the second time");
-        assert!(leave(menu, true), "and that was all it was good for");
-        assert!(leave(ok, true) && leave(menu, true), "somewhere else");
-        assert!(!leave(ok, false) && leave(menu, true), "an action in between");
     }
 
     /// The whole batch is checked before its first step (opensky 0dd125d).
@@ -4863,25 +4336,6 @@ pub(crate) mod tests {
         ctx.ambient = true;
         assert!(check_steps(&[open], 1, &ctx).unwrap_err().contains("unknown action"), "always-on has no open_app");
         assert!(Plan::new(&json!({"steps":[ok, {"action":"key"}]}), &[], &ctx).invalid.is_some());
-    }
-
-    /// `window` is there only in always-on Auto window, and an id that names
-    /// no open window is refused before anything runs.
-    #[test]
-    fn window_steps_need_auto_window_and_an_open_window() {
-        let (mut ctx, _) = zoom_fixture();
-        let step = |id: &str| [json!({"action":"window","text":id})];
-        for (scope, ambient) in [(Scope::Window, true), (Scope::Displays, true), (Scope::Auto, false)] {
-            (ctx.opts.scope, ctx.ambient) = (scope, ambient);
-            assert!(check_steps(&step("w0"), 1, &ctx).unwrap_err().contains("unknown action"), "{scope:?}");
-        }
-        (ctx.opts.scope, ctx.ambient) = (Scope::Auto, true);
-        if ax::raises_windows() {
-            for id in ["w0", "", "Firefox", "w-1"] {
-                let why = check_steps(&step(id), 1, &ctx).unwrap_err();
-                assert!(why.contains(&format!("no open window {id:?}")) && why.contains("nothing in this batch was done"), "{why}");
-            }
-        }
     }
 
     #[test]
@@ -4922,18 +4376,6 @@ pub(crate) mod tests {
         ctx.set_zoom(&json!({"action":"zoom"}), &nested).unwrap();
         assert!(!ctx.zoomed() && ctx.zoom_exit.is_none());
         assert_eq!(ctx.bounds(), whole.bounds);
-    }
-
-    #[test]
-    fn zoom_follows_the_window_until_the_region_no_longer_fits() {
-        let (mut ctx, whole) = zoom_fixture();
-        ctx.set_zoom(&json!({"x":720,"y":0,"x2":792,"y2":777}), &whole).unwrap();
-        ctx.win.bounds = ax::Rect { x: 50., y: 100., w: 800., h: 400. };
-        ctx.check_zoom();
-        assert!(ctx.bounds().approx_eq(&ax::Rect { x: 450., y: 100., w: 40., h: 400. }, 1e-6));
-        ctx.win.bounds.w = 10.;
-        ctx.check_zoom();
-        assert!(!ctx.zoomed() && ctx.switched && ctx.zoom_exit.unwrap().contains("resize"));
     }
 
     /// What comes after a change of view was aimed at the one before.

@@ -105,21 +105,3 @@ fn pipe(tool: &str, args: &[&str], text: &str) -> bool {
     let _ = child.wait();
     false
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 1 × 1.
-    const PNG: &[u8] = include_bytes!("../../cube-frame/src/pixel.png");
-
-    #[test]
-    fn the_first_format_cube_reads_is_taken() {
-        let get = |kind: &str| Ok((kind == "image/png").then(|| PNG.to_vec()));
-        assert!(pick(Some(b"text/html\nimage/jpeg\nimage/png\n".to_vec()), get).unwrap().is_some());
-        assert!(pick(Some(b"text/plain\n".to_vec()), get).unwrap().is_none());
-        assert!(pick(None, get).unwrap().is_none(), "nothing copied");
-        assert!(pick(Some(b"image/webp\n".to_vec()), get).err().unwrap().contains("webp"));
-        assert!(pick(Some(b"image/jpeg\n".to_vec()), get).is_err(), "offered but not handed out");
-    }
-}

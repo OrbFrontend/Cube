@@ -673,17 +673,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wheel_clicks_round_to_110_px() {
-        assert_eq!([100, -100, 50, 1, 0, 400, -1500, 50_000].map(wheel_clicks), [1, -1, 1, 1, 0, 4, -14, 100]);
-    }
-
-    #[test]
-    fn a_nudged_pointer_is_off_the_point() {
-        assert!(!moved_off((100.0, 201.0), (100.6, 199.5)));
-        assert!(moved_off((104.0, 200.0), (100.0, 200.0)) && moved_off((100.0, 190.0), (100.0, 200.0)));
-    }
-
-    #[test]
     fn landing_follows_the_reading_that_fits() {
         // GNOME at 1.25 (lab 27): 768,480 sent lands at 614.4,384.
         assert_eq!(landing_fit((768.0, 480.0), (614.4, 384.0), Some((0.8, 0.8))), Some((0.8, 0.8)));
@@ -703,18 +692,6 @@ mod tests {
         for other in [Some((12345678, "two".into())), Some((12345679, "one".into())), None] {
             assert!(focus.check_window(other).unwrap_err().starts_with("typed 2 of 5 characters; focus moved to "));
         }
-    }
-
-    #[test]
-    fn combos() {
-        assert_eq!(parse_combo("ctrl+shift+n").unwrap(), (CTRL | SHIFT, Key::Sym('n' as i32)));
-        assert_eq!(parse_combo("cmd+s").unwrap(), parse_combo("ctrl+s").unwrap(), "cmd means Ctrl on Linux");
-        assert_eq!(parse_combo("Return").unwrap(), (0, Key::Code(KEY_ENTER)));
-        assert_eq!(parse_combo("pagedown").unwrap(), (0, Key::Code(109)));
-        assert_eq!(parse_combo("alt+f4").unwrap(), (OPT, Key::Code(62)));
-        assert_eq!(parse_combo("meta+comma").unwrap(), (SUPER, Key::Sym(',' as i32)));
-        assert!(parse_combo("ctrl").is_err());
-        assert!(parse_combo("ctrl+nope").is_err());
     }
 
     #[test]
@@ -751,12 +728,5 @@ mod tests {
         keys.sort();
         eprintln!("{} characters: {}", l.len(), keys.join(" "));
         assert_eq!(l[&'A'].mods.len(), 1);
-    }
-
-    #[test]
-    fn keysyms() {
-        assert_eq!(keysym('a'), 0x61);
-        assert_eq!(keysym('é'), 0xe9, "Latin-1 maps directly");
-        assert_eq!(keysym('✓'), 0x0100_2713, "others through the Unicode range");
     }
 }

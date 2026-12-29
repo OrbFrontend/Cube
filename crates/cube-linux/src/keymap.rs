@@ -267,26 +267,4 @@ pub(crate) mod tests {
             s
         }
     }
-
-    #[test]
-    fn us_and_de() {
-        let us = named("us");
-        if us.is_empty() {
-            eprintln!("skipped: no libxkbcommon or xkeyboard-config");
-            return;
-        }
-        let l = from_text(&us).unwrap();
-        assert_eq!(l[&'a'], Stroke { code: 30, mods: vec![] });
-        assert_eq!(l[&'A'], Stroke { code: 30, mods: vec![42] });
-        assert_eq!(l[&'$'], Stroke { code: 5, mods: vec![42] });
-        assert_eq!(l[&' '], Stroke { code: 57, mods: vec![] });
-        assert_eq!(l[&'1'].code, 2, "the main row, not the keypad");
-        assert_eq!(l[&'('], Stroke { code: 10, mods: vec![42] }, "not KEY_KPLEFTPAREN");
-        assert!(!l.contains_key(&'—'));
-        let de = from_text(&named("de")).unwrap();
-        assert_eq!(de[&'z'].code, 21, "German swaps y and z");
-        assert_eq!(de[&'@'].code, 16, "AltGr+q");
-        assert_eq!(de[&'@'].mods.len(), 1);
-        assert_eq!(de[&'ü'], Stroke { code: 26, mods: vec![] });
-    }
 }

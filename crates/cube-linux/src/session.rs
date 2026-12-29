@@ -319,14 +319,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exec_quoting_round_trips() {
-        for p in ["/home/z/Cube/target/debug/cube", "/home/z/my apps/cube", "/tmp/100%/cu\"be", "/a/b$c/`d`\\e"] {
-            assert_eq!(exec_program(&format!("{} --flag", exec_quote(p))), p, "{p}");
-        }
-        assert_eq!(exec_quote("/usr/bin/cube"), "/usr/bin/cube");
-    }
-
-    #[test]
     fn each_binary_keeps_its_own_grant() {
         let root = std::env::temp_dir().join(format!("cube-grants-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

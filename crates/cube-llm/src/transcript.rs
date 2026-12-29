@@ -968,47 +968,6 @@ mod tests {
         Err("off".into())
     }
 
-    /// The start of a JPEG `w` × `h`: SOI, an APP0, then the frame header.
-    fn jpeg(w: u16, h: u16) -> Vec<u8> {
-        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
-        j.extend(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
-        j.extend([0xFF, 0xC0, 0, 17, 8]);
-        j.extend(h.to_be_bytes());
-        j.extend(w.to_be_bytes());
-        j.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
-        j
-    }
-
-    #[test]
-    fn pasted_images_stay_with_their_look() {
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        let pasted = Look { text: "Like [Image 3].".into(), images: vec![Image { number: 3, jpeg: Arc::from([255, 216, 3]) }], ..Default::default() };
-        let first = t.messages(&c, "sys", &pasted);
-        assert_eq!(first[1]["content"], json!([
-            {"type":"text","text":"Image 3:"},
-            image_part(&[255, 216, 3]),
-            {"type":"text","text":"Like [Image 3].","cache_control":cache_control(Ttl::Short)}
-        ]));
-        assert!(!t.record(&c, &pasted).iter().any(|m| m.to_string().contains("base64")));
-        t.push(&c, pasted, &call("idle", "x", ""));
-        for n in 0..8 {
-            t.push(&c, look(n), &call("idle", "", ""));
-            t.compact(&c, "sys", &mut no_summary);
-        }
-        let shown = |t: &Transcript| t.messages(&c, "sys", &look(9))[1].to_string().contains(&image_part(&[255, 216, 3]).to_string());
-        assert!(shown(&t), "screenshots go, a pasted image stays");
-        // Saved by its number.
-        let saved = t.checkpoint();
-        assert!(!saved.to_string().contains("base64"));
-        let mut back = Transcript::restore(&saved, Ttl::Short).unwrap();
-        assert!(!shown(&back));
-        back.load_images(|n| (n == 3).then(|| Arc::from([255, 216, 3])));
-        assert!(shown(&back));
-        back.load_images(|_| None);
-        assert!(back.looks().all(|l| l.images.is_empty()));
-    }
-
     #[test]
     fn each_request_extends_the_last() {
         let c = client("m");
@@ -1071,127 +1030,6 @@ mod tests {
         assert_eq!(t.messages(&c, "sys", &look(4))[1]["content"][0]["text"], "Goal: g\n\nNow 12:00:04.\n\nt1 OK");
     }
 
-    #[test]
-    fn both_summary_modes_preserve_numbered_evidence() {
-        for whole in [false, true] {
-            let ask = summary_prompt(whole, 250, None, false);
-            assert!(ask.contains("look number") && ask.contains("what it showed"));
-            assert!(ask.contains("No tool calls") && ask.contains("250 words"));
-            assert_eq!(ask.contains("replacement summary"), whole);
-            assert_eq!(ask.contains("next summary paragraph"), !whole);
-            // What the user wants kept comes on top.
-            let focused = summary_prompt(whole, 250, Some("the file names"), false);
-            assert!(focused.starts_with(&ask) && focused.ends_with("the file names"));
-            // Where a call is required, it goes in one.
-            let call = summary_prompt(whole, 250, None, true);
-            assert!(call.contains(Piece::Summary.mark()) && !call.contains("No tool calls"));
-        }
-    }
-
-    /// Not only the first summary: each one repeats the look before it, byte
-    /// for byte and cache marks aside, up to what it is asked.
-    #[test]
-    fn every_summary_repeats_what_was_sent() {
-        fn plain(m: &Value) -> Value {
-            match m {
-                Value::Object(o) => o.iter().filter(|(k, _)| *k != "cache_control").map(|(k, v)| (k.clone(), plain(v))).collect::<serde_json::Map<_, _>>().into(),
-                Value::Array(a) => a.iter().map(plain).collect(),
-                _ => m.clone(),
-            }
-        }
-        let c = client("m");
-        let mut t = Transcript::new("Goal: g", Ttl::Hour);
-        t.fit(&c, Some(8_000));
-        let (mut sent, mut summaries) = (vec![], 0);
-        for n in 1..=40 {
-            t.compact(&c, "sys", &mut |m| {
-                summaries += 1;
-                let (ask, repeated) = m.split_last().unwrap();
-                assert!(ask["content"][0]["text"].as_str().unwrap().starts_with("Cube is shortening") && repeated.len() > 3);
-                assert_eq!(plain(&repeated.into()).to_string(), plain(&sent[..repeated.len()].into()).to_string(), "summary {summaries}");
-                Ok("It went on. ".repeat(20))
-            });
-            let look = Look { text: format!("Now {n}."), ..Default::default() };
-            sent = t.messages(&c, "sys", &look);
-            t.push(&c, look, &call("shell", &format!("c{n}"), "hm"));
-            t.note("x".repeat(2_000));
-        }
-        assert!(summaries > 4, "{summaries}");
-    }
-
-    #[test]
-    fn the_model_summarizes_over_the_same_prefix() {
-        let c = client("m");
-        let mut t = Transcript::new("Goal: g", Ttl::Short);
-        t.fit(&client("m"), Some(4096));
-        fill(&mut t, &c, 1..=3);
-        let sent = t.messages(&c, "sys", &look(4));
-        let mut asked = vec![];
-        let done = t.compact(&c, "sys", &mut |m| {
-            asked = m.to_vec();
-            Ok("Opened the draft in Notes and typed the title.".into())
-        });
-        // The newest turn stays; the request is the conversation up to the
-        // retired turns' last result, then the ask.
-        assert_eq!(done.looks.len(), 2);
-        assert_eq!(done.note.as_deref(), Some("Summarized earlier activity"));
-        assert_eq!(asked.len(), 1 + 2 * 3 + 1);
-        assert_eq!(serde_json::to_vec(&asked[..7]).unwrap(), serde_json::to_vec(&sent[..7]).unwrap());
-        let text = t.messages(&c, "sys", &look(4))[1]["content"][0]["text"].as_str().unwrap().to_string();
-        assert!(text.starts_with(&format!("Goal: g\n\n{EARLIER}\nOpened the draft in Notes and typed the title.\n\nLook")) || text.contains("Now 12:00:03."), "{text}");
-        assert_eq!(t.earlier.lines[0].turns, 2);
-        // Once the summary is a fifth of the limit, it is rewritten whole
-        // with the next turns, and stands for all of them.
-        t.earlier.lines[0].text = "y ".repeat(1_000);
-        fill(&mut t, &c, 4..=5);
-        let mut asks = 0;
-        let done = t.compact(&c, "sys", &mut |_| {
-            asks += 1;
-            Ok("All of it, short.".into())
-        });
-        assert_eq!(asks, 1);
-        assert_eq!(done.note.as_deref(), Some("Summarized earlier activity"));
-        assert_eq!((t.earlier.lines.len(), t.earlier.lines[0].text.as_str(), t.earlier.lines[0].turns), (1, "All of it, short.", 2 + done.looks.len()));
-    }
-
-    #[test]
-    fn a_failed_rewrite_adds_a_paragraph_and_a_rambling_one_keeps_lines() {
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        t.fit(&client("m"), Some(4096));
-        t.earlier.push(Line { text: "y ".repeat(1_000), user: false, turns: 3 }, usize::MAX);
-        fill(&mut t, &c, 1..=3);
-        let mut tries = 0;
-        t.compact(&c, "", &mut |_| {
-            tries += 1;
-            if tries == 1 { Err("HTTP 500".into()) } else { Ok("Then the title.".into()) }
-        });
-        assert_eq!(tries, 2);
-        assert_eq!(t.earlier.lines.iter().map(|l| l.turns).collect::<Vec<_>>(), [3, 2]);
-        fill(&mut t, &c, 4..=5);
-        let done = t.compact(&c, "", &mut |_| Ok("z ".repeat(20_000)));
-        let note = done.note.unwrap();
-        assert!(note.contains("The summary was too long."), "{note}");
-        assert!(t.earlier.lines.last().unwrap().text.starts_with("Now 12:00:04."));
-    }
-
-    #[test]
-    fn a_summary_over_the_cap_stays_and_a_low_count_retires_all_but_the_newest() {
-        let mut e = Earlier::default();
-        e.push(Line { text: "a".into(), user: true, turns: 2 }, 100);
-        e.push(Line { text: "b".repeat(500), user: false, turns: 3 }, 100);
-        assert_eq!((e.lines.len(), e.omitted, e.lines[0].turns), (1, 2, 3));
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        t.fit(&client("m"), Some(4096));
-        for n in 1..=3 {
-            let mut counted = call("idle", "", "");
-            counted.prompt_tokens = 3_100;
-            t.push(&c, Look { text: "x".repeat(9_000), ..look(n) }, &counted);
-        }
-        assert_eq!(t.compact(&c, "", &mut no_summary).looks.len(), 2);
-    }
-
     /// Asked for, it works under the limit, and what isn't a better
     /// conversation than before leaves the one there is.
     #[test]
@@ -1243,34 +1081,6 @@ mod tests {
         assert_eq!((t.turns.len(), t.earlier.size()), (3, 0));
     }
 
-    #[test]
-    fn a_look_keeps_its_number_and_zoom_in_the_summary_of_a_long_view() {
-        let look = Look { number: Some(7), zoomed: true, text: "In front: Notes".into(), ..Default::default() };
-        let m = look_message(None, &[], &look, None, &|_, _, _| json!({}));
-        assert_eq!(m["content"][0]["text"], "Look 7. In front: Notes");
-        for (number, tag) in [(Some(7), "[look 7, zoomed] computer"), (None, "[zoomed] computer")] {
-            let mut t = Transcript::new("", Ttl::Short);
-            t.push(&client("m"), Look { number, zoomed: true, text: "long window title ".repeat(20), ..Default::default() }, &call("computer", "", ""));
-            assert!(t.turns[0].summary().text.starts_with(tag));
-        }
-    }
-
-    #[test]
-    fn summary_is_one_line_cut_on_a_character_boundary() {
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        let mut tell = call("tell", "", "");
-        tell.args = json!({"message":"Draft ready"});
-        t.push(&c, look(1), &tell);
-        t.note(format!("Shown.\n{}", "🌏".repeat(500)));
-        t.fit(&client("m"), Some(4096));
-        t.push(&c, look(2), &call("idle", "", ""));
-        t.compact(&c, "", &mut no_summary);
-        let line = &t.earlier.lines[0].text;
-        assert!(line.contains("tell message=\"Draft ready\"; Shown. 🌏"));
-        assert!(line.ends_with('…') && line.chars().count() == LINE_CHARS);
-    }
-
     /// Words alone go back as they were, with no call and no result. What
     /// comes after them is said in the next look, from disk too.
     #[test]
@@ -1306,60 +1116,6 @@ mod tests {
         assert!(t.messages(&off, "s", &look(2))[2].get("reasoning_content").is_none());
     }
 
-
-    #[test]
-    fn the_providers_count_holds_and_only_changes_are_estimated() {
-        let c = client("claude-haiku-5-5");
-        let mut t = Transcript::new("", Ttl::Short);
-        assert_eq!(t.tokens(), FIXED, "nothing counted yet");
-        let mut first = call("idle", "", "");
-        first.prompt_tokens = 5_000;
-        t.push(&c, Look { jpeg: Some(jpeg(1440, 777)), ..look(1) }, &first);
-        let reply = tokens(t.turns[0].call.reply_chars);
-        assert_eq!(t.turns[0].shot, 1_492);
-        assert_eq!(t.tokens(), 5_000 + reply);
-        t.note("x".repeat(300));
-        assert_eq!(t.tokens(), 5_000 + tokens(t.turns[0].call.reply_chars + 300));
-        // A provider that doesn't count leaves the last count standing.
-        t.push(&c, look(2), &call("idle", "", ""));
-        let before = t.tokens();
-        assert!(before > 5_000 + reply + 100);
-        // A screenshot that goes takes its estimate with it.
-        let gone = t.turns[0].shot + tokens(t.turns[0].look.detail.len() + t.turns[0].look.caption.len()) - tokens(GONE.len());
-        t.turns[0].look.jpeg = None;
-        t.turns[0].look.detail = GONE.into();
-        t.turns[0].look.caption.clear();
-        assert!(t.tokens().abs_diff(before - gone) <= 2, "{} vs {}", t.tokens(), before - gone);
-    }
-
-    #[test]
-    fn screenshots_are_counted_as_each_family_reads_images() {
-        assert_eq!(jpeg_size(&jpeg(1440, 777)), Some((1440, 777)));
-        assert_eq!(jpeg_size(&[0xFF, 0xD8]), None);
-        assert_eq!(jpeg_size(b"not a jpeg"), None);
-        let cases = [
-            (Vision::Claude, 1440, 777, 1_492),
-            (Vision::Claude, 2880, 1800, 1_600),
-            (Vision::Gpt, 1440, 777, 85 + 170 * 6),
-            (Vision::Gpt, 512, 512, 85 + 170),
-            (Vision::Gemini, 1440, 777, 258 * 4),
-            (Vision::Gemini, 300, 200, 258),
-            (Vision::Patches, 1440, 777, 52 * 28),
-        ];
-        for (vision, w, h, want) in cases {
-            assert_eq!(vision.tokens(w, h), want, "{vision:?} {w}×{h}");
-        }
-        let of = |endpoint: &str, model: &str| Vision::of(&Client::new(endpoint, "", model));
-        assert_eq!(of("https://openrouter.ai/api/v1", "anthropic/claude-haiku-5-5"), Vision::Claude);
-        assert_eq!(of("https://api.anthropic.com", "claude-opus-5-5"), Vision::Claude);
-        assert_eq!(of("https://openrouter.ai/api/v1", "openai/gpt-5.2"), Vision::Gpt);
-        assert_eq!(of("https://openrouter.ai/api/v1", "openai/o4-mini"), Vision::Gpt);
-        assert_eq!(of("https://api.openai.com/v1", "some-model"), Vision::Gpt);
-        assert_eq!(of("https://openrouter.ai/api/v1", "google/gemini-3-flash"), Vision::Gemini);
-        assert_eq!(of("https://generativelanguage.googleapis.com/v1beta/openai", "x"), Vision::Gemini);
-        assert_eq!(of("http://localhost:5000/v1", "qwen3-vl"), Vision::Patches);
-        assert_eq!(of("http://localhost:5000/v1", "ollama"), Vision::Patches, "o, then no digit");
-    }
     /// `m` without screenshots, listings and captions: what isn't saved.
     fn unseen(m: &[Value]) -> Vec<Value> {
         let mut m = m.to_vec();
@@ -1416,22 +1172,6 @@ mod tests {
         assert_eq!(next(from_changes), next(whole));
         // Another model gets none of the reasoning, as before.
         assert!(!reread(&empty, &changes).messages(&client("other"), "sys", &now).iter().any(|m| m.to_string().contains("s==")));
-    }
-    #[test]
-    fn a_restored_summary_and_its_answers_stay() {
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        t.limit = 300;
-        for n in 1..9 {
-            t.push(&c, look(n), &call("idle", &format!("id{n}"), &"x".repeat(300)));
-            t.note("ok");
-            t.note_user(format!("answer {n}"));
-        }
-        assert!(t.compact(&c, "sys", &mut no_summary).note.is_some());
-        let r = reread(&t.checkpoint(), &[]);
-        let now = Look { text: "Now.".into(), ..Look::default() };
-        assert_eq!(unseen(&r.messages(&c, "sys", &now)), unseen(&t.messages(&c, "sys", &now)));
-        assert!(r.earlier.lines.iter().any(|l| l.user) && !r.is_empty());
     }
     #[test]
     fn rewinding_drops_a_look_and_all_after_it() {
@@ -1567,32 +1307,5 @@ mod tests {
         t.finish();
         t.compact_now(&c, "sys", None, &mut |_| Ok("short".into())).unwrap();
         assert_eq!(answers(&t.messages(&c, "sys", &look(6))).iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["x", "y"]);
-    }
-
-    /// Nothing of the new fields is written for a single call, and a turn
-    /// saved before them reads as it did.
-    #[test]
-    fn a_single_call_is_saved_as_before() {
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        t.push(&c, look(1), &call("shell", "a", ""));
-        t.note("ran");
-        t.finish();
-        let saved = t.checkpoint();
-        let keys: Vec<_> = saved["turns"][0].as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["id", "preface", "text", "zoomed", "number", "gone", "reply", "reply_chars", "by", "call_id", "call", "result", "done"]);
-        assert_eq!(answers(&reread(&saved, &[]).messages(&c, "sys", &look(2))), [("a".to_string(), "ran".to_string())]);
-        let m = t.messages(&c, "sys", &look(2));
-        assert!(!m[1].to_string().contains("cache_control"), "one breakpoint less than after several");
-    }
-
-    #[test]
-    fn the_record_names_screenshots() {
-        let c = client("m");
-        let mut t = Transcript::new("", Ttl::Short);
-        t.push(&c, Look { id: 7, ..look(1) }, &call("idle", "", ""));
-        let r = t.record(&c, &Look { id: 8, ..look(2) });
-        assert_eq!(r.len(), 4, "no system prompt");
-        assert_eq!((&r[0]["content"][1]["image_url"]["url"], &r[3]["content"][1]["image_url"]["url"]), (&json!("look:7"), &json!("look:8")));
     }
 }

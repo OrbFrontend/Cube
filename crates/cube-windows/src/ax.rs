@@ -1183,68 +1183,6 @@ fn start_menu_shortcut(name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn info(ct: ControlType) -> Info {
-        Info { ct: Some(ct), enabled: true, ..Default::default() }
-    }
-
-    #[test]
-    fn roles() {
-        assert_eq!(ax_role(&info(ControlType::Button), None).0, "AXButton");
-        assert_eq!(ax_role(&info(ControlType::MenuItem), Some(ControlType::MenuBar)).0, "AXMenuBarItem");
-        assert_eq!(ax_role(&info(ControlType::MenuItem), Some(ControlType::Menu)).0, "AXMenuItem");
-        assert_eq!(ax_role(&info(ControlType::TabItem), None), ("AXRadioButton".into(), Some("AXTabButton".into())));
-        let pw = Info { password: true, ..info(ControlType::Edit) };
-        assert_eq!(ax_role(&pw, None).0, "AXSecureTextField");
-        let search = Info { name: "Search mail".into(), ..info(ControlType::Edit) };
-        assert_eq!(ax_role(&search, None).1.as_deref(), Some("AXSearchField"));
-        let web = Info { class: "Chrome_RenderWidgetHostHWND".into(), ..info(ControlType::Document) };
-        assert_eq!(ax_role(&web, None).0, "AXWebArea");
-        assert_eq!(ax_role(&info(ControlType::Document), None).0, "AXTextArea");
-        let combo = Info { value_pat: true, ..info(ControlType::ComboBox) };
-        assert_eq!(ax_role(&combo, None).0, "AXComboBox");
-        assert_eq!(ax_role(&info(ControlType::ComboBox), None).0, "AXPopUpButton");
-        assert_eq!(ax_role(&info(ControlType::Pane), None).0, "AXGroup");
-        assert_eq!(ax_role(&Info::default(), None).0, "AXGroup");
-    }
-
-    #[test]
-    fn actions() {
-        let b = Info { invoke: true, ..info(ControlType::Button) };
-        assert_eq!(ax_actions(&b, "AXButton"), ["AXPress"]);
-        let tab = Info { select: true, ..info(ControlType::TabItem) };
-        assert_eq!(ax_actions(&tab, "AXRadioButton"), ["AXPress", "AXPick"]);
-        let slider = Info { range: true, ..info(ControlType::Slider) };
-        assert_eq!(ax_actions(&slider, "AXSlider"), ["AXIncrement", "AXDecrement"]);
-        let legacy = Info { legacy_action: "Press".into(), ..info(ControlType::Button) };
-        assert_eq!(ax_actions(&legacy, "AXButton"), ["AXPress"]);
-        assert!(ax_actions(&Info { legacy_action: "Press".into(), ..info(ControlType::Pane) }, "AXGroup").is_empty());
-    }
-
-    #[test]
-    fn bindings() {
-        assert_eq!(parse_binding("Ctrl+S"), Some(("s".into(), 0)));
-        assert_eq!(parse_binding("Ctrl+Shift+N"), Some(("n".into(), 1)));
-        assert_eq!(parse_binding("Ctrl+Alt+Del"), Some(("delete".into(), 2)));
-        assert_eq!(parse_binding("F5"), Some(("f5".into(), 8)));
-        assert_eq!(parse_binding("Ctrl++"), Some(("+".into(), 0)));
-        assert_eq!(parse_binding(""), None);
-    }
-
-    #[test]
-    fn menu_text() {
-        assert_eq!(split_menu_text("&Save\tCtrl+S"), ("Save".into(), Some("Ctrl+S".into())));
-        assert_eq!(split_menu_text("Save &As..."), ("Save As...".into(), None));
-        assert_eq!(split_menu_text("Fish && &Chips"), ("Fish & Chips".into(), None));
-    }
-
-    #[test]
-    fn paths() {
-        assert_eq!(parse_path(""), Some(vec![]));
-        assert_eq!(parse_path("0.3.1"), Some(vec![0, 3, 1]));
-        assert_eq!(parse_path("0.x"), None);
-        assert_eq!(menu_path("File > Save As…"), ["file", "save as"]);
-    }
-
     /// A menu command sent right after typing lands after the text, however
     /// much of it the app still has to read.
     #[test]

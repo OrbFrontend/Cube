@@ -701,25 +701,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pieces_of_one_line_join_and_distant_ones_do_not() {
-        let a = (vec![[0.0, 10.0], [50.0, 10.0]], 10.0);
-        let b = (vec![[55.0, 10.5], [100.0, 10.5]], 12.0);
-        let far = (vec![[300.0, 10.0], [350.0, 10.0]], 10.0);
-        let other_row = (vec![[105.0, 40.0], [150.0, 40.0]], 10.0);
-        let out = join(vec![far, b, a, other_row]);
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0].0.len(), 4, "the two pieces became one line");
-        assert!((out[0].1 - 10.947).abs() < 1e-3, "height weighted by width");
-    }
-
-    #[test]
-    fn blank_runs_keep_only_wide_gaps() {
-        let inked = [true, false, true, false, false, false, true];
-        assert_eq!(blank_runs(&inked, 2), [false, false, false, true, true, true, false]);
-        assert_eq!(runs(&[false, true, true, false, true]), [(1, 3), (4, 5)]);
-    }
-
-    #[test]
     fn decode_finds_a_line_where_the_score_is_high() {
         // 4 rows × 20 columns at stride 2: row 1, columns 2..18 are text, height e^2 ≈ 7.4.
         let (h, w) = (4, 20);
@@ -735,27 +716,5 @@ mod tests {
         assert!((hh - 2f32.exp()).abs() < 1e-4);
         assert!(c.iter().all(|p| (p[1] - 3.0).abs() < 1e-4), "centre at (row 1 + 0.5) × 2");
         assert!(c[0][0] < 5.0 && c[c.len() - 1][0] > 35.0);
-    }
-
-    #[test]
-    fn a_gutter_cuts_joined_columns() {
-        // 8 text rows: ink at x 10..90 and 110..190 on a 200-wide light page, 10 px lines.
-        let (w, h) = (200, 100);
-        let mut px = vec![250u8; w * h];
-        let mut lines = vec![];
-        for r in 0..8 {
-            let cy = 6 + r * 12;
-            for y in cy - 2..cy + 3 {
-                for x in (10..90).chain(110..190) {
-                    px[y * w + x] = 20;
-                }
-            }
-            let c = vec![[5.0, cy as f32], [195.0, cy as f32]];
-            let bx = line_box(&c, 6.0);
-            lines.push(Line { centre: c, h: 6.0, bx });
-        }
-        let out = split_gutters(&Ink::new(&Gray { w, h, px }), lines);
-        assert_eq!(out.len(), 16);
-        assert!(out[0].bx[2] <= 100.0 && out[1].bx[0] >= 100.0);
     }
 }

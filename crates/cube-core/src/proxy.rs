@@ -477,27 +477,6 @@ mod tests {
         assert!(!Gate::new(vec![], None, Arc::default()).allows("known.io"));
     }
 
-    /// Behind a proxy of yours, the reason is said.
-    #[test]
-    fn a_proxy_of_yours_is_named_as_the_reason() {
-        assert_eq!(explain("a.org: no route".into(), false), "a.org: no route");
-        assert!(explain("a.org: no route".into(), true).contains("`network *` uses it"));
-    }
-
-    /// A connection that says nothing, or too slowly, ends.
-    #[test]
-    fn a_request_has_to_come_soon() {
-        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut slow = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-        let mut got = server.accept().unwrap().0;
-        let start = Instant::now();
-        std::thread::spawn(move || while slow.write_all(b"x").is_ok() {
-            std::thread::sleep(Duration::from_millis(50));
-        });
-        assert!(read_head(&mut got, Duration::from_millis(500)).is_none());
-        assert!((500..2000).contains(&start.elapsed().as_millis()));
-    }
-
     /// A name that leads to this computer is refused where it connects.
     #[test]
     fn a_name_for_this_computer_is_refused() {

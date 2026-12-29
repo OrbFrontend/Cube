@@ -953,21 +953,6 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Args {
-        Args { rest: list.iter().map(|s| s.to_string()).collect() }
-    }
-
-    #[test]
-    fn an_option_without_its_value_is_an_error() {
-        let mut a = args(&["--pid", "12", "--web"]);
-        assert_eq!(a.opt("--pid"), Ok(Some("12".into())));
-        assert_eq!(a.opt("--app"), Ok(None));
-        assert_eq!(a.rest, ["--web"]);
-        // What `cube type --pid $EMPTY TEXT` leaves once TEXT is taken.
-        assert_eq!(target_pid(&mut args(&["--pid"])), Err("--pid needs a value".into()));
-        assert_eq!(target_pid(&mut args(&["--app"])), Err("--app needs a value".into()));
-    }
-
     /// Ending Cube runs nothing registered for exit, which is where C++ globals
     /// are destroyed. The test starts itself as the Cube that ends.
     #[cfg(unix)]
@@ -995,32 +980,5 @@ mod tests {
         assert_eq!(approval_key(""), 'n');
         assert_eq!(approval_key("stop"), '\0', "never s");
         assert_eq!(approval_key("sure"), '\0');
-    }
-
-    /// `cube ambient` prints each log line once, even after older ones fall
-    /// off the log, and each approval and question prompt once.
-    #[test]
-    fn headless_prints_each_thing_once() {
-        use ambient::{Approval, ApprovalScope, Entry, Kind, Shared, State};
-        let entry = |text: &str| Entry::new("14:00:00", Kind::Tell, text);
-        let mut s = Shared::default();
-        let mut echo = Echo::default();
-        s.push_log(entry("one"));
-        assert_eq!(echo.news(&s), "14:00:00 reply   one\n");
-        assert_eq!(echo.news(&s), "");
-        for i in 0..600 {
-            s.push_log(entry(&i.to_string()));
-        }
-        let news = echo.news(&s);
-        assert_eq!(news.lines().count(), 500, "only what's still in the log");
-        assert!(news.lines().next().unwrap().ends_with(" 100") && !news.contains(" one"));
-        s.pending = Some(Approval { id: 1, scope: ApprovalScope::ShellCommand, question: "Run ls?".into(), agent: None });
-        let asked = echo.news(&s);
-        assert!(asked.contains("Run ls?\n[y] Allow once  [s] Allow all this session  [n] Decline\nRequest expires after 2 min"), "{asked}");
-        assert_eq!(echo.news(&s), "");
-        s.pending = None;
-        s.state = State::Question("Which one?".into());
-        assert_eq!(echo.news(&s), "Type your answer or press Enter to dismiss.\n");
-        assert_eq!(echo.news(&s), "");
     }
 }

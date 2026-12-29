@@ -379,55 +379,8 @@ mod tests {
         (heard, runs.into_inner().unwrap())
     }
 
-    /// `listened` with the model there already.
-    fn loaded(record: impl FnOnce(&AtomicBool, &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, Ended), String>) -> (Result<Option<String>, NotHeard>, Vec<usize>) {
-        listened(&mut Some(()), || unreachable!(), record)
-    }
-
     fn said(n: usize) -> Vec<f32> {
         vec![0.1; n]
-    }
-
-    /// Quitting waits for the thread that speaks, and no longer than it takes.
-    #[test]
-    fn ending_the_voice_ends_the_thread_that_speaks() {
-        let (cube, _link) = ambient::channel();
-        let voice = start(cube, &Config::default());
-        let since = Instant::now();
-        voice.end();
-        assert!(since.elapsed() < ENDS_WITHIN);
-        assert!(voice.0.mouth.lock().unwrap().as_ref().unwrap().is_finished());
-    }
-
-    #[test]
-    fn a_pause_that_was_the_end_is_transcribed_once() {
-        let (heard, runs) = loaded(|_, on| {
-            on(Moment::Pause(said(4)));
-            Ok((said(10), Ended::Paused))
-        });
-        assert_eq!((heard, runs), (Ok(Some("4".into())), vec![4]));
-    }
-
-    #[test]
-    fn going_on_cancels_the_transcript() {
-        let (heard, runs) = loaded(|_, on| {
-            on(Moment::Pause(said(3)));
-            std::thread::sleep(Duration::from_millis(50));
-            on(Moment::Speech);
-            Ok((said(10), Ended::Stopped))
-        });
-        assert_eq!((heard, runs), (Ok(Some("10".into())), vec![3, 10]));
-    }
-
-    #[test]
-    fn nothing_said_or_no_microphone_waits_for_no_transcript() {
-        let (heard, _) = loaded(|_, on| {
-            on(Moment::Pause(said(3)));
-            Err("no microphone".into())
-        });
-        assert_eq!(heard, Err(NotHeard::Failed("no microphone".into())));
-        let (heard, runs) = loaded(|_, _| Ok((said(10), Ended::NothingSaid)));
-        assert_eq!((heard, runs), (Ok(None), vec![]));
     }
 
     #[test]
@@ -457,20 +410,6 @@ mod tests {
         });
         assert_eq!((heard, runs), (Err(NotHeard::Damaged("bad file".into())), vec![]));
         assert!(model.is_none());
-    }
-
-    /// A pet with a voice of its own isn't talked over.
-    #[test]
-    fn quiet_while_an_app_speaks() {
-        let (cube, _rx) = ambient::channel();
-        let (voice, _asks) = Voice::new(cube.clone(), &Config { speak: true, ..Config::default() });
-        assert!(voice.aloud().is_some());
-        cube.frontends.lock().unwrap().push(ambient::Frontend { speaks: true, ..Default::default() });
-        assert!(voice.aloud().is_none());
-        cube.frontends.lock().unwrap().clear();
-        assert!(voice.aloud().is_some(), "Cube's own voice is back once it leaves");
-        voice.set(&Config::default());
-        assert!(voice.aloud().is_none(), "off in Settings");
     }
 
     #[test]

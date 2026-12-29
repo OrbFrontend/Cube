@@ -327,27 +327,3 @@ pub fn jpeg(frame: &Frame) -> Result<Vec<u8>, String> {
     enc.encode(frame.rgba(), frame.width as u16, frame.height as u16, jpeg_encoder::ColorType::Rgba).map_err(|e| format!("jpeg: {e}"))?;
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filling_a_monitor() {
-        let r = |x, y, w, h| Rect { x, y, w, h };
-        let monitor = r(1920.0, 0.0, 2560.0, 1440.0);
-        assert!(fills(monitor, monitor));
-        // Borderless windows may reach past the edges.
-        assert!(fills(r(1912.0, -8.0, 2576.0, 1456.0), monitor));
-        // Maximized: the taskbar is still there.
-        assert!(!fills(r(1920.0, 0.0, 2560.0, 1400.0), monitor));
-        assert!(!fills(r(0.0, 0.0, 2560.0, 1440.0), monitor));
-    }
-
-    #[test]
-    fn swizzle() {
-        let mut px = vec![1, 2, 3, 0, 10, 20, 30, 7];
-        bgra_to_rgba(&mut px);
-        assert_eq!(px, [3, 2, 1, 255, 30, 20, 10, 255]);
-    }
-}

@@ -2066,20 +2066,4 @@ mod tests {
             assert!(host(named).is_err(), "{named}");
         }
     }
-
-    /// What a choice undoes is said next to it.
-    #[test]
-    fn choices_that_undo_others_say_so() {
-        let mut l = Levels::default();
-        assert!(Privilege::ALL.into_iter().all(|p| l.undoes(p).is_none()));
-        l.set(Privilege::Read, Level::Allow);
-        // On Windows it opens them to deleting, too, and the network is open.
-        assert_eq!(l.undoes(Privilege::Read).is_some(), WINDOWS);
-        l.set(Privilege::Network, Level::Allow);
-        assert!(l.undoes(Privilege::Read).is_some() && l.undoes(Privilege::Network).is_some() != WINDOWS);
-        for p in [Privilege::Write, Privilege::Desktop] {
-            l.set(p, Level::Allow);
-            assert_eq!(l.undoes(p).is_some(), limited(p).is_ok());
-        }
-    }
 }

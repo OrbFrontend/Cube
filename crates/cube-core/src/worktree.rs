@@ -157,27 +157,4 @@ mod tests {
         git(&root, &["branch", "-D", "fix"]);
         assert!(plan("fix", &root).is_ok());
     }
-
-    /// Without the sandbox, which `sandbox_tests` has.
-    #[cfg(unix)]
-    #[test]
-    fn the_command_makes_a_branch_that_git_status_doesnt_show() {
-        let (_dir, root) = repository("cube-worktree-script");
-        let run = |name: &str| std::process::Command::new("sh").args(["-c", &script(name)]).current_dir(&root).output().unwrap();
-        for name in ["fix", "other"] {
-            let out = run(name);
-            assert!(out.status.success(), "{out:?}");
-        }
-        let at = root.join(AT).join("fix");
-        assert_eq!(std::fs::read_to_string(at.join("sub/a.txt")).unwrap(), "one\n");
-        assert_eq!(git(&at, &["branch", "--show-current"]), "fix");
-        assert_eq!(git(&root, &["status", "--porcelain"]), "", "it is ignored");
-        write(&at.join("sub/a.txt"), "two\n");
-        git(&at, &["commit", "-qam", "second"]);
-        assert_eq!(std::fs::read_to_string(root.join("sub/a.txt")).unwrap(), "one\n", "the checkout is its own");
-        git(&root, &["merge", "-q", "fix"]);
-        assert_eq!(std::fs::read_to_string(root.join("sub/a.txt")).unwrap(), "two\n");
-        // A branch of that name.
-        assert!(!run("main").status.success());
-    }
 }

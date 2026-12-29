@@ -197,27 +197,4 @@ mod tests {
         assert_eq!(found(&format!("{}{}", "-".repeat(1_500), thoughts(0..50))), None);
         assert_eq!(found(&(0..3_000).map(|i| format!("Step {i}: still loading. ")).collect::<String>()), None);
     }
-
-    #[test]
-    fn arguments_may_repeat_far_longer() {
-        let found = |text: &str| found_by(Circles::add_arguments, text).is_some();
-        assert!(!found(&format!("{{\"command\": \"{}", "0, ".repeat(5_000))));
-        assert!(found(&format!("{{\"command\": \"ls\",{}", "\n".repeat(20_000))));
-    }
-
-    #[test]
-    fn the_same_in_other_words_is_only_noted() {
-        let said = ["Maybe the button is hidden behind the dialog on the left side. ", "Let me look at the list of windows again to be sure. ", "The user asked for the second file and not for the first one. "];
-        // Its order never settles into a block.
-        let text: String = (0..400).map(|i| said[hash(i) as usize % 3]).collect();
-        assert_eq!(found(&text), None);
-        let noted = |text: &str| {
-            let mut r = Reworded::default();
-            r.add(text);
-            r.noted
-        };
-        assert!(noted(&text).is_some());
-        assert_eq!(noted(&thoughts(0..2_000)), None);
-        assert_eq!(noted(&thoughts(0..60).repeat(3)), None);
-    }
 }

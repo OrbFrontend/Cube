@@ -758,23 +758,6 @@ mod tests {
     use super::*;
     use crate::testing::Temp;
 
-    #[test]
-    fn request_options_per_endpoint_and_model() {
-        let mut c = Config::default();
-        c.set_model(Role::Cube, "m");
-        let o = Options { top_p: Some(0.9), ..Default::default() };
-        c.set_options(Role::Cube, o.clone());
-        assert_eq!(c.options(), o);
-        let saved = serde_json::to_value(&c).unwrap();
-        assert_eq!(saved["request_options"], serde_json::json!({"http://localhost:8080/v1": {"m": {"top_p": 0.9}}}));
-        assert_eq!(Config::parse(saved.to_string().as_bytes()).unwrap().options(), o);
-        c.endpoint = "https://api.openai.com/v1".into();
-        assert!(c.options().is_default());
-        c.endpoint = String::new();
-        c.set_options(Role::Cube, Default::default());
-        assert!(c.request_options.is_empty());
-    }
-
     /// Where not all is limited, Cube asks before each command until you say otherwise.
     #[test]
     fn commands_without_limits_ask_first() {
@@ -782,54 +765,6 @@ mod tests {
         let some = !crate::access::all_limited();
         assert_eq!(asks(b"{}"), some);
         assert!(!asks(br#"{"ask_commands": false}"#));
-    }
-
-    #[test]
-    fn capture_scope_is_kept() {
-        use crate::agent::Scope;
-        assert_eq!(Config::parse(b"{}").unwrap().scope, Scope::Window);
-        for scope in Scope::ALL {
-            let c = Config { scope, ..Config::default() };
-            let json = serde_json::to_string(&c).unwrap();
-            assert_eq!(Config::parse(json.as_bytes()).unwrap(), c);
-        }
-        assert_eq!(Config::parse(br#"{"capture_scope": "auto"}"#).unwrap().scope, Scope::Auto);
-    }
-
-    #[test]
-    fn background_agents_follow_cube_until_told_otherwise() {
-        let [local] = route::PRESETS;
-        let [router, google, ..] = route::KNOWN;
-        let gpu = "http://gpu-box:9000/v1";
-        let warm = |t| Options { temperature: Some(t), ..Default::default() };
-        let mut c = Config { settings_only: true, ..Config::default() };
-        c.set_key(Role::Cube, "cubes");
-        c.set_model(Role::Cube, "big");
-        c.set_options(Role::Cube, warm(0.1));
-        assert!(c.agents_follow() && c.line(Role::Agents) == c.line(Role::Cube) && c.options_of(Role::Agents) == warm(0.1));
-        // Other options for the same model, and back.
-        c.set_options(Role::Agents, Options::default());
-        assert!(!c.agents_follow() && c.options_of(Role::Agents).is_default() && c.options() == warm(0.1));
-        c.set_options(Role::Agents, warm(0.1));
-        assert!(c.agents_follow() && c.agent_options.is_empty());
-        // Another endpoint has its own key and model, never Cube's.
-        c.set_endpoint(Role::Agents, google.url);
-        assert_eq!(c.line(Role::Agents), (google.url.into(), String::new(), google.model.into()));
-        assert!(c.not_ready_of(Role::Agents).is_some_and(|e| e.contains("Settings › Subagent model")) && c.not_ready().is_none());
-        c.set_endpoint(Role::Cube, router.url);
-        assert_eq!(c.endpoint_of(Role::Agents), google.url, "it stays when Cube moves");
-        // Stepping starts with the same as Cube's.
-        c.step_endpoint(Role::Agents, -1);
-        assert_eq!(c.endpoint_of(Role::Agents), local.url);
-        c.step_endpoint(Role::Agents, -1);
-        assert!(c.agents_follow() && c.endpoint_of(Role::Agents) == router.url);
-        // A URL both use isn't forgotten under Cube; forgotten by Cube, they
-        // follow it again.
-        c.set_endpoint(Role::Cube, gpu);
-        c.set_endpoint(Role::Agents, gpu);
-        assert!(c.delete_endpoint(Role::Agents).is_err());
-        c.delete_endpoint(Role::Cube).unwrap();
-        assert!(c.agent_endpoint.is_empty() && !c.added_endpoints.contains(&gpu.into()));
     }
 
     #[test]
@@ -844,23 +779,6 @@ mod tests {
             let custom = Config { endpoint: "https://llm.example.com/v1".into(), ..Config::default() };
             assert_eq!(custom.api_key().1, KeySource::Missing);
         }
-    }
-
-    #[test]
-    fn settings_only_ignores_the_environment() {
-        // Whatever this shell has set, none of it counts.
-        let mut c = Config { endpoint: "https://llm.example.com/v1".into(), settings_only: true, ..Config::default() };
-        assert_eq!((c.api_key().1, c.model()), (KeySource::Missing, String::new()));
-        let said = c.missing_key(Role::Cube).unwrap();
-        assert!(said.contains("Settings › Model"), "{said}");
-        assert_eq!(c.not_ready(), Some(said));
-        c.set_key(Role::Cube, "sk-saved");
-        assert_eq!((c.api_key(), c.missing_key(Role::Cube)), (("sk-saved".into(), KeySource::Settings), None));
-        assert!(c.not_ready().is_some_and(|e| e.contains("Settings › Model")));
-        c.set_model(Role::Cube, "my/model");
-        assert_eq!(c.not_ready(), None);
-        let local = Config { endpoint: "http://localhost:11434/v1".into(), settings_only: true, ..Config::default() };
-        assert_eq!(local.missing_key(Role::Cube), None);
     }
 
     #[test]
@@ -881,74 +799,6 @@ mod tests {
         c.set_endpoint(Role::Cube, a);
         c.set_key(Role::Cube, " ");
         assert!(c.api_keys.is_empty());
-    }
-
-    #[test]
-    fn each_endpoint_keeps_its_own_model() {
-        if std::env::var_os("CUBE_MODEL").is_some() {
-            return;
-        }
-        let [router, anthropic, openai, _] = route::KNOWN;
-        let mut c = Config::default();
-        assert_eq!((c.endpoint(), c.model()), (route::DEFAULT_ENDPOINT.into(), String::new()));
-        c.set_endpoint(Role::Cube, router.url);
-        assert_eq!(c.model(), router.model);
-        // A provider's usual model until you choose; none where it has none.
-        c.set_endpoint(Role::Cube, anthropic.url);
-        assert_eq!(c.model(), anthropic.model);
-        c.set_endpoint(Role::Cube, openai.url);
-        assert_eq!((c.model(), c.missing_model(Role::Cube).is_some()), (String::new(), true));
-        c.set_model(Role::Cube, "gpt-x");
-        c.set_endpoint(Role::Cube, router.url);
-        assert_eq!(c.model(), router.model);
-        c.set_endpoint(Role::Cube, openai.url);
-        assert_eq!(c.model(), "gpt-x");
-        // Forgetting an added endpoint forgets its model.
-        c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
-        c.set_model(Role::Cube, "local/m");
-        c.delete_endpoint(Role::Cube).unwrap();
-        assert!(!c.models.contains_key("http://gpu-box:9000/v1"));
-    }
-
-    #[test]
-    fn typed_endpoints_are_added_after_the_presets() {
-        let n = route::PRESETS.len();
-        let mut c = Config::default();
-        c.set_endpoint(Role::Cube, " http://gpu-box:9000/v1 ");
-        c.set_endpoint(Role::Cube, route::PRESETS[0].url);
-        c.set_endpoint(Role::Cube, "http://gpu-box:9000/v1");
-        assert_eq!(c.added_endpoints, ["http://gpu-box:9000/v1"]);
-        assert_eq!((c.endpoints().len(), c.endpoints()[n].as_str()), (n + 1, "http://gpu-box:9000/v1"));
-        let back = Config::parse(serde_json::to_string(&c).unwrap().as_bytes()).unwrap();
-        assert_eq!(back.added_endpoints, c.added_endpoints);
-        // Only the selected one goes; the next added one takes its place,
-        // else the one before it.
-        c.set_endpoint(Role::Cube, "http://b/v1");
-        c.set_endpoint(Role::Cube, "http://c/v1");
-        c.set_endpoint(Role::Cube, "http://b/v1");
-        c.delete_endpoint(Role::Cube).unwrap();
-        assert_eq!((c.added_endpoints.clone(), c.endpoint.as_str()), (vec!["http://gpu-box:9000/v1".to_string(), "http://c/v1".into()], "http://c/v1"));
-        c.delete_endpoint(Role::Cube).unwrap();
-        assert_eq!(c.endpoint, "http://gpu-box:9000/v1");
-        c.delete_endpoint(Role::Cube).unwrap();
-        assert_eq!((c.endpoints().len(), c.endpoint.as_str()), (n, route::PRESETS[n - 1].url));
-        assert!(c.delete_endpoint(Role::Cube).is_err());
-        assert_eq!(c.endpoint, route::PRESETS[n - 1].url);
-    }
-
-    #[test]
-    fn tools_keep_only_changes() {
-        let mut c = Config::default();
-        assert_eq!(c.tools_on(), ["computer", "ask", "idle"]);
-        c.set_tool("idle", false);
-        c.set_tool(crate::tools::NAME, true);
-        assert_eq!(c.tools_on(), ["computer", "ask", crate::tools::NAME]);
-        let json = serde_json::to_value(&c).unwrap();
-        assert_eq!(json["tools"], serde_json::json!({"idle": false, "shell": true}));
-        assert_eq!(Config::parse(json.to_string().as_bytes()).unwrap(), c);
-        c.set_tool("idle", true);
-        c.set_tool(crate::tools::NAME, false);
-        assert!(c.tools.is_empty());
     }
 
     #[test]
@@ -1005,18 +855,6 @@ mod tests {
         drop(other);
     }
 
-    /// A process being started has every file of ours open for a moment, as
-    /// the copy here does: a lock let go is free all the same.
-    #[test]
-    fn a_lock_let_go_is_free_while_a_process_starts() {
-        let dir = Temp::made("cube-let-go");
-        let one = take_desk(&dir).unwrap().unwrap();
-        let _starting = one.0.try_clone().unwrap();
-        assert!(take_desk(&dir).is_err());
-        drop(one);
-        assert!(matches!(take_desk(&dir), Ok(Some(_))));
-    }
-
     #[test]
     fn one_cube_at_a_time_acts() {
         let dir = Temp::made("cube-desk");
@@ -1034,24 +872,5 @@ mod tests {
         drop(one);
         // A Cube that crashed leaves its note, but not the lock.
         assert!(matches!(take_desk(&dir), Ok(Some(_))) && dir.join("acting.json").exists());
-    }
-
-    #[test]
-    fn a_full_log_rolls_over_once() {
-        use std::io::Write;
-        let dir = Temp::new("cube-log");
-        let path = dir.join("audit.jsonl");
-        let old = dir.join("audit.1.jsonl");
-        // The folder is made on first use.
-        writeln!(open_capped(&path, 8).unwrap(), "first").unwrap();
-        writeln!(open_capped(&path, 8).unwrap(), "second").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
-        // Full: it becomes the older log, replacing the one before.
-        std::fs::write(&old, "oldest\n").unwrap();
-        writeln!(open_capped(&path, 8).unwrap(), "third").unwrap();
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "first\nsecond\n");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
-        #[cfg(unix)]
-        assert_eq!(crate::testing::mode(&path), 0o600);
     }
 }

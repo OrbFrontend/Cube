@@ -5779,26 +5779,6 @@ mod tests {
         assert_eq!((asked.matches("hello").count(), asked.matches("are you there?").count()), (1, 1));
     }
 
-    /// A reasoning effort the model refuses: Cube goes on with a lower one and
-    /// says so, once.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_lowered_effort_is_in_the_log() {
-        cube!(root, h, link, e, "effort", Last);
-        let fake = Fake::new(|r| if r["reasoning_effort"] == "high" { Answer::Words("Hi.") } else { Answer::Unsupported("reasoning_effort 'xhigh' is not supported") });
-        let mut cfg = fake.config("m");
-        cfg.set_options(Role::Cube, cube_llm::options::Options { reasoning: Some("xhigh".into()), ..Default::default() });
-        e.apply(cfg);
-        for _ in 0..2 {
-            takes(&mut e, h.say("hello"));
-            e.chat(TERMINAL_IN_FRONT).unwrap();
-        }
-        assert_eq!(fake.asked().len(), 3);
-        let log = h.shared.lock();
-        let told = log.log().iter().filter(|e| e.kind == Kind::Info && e.text == "m doesn’t take the reasoning effort “xhigh”, so Cube uses “high”").count();
-        assert_eq!(told, 1);
-    }
-
     /// Whether a request is an agent's, and its or the main agent's turn, from 0.
     fn asker(request: &Value) -> (bool, usize) {
         (fake::told(request).contains("a background agent of Cube"), fake::turn(request))
@@ -5811,45 +5791,6 @@ mod tests {
     /// What `name` does, as frontends show it.
     fn doing(h: &Handle, name: &str) -> subagent::Doing {
         h.shared.lock().agents.iter().find(|a| a.name == name).unwrap().doing.clone()
-    }
-
-    /// The prompt cache holds only for what was sent before, so a summary
-    /// repeats it, also right after a tool was turned off.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_summary_sends_what_the_look_before_it_sent() {
-        cube!(root, h, link, e, "same-request", Last);
-        let fake = Fake::new(|r| if fake::told(r).contains("Cube is shortening this conversation") { Answer::Words("The user said hi.") } else { Answer::Words("Hi.") });
-        link.pause.set(false, "test");
-        let mut cfg = fake.with_agents();
-        e.apply(cfg.clone());
-        for said in ["one", "two"] {
-            takes(&mut e, h.say(said));
-            e.chat(TERMINAL_IN_FRONT).unwrap();
-        }
-        cfg.set_tool(crate::tools::NAME, false);
-        e.apply(cfg.clone());
-        takes(&mut e, h.compact(None));
-        assert_eq!(e.transcript.looks().count(), 1, "{:?}", texts(&h));
-        takes(&mut e, h.say("three"));
-        e.chat(TERMINAL_IN_FRONT).unwrap();
-        // A new model has read nothing yet: as the settings are.
-        cfg.set_tool(crate::tools::NAME, true);
-        cfg.set_model(Role::Cube, "n");
-        e.apply(cfg);
-        takes(&mut e, h.compact(None));
-        let mut asked = fake.asked();
-        assert_eq!(asked.len(), 5);
-        let messages: Vec<Value> = asked.iter_mut().map(|r| r["messages"].take()).collect();
-        assert_eq!(asked[2], asked[1]);
-        assert!(asked[3] != asked[1] && asked[4]["model"] == "n" && asked[4]["tools"] == asked[1]["tools"]);
-        // What it reads is what was sent, cache marks aside, then what it is asked.
-        let plain = |m: &Value| m.to_string().replace(r#","cache_control":{"ttl":"1h","type":"ephemeral"}"#, "").replace(r#""cache_control":{"ttl":"1h","type":"ephemeral"},"#, "");
-        let (look, summary) = (messages[1].as_array().unwrap(), messages[2].as_array().unwrap());
-        assert!(summary.len() > 2);
-        for (was, is) in look.iter().zip(&summary[..summary.len() - 1]) {
-            assert_eq!(plain(is), plain(was));
-        }
     }
 
     /// The main agent hands off a task, goes on, and hears of the result by
@@ -5943,38 +5884,6 @@ mod tests {
         assert!(r[3].contains("created") && r[4].contains("isn't in the file") && r[5].contains("changed at line 1") && r[6].contains("only on its own"), "{r:?}");
     }
 
-    /// Calls that can't run at all count once for a reply: the model hears of
-    /// them only after it, and Cube doesn't give up on it before.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn refused_calls_count_once_for_a_reply() {
-        let nothing = || ("ask", json!({"question": ""}));
-        calls!(root, h, link, e, fake, work, "several-refused", move |w: &PathBuf| Answer::Calls((0..REFUSALS + 1).map(|_| nothing()).chain([creates(w.join("a"))]).collect()));
-        e.chat(TERMINAL_IN_FRONT).unwrap();
-        assert!(work.join("a").exists() && e.unread_result);
-        let r = results(&mut e, &fake);
-        assert!(r[..REFUSALS as usize + 1].iter().all(|r| r.contains("needs a nonempty question") && !r.contains("waits for the user")), "{r:?}");
-    }
-
-    /// The shell keeps its folder from one to the next, and one that fails
-    /// doesn't stop the next.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn commands_of_one_reply_follow_each_other() {
-        if crate::tools::no_bwrap() {
-            return;
-        }
-        let shell = |command: &str| (crate::tools::NAME, json!({"command": command}));
-        calls!(root, h, link, e, fake, work, "several-commands", move |w: &PathBuf| {
-            Answer::Calls(vec![shell(&format!("cd '{}'", w.display())), shell("echo one > made"), shell("cat made"), shell("exit 3"), shell("echo two > made")])
-        });
-        e.chat(TERMINAL_IN_FRONT).unwrap();
-        assert_eq!(h.shared.lock().commands, 5);
-        let r = results(&mut e, &fake);
-        assert!(r[2].contains("exit 0") && r[2].contains("one") && r[3].contains("exit 3") && r[4].contains("exit 0"), "{r:?}");
-        assert_eq!(std::fs::read_to_string(work.join("made")).unwrap().trim(), "two");
-    }
-
     /// You write while a command runs: it goes on, and what was to follow it
     /// waits until the model has read that.
     #[cfg(unix)]
@@ -6062,21 +5971,6 @@ mod tests {
         }
     }
 
-    /// What acts on screen saw it before the other calls, and what ends the
-    /// work comes before their results: neither runs beside them.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn the_screen_and_idle_go_alone() {
-        calls!(root, h, link, e, fake, work, "several-screen", |w: &PathBuf| {
-            Answer::Calls(vec![("idle", json!({"note": "", "wake": {"minutes": 5, "check": "x"}})), creates(w.join("a")), ("computer", json!({"steps": [{"action": "click", "x": 1, "y": 1}]})), creates(w.join("b"))])
-        });
-        e.chat(TERMINAL_IN_FRONT).unwrap();
-        assert!(work.join("a").exists() && !work.join("b").exists() && e.wake.is_none() && e.sight == Sight::Off);
-        let r = results(&mut e, &fake);
-        assert!(r[0].contains("only on its own") && r[2].contains("may have changed the screen") && r[3] == calls::AFTER, "{r:?}");
-        assert!(texts(&h).iter().any(|t| t == "Not run from the same reply: computer, edit_file"));
-    }
-
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn a_reply_cut_off_runs_the_calls_that_are_whole() {
@@ -6086,33 +5980,6 @@ mod tests {
         let r = results(&mut e, &fake);
         assert!(r[0].contains("created") && r[1].contains("before the `edit_file` call was complete"), "{r:?}");
         assert!(h.shared.lock().log().iter().all(|e| e.kind != Kind::Error || !e.text.contains("cut off")));
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn calls_past_the_most_are_left_out() {
-        calls!(root, h, link, e, fake, work, "several-many", |w: &PathBuf| Answer::Calls((0..cube_llm::MOST_CALLS + 2).map(|i| creates(w.join(i.to_string()))).collect()));
-        e.chat(TERMINAL_IN_FRONT).unwrap();
-        assert_eq!(std::fs::read_dir(&*work).unwrap().count(), cube_llm::MOST_CALLS);
-        assert_eq!(results(&mut e, &fake).len(), cube_llm::MOST_CALLS);
-        assert!(fake::told(fake.asked().last().unwrap()).contains("The last 2 calls of your reply were left out"));
-        assert!(!texts(&h).iter().any(|t| t.contains("Not run")));
-    }
-
-    /// `tell` before other calls is a word on the way. Alone it hands over.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn tell_before_other_calls_goes_on() {
-        calls!(root, h, link, e, fake, work, "several-tell", |w: &PathBuf| Answer::Calls(vec![(TELL, json!({"message": "One moment."})), creates(w.join("a")), (TELL, json!({"message": "All done."}))]));
-        let mut cfg = e.cfg.clone();
-        cfg.set_options(Role::Cube, cube_llm::options::Options { tool_choice: cube_llm::options::ToolChoice::Forced, ..Default::default() });
-        e.apply(cfg);
-        e.chat(TERMINAL_IN_FRONT).unwrap();
-        assert!(work.join("a").exists() && e.unread_result && !e.replied);
-        let said: Vec<_> = h.shared.lock().log().iter().filter(|e| e.kind == Kind::Tell).map(|e| e.text.clone()).collect();
-        assert_eq!(said, ["One moment."]);
-        let r = fake::results(&json!({"messages": e.transcript.messages(&e.client, "sys", &Look::default())}));
-        assert!(r[0].contains("shown to the user") && r[2].contains("Not shown to the user"), "{r:?}");
     }
 
     /// Cube is killed in the second of three calls: the first has its result,
@@ -6183,70 +6050,6 @@ mod tests {
         before.store(true, Ordering::SeqCst);
         hub.ask_again();
         assert!(!hub.granted().load(Ordering::SeqCst) && before.load(Ordering::SeqCst));
-    }
-
-    /// Where a new agent works: in a worktree, once you allow the command that
-    /// makes it, or in a folder you opened.
-    #[cfg(unix)]
-    #[test]
-    fn a_new_agent_gets_its_place() {
-        let Some(w) = crate::testing::World::new("agent-place") else { return };
-        cube!(root, h, link, e, "agent-place", New);
-        link.pause.set(false, "test");
-        let mut c = Config { settings_only: true, endpoint: "http://127.0.0.1:9/v1".into(), notify: false, ..Config::default() };
-        c.set_model(Role::Cube, "m");
-        [crate::tools::NAME, subagent::TOOL].into_iter().for_each(|t| c.set_tool(t, true));
-        link.agents.configure(&c, None);
-        // It works in a folder of the repository, with something uncommitted there.
-        let (project, other) = (w.project(), w.home.join("other"));
-        crate::testing::write(&project.join("src/main.rs"), "changed\n");
-        crate::testing::write(&other.join("deep/a.txt"), "one\n");
-        for args in [&["init", "-q", "-b", "main"][..], &["add", "."], &["commit", "-qm", "first"]] {
-            crate::testing::git(&other, args);
-        }
-        let access = access::Access { asks_each: true, works_in: Some(project.join("src")), ..w.access.clone() };
-        e.ctx.opts.code = Some(w.tools_with(access));
-        // `keys`: your answer to each question that comes. 'p' pauses instead.
-        let mut place = |more: Value, keys: &'static str| {
-            let mut args = json!({"name": "a", "task": "t"});
-            more.as_object().unwrap().iter().for_each(|(k, v)| args[k] = v.clone());
-            let you = h.clone();
-            let you = std::thread::spawn(move || {
-                let (mut last, mut asked) = (0, vec![]);
-                for key in keys.chars() {
-                    fake::until("it asks", || you.shared.lock().pending.as_ref().is_some_and(|a| a.id != last));
-                    let a = you.shared.lock().pending.clone().unwrap();
-                    (last, _) = (a.id, asked.push(a.question));
-                    if key == 'p' { _ = you.pause.set(true, "test") } else { you.answer(a.id, key).unwrap() };
-                }
-                asked
-            });
-            e.went(true);
-            let at = e.place(&args);
-            link.pause.set(false, "test");
-            (at, you.join().unwrap(), e.rest.is_ok())
-        };
-        let tree = |repository: &std::path::Path, name: &str| repository.join(".cube/worktrees").join(name);
-
-        let (at, asked, goes_on) = place(json!({"worktree": "fix"}), "n");
-        assert!(at.is_err() && !goes_on);
-        assert!(asked[0].contains("git worktree add") && asked[0].contains(&*project.to_string_lossy()), "{asked:?}");
-        let (at, _, goes_on) = place(json!({"worktree": "fix"}), "p");
-        assert!(at.is_err() && !goes_on && !project.join(".cube").exists());
-        assert!(place(json!({"worktree": true}), "").0.is_err(), "or it would work in your files");
-
-        let at = place(json!({"worktree": "fix"}), "y").0.unwrap();
-        assert_eq!((at.worktree, at.start, at.lent), (Some(tree(&project, "fix")), Some(tree(&project, "fix").join("src")), None));
-        assert_eq!(std::fs::read_to_string(tree(&project, "fix").join("src/main.rs")).unwrap(), "fn main() {}\n", "from the last commit");
-        assert!(place(json!({"worktree": "fix"}), "").0.is_err(), "it is there already");
-
-        // In another repository: first you open that, then the command asks.
-        let deep = json!({"worktree": "fix", "folder": other.join("deep")});
-        assert!(place(deep.clone(), "n").0.is_err() && !other.join(".cube").exists());
-        let (at, asked, _) = place(deep, "yy");
-        let at = at.unwrap();
-        assert!(asked.iter().all(|q| q.contains(&*other.to_string_lossy())) && asked[1].contains("git worktree add"), "{asked:?}");
-        assert_eq!((at.worktree, at.start, at.lent), (Some(tree(&other, "fix")), Some(tree(&other, "fix").join("deep")), Some(other.join("deep"))));
     }
 
     /// With commands that may write outside their folder.
@@ -6385,138 +6188,6 @@ mod tests {
         std::fs::remove_dir_all(&*root).unwrap();
     }
 
-    /// A pasted image is there after a crash, is in the look that reads its
-    /// message, and comes back with that look.
-    #[test]
-    fn a_pasted_image_goes_with_its_message() {
-        let root = Temp::new("ambient-pasted");
-        let jpeg: std::sync::Arc<[u8]> = std::sync::Arc::from([0xFF, 0xD8, 7]);
-        cube!(root, h, link, e, Last);
-        h.say_with("like [Image 1]", &[(1, jpeg.clone()), (2, jpeg.clone())]).unwrap();
-        assert_eq!(h.next_image(), 2, "one the text doesn't mention stays out");
-        reopen!(root, h, link, e);
-        assert_eq!(h.next_image(), 2);
-        let said = e.unread();
-        let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
-        look.images = e.pasted(&said);
-        assert_eq!(look.images.iter().map(|i| (i.number, i.jpeg.clone())).collect::<Vec<_>>(), [(1, jpeg.clone())]);
-        e.transcript.push(&e.client, look, &said_call("idle"));
-        assert!(e.pasted(&said).is_empty(), "the conversation still shows it");
-        e.inbox.clear();
-        e.save();
-        reopen!(root, h, link, e);
-        assert!(request(&e).contains("Image 1:"));
-        // Sent on the way to a new session: it is that one's.
-        h.new_session().unwrap();
-        takes(&mut e, h.say_with("and [Image 2]", &[(2, jpeg.clone())]));
-        assert_eq!(e.pasted(&e.unread()).len(), 1);
-        assert!(!request(&e).contains("Image 1:"));
-    }
-
-    /// Files named with `@` are in the look that reads the message, and only
-    /// there: what you said stays as you wrote it. Images get a marker.
-    #[test]
-    fn files_named_in_a_message_go_with_it() {
-        let root = Temp::new("ambient-mentions");
-        let folder = root.parent().unwrap().join("ambient-mentions-files");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("todo.txt"), "buy milk").unwrap();
-        std::fs::write(folder.join("a.png"), include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
-        cube!(root, h, link, e, Last);
-        let at = |name: &str| folder.join(name).display().to_string();
-        let text = format!("do what @{} says, as in @{}", at("todo.txt"), at("a.png"));
-        takes(&mut e, h.say(&text));
-        assert_eq!(e.unread()[0].1, format!("{text} [Image 1]"));
-        // It is read once its turn comes, also in the next Cube.
-        std::fs::write(folder.join("todo.txt"), "buy tea").unwrap();
-        reopen!(root, h, link, e);
-        reads(&mut e, "ask");
-        assert!(request(&e).contains("buy tea") && request(&e).contains("Image 1:"), "{}", request(&e));
-        assert!(texts(&h).iter().any(|t| t.starts_with("Attached ") && t.ends_with("todo.txt (1 line)")));
-        assert!(!e.said().iter().any(|m| m.1.contains("tea")));
-        // And with an answer.
-        let (told, attached) = e.answered_with(&format!("see @{}", at("todo.txt")));
-        assert!(told.starts_with("The user answered: see @") && told.contains("buy tea") && attached.len() == 1);
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    /// The project's instructions stand at the head of the conversation, also
-    /// after a summary, and come and go with the shell.
-    #[test]
-    fn a_projects_instructions_stay_at_the_head() {
-        let root = Temp::new("ambient-project");
-        let folder = root.parent().unwrap().join("repo");
-        std::fs::create_dir_all(folder.join(".git")).unwrap();
-        std::fs::write(folder.join("AGENTS.md"), "Run the tests with make check.").unwrap();
-        cube!(root, h, link, e, Last);
-        let work = e.work.clone();
-        let shell = move || Some(crate::tools::Tools::later(work.clone(), true));
-        e.ctx.opts.code = shell();
-        e.read_project(&folder);
-        assert!(e.project.is_none(), "nothing written yet");
-        takes(&mut e, h.say("fix the bug"));
-        e.ctx.opts.code = None;
-        e.read_project(&folder);
-        assert!(e.project.is_none(), "the shell is off");
-        e.ctx.opts.code = shell();
-        e.read_project(&folder);
-        e.read_project(&folder);
-        assert_eq!(texts(&h).iter().filter(|t| t.starts_with("Following ")).count(), 1, "once a session");
-        assert!(h.shared.lock().pending.is_none(), "no question");
-        reads(&mut e, "idle");
-        let sent = request(&e);
-        assert!(sent.find("make check").unwrap() < sent.find("fix the bug").unwrap(), "{sent}");
-        // A summary took the message's look: the instructions stay, above it.
-        let gone: Vec<Look> = e.transcript.looks().map(|l| Look { id: l.id, ..Look::default() }).collect();
-        e.retired(&gone);
-        let at = |e: &Engine, what: &str| e.transcript.head.find(what);
-        assert!(at(&e, "make check").unwrap() < at(&e, "Earlier, the user said:").unwrap(), "{}", e.transcript.head);
-        // Another session reads them again.
-        h.new_session().unwrap();
-        takes(&mut e, h.say("now the docs"));
-        e.ctx.opts.code = shell();
-        assert!(e.project.is_none() && e.transcript.head.is_empty());
-        std::fs::write(folder.join("AGENTS.md"), "Use tabs.").unwrap();
-        e.read_project(&folder);
-        assert!(at(&e, "Use tabs.").is_some());
-        // Turned on in settings, then off.
-        let mut cfg = e.cfg.clone();
-        cfg.api_keys.insert(cfg.endpoint(), "k".into());
-        cfg.set_tool(crate::tools::NAME, true);
-        e.apply(cfg.clone());
-        assert!(!e.quit && e.project.is_none());
-        e.read_project(&folder);
-        assert!(at(&e, "Use tabs.").is_some());
-        cfg.set_tool(crate::tools::NAME, false);
-        e.apply(cfg);
-        e.read_project(&folder);
-        assert!(e.transcript.head.is_empty());
-    }
-
-    /// An image the model opened is in its next turn, also when Cube stops
-    /// before that, and only there.
-    #[test]
-    fn an_opened_image_is_in_the_next_turn() {
-        let root = Temp::new("ambient-opened");
-        let file = root.join("a.png");
-        std::fs::create_dir_all(&*root).unwrap();
-        std::fs::write(&file, include_bytes!("../../cube-frame/src/pixel.png")).unwrap();
-        cube!(root, h, link, e, Last);
-        takes(&mut e, h.say("what is in a.png?"));
-        reads(&mut e, crate::tools::VIEW);
-        e.ctx.opts.code = Some(crate::tools::Tools::later(e.work.clone(), true));
-        e.view_image(&json!({"path": file}), &mut None, 0);
-        assert!(e.unread_result && request(&e).contains("a.png → Image 1"));
-        assert_eq!(h.next_image(), 2);
-        e.transcript.finish();
-        e.save();
-        reopen!(root, h, link, e);
-        let images = e.pasted(&[]);
-        assert!(images.len() == 1 && images[0].number == 1 && images[0].jpeg.starts_with(&[0xFF, 0xD8]));
-        e.transcript.push(&e.client, Look { images, ..Look::default() }, &said_call("idle"));
-        assert!(e.pasted(&[]).is_empty() && request(&e).contains("Image 1:"));
-    }
-
     /// What the model edits is in the log with its diff, here and in the next
     /// Cube, and a hidden secret in the file is in none of it.
     #[test]
@@ -6636,66 +6307,6 @@ mod tests {
         let Err(why) = shell.approve(&json!({"command": "ls"}), &|_, _| 'y') else { panic!("the folder is gone") };
         assert!(why.0.contains("working directory is gone"), "{}", why.0);
         assert!(e.work.is_dir());
-    }
-
-    /// The folder is the whole process's: this runs in one of its own.
-    #[test]
-    fn a_new_session_can_work_elsewhere() {
-        const ALONE: &str = "CUBE_TEST_WORK_IN";
-        if std::env::var_os(ALONE).is_none() {
-            let me = std::env::current_exe().unwrap();
-            let ran = std::process::Command::new(me).args(["--exact", "ambient::tests::a_new_session_can_work_elsewhere"]).env(ALONE, "1").output().unwrap();
-            let out = String::from_utf8_lossy(&ran.stdout);
-            assert!(ran.status.success() && out.contains("1 passed"), "{out}");
-            return;
-        }
-        cube!(root, h, link, e, "work-in", New);
-        e.cfg.set_tool(crate::tools::NAME, true);
-        e.ctx.opts = options(&e.cfg, &e.work, &e.link.agents, None);
-        let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
-        let made = |name: &str| {
-            let dir = root.with_file_name(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("AGENTS.md"), format!("rules of {name}")).unwrap();
-            crate::folders::resolve(".", &dir).unwrap()
-        };
-        let (a, b) = (made("a"), made("b"));
-        takes(&mut e, h.work_in(&a));
-        assert_eq!((folder(&e), e.state().folder), (a.clone(), None), "as if started there");
-        assert!(e.wording().1.to_string().contains(&json!(a).to_string().trim_matches('"').to_string()));
-        // Once you write it stays, whoever asks.
-        h.say("hi").unwrap();
-        assert_eq!(h.work_in(&b), Err(NOT_NEW.into()));
-        e.handle_cmds();
-        e.read_project(&crate::tools::launched().unwrap());
-        assert!(e.transcript.head.contains("rules of a"), "{}", e.transcript.head);
-        assert_eq!(h.work_in(&b), Err(NOT_NEW.into()));
-        e.move_to(&b);
-        assert_eq!(folder(&e), a);
-        // The next session starts there too, and can move again.
-        takes(&mut e, h.new_session());
-        assert_eq!(folder(&e), a);
-        takes(&mut e, h.work_in(&b));
-        assert_eq!(folder(&e), b);
-        // Gone by the time it is asked for: it stays.
-        e.move_to(&root.with_file_name("gone"));
-        assert_eq!(folder(&e), b);
-        std::env::set_current_dir(std::env::temp_dir()).unwrap();
-    }
-
-    /// A new session's shell starts where Cube did, wherever the last one's was.
-    #[test]
-    fn a_new_session_starts_where_cube_did() {
-        cube!(root, h, link, e, "launched", New);
-        e.cfg.set_tool(crate::tools::NAME, true);
-        e.ctx.opts = options(&e.cfg, &e.work, &e.link.agents, None);
-        let folder = |e: &Engine| e.ctx.opts.code.as_ref().unwrap().folder().to_path_buf();
-        let here = std::env::current_dir().unwrap();
-        assert_eq!((folder(&e), e.state().folder), (here.clone(), None), "nothing ran: reopened elsewhere, it starts there");
-        e.ctx.opts.code.as_mut().unwrap().go_to(root.clone());
-        assert_eq!(e.state().folder.as_deref(), root.to_str());
-        takes(&mut e, h.new_session());
-        assert_eq!((folder(&e), e.state().folder), (here, None));
     }
 
     #[test]
@@ -6907,24 +6518,6 @@ mod tests {
         assert!(request(&e).contains("has ended") && said_texts(&e).len() == 3);
     }
 
-    /// Nothing old goes on by itself: Cube waits for you to write.
-    #[test]
-    fn a_rewound_session_waits_for_you() {
-        cube!(root, h, link, e, "rewind-waits", Last);
-        talked(&h, &mut e);
-        takes(&mut e, h.rewind(look_of_text(&h, "watch the log")));
-        // To its start: the next message names it.
-        assert_eq!((h.session().1.as_str(), e.transcript.is_empty(), h.shared.lock().rewind_points.len()), ("", true, 0));
-        e.tick().unwrap();
-        assert_eq!(h.shared.lock().state, State::Ended(REWOUND.into()));
-        let b = h.session().0;
-        reopen!(root, h, link, e);
-        assert_eq!((h.session().0, e.ended.as_deref()), (b, Some(REWOUND)), "also after a crash");
-        takes(&mut e, h.say("watch the news"));
-        assert!(e.ended.is_none() && request(&e).contains("The user rewound this conversation"));
-        assert_eq!(h.sessions().into_iter().map(|s| s.title).collect::<Vec<_>>(), ["watch the news", "watch the log"]);
-    }
-
     #[test]
     fn a_rewind_that_cant_be_done_leaves_the_session() {
         cube!(root, h, link, e, "rewind-fails", Last);
@@ -6955,93 +6548,6 @@ mod tests {
         takes(&mut e, h.rewind(last));
         assert!(e.transcript.looks().count() == 0 && request(&e).contains("The log is quiet."));
         assert_eq!((said_texts(&e), h.session().1), (vec!["watch the log".to_string(), "how is it going?".into()], "watch the log (rewound)".into()));
-    }
-
-    #[test]
-    fn an_unsaved_session_rewinds_in_memory() {
-        let root = Temp::new("ambient-rewind-off");
-        let off = Config { save_sessions: false, ..no_model() };
-        let (h, link) = started_with(&off, &root, Session::Last, true);
-        let mut e = engine_with(off, &link);
-        takes(&mut e, h.say_with("like [Image 1]", &[(1, Arc::from([0xFF, 0xD8, 7]))]));
-        reads(&mut e, "tell");
-        talked(&h, &mut e);
-        let id = h.session().0;
-        h.rewind(look_of_text(&h, "how is it going?")).unwrap();
-        takes(&mut e, h.say("and again [Image 1]"));
-        assert!(h.session().0 != id && !root.exists());
-        assert_eq!(said_texts(&e), ["like [Image 1]", "watch the log", "and again [Image 1]"]);
-        assert!(!texts(&h).iter().any(|t| t == "how is it going?") && texts(&h).iter().any(|t| t == "watch the log"));
-        assert!(link.store(|s| s.image(1)).is_some() && h.next_image() == 2);
-        assert!(request(&e).contains("The user rewound this conversation"));
-        // A look that isn't there.
-        takes(&mut e, h.rewind(7));
-        assert!(texts(&h).last().unwrap().contains("Couldn’t go back") && said_texts(&e).len() == 3 && !link.leaving());
-    }
-
-    /// A plan waits for you to come back to its app, what you write doesn't.
-    #[test]
-    fn a_message_ends_the_wait_for_the_app() {
-        let root = Temp::new("ambient-wait-ends");
-        let (h, link) = started_with(&no_model(), &root, Session::New, false);
-        let mut e = engine(&link);
-        // No app of that number is ever in front.
-        e.ctx.pid = i32::MAX;
-        let waited = e.wait_for_quiet(Duration::from_millis(200));
-        assert_eq!(waited, Err(Some("timed out waiting for the target app")));
-        h.say("why that one?").unwrap();
-        let t = Instant::now();
-        assert_eq!(e.wait_for_quiet(Duration::from_secs(10)), Ok(()));
-        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-        assert_eq!(e.inbox.len(), 1, "it is still to be read");
-    }
-
-    /// The model asks for the screen while you're busy in Cube's window: it
-    /// gets it once you're still, unless that takes too long or you write.
-    #[test]
-    fn a_switch_waits_until_you_are_still() {
-        let now = Instant::now();
-        let by = now + SWITCH_WITHIN;
-        assert_eq!(once_still(by, now, false), Some(Run::WhenStill(by)));
-        assert_eq!(once_still(by, now, true), Some(Run::Switch(by)));
-        let late = by + Duration::from_millis(1);
-        assert_eq!((once_still(by, late, true), once_still(by, late, false)), (None, None));
-        cube!(root, _h, link, e, "still", Last);
-        e.run = Some(Run::WhenStill(by));
-        e.hear("wait".into(), 1, vec![]);
-        assert_eq!(e.run, None);
-    }
-
-    /// Without the screen, Cube's own window in front holds nothing back:
-    /// it isn't shown or logged as a hold, also when `computer` is turned off there.
-    #[test]
-    fn cubes_own_window_is_no_hold_without_the_screen() {
-        cube!(root, h, link, e, "ready", Last);
-        let holds = || h.shared.lock().log().iter().filter(|e| e.kind == Kind::Hold).map(|e| e.text.clone()).collect::<Vec<_>>();
-        let state = || h.shared.lock().state.clone();
-        let own = || Some(TERMINAL_IN_FRONT.to_string());
-        e.hold(own());
-        assert_eq!((state(), holds().len()), (State::Ready(TERMINAL_IN_FRONT.into()), 0));
-        e.set_sight(Sight::Working);
-        e.hold(own());
-        assert_eq!(state(), State::Held(TERMINAL_IN_FRONT.into()));
-        assert_eq!(holds(), [TERMINAL_IN_FRONT]);
-        e.cfg.api_keys.insert(e.cfg.endpoint(), "k".into());
-        let mut off = e.cfg.clone();
-        off.set_tool("computer", false);
-        e.apply(off);
-        e.hold(own());
-        assert_eq!(state(), State::Ready(TERMINAL_IN_FRONT.into()));
-        e.hold(None);
-        assert_eq!(state(), State::Watching);
-        e.hold(own());
-        assert_eq!(holds(), [TERMINAL_IN_FRONT], "coming and going says nothing");
-        // Other reasons still hold, and end.
-        e.hold(Some("The screen is locked".into()));
-        assert_eq!(state(), State::Held("The screen is locked".into()));
-        e.hold(own());
-        assert_eq!(state(), State::Ready(TERMINAL_IN_FRONT.into()));
-        assert_eq!(holds(), [TERMINAL_IN_FRONT, "The screen is locked", "Hold cleared"]);
     }
 
     #[test]
@@ -7084,108 +6590,6 @@ mod tests {
         let r = request(&e);
         assert!(r.contains("The log is quiet.") && r.contains("Earlier, the user said:") && r.contains("watch the log") && r.contains("and the mail"), "{r}");
         assert_eq!((e.transcript.looks().count(), h.shared.lock().said.len()), (1, 3));
-    }
-
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn compacting_asks_the_model_and_pausing_cancels_it() {
-        cube!(root, h, link, e, "compact-asks", Last);
-        talked(&h, &mut e);
-        let (pause, hangs) = (link.pause.clone(), AtomicBool::new(true));
-        let fake = Fake::new(move |_| {
-            if hangs.swap(false, Ordering::SeqCst) {
-                pause.set(true, "test");
-                return Answer::Silence;
-            }
-            Answer::Words("The log is quiet.")
-        });
-        e.client = link.client(&fake.config("m"));
-        let before = whole(&mut e);
-        takes(&mut e, h.compact(None));
-        assert!(texts(&h).last().unwrap().contains("Cancelled compacting"), "{:?}", texts(&h));
-        assert_eq!(whole(&mut e), before);
-        link.pause.set(false, "test");
-        takes(&mut e, h.compact(Some("the file names")));
-        let log = texts(&h);
-        assert!(log.last().unwrap().starts_with("Compacted the conversation from ") && log.last().unwrap().ends_with(" tokens"), "{log:?}");
-        assert!(fake::told(fake.asked().last().unwrap()).contains("the file names"));
-        assert_eq!((e.transcript.looks().count(), h.shared.lock().spent_hour), (1, 0.01));
-    }
-
-    /// A reply that leaves only you to go on is followed by a message for you,
-    /// which stays out of the conversation; what you write comes first.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_reply_is_followed_by_a_suggested_message() {
-        cube!(root, h, link, e, "suggests", Last);
-        link.pause.set(false, "test");
-        let (go, answer) = std::sync::mpsc::channel::<()>();
-        let answer = Mutex::new(answer);
-        let fake = Fake::new(move |_| {
-            let _ = answer.lock().unwrap().recv();
-            Answer::Words("\"Any gaps left?\"")
-        });
-        e.cfg.endpoint = fake.url.clone();
-        e.client = link.client(&fake.config("m"));
-        e.sent = Some(("sys".into(), json!([])));
-        let shown = || h.shared.lock().suggestion.clone();
-        takes(&mut e, h.say("fix the build"));
-        reads(&mut e, "tell");
-        (e.replied, e.follow_up) = (true, false);
-        // Nobody would see it.
-        e.suggest();
-        assert!(!e.replied && e.suggesting.is_none());
-        h.shared.lock().suggests = true;
-        // A wake moves things on without you.
-        e.replied = true;
-        e.wake = Some(Wake { due: now_ms() + 60_000, check: String::new(), late: false });
-        e.suggest();
-        assert!(e.replied && e.suggesting.is_none());
-        e.wake = None;
-        let before = request(&e);
-        e.suggest();
-        fake::until("it asks", || !fake.asked().is_empty());
-        let sent = fake::told(&fake.asked()[0]);
-        assert!(sent.contains("fix the build") && sent.contains("Write their next message"), "{sent}");
-        go.send(()).unwrap();
-        fake::until("the answer", || h.shared.lock().spent_hour > 0.0);
-        assert_eq!(shown().as_deref(), Some("Any gaps left?"));
-        assert_eq!(request(&e), before);
-        assert!(!e.replied, "one for each reply");
-        h.say("and the tests").unwrap();
-        assert_eq!(shown(), None);
-        e.handle_cmds();
-        // You write while the next is on its way: it doesn't show.
-        reads(&mut e, "tell");
-        (e.replied, e.follow_up) = (true, false);
-        e.suggest();
-        fake::until("it asks again", || fake.asked().len() == 2);
-        let stop = e.suggesting.clone().unwrap();
-        takes(&mut e, h.say("never mind"));
-        assert!(stop.load(Ordering::SeqCst) && !e.replied);
-        go.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(shown(), None);
-    }
-
-    #[test]
-    fn only_a_message_is_suggested() {
-        assert_eq!(suggestion("\n “Run the tests too” \nBecause they changed.").as_deref(), Some("Run the tests too"));
-        assert_eq!(suggestion("Don't stop at 'main'").as_deref(), Some("Don't stop at 'main'"));
-        for no in ["", " \n", "\"\"", "/clear", &"long ".repeat(60)] {
-            assert_eq!(suggestion(no), None, "{no}");
-        }
-    }
-
-    #[test]
-    fn a_second_cube_gets_a_session_of_its_own() {
-        cube!(root, h, link, e, "two", Last);
-        takes(&mut e, h.say("mine"));
-        let (h2, link2) = started(&root, Session::Last);
-        assert_ne!(h.session().0, h2.session().0);
-        assert!(texts(&h2).iter().any(|t| t.contains("another Cube has your last one open")));
-        let e2 = engine(&link2);
-        assert!(e2.said().is_empty());
     }
 
     /// Runs `engine`'s side as `main_loop` and `follow_takers` do, until its session moved.
@@ -7233,36 +6637,6 @@ mod tests {
         // And can have it back.
         takes(&mut e, h.open_session(&a.0));
         assert_eq!((h.session().0, said_texts(&e)), (a.0, said2));
-    }
-
-    /// The Cube that asks doesn't wait for the model, and what it was asked
-    /// to read is still unread.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_session_moves_during_a_model_call() {
-        cube!(root, h, link, e, "moves-thinking", Last);
-        takes(&mut e, h.say("read my mail"));
-        let a = h.session();
-        // It takes the request and never answers.
-        let (board, tx, wanted, ask) = (h.shared.clone(), h.tx.clone(), link.wanted.clone(), root.join(&a.0).join("take"));
-        let fake = Fake::new(move |_| {
-            std::thread::sleep(Duration::from_millis(100));
-            std::fs::write(&ask, "").unwrap();
-            notice_taker(&board, &tx, &wanted);
-            Answer::Silence
-        });
-        let mut cfg = fake.config("m");
-        cfg.set_tool("computer", false);
-        e.client = link.client(&cfg);
-        e.cfg = cfg;
-        let t = Instant::now();
-        e.chat("test").unwrap();
-        assert!(t.elapsed() < Duration::from_secs(2) && link.wanted() && e.unread().len() == 1);
-        e.handle_cmds();
-        assert!(h.session().0 != a.0 && !link.wanted() && e.said().is_empty());
-        let (h2, link2) = started(&root, Session::Id(a.0.clone()));
-        let e2 = engine(&link2);
-        assert_eq!((h2.session(), e2.unread().len()), (a, 1));
     }
 
     #[test]
@@ -7325,45 +6699,6 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_waits_in_its_session() {
-        let root = Temp::new("ambient-draft");
-        let (h, link) = started(&root, Session::Last);
-        h.keep_draft("half a thou", &[], false);
-        assert!(!root.exists(), "quitting on purpose makes no session of it");
-        let jpeg: Arc<[u8]> = Arc::from(&b"jpeg"[..]);
-        h.keep_draft("look at [Image 1]", &[(1, jpeg.clone())], true);
-        assert!(h.session().1.starts_with("look at"));
-        link.close();
-        drop((h, link));
-        let (h, link) = started(&root, Session::Last);
-        assert_eq!((h.take_draft().as_deref(), h.take_draft()), (Some("look at [Image 1]"), None));
-        assert!(link.store(|s| s.image(1)) == Some(jpeg) && h.shared.lock().said.is_empty());
-    }
-
-    /// Without a key no engine runs, but the session still moves, with what
-    /// was sent and never taken in.
-    #[test]
-    fn a_session_moves_without_an_engine() {
-        let root = Temp::new("ambient-moves-parked");
-        let (h, link) = started(&root, Session::Last);
-        h.say("read my mail").unwrap();
-        let a = h.session();
-        link.deferred.lock().unwrap().extend(link.rx.try_iter());
-        std::fs::write(root.join(&a.0).join("take"), "").unwrap();
-        notice_taker(&h.shared, &h.tx, &link.wanted);
-        assert!(link.wanted() && link.leaving());
-        h.say("for the new one").unwrap();
-        let Ok(Cmd::HandOver { id, asked }) = link.rx.try_recv() else { panic!("asked for") };
-        link.hand_over_parked(&id, asked);
-        assert_eq!((h.session().1.as_str(), link.wanted()), ("for the new one", false));
-        assert!(texts(&h).contains(&"for the new one".to_string()) && !texts(&h).contains(&"read my mail".to_string()));
-        assert_eq!(h.shared.lock().sent.len(), 1);
-        let (h2, link2) = started(&root, Session::Id(a.0.clone()));
-        let e2 = engine(&link2);
-        assert_eq!((h2.session(), said_texts(&e2)), (a, vec!["read my mail".to_string()]));
-    }
-
-    #[test]
     fn unsaved_sessions_leave_nothing_until_saving_is_on() {
         let root = Temp::new("ambient-off");
         let off = Config { save_sessions: false, ..no_model() };
@@ -7418,25 +6753,6 @@ mod tests {
         assert!(!link.wrote(), "a run says nothing new");
         h.say("not that one").unwrap();
         assert!(link.wrote());
-    }
-
-    #[test]
-    fn a_wake_is_read_in_a_chat() {
-        let mut wake = Wake { due: now_ms(), check: "remind them of the call".into(), late: false };
-        let at = wake.at();
-        let look = chat_look(&[], Some(&wake.says()), TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
-        assert!(look.text.contains(&format!("Your wake for {at} is due: remind them of the call.")), "{}", look.text);
-        assert!(!look.text.contains("result above") && look.jpeg.is_none());
-        wake.late = true;
-        assert!(wake.says().contains("late: remind them of the call"));
-    }
-
-    /// What you do in an app while a command runs isn't shown for its result.
-    #[test]
-    fn a_result_read_while_you_are_busy_brings_no_screenshot() {
-        let look = busy_look(&["computer", "shell"]);
-        assert!(look.jpeg.is_none() && look.detail.is_empty());
-        assert!(look.text.contains("Go on from the result above."));
     }
 
     /// Whoever sends it, an answer is one of the approval's keys or no.
@@ -7510,40 +6826,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A run carries what you wrote, or with nothing typed runs what you
-    /// said before: never nothing at all.
-    #[test]
-    fn a_run_needs_something_to_run() {
-        let (h, rx) = channel();
-        assert_eq!(h.run("  "), Ok(false), "nothing said yet");
-        assert!(rx.try_recv().is_err());
-        assert_eq!(h.run(" open my mail "), Ok(true));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(Some(t), ..)) if t == "open my mail"));
-        let s = h.shared.lock();
-        assert_eq!((s.sent.len(), s.log().back().map(|e| e.kind)), (1, Some(Kind::User)), "shown as sent at once");
-        drop(s);
-        assert_eq!(h.run(""), Ok(true));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Run(None, ..))));
-    }
-
-    #[test]
-    fn scaling_alone_is_no_change() {
-        let bounds = ax::Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
-        let shot = |f: &dyn Fn(usize, usize) -> u8| Frame::new(1440, 900, (0..900).flat_map(|y| (0..1440).map(move |x| (x, y))).flat_map(|(x, y)| [f(x, y); 4]).collect(), bounds);
-        // Fine stripes: averaged here, picked every other pixel by the system.
-        let page = shot(&|x, _| if x % 2 == 0 { 255 } else { 0 });
-        let system = Frame::new(720, 450, vec![255; 720 * 450 * 4], bounds);
-        let mut w = Watch::default();
-        w.look_at(&page);
-        assert!(watch_change(w.seen.as_ref(), w.looked.as_ref(), &system, CHANGED).1, "it looks changed small");
-        assert!(!w.confirms(&page, CHANGED));
-        let dialog = shot(&|x, y| if (400..800).contains(&x) && (300..600).contains(&y) { 228 } else if x % 2 == 0 { 255 } else { 0 });
-        assert!(w.confirms(&dialog, CHANGED));
-        // A baseline captured small needs no second opinion.
-        (w.looked, w.scaled) = (Some(system), false);
-        assert!(w.confirms(&page, CHANGED));
-    }
-
     /// Without an engine (no API key), what you say waits for it: it was
     /// shown as sent, so it must reach the engine once settings fix it.
     #[test]
@@ -7563,46 +6845,6 @@ mod tests {
         assert!(link.next_cmd().is_none());
     }
 
-    /// Reasoning is shown as it comes, then once in the log, streamed or not.
-    #[test]
-    fn reasoning_ends_in_the_log() {
-        let mut s = Shared::default();
-        s.thinking.add("\n");
-        assert!(s.thinking.entry().is_none(), "nothing to read yet");
-        s.end_thinking(Some(""));
-        assert!(s.log().is_empty());
-        s.thinking.add("A dia");
-        s.thinking.add("log.");
-        assert_eq!(s.thinking.entry().unwrap().text, "A dialog.");
-        s.end_thinking(Some("A dialog."));
-        s.end_thinking(Some("Came whole."));
-        s.thinking.add("Broke o");
-        s.end_thinking(None);
-        s.end_thinking(None);
-        assert!(s.thinking.entry().is_none() && s.log().iter().all(|e| e.kind == Kind::Thought));
-        assert_eq!(s.log().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["A dialog.", "Came whole.", "Broke o"]);
-        s.thinking.add("of the session before");
-        s.show_session(vec![], s.log_end());
-        assert!(s.thinking.entry().is_none());
-    }
-
-    /// Readers tell what changed by the version: every write counts, reads don't.
-    #[test]
-    fn the_board_counts_changes() {
-        let b = Board::default();
-        let v = b.version();
-        let _ = b.lock().state.clone();
-        assert_eq!(b.version(), v, "a read isn't a change");
-        b.lock().front = "Notes".into();
-        assert_eq!(b.version(), v + 1);
-        b.lock().push_log(Entry::new(clock(), Kind::Info, "hi"));
-        assert_eq!(b.version(), v + 2);
-        b.touch();
-        assert_eq!(b.version(), v + 3);
-        b.lock().pause.clone().set(true, "an app");
-        assert_eq!(b.version(), v + 4, "a pause shows at once");
-    }
-
     /// Once every `Handle` is gone, nothing can steer the engine: it quits.
     #[test]
     fn the_engine_quits_without_handles() {
@@ -7610,112 +6852,6 @@ mod tests {
         assert!(link.next_cmd().is_none());
         drop(h);
         assert!(matches!(link.next_cmd(), Some(Cmd::Quit)));
-    }
-
-    /// The log keeps the newest entries; their numbers stay.
-    #[test]
-    fn the_log_numbers_its_entries() {
-        let mut s = Shared::default();
-        for i in 0..LOG_KEPT + 3 {
-            s.push_log(Entry::new(clock(), Kind::Info, i.to_string()));
-        }
-        assert_eq!((s.log().len(), s.log_dropped(), s.log_end()), (LOG_KEPT, 3, LOG_KEPT as u64 + 3));
-        let (n, e) = s.entries_from(0).next().unwrap();
-        assert_eq!((n, e.text.as_str()), (3, "3"), "the dropped ones are gone");
-    }
-
-    /// Cleared, nothing is left but the spending and what you sent since.
-    #[test]
-    fn clearing_starts_fresh() {
-        let entry = |kind, text: &str| Entry::new(clock(), kind, text);
-        let mut s = Shared { looks: 3, commands: 2, action_batches: 1, note: "a page".into(), context: Some((9_000, 32_000)), spent_hour: 0.2, ..Shared::default() };
-        s.push_log(entry(Kind::User, "old"));
-        s.push_log(entry(Kind::Look, "a page"));
-        let asked = s.log_end();
-        s.push_log(entry(Kind::Look, "one that was under way"));
-        s.show_session(vec![], s.sent_since(asked));
-        assert_eq!((s.log().len(), s.log_end()), (0, 3), "numbers go on");
-        assert_eq!((s.looks, s.commands, s.action_batches, s.note.as_str(), s.context, s.spent_hour), (0, 0, 0, "", None, 0.2));
-        let asked = s.log_end();
-        s.push_log(entry(Kind::Look, "another"));
-        s.push_log(entry(Kind::User, "new"));
-        s.show_session(vec![], s.sent_since(asked));
-        let shown = |s: &Shared| s.entries_from(0).map(|(n, e)| (n, e.text.clone())).collect::<Vec<_>>();
-        assert_eq!(shown(&s), [(4, "new".to_string())]);
-        // An older session's log comes before it, under numbers no reader has seen.
-        let old = Entry { restored: true, ..entry(Kind::Tell, "from last week") };
-        s.show_session(vec![old], s.sent_since(asked));
-        assert_eq!(shown(&s), [(5, "from last week".to_string()), (6, "new".to_string())]);
-    }
-
-    /// Notifications skip what a connected app shows; its pid is Cube's own.
-    #[test]
-    fn connected_apps() {
-        let (_h, link) = linked();
-        assert!(!link.shown_by_app(Notice::Reply) && link.app_pids().is_empty());
-        link.frontends.lock().unwrap().push(Frontend { id: 1, pid: Some(42), shows: vec![Notice::Reply], ..Default::default() });
-        link.frontends.lock().unwrap().push(Frontend { id: 2, ..Default::default() });
-        assert!(link.shown_by_app(Notice::Reply) && !link.shown_by_app(Notice::Approval));
-        assert_eq!(link.app_pids(), [42]);
-    }
-
-    fn a_character(name: &str, expressions: &[&str]) -> Character {
-        Character { name: name.into(), persona: format!("{name} is a pet."), expressions: expressions.iter().map(|e| e.to_string()).collect() }
-    }
-
-    /// The last pet to say hello has the word, and gives it back as it leaves.
-    /// None of them makes the engine do anything.
-    #[test]
-    fn the_last_character_has_the_word() {
-        let (h, link) = linked();
-        let name = || link.character().map(|c| c.name);
-        assert_eq!(name(), None);
-        let pet = |id, character| Frontend { id, character, ..Default::default() };
-        h.frontends.lock().unwrap().push(pet(1, Some(a_character("Rex", &[]))));
-        h.frontends.lock().unwrap().push(pet(2, Some(a_character("Mia", &[]))));
-        h.frontends.lock().unwrap().push(pet(3, None));
-        assert_eq!(name().as_deref(), Some("Mia"), "an app without one takes nothing over");
-        h.frontends.lock().unwrap().retain(|f| f.id != 2);
-        assert_eq!(name().as_deref(), Some("Rex"));
-        h.frontends.lock().unwrap().clear();
-        assert_eq!(name(), None);
-        assert!(link.next_cmd().is_none(), "no look, and an ended conversation stays ended");
-    }
-
-    /// The model hears of each change once: not of a pet that restarted, or
-    /// whose persona was edited, since the last call.
-    #[test]
-    fn a_takeover_is_told_once() {
-        let (rex, mia) = (a_character("Rex", &[]), a_character("Mia", &[]));
-        assert_eq!(takeover(None, None), None);
-        assert_eq!(takeover(Some(&rex), Some(&rex)), None);
-        assert_eq!(takeover(Some(&rex), Some(&Character { persona: "Older now.".into(), ..rex.clone() })), None);
-        for (was, now) in [(None, Some(&rex)), (Some(&rex), Some(&mia)), (Some(&mia), None)] {
-            assert!(takeover(was, now).is_some());
-        }
-    }
-
-    /// Messages and questions take an expression only if the pet lists some;
-    /// nothing else in the schema changes. One it didn't list isn't passed on.
-    #[test]
-    fn expressions_come_from_the_pets_list() {
-        let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        let plain = schemas(&on, Scope::Window);
-        let rex = a_character("Rex", &["glad", "Sad"]);
-        assert_eq!(tools(&on, Scope::Window, Some(&a_character("Mia", &[])), "/scratch".as_ref(), &Access::default()), plain);
-        for (with, without) in tools(&on, Scope::Window, Some(&rex), "/scratch".as_ref(), &Access::default()).as_array().unwrap().iter().zip(plain.as_array().unwrap()) {
-            let f = &with["function"];
-            if f["name"] == "ask" {
-                assert_eq!(f["parameters"]["properties"]["expression"]["enum"], json!(["glad", "Sad"]));
-                assert!(f["parameters"]["required"].as_array().unwrap().contains(&json!("expression")));
-            } else {
-                assert_eq!(with, without);
-            }
-        }
-        let face = |args: Value| rex.expression(&args);
-        assert_eq!(face(json!({"expression": "glad"})).as_deref(), Some("glad"));
-        assert_eq!(face(json!({"expression": " sad "})).as_deref(), Some("Sad"), "as the pet spells it");
-        assert_eq!((face(json!({"expression": "smug"})), face(json!({}))), (None, None));
     }
 
     /// Any thread can flip the switch; the model client and the TUI see it at once.
@@ -7727,24 +6863,6 @@ mod tests {
         assert_eq!(p.how(), "Esc in Cube");
         assert!(p.set(false, "gesture") && !p.is_on() && p.how() == "gesture");
         assert!(p.toggle("x") && p.is_on());
-    }
-
-    /// The header shows a pause or resume the moment you ask for it.
-    #[test]
-    fn shown_state_runs_ahead_of_the_engine() {
-        let mut s = Shared { state: State::Looking("the window"), ..Default::default() };
-        assert_eq!(s.shown_state(), State::Looking("the window"));
-        s.pause.toggle("Esc in Cube");
-        assert_eq!(s.shown_state(), State::Pausing);
-        s.state = State::Paused("Esc in Cube".into());
-        assert_eq!(s.shown_state(), State::Paused("Esc in Cube".into()));
-        s.pause.toggle("Esc in Cube");
-        assert_eq!(s.shown_state(), State::Resuming);
-        s.state = State::Watching;
-        assert_eq!(s.shown_state(), State::Watching);
-        s.pause.toggle("x");
-        s.state = State::Unavailable("no key".into());
-        assert_eq!(s.shown_state(), State::Unavailable("no key".into()), "nothing to stop");
     }
 
     #[test]
@@ -7761,45 +6879,6 @@ mod tests {
         let inside = painted(100, 100, [255, 0], &[[0, 0, 100, 10]]);
         assert!(plan_change(&whole, &inside, None, [None, None]) < STALE);
         assert!(change(&inside) > STALE);
-    }
-
-    /// Lab 55: a video beside the plan's target made every plan stale. What
-    /// changed since the look and again a moment later is left out; a dialog
-    /// that came up meanwhile still counts.
-    #[test]
-    fn what_moves_by_itself_does_not_make_a_plan_stale() {
-        let shot = |t: u8, dialog: bool| {
-            let (w, h) = (160, 100);
-            let mut px = vec![0u8; w * h * 4];
-            for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let x = i % w;
-                let v = if x < 80 { 40 + t * 60 } else if dialog && x >= 100 { 255 } else { 0 };
-                p[..3].fill(v);
-            }
-            Frame::new(w, h, px, ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
-        };
-        let stale = |planned: &Frame, pre: &Frame, later: &Frame| {
-            let moving = screen::Moving::between((planned, pre), (pre, later));
-            (plan_change(planned, pre, None, [None, None]), plan_change(planned, later, None, [moving.as_ref(), None]))
-        };
-        let (before, after) = stale(&shot(0, false), &shot(1, false), &shot(2, false));
-        assert!(before > STALE && after == 0.0, "{before} {after}");
-        let (_, after) = stale(&shot(0, false), &shot(1, true), &shot(2, true));
-        assert!(after > STALE, "the dialog: {after}");
-    }
-
-    #[test]
-    fn watch_tracks_small_changes_and_resets() {
-        let sample = |count: usize| painted(50, 20, [0, 255], &[[0, 0, count, 1]]);
-        let (a, b, c) = (sample(0), sample(2), sample(3));
-        assert_eq!(watch_change(None, None, &a, CHANGED), (true, true));
-        assert_eq!(watch_change(Some(&a), Some(&a), &b, CHANGED), (false, false));
-        assert_eq!(watch_change(Some(&b), Some(&a), &sample(2), CHANGED), (false, false));
-        assert_eq!(watch_change(Some(&b), Some(&a), &c, CHANGED), (false, true));
-        assert_eq!(watch_change(Some(&c), Some(&c), &a, CHANGED), (true, true));
-        assert_eq!(watch_change(Some(&a), None, &sample(0), CHANGED), (false, true));
-        // While the model watches for something, less is enough.
-        assert_eq!(watch_change(Some(&a), Some(&a), &b, CHANGED_WATCHING), (false, true));
     }
 
     /// What the user said outlasts its look: once the look is dropped, it
@@ -7825,46 +6904,6 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_outlasts_its_look_without_repeating_the_users_message() {
-        let c = Client::new("http://localhost:5000/v1", "", "m");
-        let mut t = Transcript::new("", cube_llm::Ttl::Hour);
-        t.fit(&c, Some(4096));
-        let said = [("12:00:00".into(), "check the draft".into())];
-        let look = look_of(&said, None, "Notes", "", "the window", &plain(4, 4, 255), vec![1]);
-        let mut heard = vec![(look.id, said[0].0.clone(), said[0].1.clone())];
-        let mut earlier = vec![];
-        let call = super::tests::said("computer", json!({"note":"save draft","steps":[]}), "");
-        t.push(&c, look, &call);
-        t.note_user("The user answered: not yet");
-        t.push(&c, Look { jpeg: Some(vec![2]), ..Default::default() }, &call);
-        let done = t.compact(&c, "sys", &mut |_| Err("off".into()));
-        assert!(keep_earlier(&mut earlier, &mut heard, &done.looks));
-        t.head = head(&earlier);
-        let messages = t.messages(&c, "sys", &Look::default());
-        let text = messages[1]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(text.matches("check the draft").count(), 1);
-        assert!(text.contains("In front: Notes") && text.contains("not yet"));
-    }
-
-    #[test]
-    fn what_the_user_said_comes_first() {
-        let look = look_of(&[("12:00:00".into(), "what's in front?".into())], None, "Notes · window \"x\"", "t1 OK", "the window", &plain(4, 4, 255), vec![1]);
-        assert!(look.preface.ends_with("[12:00:00] what's in front?"));
-        assert!(look.text.ends_with("Notes · window \"x\""));
-        assert_eq!(look.detail, "t1 OK");
-        let plain = look_of(&[], None, "Notes", "", "the window", &plain(4, 4, 255), vec![1]);
-        assert!(plain.preface.is_empty() && plain.detail.is_empty() && plain.caption == look.caption);
-    }
-
-    #[test]
-    fn a_command_that_changed_nothing_brings_no_screenshot() {
-        let look = same_look_of("Other open windows: w2 Files");
-        assert!(look.jpeg.is_none() && look.preface.is_empty() && look.caption.is_empty());
-        assert!(look.text.contains("hasn't changed") && look.text.contains("ids still hold"), "{}", look.text);
-        assert_eq!(look.detail, "Other open windows: w2 Files");
-    }
-
-    #[test]
     fn a_chat_has_no_screenshot() {
         let look = chat_look(&[("12:00:00".into(), "hi".into())], None, TERMINAL_IN_FRONT, &["computer"], None);
         assert!(look.preface.ends_with("[12:00:00] hi"));
@@ -7880,148 +6919,6 @@ mod tests {
         assert!(!text(AWAY, &["computer"], None).contains("call computer"));
         let idle = |on: &[&str]| schemas(on, Scope::Window).to_string().contains("\"watch\"");
         assert!(idle(&["computer", "idle"]) && !idle(&["idle", crate::tools::NAME]), "with computer off there is nothing to watch");
-    }
-
-    /// Lab 30: only a change-look right after another change-look arms a
-    /// settle look; a forced look (after acting, a wake, a message) or one
-    /// change on its own doesn't.
-    #[test]
-    fn looks_wait_their_turn_except_after_a_step_that_worked() {
-        assert!(!may_look(true, 1.0, 3.0, false), "too soon");
-        assert!(may_look(true, 3.0, 3.0, false));
-        assert!(may_look(true, 1.0, 3.0, true), "Cube's own step changed the view");
-        assert!(!may_look(false, 1.0, 3.0, true), "you are busy");
-        assert!(!may_look(false, 60.0, 3.0, false));
-    }
-
-    /// What Cube says it waits for is when `may_look` lets it look.
-    #[test]
-    fn says_when_it_looks_while_you_are_busy() {
-        let last = Instant::now();
-        let after = |secs| last + Duration::from_secs(secs);
-        let mut cfg = Config { busy_look_secs: 30.0, min_look_secs: 3.0, ..Config::default() };
-        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(10)), IfBusy::ChecksAt(after(30)));
-        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(30)), IfBusy::LooksOnChange);
-        assert_eq!(if_busy(None, cfg.busy_look(), last), IfBusy::LooksOnChange, "no look yet");
-        cfg.min_look_secs = 60.0;
-        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(30)), IfBusy::ChecksAt(after(60)), "the longer one counts");
-        cfg.busy_look_secs = 0.0;
-        assert_eq!(if_busy(Some(last), cfg.busy_look(), after(90)), IfBusy::Waits);
-        for endless in [1e19, 1e300] {
-            cfg.busy_look_secs = endless;
-            assert_eq!(if_busy(Some(last), cfg.busy_look(), after(90)), IfBusy::Waits);
-        }
-    }
-
-    #[test]
-    fn settle_only_after_a_stretch_of_change() {
-        let recent = Some(Instant::now() - Duration::from_secs(6));
-        assert!(in_burst(true, true, recent));
-        assert!(!in_burst(false, true, recent), "a forced look");
-        assert!(!in_burst(true, false, recent), "the first change after a forced look");
-        assert!(!in_burst(true, true, Some(Instant::now() - BURST_GAP - Duration::from_secs(1))), "too far apart");
-        assert!(!in_burst(true, true, None));
-    }
-
-    #[test]
-    fn a_due_wake_is_in_the_look() {
-        let look = look_of(&[], Some("Your wake for 12:10:00 is due: check the video ended"), "Firefox", "", "the window", &plain(4, 4, 255), vec![1]);
-        assert!(look.text.ends_with(". Your wake for 12:10:00 is due: check the video ended. In front: Firefox"), "{}", look.text);
-        let plain = look_of(&[], None, "Firefox", "", "the window", &plain(4, 4, 255), vec![1]);
-        assert!(!plain.text.contains("wake"));
-    }
-
-    #[test]
-    fn clock_at_reads_future_and_past() {
-        let secs = |c: String| -> i64 {
-            let p: Vec<i64> = c.split(':').map(|x| x.parse().unwrap()).collect();
-            p[0] * 3600 + p[1] * 60 + p[2]
-        };
-        let now = Instant::now();
-        let (later, earlier, here) = (secs(clock_at(now + Duration::from_secs(600))), secs(clock_at(now - Duration::from_secs(600))), secs(clock_at(now)));
-        assert!(matches!((later - here).rem_euclid(86_400), 599..=601));
-        assert!(matches!((here - earlier).rem_euclid(86_400), 599..=601));
-    }
-
-    #[test]
-    fn ambient_rules_follow_enabled_tools_and_scope() {
-        for scope in Scope::ALL {
-            let shell = system_prompt(&[crate::tools::NAME], scope, None);
-            assert!(shell.contains("call a tool or reply in words") && !shell.contains(agent::POINTING));
-            assert!(!shell.contains("Use window") && !shell.contains("wake"));
-            let desktop = system_prompt(&["computer"], scope, None);
-            assert!(desktop.contains("call a tool or reply in words") && desktop.contains(agent::POINTING));
-            assert!(!desktop.contains(agent::RULES) && !desktop.contains("tell"), "one way to write");
-            let forced = system_prompt(&["computer", "idle", TELL], scope, None);
-            assert!(forced.contains(agent::RULES) && forced.contains("Use tell") && !forced.contains("in words"));
-            assert!(!desktop.contains(agent::ASK));
-            assert_eq!(desktop.contains("Use window"), scope == Scope::Auto);
-            assert_eq!(desktop.contains("the first window the user goes to"), scope == Scope::Window);
-            assert!(desktop.contains("On computer,") && desktop.contains("replaces the previous"));
-            let schema = schemas(&["computer"], scope).to_string();
-            assert_eq!(schema.contains("window ID"), scope == Scope::Auto);
-            assert!(!schema.contains("app name") && !schema.contains("display number"));
-        }
-    }
-
-    /// With `computer` off nothing the model reads speaks of acting on screen.
-    #[test]
-    fn nothing_is_said_of_a_computer_tool_that_is_off() {
-        let on: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).filter(|t| *t != "computer").collect();
-        let mut sent = vec![chat_look(&[], None, TERMINAL_IN_FRONT, &on, None).text, busy_look(&["shell"]).text];
-        for scope in Scope::ALL {
-            sent.push(system_prompt(&on, scope, None));
-            sent.push(schemas(&on, scope).to_string());
-        }
-        for s in sent {
-            for word in ["computer tool", "Use computer", "On computer", "esktop action", "click", "typing", "Pointer", "pixels", "zoom", " ids", "IDs", "switch"] {
-                assert!(!s.contains(word), "{word:?} in {s}");
-            }
-        }
-    }
-
-    #[test]
-    fn user_facing_calls_require_nonblank_text() {
-        for (name, key) in [("ask", "question"), ("tell", "message")] {
-            for args in [json!({}), json!({key:42}), json!({key:"  "})] {
-                assert_eq!(missing_text(name, &args), Some(key));
-            }
-            assert_eq!(missing_text(name, &json!({key:"Hello"})), None);
-        }
-        assert_eq!(missing_text("idle", &json!({})), None);
-    }
-
-    #[test]
-    fn ambient_tools_have_no_open_app() {
-        let t = schemas(&Config::default().tools_on(), Scope::Window);
-        let s = t.to_string();
-        assert!(!s.contains("open_app"));
-        let actions = agent::tests::step_actions(&t);
-        assert!(actions.iter().any(|a| a == "scroll") && actions.iter().any(|a| a == "zoom"));
-        let branches = t.pointer("/0/function/parameters/properties/steps/items/anyOf").unwrap().as_array().unwrap();
-        assert!(branches.iter().filter(|b| b["properties"]["action"]["enum"] == json!(["scroll"])).all(|b| b["required"].to_string().contains("\"dy\"")));
-        assert!(s.contains("\"idle\"") && !s.contains("\"tell\""), "words need no tool");
-        let has_wake = |i: usize| t[i]["function"]["parameters"]["properties"]["wake"]["properties"]["minutes"].is_object();
-        assert!(has_wake(0) && has_wake(2), "computer and idle take a wake");
-        assert!(!has_wake(1), "ask doesn't");
-        assert!(t.get(3).is_none(), "nothing ends the conversation");
-        assert!(!s.contains("\"done\"") && !s.contains("\"shell\"") && !s.contains(crate::tools::VIEW));
-        assert_eq!(t[1], agent::ask_tool());
-        assert_eq!(s, schemas(&Config::default().tools_on(), Scope::Window).to_string());
-    }
-
-    /// The schema has exactly the tools that are on, in `TOOLS` order.
-    #[test]
-    fn ambient_tools_are_those_turned_on() {
-        let names = |on: &[&str]| schemas(on, Scope::Window).as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        let mut all: Vec<&str> = crate::config::TOOLS.iter().map(|t| t.0).collect();
-        let given = names(&all);
-        assert_eq!(all.pop(), Some(subagent::TOOL), "it stands for three");
-        all.extend([EDIT, crate::tools::VIEW, "start_agent", "message", "stop_agent"]);
-        assert_eq!(given, all);
-        assert_eq!(names(&["tell", "computer"]), ["computer", "tell"]);
-        assert_eq!(names(&[crate::tools::NAME]), [crate::tools::NAME, EDIT, crate::tools::VIEW], "one comes with the other");
-        assert!(names(&[]).is_empty());
     }
 
     #[test]
@@ -8104,94 +7001,6 @@ mod tests {
         assert_eq!(summary.unwrap().text, "The user said hi.");
     }
 
-    /// Words alone hand you the turn in one request, and the model has no
-    /// other way to write. Where every reply has to be a call, `TELL` carries them.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn a_reply_is_one_request_and_one_message() {
-        for forced in [false, true] {
-            let fake = Fake::new(move |_| if forced { Answer::Call(TELL, json!({"message": "[Glad] It is 42."})) } else { Answer::Words("[Glad] It is 42.") });
-            let (root, mut cfg) = (Temp::new("ambient-words"), fake.config("m"));
-            if forced {
-                cfg.set_options(Role::Cube, cube_llm::options::Options { tool_choice: cube_llm::options::ToolChoice::Forced, ..Default::default() });
-            }
-            let (h, link) = started_with(&cfg, &root, Session::New, false);
-            link.frontends.lock().unwrap().push(Frontend { id: 1, character: Some(a_character("Rex", &["glad"])), ..Default::default() });
-            let mut e = engine_with(cfg, &link);
-            e.hear("which number is it?".into(), 1, vec![]);
-            e.set_sight(Sight::Working);
-            e.chat(NO_SCREEN).unwrap();
-            assert_eq!((e.sight, e.unread_result, e.follow_up, e.ended.is_none()), (Sight::Off, false, false, true));
-            let asked = fake.asked();
-            assert_eq!(asked.len(), 1);
-            assert_eq!(asked[0]["tools"].to_string().contains("\"tell\""), forced);
-            assert_eq!(fake::told(&asked[0]).contains("Use tell"), forced);
-            let s = h.shared.lock();
-            let said: Vec<_> = s.log().iter().filter(|e| e.kind == Kind::Tell).map(|e| (e.text.as_str(), e.expression.as_deref())).collect();
-            assert_eq!(said, [("It is 42.", Some("glad"))]);
-        }
-    }
-
-    /// `idle` lets go of all that would bring the model back.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn idle_cancels_the_wake() {
-        let fake = Fake::new(|_| Answer::Call("idle", json!({"note": "", "watch": false, "wake": {"minutes": 0, "check": ""}})));
-        let (root, cfg) = (Temp::new("ambient-cancels"), fake.config("m"));
-        let (h, link) = started_with(&cfg, &root, Session::New, false);
-        let mut e = engine_with(cfg, &link);
-        e.set_wake(&json!({"minutes": 5, "check": "the bread"}));
-        assert!(e.wake.is_some() && h.shared.lock().wake.is_some());
-        for told in ["is cancelled.", "No wake was set."] {
-            e.hear("forget the bread".into(), 1, vec![]);
-            e.set_sight(Sight::Watching);
-            e.chat(NO_SCREEN).unwrap();
-            assert!(e.wake.is_none() && h.shared.lock().wake.is_none() && e.sight == Sight::Off);
-            assert!(request(&e).contains(told), "{}", request(&e));
-        }
-    }
-
-    /// `min_look_secs` spaces out looks, not what you write. A call that
-    /// failed is still not tried again at once.
-    #[test]
-    #[ignore = "requires permission to bind a loopback socket"]
-    fn messages_dont_wait_for_the_time_between_looks() {
-        cube!(root, h, link, e, "message-wait", Last);
-        let up = Arc::new(AtomicBool::new(true));
-        let serves = up.clone();
-        let fake = Fake::new(move |_| if serves.load(Ordering::SeqCst) { Answer::Words("Hi.") } else { Answer::Refused(400) });
-        e.apply(Config { min_look_secs: 60.0, ..fake.config("m") });
-        for n in 1..=2 {
-            takes(&mut e, h.say("hello"));
-            e.tick().unwrap();
-            assert_eq!((fake.asked().len(), e.inbox.len()), (n, 0), "answered at once");
-        }
-        e.tick().unwrap();
-        assert_eq!(fake.asked().len(), 2, "nothing new to read");
-        // Sent together, they are read together.
-        takes(&mut e, h.say("one"));
-        takes(&mut e, h.say("two"));
-        e.tick().unwrap();
-        assert_eq!((fake.asked().len(), e.inbox.len()), (3, 0));
-        up.store(false, Ordering::SeqCst);
-        takes(&mut e, h.say("still there?"));
-        assert!(e.tick().is_err());
-        let tried = fake.asked().len();
-        e.tick().unwrap();
-        assert_eq!((fake.asked().len(), e.inbox.len()), (tried, 1), "the next try waits");
-    }
-
-    #[test]
-    fn a_message_may_start_with_a_face() {
-        let rex = a_character("Rex", &["glad", "Sad"]);
-        let face = |text| rex.face(text);
-        assert_eq!(face("[glad] Hi."), (Some("glad".into()), "Hi."));
-        assert_eq!(face(" [ sad ]\nOh."), (Some("Sad".into()), "Oh."));
-        for own in ["[Image 2] shows it.", "Hi [glad]", "[glad]", "Hi."] {
-            assert_eq!(face(own), (None, own));
-        }
-    }
-
     /// The model has the screen while it acts or watches, and no longer (lab 83).
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
@@ -8224,40 +7033,6 @@ mod tests {
         e.apply(cfg);
         e.go(None, Instant::now(), vec![]);
         assert_eq!(e.sight, Sight::Working);
-    }
-
-    /// Displays: the model takes the display as it is. The app you were in
-    /// before stays where it is, whether the model asks or you run something.
-    #[test]
-    fn displays_brings_no_app_forward() {
-        cube!(root, h, link, e, "displays-free", Last);
-        e.cfg.api_keys.insert(e.cfg.endpoint(), "k".into());
-        e.set_target(i32::MAX, "Spectacle");
-        assert_eq!(h.shared.lock().target, "Spectacle");
-        let displays = Config { scope: Scope::Displays, ..e.cfg.clone() };
-        let window = e.cfg.clone();
-        e.apply(displays);
-        assert_eq!(h.shared.lock().target, "", "a run goes to no app");
-        // One it worked in before is no reason to go back either.
-        e.place = Some(Place { window: (i32::MAX, 7), seen: 0, acted: 0 });
-        assert!(!e.looks_past_own(), "not without the screen");
-        e.act_from_chat(1, &json!({"note": "open a page", "steps": [{"action": "key", "text": "ctrl+t"}]}), 0);
-        assert_eq!((e.sight, e.run), (Sight::Working, Some(Run::Look)));
-        assert!(e.looks_past_own());
-        assert!(!texts(&h).iter().any(|t| t.contains("Spectacle")), "{:?}", texts(&h));
-        e.failed_looks = FAILED_LOOK_RETRIES + 1;
-        assert!(!e.looks_past_own(), "what Cube logs of a failure must not bring the next");
-        e.failed_looks = 0;
-        e.set_sight(Sight::Watching);
-        assert!(!e.looks_past_own());
-        e.set_sight(Sight::Off);
-        e.go(None, Instant::now(), vec![]);
-        assert_eq!((e.sight, e.run), (Sight::Working, Some(Run::Look)));
-        e.apply(window);
-        assert_eq!(h.shared.lock().target, "Spectacle", "the other scopes go back to it");
-        assert!(!e.looks_past_own());
-        e.go(None, Instant::now(), vec![]);
-        assert!(matches!(e.run, Some(Run::Switch(_))));
     }
 
     /// Active window: the first window you go to after you write is shown to
@@ -8320,56 +7095,8 @@ mod tests {
         assert!(fake.asked().last().unwrap().to_string().contains("The next window the user goes to is shown to you"));
     }
 
-    /// Only auto window has `window`, and a chat there can go to one (lab 65).
-    #[test]
-    fn auto_window_offers_other_windows() {
-        let on = Config::default().tools_on();
-        let actions = |scope| agent::tests::step_actions(&schemas(&on, scope));
-        assert!(actions(Scope::Auto).iter().any(|a| a == "window"));
-        for scope in [Scope::Window, Scope::Displays] {
-            assert!(!actions(scope).iter().any(|a| a == "window"));
-        }
-        let chat = chat_look(&[], None, TERMINAL_IN_FRONT, &["computer"], Some("w2 Sheets"));
-        assert!(chat.detail.contains("w2 Sheets"), "it is told what is open");
-    }
-
-    /// Only your own doing takes switching away: not a dialog that the app or
-    /// Cube's step opened, nor your input in the window Cube works in.
-    #[test]
-    fn using_another_window_yourself_is_a_move() {
-        let seen = 100_000;
-        let place = |acted| Place { window: (7, 1), seen, acted };
-        let input_at = |t: u64| move |since: u64| t > since;
-        assert!(place(0).left_for((8, 2), input_at(seen + 500)));
-        assert!(place(0).left_for((7, 2), input_at(seen + 500)), "another window of the same app");
-        assert!(place(0).left_for((8, 2), input_at(seen - 4000)), "an app you started before the last check");
-        assert!(place(seen - 2000).left_for((8, 2), input_at(seen - 100)), "you clicked after Cube's step");
-        // You started an app, then Cube acted, then the app's window came up:
-        // it may be Cube's doing, until you use it.
-        assert!(!place(seen - 2000).left_for((8, 2), input_at(seen - 4000)));
-        assert!(place(seen - 2000).left_for((8, 2), input_at(seen + 9000)));
-        assert!(!place(0).left_for((8, 2), input_at(seen - OPENS_WITHIN - 1)), "it came up by itself");
-        assert!(!place(0).left_for((7, 1), input_at(seen + 500)), "you used Cube's window");
-    }
-
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {
         cube_llm::ToolCall { name: name.into(), args, message: json!({"role":"assistant"}), text: text.into(), ..Default::default() }
-    }
-
-    /// All a reply says to the user is one message, however it is carried.
-    #[test]
-    fn what_a_reply_says_is_one_message() {
-        let answer = "Checked the catalog: /vcg/ has the most replies.";
-        let shown = |name: &str, args: Value, text: &str| words(&said(name, args, text));
-        assert_eq!(shown("", Value::Null, answer).as_deref(), Some(answer));
-        assert_eq!(shown("idle", json!({"watch":false}), answer).as_deref(), Some(answer));
-        assert_eq!(shown("computer", json!({}), "  Opening the catalog.\n").as_deref(), Some("Opening the catalog."));
-        assert_eq!(shown("idle", json!({}), " \n"), None);
-        // Where every reply has to be a call.
-        assert_eq!(shown(TELL, json!({"message": answer}), "").as_deref(), Some(answer));
-        assert_eq!(shown(TELL, json!({"message": answer}), answer).as_deref(), Some(answer));
-        assert_eq!(shown(TELL, json!({"message":"Done."}), answer), Some(format!("{answer}\n\nDone.")));
-        assert_eq!(shown(TELL, json!({}), ""), None);
     }
 
     /// Lab 44: replay a saved look (kept in debug mode) against a

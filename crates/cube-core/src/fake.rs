@@ -22,8 +22,6 @@ pub(crate) enum Answer {
     /// An answer without a call, as a summary is.
     Words(&'static str),
     Refused(u16),
-    /// HTTP 400 for something in the request, in these words.
-    Unsupported(&'static str),
     /// Reasoning that says the same without end.
     Rambling,
     /// Nothing, for as long as the caller waits.
@@ -192,7 +190,6 @@ fn serve(socket: TcpStream, seen: &Mutex<Vec<Value>>, answer: &dyn Fn(&Value) ->
             while write!(socket, "data: {event}\n\n").is_ok() {}
         }
         Answer::Refused(status) => send(status, json!({"error": {"message": "refused for a test"}})),
-        Answer::Unsupported(why) => send(400, json!({"error": {"message": why}})),
         // Until the caller hangs up.
         Answer::Silence => _ = socket.read(&mut [0; 1]),
     }

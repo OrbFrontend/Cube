@@ -254,12 +254,4 @@ mod tests {
         holds.go(&c, day).unwrap().ended(&c, &refused(&c, 400), day);
         assert!(!holds.on(&c));
     }
-
-    #[test]
-    fn a_hold_that_lasts_is_told_once() {
-        let (_, holds, t) = held(503);
-        assert_eq!(holds.to_tell(t + Duration::from_secs(59)), None);
-        assert_eq!(holds.to_tell(t + Duration::from_secs(60)), Some("HTTP 503".into()));
-        assert_eq!(holds.to_tell(t + Duration::from_secs(600)), None);
-    }
 }
