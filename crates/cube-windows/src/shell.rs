@@ -13,21 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT, JOB_OBJECT_UILIMIT_DESKTOP,
     JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
     JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -43,6 +44,9 @@ pub struct Output {
     pub code: Option<i32>,
     /// `halt` stopped it.
     pub halted: bool,
+    /// Something was still running and was stopped: the command itself, or
+    /// what it had started, once it had ended.
+    pub stopped: bool,
     pub stdout: Text,
     pub stderr: Text,
 }
@@ -226,6 +230,38 @@ fn unescape_clixml(s: &str) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Whether a program still runs in `job`, whose shell has ended. The console
+/// Windows gave the shell (`conhost.exe`) can take a moment longer: not one.
+fn left_in(job: HANDLE) -> bool {
+    // The struct has room for one process: here with more behind it.
+    const MOST: usize = 256;
+    #[repr(C)]
+    struct List {
+        head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        more: [usize; MOST - 1],
+    }
+    // SAFETY: all of it is numbers, for which 0 is fine.
+    let mut list: List = unsafe { std::mem::zeroed() };
+    // SAFETY: `job` is open, and `list` has the size it says. With more
+    // processes than fit, those that do are there all the same.
+    let _ = unsafe { QueryInformationJobObject(Some(job), JobObjectBasicProcessIdList, (&raw mut list).cast(), size_of_val(&list) as u32, None) };
+    let n = (list.head.NumberOfProcessIdsInList as usize).min(MOST);
+    list.head.ProcessIdList.iter().chain(&list.more).take(n).any(|pid| {
+        // SAFETY: the handle is closed, and the buffer has the size it says.
+        unsafe {
+            // Gone by now, or not ours to look at: an administrator's.
+            let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid as u32) {
+                Ok(h) => h,
+                Err(e) => return e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+            };
+            let (mut name, mut len) = ([0u16; 1024], 1024);
+            let named = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut len);
+            let _ = CloseHandle(h);
+            named.is_ok() && !String::from_utf16_lossy(&name[..len as usize]).to_lowercase().ends_with(r"\conhost.exe")
+        }
+    })
+}
+
 /// End all that is in `job`. A process that was told to end can still run for
 /// a moment, and what it is held to mustn't go before it does.
 fn end(job: HANDLE) {
@@ -267,7 +303,7 @@ pub fn run(plan: Option<&Plan>, cmd: &str, workdir: &Path, timeout: Duration, ha
     let (line, _script) = launch(cmd, &temp)?;
     // Until the end: it goes after the job, whichever way this returns.
     let held = match plan.map(|p| sandbox::hold(p, halt)).transpose()? {
-        Some(None) => return Ok(Output { code: None, halted: true, stdout: Text::default(), stderr: Text::default() }),
+        Some(None) => return Ok(Output { code: None, halted: true, stopped: false, stdout: Text::default(), stderr: Text::default() }),
         held => held.flatten(),
     };
     let limited: Option<&Limited> = held.as_ref().and_then(|h| h.limited.as_ref());
@@ -318,7 +354,7 @@ pub fn run(plan: Option<&Plan>, cmd: &str, workdir: &Path, timeout: Duration, ha
     };
     let (to, te) = (drain(out_r), drain(err_r));
     let mut halted = false;
-    let code = unsafe {
+    let (code, stopped) = unsafe {
         let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim as *const _ as *const c_void, size_of_val(&lim) as u32);
@@ -350,13 +386,14 @@ pub fn run(plan: Option<&Plan>, cmd: &str, workdir: &Path, timeout: Duration, ha
             }
         };
         // With anything the command left running.
+        let stopped = code.is_none() || left_in(job);
         end(job);
         let _ = CloseHandle(job);
         let _ = CloseHandle(started.hThread);
         let _ = CloseHandle(started.hProcess);
-        code
+        (code, stopped)
     };
-    Ok(Output { code, halted, stdout: to.join().unwrap_or_default().map(settle_lines), stderr: plain(te.join().unwrap_or_default()).map(settle_lines) })
+    Ok(Output { code, halted, stopped, stdout: to.join().unwrap_or_default().map(settle_lines), stderr: plain(te.join().unwrap_or_default()).map(settle_lines) })
 }
 
 /// For `cube setup`: Windows PowerShell starts and writes in a work dir, and

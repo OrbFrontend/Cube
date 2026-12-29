@@ -809,7 +809,13 @@ impl Ready {
         });
         #[cfg(windows)]
         let ran = platform::shell::run(with.as_ref().or(self.plan.as_deref()), &told, &self.folder, Duration::from_secs_f64(timeout), halt)
-            .map(|o| Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr));
+            .map(|o| {
+                let mut ran = Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr);
+                if o.stopped {
+                    ran.add_stopped(o.halted, o.code.is_some());
+                }
+                ran
+            });
         ran.map_or_else(|e| Ran::said(format!("Not run: {e}")), |ran| self.ended(cmd, from, ran))
     }
 
@@ -1055,13 +1061,7 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
     let [o, e] = [o, e].map(|out| out.into_text().map(settle_lines));
     let mut ran = Ran::new(ended, timeout, halted, o, e);
     if stopped {
-        ran.add(if halted {
-            "Its processes were stopped."
-        } else if status.is_none() {
-            "Processes still running at the timeout were stopped."
-        } else {
-            "Background processes the command started were stopped when it ended."
-        });
+        ran.add_stopped(halted, status.is_some());
     }
     if open {
         ran.add("Stopped reading output because a pipe stayed open.");
@@ -1291,6 +1291,17 @@ impl Ran {
 
     fn add(&mut self, line: &str) {
         self.status = format!("{}\n{line}", self.status);
+    }
+
+    /// Processes of its were stopped: with it, or once it had `ended`.
+    fn add_stopped(&mut self, halted: bool, ended: bool) {
+        self.add(if halted {
+            "Its processes were stopped."
+        } else if ended {
+            "Background processes the command started were stopped when it ended."
+        } else {
+            "Processes still running at the timeout were stopped."
+        });
     }
 
     /// The model's text: the status, then the output through `scrub`, in
@@ -1850,6 +1861,78 @@ mod tests {
         let ready = t.approve(&json!({"command": "echo hi"}), &|_, q| panic!("asked: {q}"));
         let ready = ready.unwrap_or_else(|e| panic!("not approved: {}", e.0));
         assert!(ready.plan.is_none() && ready.base.is_none() && ready.limits.is_none());
+    }
+
+    /// What the model reads of `cmd` in YOLO mode, with all else on Block:
+    /// nobody is asked. On the others: `process_tests`.
+    #[cfg(windows)]
+    fn yolo_command(cmd: &str, timeout: f64) -> String {
+        let (_dir, mut t) = Tools::in_yolo();
+        let args = json!({"command": cmd, "timeout_s": timeout});
+        t.call(&args, &|_, q| panic!("asked: {q}"), &|| false).1.unwrap().text().replace('\r', "")
+    }
+
+    /// It has Cube's own rights: none of its groups is taken away, and it can
+    /// write to your registry, which the sandbox's token can't.
+    #[cfg(windows)]
+    #[test]
+    fn yolo_is_in_no_sandbox() {
+        let groups = "(& \"$env:SystemRoot\\System32\\whoami.exe\" /groups /fo csv /nh) -join \"`n\"";
+        let own = std::process::Command::new("powershell").args(["-NoProfile", "-Command", groups]).output().unwrap();
+        let own = String::from_utf8_lossy(&own.stdout).replace('\r', "");
+        assert!(own.contains("S-1-5-32-545"), "{own}");
+        assert_eq!(yolo_command(groups, 30.0), format!("exit 0\nstdout:\n{own}"));
+        let out = yolo_command("$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software', $true); $k.Name; $k.Close(); exit 7", 30.0);
+        assert_eq!(out, "exit 7\nstdout:\nHKEY_CURRENT_USER\\Software\n");
+    }
+
+    /// How many `ping`s with this count run. The count is a run's own.
+    #[cfg(windows)]
+    fn pings(count: u32) -> usize {
+        let ask = format!("@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object CommandLine -match '-n {count} ').Count");
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ask]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    /// What it starts ends with it, and the model is told, as on the others.
+    #[cfg(windows)]
+    #[test]
+    fn yolo_leaves_nothing_running() {
+        let own = 100_000 + std::process::id();
+        assert_eq!(yolo_command("'hi'", 30.0), "exit 0\nstdout:\nhi\n", "nothing was left: nothing is said");
+        let out = yolo_command(&format!("'hi'; Start-Process ping -ArgumentList '-n {own} 127.0.0.1' -WindowStyle Hidden"), 30.0);
+        assert!(out.starts_with("exit 0\nBackground processes") && out.contains("stdout:\nhi\n"), "{out}");
+        assert_eq!(pings(own), 0);
+        let out = yolo_command(&format!("'before'; ping -n {own} 127.0.0.1 > $null; 'after'"), 3.0);
+        assert!(out.starts_with("Command stopped after the 3 s timeout") && out.contains("were stopped") && !out.contains("\nafter"), "{out}");
+        assert_eq!(pings(own), 0);
+    }
+
+    /// Also when Cube is killed outright. This test binary is that Cube, too.
+    #[cfg(windows)]
+    #[test]
+    fn yolo_ends_with_cube() {
+        if let Ok(count) = std::env::var("CUBE_TEST_YOLO") {
+            yolo_command(&format!("ping -n {count} 127.0.0.1 > $null"), 40.0);
+            return;
+        }
+        let own = 200_000 + std::process::id();
+        let mut cube = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tools::tests::yolo_ends_with_cube"])
+            .env("CUBE_TEST_YOLO", own.to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = |runs: usize| {
+            let end = std::time::Instant::now() + Duration::from_secs(25);
+            while pings(own) != runs {
+                assert!(std::time::Instant::now() < end, "ping -n {own}: not {runs}");
+            }
+        };
+        until(1);
+        cube.kill().unwrap();
+        cube.wait().unwrap();
+        until(0);
     }
 
     #[test]
