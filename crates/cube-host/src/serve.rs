@@ -17,9 +17,13 @@ use std::time::Duration;
 
 use cube_core::ambient::{self, Board, Character, Entry, Frontend, Handle, Kind, Shared, State};
 use cube_core::clock;
+use cube_core::config::{Config, KeySource};
+use cube_core::reach::Reach as Permissions;
+use cube_core::sessions;
 use cube_core::subagent::{Doing, Status};
 use serde_json::{Value, json};
 
+use crate::settings::Settings;
 use crate::sock::{self, BindError, Stream};
 use crate::voice::{self, Voice};
 
@@ -37,16 +41,14 @@ pub fn path() -> PathBuf {
 
 /// Open the socket, and say in the activity log whether apps can connect.
 /// Keep the result while Cube runs: dropping it removes the socket.
-pub fn open(cube: Handle, voice: Voice) -> Option<Serving> {
-    open_at(&path(), cube, voice)
+pub fn open(cube: Handle, voice: Voice, settings: Settings) -> Result<Serving, String> {
+    open_at(&path(), Reach { cube, voice, settings })
 }
 
-fn open_at(path: &Path, cube: Handle, voice: Voice) -> Option<Serving> {
-    let shared = cube.shared.clone();
-    let (serving, text) = match start(path, Reach { cube, voice }) {
-        Ok(s) => (Some(s), format!("Apps can connect at {}", path.display())),
-        Err(e) => (None, e),
-    };
+fn open_at(path: &Path, reach: Reach) -> Result<Serving, String> {
+    let shared = reach.cube.shared.clone();
+    let serving = start(path, reach);
+    let text = serving.as_ref().map_or_else(Clone::clone, |_| format!("Apps can connect at {}", path.display()));
     shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, text));
     serving
 }
@@ -56,6 +58,14 @@ fn open_at(path: &Path, cube: Handle, voice: Voice) -> Option<Serving> {
 pub struct Door {
     serving: Arc<Mutex<Option<Serving>>>,
     closed: Arc<AtomicBool>,
+    refused: Option<String>,
+}
+
+impl Door {
+    /// Why the socket couldn't be opened at first.
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
+    }
 }
 
 impl Drop for Door {
@@ -69,15 +79,17 @@ impl Drop for Door {
 const RETRY: Duration = Duration::from_secs(1);
 
 /// `open`, now or once no other Cube has the socket.
-pub fn keep_open(cube: Handle, voice: Voice) -> Door {
-    keep_open_at(path(), cube, voice)
+pub fn keep_open(cube: Handle, voice: Voice, settings: Settings) -> Door {
+    keep_open_at(path(), Reach { cube, voice, settings })
 }
 
-fn keep_open_at(path: PathBuf, cube: Handle, voice: Voice) -> Door {
-    let first = open_at(&path, cube.clone(), voice.clone());
-    let waits = first.is_none();
-    let door = Door { serving: Arc::new(Mutex::new(first)), closed: Arc::default() };
-    if waits {
+fn keep_open_at(path: PathBuf, reach: Reach) -> Door {
+    let (first, refused) = match open_at(&path, reach.clone()) {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(e)),
+    };
+    let door = Door { serving: Arc::new(Mutex::new(first)), closed: Arc::default(), refused };
+    if door.refused.is_some() {
         let (serving, closed) = (door.serving.clone(), door.closed.clone());
         std::thread::spawn(move || {
             for tries in 1u32.. {
@@ -91,9 +103,9 @@ fn keep_open_at(path: PathBuf, cube: Handle, voice: Voice) -> Door {
                 if closed.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Ok(s) = start(&path, Reach { cube: cube.clone(), voice: voice.clone() }) {
+                if let Ok(s) = start(&path, reach.clone()) {
                     *serving = Some(s);
-                    cube.shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, format!("Apps can connect at {}", path.display())));
+                    reach.cube.shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, format!("Apps can connect at {}", path.display())));
                     return;
                 }
             }
@@ -105,8 +117,8 @@ fn keep_open_at(path: PathBuf, cube: Handle, voice: Voice) -> Door {
 /// How many activity entries a new client gets.
 const BACKLOG: usize = 100;
 
-/// Everything in `Shared` but the log, as one line.
-fn status(s: &Shared) -> Value {
+/// Everything in `Shared` but the log, as one line; and the version of the settings.
+fn status(s: &Shared, settings: u64) -> Value {
     let (state, detail) = match s.shown_state() {
         State::Starting => ("starting", None),
         State::Unavailable(why) => ("unavailable", Some(why)),
@@ -155,9 +167,12 @@ fn status(s: &Shared) -> Value {
     // One from another day has its date first; `clock` is the time alone.
     let time = |clock: &str| clock.rsplit(' ').next().unwrap_or(clock).to_string();
     let said: Vec<Value> = s.said.iter().chain(&s.sent).map(|(clock, text)| json!({"clock": time(clock), "text": text})).collect();
+    let (id, title) = s.session();
     json!({
         "type": "status",
         "protocol": PROTOCOL,
+        "session": {"id": id, "title": title},
+        "settings": settings,
         "state": state,
         "detail": detail,
         "front": s.front,
@@ -247,11 +262,55 @@ fn notice(name: &str) -> Result<ambient::Notice, String> {
     }
 }
 
-/// What clients reach: the engine through its `Handle`, and the voice.
+/// What clients reach: the engine through its `Handle`, the voice and the settings.
 #[derive(Clone)]
 struct Reach {
     cube: Handle,
     voice: Voice,
+    settings: Settings,
+}
+
+/// The settings for an app: never a key, only where there is one.
+fn settings_line(cfg: &Config, version: u64) -> Value {
+    let set = |k: &str| !k.trim().is_empty();
+    let key = match cfg.api_key().1 {
+        KeySource::Settings => "settings",
+        KeySource::Env(_) => "environment",
+        KeySource::NotNeeded => "not_needed",
+        KeySource::Missing => "missing",
+    };
+    json!({
+        "type": "settings",
+        "version": version,
+        "settings": cfg.without_keys(),
+        "keys": cfg.api_keys.iter().filter(|(_, k)| set(k)).map(|(e, _)| e).collect::<Vec<_>>(),
+        "speech_key": set(&cfg.speech_key),
+        "in_use": {"endpoint": cfg.endpoint(), "model": cfg.model(), "key": key},
+        "missing": cfg.not_ready(),
+        "endpoints": cfg.endpoints(),
+    })
+}
+
+/// How long an app waits for what the desktop allows: on Linux other programs
+/// answer that, and its own messages wait meanwhile.
+const DESKTOP_ANSWERS: Duration = Duration::from_secs(3);
+
+fn permissions() -> Result<Value, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(Permissions::check()));
+    let p = rx.recv_timeout(DESKTOP_ANSWERS).map_err(|_| "the desktop doesn't answer")?;
+    Ok(json!({"type": "permissions", "ready": p.ready(), "accessibility": p.ax, "screen": p.screen, "input": p.input, "fix": p.capture_fix}))
+}
+
+/// The open session's log as far as Cube has it, what came before it was
+/// opened here included.
+fn history(s: &Shared) -> Value {
+    let entries = s.entries_from(0).filter(|(_, e)| e.kind != Kind::Thought).map(|(n, e)| {
+        let mut line = log_line(n, e);
+        line["at"] = json!(e.at);
+        line
+    });
+    json!({"type": "history", "session": s.session().0, "entries": entries.collect::<Vec<_>>(), "next": s.log_end()})
 }
 
 /// How pausing from an app that gave no name is described.
@@ -300,6 +359,44 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         "pause" => _ = cube.pause.set(true, &peer.name),
         "resume" => _ = cube.pause.set(false, &peer.name),
         "forget" => cube.new_session()?,
+        "history" => return Ok(Some(history(&cube.shared.lock()))),
+        "sessions" => {
+            let open = cube.session().0;
+            let all: Vec<Value> = cube.sessions().into_iter().map(|s| {
+                let here = s.id == open;
+                json!({"id": s.id, "title": s.title, "used": s.used, "bytes": s.bytes, "files": s.files, "open": here, "elsewhere": s.held && !here, "runs": cube.runs_elsewhere(&s.id)})
+            }).collect();
+            return Ok(Some(json!({"type": "sessions", "sessions": all})));
+        }
+        "open" => cube.open_session(&saved(&v, cube)?.id)?,
+        "rename" => {
+            cube.rename_session(&saved(&v, cube)?.id, v["title"].as_str().ok_or("needs the new \"title\"")?)?;
+            // The title isn't in `Shared`, which is what is watched.
+            cube.shared.touch();
+        }
+        "delete" => {
+            let s = saved(&v, cube)?;
+            let kept = cube.delete_session(&s.id, s.files > 0 && v["keep"].as_bool() == Some(true))?;
+            return Ok(Some(json!({"type": "deleted", "id": s.id, "kept": kept})));
+        }
+        "settings" if v["settings"].is_null() => {
+            let (cfg, version) = reach.settings.now();
+            return Ok(Some(settings_line(&cfg, version)));
+        }
+        "settings" => {
+            let was = reach.settings.version();
+            let c = reach.settings.change(|now| now.changed_by(&v["settings"]))?;
+            if c.version != was {
+                let what: Vec<&str> = v["settings"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+                cube.shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, format!("Settings changed ({}): {}", peer.name, what.join(", "))));
+                reach.settings.send()?;
+            }
+            if let Some(e) = c.unsaved {
+                return Err(format!("the settings hold until Cube quits, but couldn't be saved: {e}"));
+            }
+            return Ok(Some(settings_line(&c.cfg, c.version)));
+        }
+        "permissions" => return permissions().map(Some),
         "stop_agent" => cube.stop_agent(v["name"].as_str().ok_or("needs the agent's \"name\"")?)?,
         "listen" => {
             // The first time, listening downloads Whisper (250 MB): only when
@@ -316,6 +413,22 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         other => return Err(format!("unknown type {other:?}")),
     }
     Ok(None)
+}
+
+/// The saved session a message names.
+fn saved(v: &Value, cube: &Handle) -> Result<sessions::Listed, String> {
+    let id = v["id"].as_str().ok_or("needs the session's \"id\"")?;
+    cube.sessions().into_iter().find(|s| s.id == id).ok_or_else(|| format!("there is no saved session {id:?}"))
+}
+
+/// What to tell an app about a line Cube couldn't use. One that may hold a key
+/// isn't said back: apps log what they get.
+fn refusal(line: &str, why: String) -> Value {
+    let mut e = json!({"type": "error", "text": why});
+    if !line.contains("settings") {
+        e["line"] = json!(line);
+    }
+    e
 }
 
 /// How often `Shared` is checked for news.
@@ -380,8 +493,8 @@ fn start(path: &Path, reach: Reach) -> Result<Serving, String> {
     })?;
     let (clients, stop): (Clients, Arc<AtomicBool>) = Default::default();
     {
-        let (shared, clients, stop) = (reach.cube.shared.clone(), clients.clone(), stop.clone());
-        std::thread::spawn(move || send_news(&shared, &clients, &stop));
+        let (reach, clients, stop) = (reach.clone(), clients.clone(), stop.clone());
+        std::thread::spawn(move || send_news(&reach.cube.shared, &reach.settings, &clients, &stop));
     }
     let accepting = {
         let (clients, stop) = (clients.clone(), stop.clone());
@@ -427,7 +540,7 @@ fn accept(mut listener: sock::Listener, reach: &Reach, clients: &Clients, stop: 
             reach.cube.frontends.lock().unwrap().push(Frontend { id, pid, ..Default::default() });
             let s = reach.cube.shared.lock();
             let backlog: String = s.entries_from(s.log_end().saturating_sub(BACKLOG as u64)).filter(news).map(|(n, e)| log_line(n, e).to_string() + "\n").collect();
-            let now = status(&s).to_string() + "\n";
+            let now = status(&s, reach.settings.version()).to_string() + "\n";
             let c = Client { id, stream: handle, out, seen: s.log_end(), status: now.clone() };
             if c.send(now + &backlog) {
                 cs.push(c);
@@ -450,7 +563,7 @@ fn write(mut stream: Stream, queued: std::sync::mpsc::Receiver<String>) {
 
 /// Every `POLL`: what changed in `Shared`, to every client, until Cube
 /// stops serving.
-fn send_news(shared: &Board, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
+fn send_news(shared: &Board, settings: &Settings, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
     let mut version = 0u64;
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(POLL);
@@ -462,7 +575,7 @@ fn send_news(shared: &Board, clients: &Mutex<Vec<Client>>, stop: &AtomicBool) {
         }
         let s = shared.lock();
         version = shared.version();
-        let now = status(&s).to_string() + "\n";
+        let now = status(&s, settings.version()).to_string() + "\n";
         let from = cs.iter().map(|c| c.seen).min().unwrap_or(0);
         let lines: Vec<(u64, String)> = s.entries_from(from).filter(news).map(|(n, e)| (n, log_line(n, e).to_string() + "\n")).collect();
         let end = s.log_end();
@@ -511,7 +624,7 @@ fn read(stream: Stream, mut peer: Peer, reach: &Reach, clients: &Mutex<Vec<Clien
         match handle(&line, &mut peer, reach) {
             Ok(Some(v)) => answer(v),
             Ok(None) => {}
-            Err(e) => answer(json!({"type": "error", "text": e, "line": line})),
+            Err(e) => answer(refusal(&line, e)),
         }
     }
     reach.cube.frontends.lock().unwrap().retain(|f| f.id != id);
@@ -526,7 +639,8 @@ mod tests {
     fn reach() -> (Reach, std::sync::mpsc::Receiver<ambient::Cmd>) {
         let (cube, rx) = ambient::channel();
         let voice = Voice::idle(cube.clone());
-        (Reach { cube, voice }, rx)
+        let settings = Settings::in_memory(cube.clone(), voice.clone(), &Config::default());
+        (Reach { cube, voice, settings }, rx)
     }
 
     #[test]
@@ -575,6 +689,46 @@ mod tests {
         assert_eq!(handle(r#"{"type":"answer","choice":"y"}"#, &mut peer, &r), Err("needs the approval's \"id\"".into()));
     }
 
+    /// An app changes settings beside the TUI, and never hears a key.
+    #[test]
+    fn settings_change_without_showing_keys() {
+        use ambient::Cmd;
+        let (r, rx) = reach();
+        let mut peer = Peer { id: 1, pid: None, name: "Chat".into() };
+        let was = r.settings.version();
+        let line = r#"{"type":"settings","settings":{"speak":true,"endpoint":"https://a.example/v1","api_keys":{"https://a.example/v1":"sk-secret"}}}"#;
+        let now = handle(line, &mut peer, &r).unwrap().unwrap();
+        assert_eq!((&now["settings"]["speak"], &now["keys"], &now["in_use"]["key"]), (&json!(true), &json!(["https://a.example/v1"]), &json!("settings")));
+        assert!(!now.to_string().contains("secret"), "{now}");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.speak && c.api_key().0 == "sk-secret"));
+        assert!(r.settings.version() > was);
+        assert_eq!(status(&r.cube.shared.lock(), r.settings.version())["settings"], json!(r.settings.version()));
+        assert_eq!(r.cube.shared.lock().log().back().unwrap().text, "Settings changed (Chat): speak, endpoint, api_keys");
+        assert_eq!(handle(r#"{"type":"settings"}"#, &mut peer, &r).unwrap().unwrap(), now, "asking gives the same");
+        assert!(rx.try_recv().is_err(), "and changes nothing");
+        let bad = r#"{"type":"settings","settings":{"api_keys":"sk-secret"}}"#;
+        let no = refusal(bad, handle(bad, &mut peer, &r).unwrap_err());
+        assert!(!no.to_string().contains("secret"), "{no}");
+        assert_eq!(refusal("{\"type\":\"dance\"}", "unknown".into())["line"], "{\"type\":\"dance\"}");
+    }
+
+    /// What was said before the session was opened here is no news, but an app
+    /// can ask for it.
+    #[test]
+    fn history_has_what_the_backlog_leaves_out() {
+        let (r, _rx) = reach();
+        {
+            let mut s = r.cube.shared.lock();
+            s.push_log(Entry { restored: true, ..Entry::new("12-01 10:00:00", Kind::User, "from before") });
+            s.push_log(Entry::new(ambient::clock(), Kind::Thought, "reasoning is for the TUI"));
+            s.push_log(Entry::new(ambient::clock(), Kind::Tell, "**Hi**"));
+        }
+        let h = handle(r#"{"type":"history"}"#, &mut Peer { id: 1, pid: None, name: "Chat".into() }, &r).unwrap().unwrap();
+        let texts: Vec<_> = h["entries"].as_array().unwrap().iter().map(|e| (e["seq"].as_u64().unwrap(), e["text"].as_str().unwrap())).collect();
+        assert_eq!(texts, [(0, "from before"), (2, "**Hi**")]);
+        assert!(h["entries"][0]["at"].as_u64().unwrap() > 0 && h["next"] == 3 && h["session"].is_string());
+    }
+
     #[test]
     fn a_line_too_long_ends_the_connection() {
         let long = "x".repeat(MAX_LINE as usize + 10);
@@ -606,9 +760,10 @@ mod tests {
     fn the_next_cube_takes_the_socket() {
         let path = a_path("next");
         let ((one, _rx), (two, _rx2)) = (reach(), reach());
-        let first = keep_open_at(path.clone(), one.cube, one.voice);
-        let second = keep_open_at(path.clone(), two.cube.clone(), two.voice);
+        let first = keep_open_at(path.clone(), one);
+        let second = keep_open_at(path.clone(), two);
         assert!(first.serving.lock().unwrap().is_some() && second.serving.lock().unwrap().is_none());
+        assert!(first.refused().is_none() && second.refused().is_some_and(|e| e.starts_with("Another Cube")));
         drop(first);
         let t = std::time::Instant::now();
         while second.serving.lock().unwrap().is_none() {

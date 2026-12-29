@@ -1663,14 +1663,6 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
     link.close();
 }
 
-/// Run the engine once: an Err says why it can't start or go on.
-pub fn run(cfg: Config, link: &Link, start: &Start) -> Result<(), String> {
-    link.open(&cfg, start);
-    let ran = run_engine(cfg, link, start.paused);
-    link.close();
-    ran
-}
-
 /// Local wall-clock time, HH:MM:SS.
 pub fn clock() -> String {
     clock_at(Instant::now())

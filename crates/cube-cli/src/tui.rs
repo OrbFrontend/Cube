@@ -40,6 +40,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use cube_core::ambient::{self, Approval, Board, Handle, Hearing, IfBusy, Kind, RewindPoint, Shared, State};
 #[cfg(test)]
 use cube_core::ambient::Cmd;
+use cube_core::reach::Reach;
 use cube_core::agent::{Scope, over_ssh};
 use cube_core::config::{Config, KeySource, Role, TOOLS};
 use cube_core::folders::{self, Finder, Folder, Why};
@@ -61,7 +62,7 @@ use cube_llm::route::{PRESETS, Protocol};
 use cube_llm::transcript::CONTEXT;
 use cube_llm::Client;
 
-use cube_host::Voice;
+use cube_host::{Settings, Voice};
 
 /// Open the TUI in `session`; with `choose`, on the list of sessions.
 pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
@@ -74,11 +75,11 @@ pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
     let (host, link) = cube_host::start(&cfg);
     let offered = crate::update::check();
     let ui = {
-        let (cube, voice, cfg, log_path) = (host.cube.clone(), host.voice.clone(), cfg.clone(), log_path.clone());
+        let (cube, voice, settings, log_path) = (host.cube.clone(), host.voice.clone(), host.settings.clone(), log_path.clone());
         let tui = std::thread::Builder::new().name(TUI.into());
         tui.spawn(move || {
             let _ends = Ends(cube.clone());
-            ui_main(cube, voice, cfg, log_path, offered, choose)
+            ui_main(cube, voice, settings, log_path, offered, choose)
         })
         .map_err(|e| format!("Couldn’t start the terminal UI: {e}"))?
     };
@@ -183,7 +184,7 @@ fn restart(exe: &std::path::Path) {
 
 /// Send stderr to Cube's log file while the TUI owns the terminal (capped by
 /// `config::open_log`).
-fn redirect_stderr() -> String {
+pub fn redirect_stderr() -> String {
     let path = cube_core::config::dir().join("cube.log");
     if let Some(f) = cube_core::config::open_log("cube.log") {
         #[cfg(unix)]
@@ -877,22 +878,6 @@ struct Perms {
     checking: Option<mpsc::Receiver<Reach>>,
 }
 
-/// What Cube can reach on this desktop.
-struct Reach {
-    ax: bool,
-    screen: bool,
-    input: bool,
-    /// A command that makes capture cheap (Linux: KWin's screenshot grant).
-    capture_fix: Option<String>,
-}
-
-impl Reach {
-    /// Nothing left to set up.
-    fn ready(&self) -> bool {
-        self.ax && self.screen && self.input && self.capture_fix.is_none()
-    }
-}
-
 impl Perms {
     /// Check what Cube can reach, on a thread: on Linux other programs answer
     /// that, and one that hangs (a portal without a desktop, over SSH) would
@@ -905,12 +890,7 @@ impl Perms {
         let (tx, rx) = mpsc::channel();
         self.checking = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(Reach {
-                ax: platform::ax::is_trusted(),
-                screen: platform::session::can_record_screen(),
-                input: platform::session::can_listen_to_input(),
-                capture_fix: platform::session::capture_fix(),
-            });
+            let _ = tx.send(Reach::check());
         });
     }
 
@@ -975,8 +955,10 @@ struct App {
     cfg: Config,
     /// The session whose draft was looked for.
     draft_of: String,
-    /// As last read or saved: what differs is this Cube's change.
-    saved: Config,
+    /// Where `cfg` is from: connected apps change them too.
+    settings: Settings,
+    /// The version of them that `cfg` is.
+    settings_seen: u64,
     screen: Screen,
     perms: Perms,
     log_path: String,
@@ -1701,7 +1683,7 @@ fn one_line(text: &str) -> String {
 
 /// `offered`: a newer release, if the check at start finds one (`update::check`).
 /// Hands back the updated cube, if quitting was to restart into it.
-fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: mpsc::Receiver<Release>, choose: bool) -> Result<Option<PathBuf>, String> {
+fn ui_main(cube: Handle, voice: Voice, settings: Settings, log_path: String, offered: mpsc::Receiver<Release>, choose: bool) -> Result<Option<PathBuf>, String> {
     // ratatui's own hook restores the terminal whichever thread panics, and
     // leaves the mouse captured: this one takes its place.
     let hook = std::panic::take_hook();
@@ -1722,7 +1704,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     #[cfg(unix)]
     follow_terminal(cube.clone());
-    let mut app = App::new(cube, voice, cfg, log_path);
+    let mut app = App::new(cube, voice, settings, log_path);
     app.shared.lock().suggests = true;
     app.perms.check(&app.cfg);
     app.finder = Finder::new();
@@ -1767,6 +1749,7 @@ fn ui_main(cube: Handle, voice: Voice, cfg: Config, log_path: String, offered: m
         }
         input |= app.tend_offer();
         input |= app.perms.tend();
+        input |= app.tend_settings();
         if app.restart.is_some() && app.confirm.is_none() {
             break Ok(app.quit());
         }
@@ -2137,9 +2120,10 @@ fn input_box(ed: &Editor, width: u16, rows: u16) -> (u16, Option<String>, Vec<Ro
 }
 
 impl App {
-    fn new(cube: Handle, voice: Voice, cfg: Config, log_path: String) -> Self {
+    fn new(cube: Handle, voice: Voice, settings: Settings, log_path: String) -> Self {
+        let (cfg, settings_seen) = settings.now();
         let perms = Perms { key: cfg.api_key().1, reach: None, checking: None };
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), saved: cfg.clone(), cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2394,7 +2378,7 @@ impl App {
         let browsing = matches!(&self.panel, Some(Panel { of: PanelOf::Model(_), sel, edit: None, .. }) if Part::all()[*sel] == Part::Endpoint);
         if self.unsent && !browsing {
             self.unsent = false;
-            let _ = self.cube.configure(self.cfg.clone());
+            let _ = self.settings.send();
         }
     }
 
@@ -2402,18 +2386,17 @@ impl App {
         if cfg == self.cfg {
             return;
         }
-        self.save(cfg.clone());
+        self.save(cfg);
         self.unsent = false;
-        let _ = self.cube.configure(cfg);
+        let _ = self.settings.send();
     }
 
     /// Save settings and show them here; the engine hears of them separately.
     fn save(&mut self, cfg: Config) {
-        // Tests change settings here: never over yours.
-        let saved = if cfg!(test) { Ok(()) } else { cfg.save(&self.saved) };
-        if saved.is_ok() {
-            self.saved = cfg.clone();
-        }
+        // An app may have changed others since.
+        let changed = self.settings.change(|now| Ok(now.with_changes(&self.cfg, &cfg))).expect("nothing refuses it");
+        self.settings_seen = changed.version;
+        let (cfg, saved) = (changed.cfg, changed.unsaved.map_or(Ok(()), Err));
         // Whose settings these are: a key can be shared.
         let role = if let Some(Panel { of: PanelOf::Model(role), .. }) = self.panel { role } else { Role::Cube };
         let (moved, new_key) = (cfg.endpoint_of(role) != self.cfg.endpoint_of(role), cfg.key_of(role).0 != self.cfg.key_of(role).0);
@@ -2430,8 +2413,27 @@ impl App {
             self.cfg = cfg.clone();
             self.models(role);
         }
-        self.voice.set(&cfg);
         self.cfg = cfg;
+    }
+
+    /// Take in what a connected app changed. True when there is something new to draw.
+    fn tend_settings(&mut self) -> bool {
+        if self.settings.version() == self.settings_seen {
+            return false;
+        }
+        let (cfg, version) = self.settings.now();
+        self.settings_seen = version;
+        // These go by a place in a list, which may hold another now.
+        if cfg.security_rules != self.cfg.security_rules {
+            self.panel.take_if(|p| p.of == PanelOf::Security);
+            self.confirm.take_if(|c| matches!(c.what, Doubt::DeleteRule(_)));
+        }
+        if Role::ALL.iter().any(|&r| cfg.endpoint_of(r) != self.cfg.endpoint_of(r)) {
+            self.confirm.take_if(|c| matches!(c.what, Doubt::DeleteEndpoint(_)));
+        }
+        self.perms.key = cfg.api_key().1;
+        self.cfg = cfg;
+        true
     }
 
     /// A draft answer belongs to the question it was typed for: once that
@@ -5321,6 +5323,14 @@ mod tests {
         }
     }
 
+    /// Settings that are there already, for the test to start from.
+    fn given(a: &mut App, set: impl FnOnce(&mut Config)) {
+        let mut cfg = a.cfg.clone();
+        set(&mut cfg);
+        a.settings.change(|_| Ok(cfg)).ok().unwrap();
+        a.tend_settings();
+    }
+
     /// An app, and what it sends Cube.
     fn app_with(screen: Screen) -> (App, mpsc::Receiver<Cmd>) {
         let (cube, rx) = ambient::channel();
@@ -5355,7 +5365,8 @@ mod tests {
         let voice = Voice::idle(cube.clone());
         let mut cfg = Config::default();
         cfg.set_model(Role::Cube, "anthropic/claude-haiku-5.5");
-        let mut a = App { screen, ..App::new(cube, voice, cfg, String::new()) };
+        let settings = Settings::in_memory(cube.clone(), voice.clone(), &cfg);
+        let mut a = App { screen, ..App::new(cube, voice, settings, String::new()) };
         // The same setup list whatever this machine allows.
         a.perms.reach = Some(Reach { ax: false, screen: true, input: true, capture_fix: None });
         (a, rx)
@@ -5796,13 +5807,29 @@ mod tests {
         assert!(a.panel.is_none() && render(&a).contains("▸ Shell access"));
     }
 
+    /// An app's changes show here, and neither side undoes the other's.
+    #[test]
+    fn settings_an_app_changes_show_here() {
+        let (mut a, rx) = app_with(settings(Field::Yolo));
+        a.settings.change(|now| Ok(Config { speak: true, ..now.clone() })).ok().unwrap();
+        // Before this side has seen it.
+        let mine = Config { notify: false, ..a.cfg.clone() };
+        a.commit(mine);
+        assert!(a.cfg.speak && !a.cfg.notify);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.speak && !c.notify));
+        assert!(!a.tend_settings(), "its own changes are no news");
+        a.ask(Doubt::DeleteRule(0));
+        a.settings.change(|now| Ok(Config { security_rules: vec![Rule::default()], ..now.clone() })).ok().unwrap();
+        assert!(a.tend_settings() && a.cfg.security_rules.len() == 1 && a.confirm.is_none(), "it was about another list");
+    }
+
     /// One key turns it on and off, and it shows on every screen while
     /// commands can run. While they can't, the row says what to turn on first.
     #[test]
     fn yolo_mode_is_a_setting_and_shows() {
         let (mut a, rx) = app_with(settings(Field::Yolo));
         let no_shell = |a: &mut App| {
-            a.cfg.set_tool(cube_core::tools::NAME, false);
+            given(a, |c| c.set_tool(cube_core::tools::NAME, false));
             let was = a.cfg.clone();
             let out = render(a);
             shows(&out, &[], &[" YOLO  ", "‹", "←→ Enter"]);
@@ -5812,18 +5839,18 @@ mod tests {
             assert!(a.cfg == was && rx.try_recv().is_err());
         };
         no_shell(&mut a);
-        a.cfg.set_tool(cube_core::tools::NAME, true);
+        given(&mut a, |c| c.set_tool(cube_core::tools::NAME, true));
         shows(&render(&a), &["▸ YOLO mode", "All set to", "‹ Off ›", "←→ Enter"], &[" YOLO  "]);
         press(&mut a, KeyCode::Right);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.yolo));
         shows(&render(&a), &[" YOLO  ", "Not used in YOLO mode"], &["All set to"]);
         a.screen = Screen::Home;
         shows(&render(&a), &[" YOLO  "], &[]);
-        a.cfg.set_tool(cube_core::tools::NAME, false);
+        given(&mut a, |c| c.set_tool(cube_core::tools::NAME, false));
         shows(&render(&a), &[], &[" YOLO  "]);
         a.screen = settings(Field::Yolo);
         no_shell(&mut a);
-        a.cfg.set_tool(cube_core::tools::NAME, true);
+        given(&mut a, |c| c.set_tool(cube_core::tools::NAME, true));
         press(&mut a, KeyCode::Left);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if !c.yolo));
     }
@@ -5864,9 +5891,7 @@ mod tests {
     #[test]
     fn deleting_a_security_rule_asks_about_that_one() {
         let mut a = app(settings(Field::Security));
-        for name in ["One", "Two"] {
-            a.cfg.security_rules.push(Rule { name: name.into(), pattern: name.into(), ..Rule::default() });
-        }
+        given(&mut a, |c| c.security_rules = ["One", "Two"].map(|name| Rule { name: name.into(), pattern: name.into(), ..Rule::default() }).into());
         press(&mut a, KeyCode::Enter);
         tap(&mut a, "One   ");
         press(&mut a, KeyCode::Delete);
@@ -6028,10 +6053,9 @@ mod tests {
     #[test]
     fn passing_a_provider_does_not_switch_to_it() {
         let (mut a, rx) = app_with(Screen::Home);
-        open_part(&mut a, Role::Cube, Part::Endpoint);
-        a.cfg.endpoint = PRESETS[0].url.into();
         let added = ["http://a:9000/v1", "http://b:9000/v1"];
-        a.cfg.added_endpoints = added.map(String::from).to_vec();
+        given(&mut a, |c| (c.endpoint, c.added_endpoints) = (PRESETS[0].url.into(), added.map(String::from).to_vec()));
+        open_part(&mut a, Role::Cube, Part::Endpoint);
         for _ in 0..2 {
             press(&mut a, KeyCode::Right);
             a.settle();

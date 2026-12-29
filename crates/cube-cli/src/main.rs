@@ -38,12 +38,14 @@ Usage
   cube sessions              List the saved sessions
   cube --version             Print Cube's version
   cube update [--check]      Update Cube, or only check for an update
-  cube ambient [--paused] [--new | --resume ID] [MESSAGE...]
+  cube ambient [--app] [--paused] [--new | --resume ID] [MESSAGE...]
                              Run the watcher with activity on stderr.
                              It continues the last session, or the one you choose.
                              Send messages on stdin, one per line.
                              While a question or approval is open, stdin answers it.
                              --paused starts paused when saved messages exist.
+                             --app is for an app that starts Cube and talks to it at
+                             cube.sock: Cube quits when its stdin closes.
   cube agent [OPTIONS] GOAL...
                              Run a task in the top app window outside Cube’s terminal.
                              Cube can switch apps.
@@ -372,14 +374,21 @@ fn list_sessions() {
     }
 }
 
-/// `cube ambient [--paused] [--new | --resume ID] [MESSAGE...]`: always-on
-/// mode without the TUI.
+/// `cube ambient [--app] [--paused] [--new | --resume ID] [MESSAGE...]`:
+/// always-on mode without the TUI.
 fn ambient_cmd(mut a: Args) -> Result<(), String> {
+    let app = a.flag("--app");
     let paused = a.flag("--paused");
     let new = a.flag("--new");
     let session = session(new, &mut a)?;
     a.no_options()?;
     let cfg = config::Config::load();
+    if app {
+        return for_an_app(cfg, &a.rest.join(" "), ambient::Start { paused, session, ..Default::default() });
+    }
+    if let Some(e) = cfg.not_ready() {
+        return Err(e);
+    }
     let (host, link) = cube_host::start(&cfg);
     let release = update::check();
     std::thread::spawn(move || release.iter().for_each(|r| eprintln!("{}", r.available())));
@@ -426,11 +435,42 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     });
     // stdin may close: `host` keeps the engine's commands open, so approvals
     // then wait out their two minutes.
-    let ran = ambient::run(cfg, &link, &ambient::Start { paused, session, ..Default::default() });
+    // A connected app may change the settings to some it can't run with: it
+    // waits for the next ones.
+    ambient::run_until_quit(cfg, &link, &ambient::Start { paused, session, ..Default::default() });
     done.store(true, Ordering::SeqCst);
     let _ = printer.join();
     drop(host);
-    ran
+    Ok(())
+}
+
+/// How long quitting waits for the engine to stop on its own.
+const QUIT_GRACE: Duration = Duration::from_secs(5);
+
+/// `cube ambient --app`: Cube as a part of an app that starts it, and talks to
+/// it over the socket alone. It runs without a key too, so the app can set one,
+/// and quits once its stdin closes: with the app, however that ends.
+fn for_an_app(cfg: config::Config, message: &str, start: ambient::Start) -> Result<(), String> {
+    let (host, link) = cube_host::start(&cfg);
+    // The app would talk to the other Cube, and nobody to this one.
+    if let Some(why) = host.refused() {
+        return Err(why.into());
+    }
+    let (cube, voice) = (host.cube.clone(), host.voice.clone());
+    cube.say(message)?;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        // The app that read stderr is gone as well: writing there would end Cube at once.
+        tui::redirect_stderr();
+        cube.quit();
+        std::thread::sleep(QUIT_GRACE);
+        voice.end();
+        eprintln!("The engine didn't stop within {} s of quitting; exiting anyway.", QUIT_GRACE.as_secs());
+        exit(1)
+    });
+    ambient::run_until_quit(cfg, &link, &start);
+    drop(host);
+    Ok(())
 }
 
 /// The key a line typed at an approval stands for: the line is the key

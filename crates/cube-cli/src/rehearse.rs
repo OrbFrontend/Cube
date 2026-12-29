@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use cube_core::ambient::{self, Approval, ApprovalScope, Character, Cmd, Entry, Handle, Kind, Notice, State};
 use cube_core::clock;
+use cube_core::config::Config;
 use cube_core::subagent::{Computer, Doing, Shown};
-use cube_host::{Voice, serve};
+use cube_host::{Settings, Voice, serve};
 use platform::{ax, input};
 
 /// How long a person gets to click something.
@@ -116,13 +117,11 @@ impl Rehearsal {
     fn open(&self) -> Result<serve::Serving, String> {
         let until = Instant::now() + Duration::from_secs(2);
         loop {
-            if let Some(s) = serve::open(self.cube.clone(), Voice::idle(self.cube.clone())) {
-                return Ok(s);
-            }
-            if Instant::now() > until {
-                // `open` logs why.
-                let s = self.cube.shared.lock();
-                return Err(s.log().back().map_or_else(String::new, |e| e.text.clone()));
+            let voice = Voice::idle(self.cube.clone());
+            let settings = Settings::in_memory(self.cube.clone(), voice.clone(), &Config::default());
+            let opened = serve::open(self.cube.clone(), voice, settings);
+            if opened.is_ok() || Instant::now() > until {
+                return opened;
             }
             std::thread::sleep(TICK);
         }

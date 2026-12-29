@@ -26,6 +26,30 @@ Messages are JSON objects, one per line, both ways. A line you send may be at mo
 
 **Versions.** Every `status` carries `"protocol": 1`, as does the `welcome` that answers `hello`. The number goes up only for a change that would break an app written for the one before; new fields and new message types can appear without it, so ignore what you don't know.
 
+## Shipping Cube inside your app
+
+Your user can open one app and never see a second program: put the `cube` binary in your app, and have the app start it. In Tauri that is a sidecar (`externalBin`).
+
+1. Connect to the socket. If a Cube answers, use that one: it may be the user's own, in a terminal.
+2. If none does, start `cube ambient --app` and try to connect until you can.
+3. If the connection ends, begin again at 1.
+
+With `--app`:
+
+- **Cube quits when its stdin closes.** Give it a pipe, write nothing to it and keep it open. To quit, close it and wait: Cube saves and is gone within a moment, at most about 5 seconds. If your app crashes, the system closes the pipe, so no Cube is left behind. With no pipe (stdin from `/dev/null`) it quits at once.
+- **It runs without an API key or a model.** `state` is then `unavailable`, `detail` says why, and it starts once `settings` give it what it needs. Without `--app`, `cube ambient` ends with an error.
+- **It ends with an error if another Cube has the socket**, which can happen if two start at once: connect to that one.
+- Activity isn't printed. Errors go to stderr: read it, or send it to a file. A pipe nobody reads fills up, and then holds up Cube.
+- It doesn't look for updates.
+
+It continues the last session. Add `--new`, `--resume ID` or `--paused` to start otherwise. Shell commands start in the folder Cube was started in, so choose it when you start the process.
+
+**Permissions on macOS.** The system asks which app is responsible for a process. For a Cube your app starts that should be your app, so your app is the one to list under Accessibility, Screen Recording and Input Monitoring. Sign both programs with the same stable identity, or macOS forgets the grants with each build. We haven't tested this with a signed app yet: try it early. `permissions` tells you what Cube can reach.
+
+**Updates.** Ship a new `cube` with your app's own updates. Inside a Mac app (`NAME.app/Contents/…`) `cube update` refuses, as changing the file would break the app's signature. On Linux and Windows it doesn't know that it is part of an app.
+
+On Windows, start it with `CREATE_NO_WINDOW`, or a console window opens.
+
 ## What Cube sends
 
 On connect: one `status`, then the last 100 `log` entries, before anything else (a `welcome` included). Entries from before Cube was restarted, or from an older session the user opened, aren't sent: they are no news. `seq` skips their numbers, and those of the model's reasoning, which only Cube itself shows. After that, a `status` whenever anything in it changes, and each new `log` entry.
@@ -34,6 +58,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
 
 ```json
 {"type": "status", "protocol": 1,
+ "session": {"id": "20261229-140150-4242-0", "title": "skip the tutorial"}, "settings": 1,
  "state": "watching", "detail": null,
  "front": "Safari (Inbox)", "target": "Safari", "note": "",
  "model": "anthropic/claude-haiku-5.5",
@@ -46,6 +71,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "voice": {"hearing": "off", "speaking": false},
  "character": null}
 ```
+
+`session` is the one open now; its title is empty until something is said. When its `id` changes, another one was opened: clear your log and ask for its `history`. `settings` counts up when the settings change: ask for them again if you show them. A Cube without these two fields is too old for the messages under [Settings, sessions and permissions](#settings-sessions-and-permissions).
 
 When `spent_partial` is true, `spent_hour` is a lower bound because Cube stopped a reply before its cost was reported.
 
@@ -114,7 +141,7 @@ A `reply` can have an `expression` too: the face the character makes while sayin
 
 **`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
 
-**`error`**: a line you sent that Cube couldn't use, with why: `{"type": "error", "text": "unknown type \"dance\"", "line": "…"}`.
+**`error`**: a line you sent that Cube couldn't use, with why: `{"type": "error", "text": "unknown type \"dance\"", "line": "…"}`. There is no `line` when yours was about settings, as it may hold a key.
 
 If your app stops reading, Cube drops it after two seconds, or once 256 lines are waiting for it, so it never holds up Cube or other apps.
 
@@ -132,6 +159,55 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 | `{"type": "forget"}` | Starts a new session, as Ctrl+L in the TUI: `said`, the activity log, `note`, `looks`, `commands` and `action_batches` start empty. The session before is kept, and the user can open it again in the TUI. Spending stays, and `seq` counts on. If your app shows the log, clear it when you send this |
 | `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it. The first time, Whisper has to be downloaded (250 MB): until it is, `listen` gets an `error` unless it says `"download": true` |
 | `{"type": "hush"}` | Stop saying what's being said aloud |
+
+### Settings, sessions and permissions
+
+These are for an app that takes the place of the TUI. Each is answered with a message of the type shown, or an `error`.
+
+| Message | Answer |
+|---|---|
+| `{"type": "settings"}` | `settings`: all settings but the keys |
+| `{"type": "settings", "settings": {"speak": true}}` | Changes the settings named and no others, saves them, and answers with `settings`. If one is wrong, nothing changes |
+| `{"type": "sessions"}` | `sessions`: the saved ones, last used first |
+| `{"type": "open", "id": "…"}` | None. Opens a saved session, paused: send `resume` to go on. `session` in `status` changes once it is open; if it can't be opened, the log says why. If another Cube has it open, that one lets it go, and the command it runs there stops |
+| `{"type": "rename", "id": "…", "title": "Invoices"}` | None |
+| `{"type": "delete", "id": "…", "keep": true}` | `deleted`. There is no undo, so ask the user first. With `keep`, files that its shell commands left are moved to the folder in `kept`, else they go too. Deleting the open session starts a new one |
+| `{"type": "history"}` | `history`: the open session's log, with what was said before it was opened here |
+| `{"type": "permissions"}` | `permissions`: what Cube can reach on this desktop |
+
+```json
+{"type": "settings", "version": 2,
+ "settings": {"endpoint": "https://api.example.com/v1", "models": {"https://api.example.com/v1": "some-model"}, "speak": true, "…": "…"},
+ "keys": ["https://api.example.com/v1"], "speech_key": false,
+ "in_use": {"endpoint": "https://api.example.com/v1", "model": "some-model", "key": "settings"},
+ "missing": null,
+ "endpoints": ["http://localhost:8080/v1", "https://api.example.com/v1"]}
+```
+
+The names in `settings` are those in Cube's `config.json`. **Keys go in but never come out**: `keys` lists the endpoints that have one saved, and `speech_key` says whether there is one. `in_use.key` is `settings`, `environment`, `not_needed` (an endpoint on this computer) or `missing`. `missing` says why Cube can't start yet, or is null.
+
+A change is a [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396): objects are merged, lists are replaced whole, and `null` puts a setting back to its default. To set up an endpoint in one go:
+
+```json
+{"type": "settings", "settings": {
+  "endpoint": "https://api.example.com/v1",
+  "api_keys": {"https://api.example.com/v1": "sk-…"},
+  "models": {"https://api.example.com/v1": "some-model"}}}
+```
+
+The log says which settings an app changed. `yolo`, `shell_access` and `security` decide what Cube may do and see, so change them only when the user asks for it.
+
+```json
+{"type": "sessions", "sessions": [
+ {"id": "20261229-140150-4242-0", "title": "skip the tutorial", "used": 1798552935000, "bytes": 48213, "files": 0,
+  "open": true, "elsewhere": false, "runs": null}]}
+{"type": "history", "session": "20261229-140150-4242-0", "next": 119, "entries": [
+ {"type": "log", "seq": 118, "at": 1798552935000, "clock": "14:02:15", "kind": "reply", "text": "…", "spoken": "…"}]}
+{"type": "deleted", "id": "20261229-140150-4242-0", "kept": null}
+{"type": "permissions", "ready": false, "accessibility": true, "screen": false, "input": true, "fix": null}
+```
+
+`used` and `at` are milliseconds since 1970. `files` counts what the session's shell commands left. `elsewhere` is true while another Cube has the session open, and `runs` is the command it runs there. `history` has at most the newest 500 entries. Those from `next` on come as `log` lines; if one with a lower `seq` comes after it, you have it already. `fix` is a command that makes screen capture work better (Linux), or null.
 
 What `hello` does:
 

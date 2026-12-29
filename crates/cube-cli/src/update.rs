@@ -303,9 +303,22 @@ impl Release {
     }
 }
 
+/// Whether `exe` is part of a Mac app: its signature covers every file in it,
+/// so changing one breaks the app. Its own updates bring the new cube.
+fn in_an_app(exe: &Path) -> bool {
+    cfg!(target_os = "macos") && in_a_bundle(exe)
+}
+
+fn in_a_bundle(exe: &Path) -> bool {
+    exe.ancestors().any(|d| d.ends_with("Contents") && d.parent().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("app")))
+}
+
 /// Download, check and install `r`, returning the cube it replaced.
 fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
     let target = cube_dirs::exe()?;
+    if in_an_app(&target) {
+        return Err(PART_OF_AN_APP.into());
+    }
     let dir = target.parent().ok_or_else(|| format!("{} has no folder", target.display()))?.to_path_buf();
     let lock = Lock::take()?;
     // Another Cube may have installed this one, or a newer one, since this one started.
@@ -351,6 +364,8 @@ fn install(http: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
     commit(staged)?;
     Ok(target)
 }
+
+const PART_OF_AN_APP: &str = "This cube is part of an app. Update the app instead.";
 
 /// Tells a restarted Cube the version it was updated from.
 const UPDATED_FROM: &str = "CUBE_UPDATED_FROM";
@@ -405,6 +420,9 @@ pub fn command(check_only: bool) -> Result<(), String> {
     if numbers(current).is_none() {
         return Err("Cube was built from source. To update it, run: git pull && cargo install --path crates/cube-cli".into());
     }
+    if in_an_app(&cube_dirs::exe()?) {
+        return Err(PART_OF_AN_APP.into());
+    }
     tidy();
     let (tag, ready) = latest(&agent(Some(ASK)))?;
     if numbers(&tag).is_none() {
@@ -433,7 +451,7 @@ pub fn command(check_only: bool) -> Result<(), String> {
 /// the receiver; a check that fails (offline) goes to the log only.
 pub fn check() -> mpsc::Receiver<Release> {
     let (tx, rx) = mpsc::channel();
-    if numbers(version()).is_none() || !cube_core::config::Config::load().check_updates {
+    if numbers(version()).is_none() || cube_dirs::exe().is_ok_and(|exe| in_an_app(&exe)) || !cube_core::config::Config::load().check_updates {
         return rx;
     }
     std::thread::spawn(move || {
@@ -463,6 +481,14 @@ mod tests {
         assert!(!newer("v1.1.0-rc1", "v1.0.0"), "pre-releases aren't offered");
         assert!(!newer("v1.0.0", "v1.0") && !newer("v1.0", "v1.0.0"), "the same release");
         assert!(newer("v1.0.1+build2", "v1.0.0") && !newer("v1.0.0+build2", "v1.0.0"));
+    }
+
+    #[test]
+    fn knows_a_cube_inside_a_mac_app() {
+        assert!(in_a_bundle(Path::new("/Applications/Chat.app/Contents/MacOS/cube")));
+        assert!(in_a_bundle(Path::new("/Applications/Chat.app/Contents/Resources/bin/cube")));
+        assert!(!in_a_bundle(Path::new("/Users/z/.cargo/bin/cube")));
+        assert!(!in_a_bundle(Path::new("/Users/z/my.app/cube")));
     }
 
     #[test]

@@ -27,6 +27,7 @@ mod project;
 // Windows can't make a command go through it.
 #[cfg_attr(windows, allow(dead_code))]
 mod proxy;
+pub mod reach;
 mod repeats;
 #[cfg(all(test, unix))]
 mod sandbox_tests;

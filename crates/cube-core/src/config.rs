@@ -540,6 +540,92 @@ impl Config {
         write(path, &Self::deserialize(all).map_err(|e| e.to_string())?)
     }
 
+    /// These settings with what changed from `before` to `after`, and all else as it is.
+    pub fn with_changes(&self, before: &Self, after: &Self) -> Self {
+        if self == before {
+            return after.clone();
+        }
+        let json = |c: &Self| serde_json::to_value(c).expect("settings are plain data");
+        let mut all = json(self);
+        carry(&json(before), &json(after), &mut all);
+        Self::deserialize(all).unwrap_or_else(|_| after.clone())
+    }
+
+    /// For apps: all but the keys, which never leave Cube.
+    pub fn without_keys(&self) -> Value {
+        let mut all = serde_json::to_value(self).expect("settings are plain data");
+        if let Value::Object(o) = &mut all {
+            KEYS.iter().for_each(|k| _ = o.remove(*k));
+        }
+        all
+    }
+
+    /// These settings with an app's `change`: the fields to change, at any
+    /// depth, with null for one to put back to its default (or, in a map, to
+    /// forget). Err: what is wrong with it, without what it says: that can be a key.
+    pub fn changed_by(&self, change: &Value) -> Result<Self, String> {
+        let Value::Object(fields) = change else { return Err("needs \"settings\": an object with the settings to change".into()) };
+        let mut all = serde_json::to_value(self).expect("settings are plain data");
+        for (name, to) in fields {
+            if all.get(name).is_none() {
+                return Err(format!("there is no setting {name:?}"));
+            }
+            let one = serde_json::json!({ name: to });
+            // One at a time, so the error can name it.
+            merge(&mut all, &one);
+            Self::deserialize(&all).map_err(|e| if KEYS.contains(&name.as_str()) { format!("{name} isn't what Cube expects") } else { format!("{name}: {e}") })?;
+        }
+        let mut c = Self::deserialize(&all).map_err(|e| e.to_string())?;
+        c.settings_only = self.settings_only;
+        // Left out where nothing is set, as from the TUI.
+        for all in [&mut c.api_keys, &mut c.models, &mut c.agent_models] {
+            all.retain(|_, v| !v.trim().is_empty());
+        }
+        for (name, on) in c.tools.clone() {
+            if !TOOLS.iter().any(|t| t.0 == name) {
+                return Err(format!("tools: there is no tool {name:?}"));
+            }
+            c.set_tool(&name, on);
+        }
+        if c.tools_on().is_empty() {
+            return Err("tools: keep at least one on. With none, Cube can't answer a look".into());
+        }
+        for (id, action) in c.security.clone() {
+            if !crate::security::BUILTIN.iter().any(|b| b.id == id) {
+                return Err(format!("security: there is no rule {id:?}"));
+            }
+            c.set_builtin_action(&id, action);
+        }
+        for r in &c.security_rules {
+            let wrong = crate::security::pattern_error(&r.pattern).or_else(|| Some(&r.until).filter(|u| !u.is_empty()).and_then(|u| crate::security::pattern_error(u)));
+            if let Some(e) = wrong {
+                return Err(format!("security_rules: {:?}: {e}", r.name));
+            }
+        }
+        // In the file, what can't be read counts as Block. Here it can be refused.
+        if !c.shell_access.notes.is_empty() {
+            return Err("shell_access: write, read, network, desktop and env must each be block, ask or allow".into());
+        }
+        if !c.shell_also.notes.is_empty() {
+            return Err("shell_also: write, read, hosts and env must each be a list of strings".into());
+        }
+        for o in c.request_options.values().chain(c.agent_options.values()).flat_map(BTreeMap::values) {
+            if let Some(k) = o.extra.keys().find(|k| cube_llm::options::RESERVED.contains(&k.as_str())) {
+                return Err(format!("{k:?} carries the conversation and can't be set in a request's extra fields"));
+            }
+            if o.context.is_some_and(|n| n < LEAST_CONTEXT) {
+                return Err(format!("context must be at least {LEAST_CONTEXT} tokens"));
+            }
+        }
+        for (name, n, most) in [("quiet_secs", c.quiet_secs, HOUR), ("min_look_secs", c.min_look_secs, HOUR), ("busy_look_secs", c.busy_look_secs, HOUR), ("budget_per_hour", c.budget_per_hour, 1e6)] {
+            if !(0.0..=most).contains(&n) {
+                return Err(format!("{name} must be from 0 to {most}"));
+            }
+        }
+        Role::ALL.iter().for_each(|&r| c.keep_endpoint(r));
+        Ok(c)
+    }
+
     /// Whether the always-on tool `name` is on.
     pub fn tool_on(&self, name: &str) -> bool {
         self.tools.get(name).copied().unwrap_or_else(|| TOOLS.iter().any(|&(t, on)| t == name && on))
@@ -603,6 +689,29 @@ fn debug_mode(asked: Option<&str>, release: bool) -> bool {
     match asked {
         None | Some("") => !release,
         Some(v) => v != "0",
+    }
+}
+
+/// The settings that hold keys.
+const KEYS: [&str; 2] = ["api_keys", "speech_key"];
+
+/// The longest wait an app can set, in seconds, and the smallest context, in tokens.
+const HOUR: f64 = 3600.0;
+const LEAST_CONTEXT: u64 = 8000;
+
+/// Make `change` in `to` as JSON Merge Patch (RFC 7396) does: null removes.
+fn merge(to: &mut Value, change: &Value) {
+    let Value::Object(fields) = change else { return to.clone_from(change) };
+    if !to.is_object() {
+        *to = Value::Object(Default::default());
+    }
+    let Value::Object(all) = to else { return };
+    for (k, v) in fields {
+        if v.is_null() {
+            all.remove(k);
+        } else {
+            merge(all.entry(k).or_insert(Value::Null), v);
+        }
     }
 }
 
@@ -770,6 +879,61 @@ mod tests {
         let some = !crate::access::all_limited();
         assert_eq!(asks(b"{}"), some);
         assert!(!asks(br#"{"ask_commands": false}"#));
+    }
+
+    #[test]
+    fn an_app_changes_only_what_it_names() {
+        use serde_json::json;
+        let mut c = Config::default();
+        c.set_key(Role::Cube, "sk-old");
+        c.set_model(Role::Cube, "one");
+        let e = c.endpoint();
+        let to = c.changed_by(&json!({"speak": true, "models": {&e: "two"}, "tools": {"shell": true, "ask": true}, "added_endpoints": ["https://b.example/v1"]})).unwrap();
+        assert!(to.speak && to.model() == "two" && to.tool_on(crate::tools::NAME) && to.api_key().0 == "sk-old");
+        assert!(!to.tools.contains_key("ask"), "on by default: not kept");
+        // Null puts back the default, and forgets a key.
+        let to = to.changed_by(&json!({"speak": null, "api_keys": {&e: null}, "endpoint": "https://a.example/v1"})).unwrap();
+        assert!(!to.speak && to.api_keys.is_empty());
+        assert_eq!(to.added_endpoints, ["https://b.example/v1", "https://a.example/v1"], "one it typed is kept to step through");
+    }
+
+    #[test]
+    fn an_app_hears_what_is_wrong_and_no_key() {
+        use serde_json::json;
+        let c = Config::default();
+        for (change, says) in [
+            (json!([1]), "needs \"settings\""),
+            (json!({"speek": true}), "no setting \"speek\""),
+            (json!({"speak": "yes"}), "speak: "),
+            (json!({"quiet_secs": -1}), "quiet_secs must be"),
+            (json!({"busy_look_secs": 1e300}), "busy_look_secs must be"),
+            (json!({"capture_scope": "everything"}), "capture_scope: "),
+            (json!({"tools": {"hammer": true}}), "no tool \"hammer\""),
+            (json!({"tools": {"computer": false, "ask": false, "idle": false}}), "keep at least one on"),
+            (json!({"shell_access": {"read": "maybe"}}), "block, ask or allow"),
+            (json!({"shell_also": {"hosts": "a.org"}}), "list of strings"),
+            (json!({"security": {"nothing": "off"}}), "no rule \"nothing\""),
+            (json!({"security_rules": [{"name": "Bad", "pattern": "("}]}), "\"Bad\""),
+            (json!({"request_options": {"e": {"m": {"extra": {"messages": []}}}}}), "\"messages\""),
+            (json!({"request_options": {"e": {"m": {"context": 10}}}}), "context must be"),
+        ] {
+            let e = c.changed_by(&change).unwrap_err();
+            assert!(e.contains(says), "{change}: {e}");
+        }
+        for change in [json!({"api_keys": "sk-secret"}), json!({"api_keys": {"e": ["sk-secret"]}}), json!({"speech_key": {"sk-secret": 1}})] {
+            let e = c.changed_by(&change).unwrap_err();
+            assert!(!e.contains("secret"), "{e}");
+        }
+        let c = c.changed_by(&json!({"api_keys": {"https://a.example/v1": "sk-secret"}, "speech_key": "sk-secret"})).unwrap();
+        assert!(!c.without_keys().to_string().contains("secret"));
+    }
+
+    #[test]
+    fn changes_from_two_sides_both_stay() {
+        let was = Config::default();
+        let (app, mine) = (Config { speak: true, ..was.clone() }, Config { yolo: true, ..was.clone() });
+        let both = app.with_changes(&was, &mine);
+        assert!(both.speak && both.yolo);
     }
 
     #[test]
