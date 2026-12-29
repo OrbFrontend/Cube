@@ -14,6 +14,7 @@
 //! A call that can't work is stopped while the model writes it
 //! (`Tools::doomed`), not once it is whole.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use crate::access::{self, Access, Level, Need, Privilege};
 use crate::ambient::ApprovalScope;
 use crate::diff::{FileDiff, Room, State, What};
 use crate::files::Files;
-use crate::tools::{Ask, GRANTED, NAME as SHELL, Tools, VIEW, visible_path, why};
+use crate::tools::{Ask, GRANTED, NAME as SHELL, Tools, visible_path, why};
 
 /// The tool's name, as the model calls it. It comes with the shell and isn't a
 /// setting: a command could do the same.
@@ -81,6 +82,35 @@ struct Target {
     extra: Vec<Need>,
 }
 
+/// What a call that is still written met so far, so that each `old` is looked
+/// for once and the file isn't read for each.
+#[derive(Default)]
+struct Met {
+    /// The file it names, and its text (`decoded`) as last read.
+    path: String,
+    file: Option<(String, bool)>,
+    /// The `old`s that are in that text.
+    fit: HashSet<String>,
+}
+
+impl Met {
+    /// An error if one of `olds` can't be replaced in the text.
+    fn misses(&mut self, olds: &[&str]) -> Result<(), String> {
+        let Some((text, utf8)) = &self.file else { return Ok(()) };
+        for (n, old) in olds.iter().enumerate() {
+            if self.fit.contains(*old) {
+                continue;
+            }
+            if !utf8 && !old.is_ascii() {
+                return Err(not_utf8());
+            }
+            written_as(text, old).ok_or_else(|| missing(text, old, n, olds.len()))?;
+            self.fit.insert(old.to_string());
+        }
+        Ok(())
+    }
+}
+
 /// One change of a file at a time, for all agents of this Cube: between
 /// reading it and writing it nobody else's is lost.
 static WRITING: Mutex<()> = Mutex::new(());
@@ -126,33 +156,36 @@ impl Tools {
     /// Tells of a call the model still writes whether it can't work any more,
     /// by where commands start and what they may do now.
     pub(crate) fn doomed(&self) -> cube_llm::Doomed {
-        let now = Mutex::new(self.as_now());
-        Arc::new(move |calls| {
-            let Some(((_, args), before)) = calls.split_last().filter(|((name, _), _)| name == EDIT) else { return false };
+        let now = Mutex::new((self.as_now(), Met::default()));
+        Arc::new(move |name, args, begun| {
             let mut now = now.lock().unwrap_or_else(|e| e.into_inner());
-            let file = |args: &Value| args["path"].as_str().map(|p| resolved(&now.path_of(p)).to_string_lossy().to_lowercase());
-            // The calls before it run first: none may change what it meets.
-            let stays = |(name, other): &(String, Value)| name == VIEW || name == EDIT && file(other) != file(args);
-            before.iter().all(stays) && now.misfit(args).is_some()
+            let (tools, met) = &mut *now;
+            name == EDIT && tools.misfit(args, begun == Some("text"), met).is_some()
         })
     }
 
-    /// Why a call that ends before its last `with`, or where `text` begins,
-    /// can't work however it goes on. Not whether `old` is there more than
-    /// once, since `all` may still come. Nor anything of a file that is closed:
-    /// what is wrong with the edit says what is in it.
-    fn misfit(&mut self, args: &Value) -> Option<String> {
+    /// Why a call that ends before its last `with`, or where the text of a new
+    /// file begins (`creates`), can't work however it goes on. Not whether
+    /// `old` is there more than once, since `all` may still come. Nor anything
+    /// of a file that is closed: what is wrong with the edit says what is in it.
+    fn misfit(&mut self, args: &Value, creates: bool, met: &mut Met) -> Option<String> {
         let named = args["path"].as_str().filter(|p| !p.trim().is_empty())?;
         let edits = args["replace"].as_array().map(Vec::as_slice).unwrap_or_default();
         let olds = edits.iter().map(|e| e["old"].as_str().filter(|o| !o.is_empty())).collect::<Option<Vec<_>>>()?;
         let half = match edits.last() {
             Some(e) => !e["with"].is_string(),
-            None => args.get("text").is_some_and(Value::is_null) && args["replace"].is_null(),
+            None => creates && args["replace"].is_null(),
         };
         if !half {
             return None;
         }
-        let mut fits = || {
+        if met.path != named {
+            *met = Met { path: named.into(), ..Met::default() };
+        }
+        if !olds.is_empty() && met.file.is_some() && met.misses(&olds).is_ok() {
+            return None;
+        }
+        let mut fits = || -> Result<(), String> {
             let path = self.path_of(named);
             self.make_workdir()?;
             let plan = self.access.plan(&[], &self.workdir)?;
@@ -161,23 +194,26 @@ impl Tools {
             if olds.is_empty() || !extra.is_empty() {
                 return Ok(());
             }
-            let old = read(&at, plan.as_ref())?;
-            let (text, utf8) = decoded(&old)?;
-            if !utf8 && !olds.iter().all(|o| o.is_ascii()) {
-                return Err(not_utf8());
-            }
-            olds.iter().enumerate().try_for_each(|(n, from)| written_as(&text, from).map(drop).ok_or_else(|| missing(&text, from, n, olds.len())))
+            // As it is now: it may have changed since the `old` before.
+            met.file = Some(decoded(&read(&at, plan.as_ref())?)?);
+            met.fit.clear();
+            met.misses(&olds)
         };
-        let why: String = fits().err()?;
+        let why = fits().err()?;
         Some(format!("{why}. The call was read only up to there: write all of it again"))
     }
 
     /// None: approval didn't come through.
     fn try_edit(&mut self, args: &Value, ask: &Ask) -> Result<Option<(String, Files)>, String> {
-        if let Some(why) = self.misfit(args) {
-            return Err(why);
-        }
-        let (named, change) = read_args(args)?;
+        let (named, change) = match read_args(args) {
+            Ok(whole) => whole,
+            // It may have been stopped as `doomed`: then this is why, unless
+            // the file changed since.
+            Err(why) => {
+                let creates = args.get("text").is_some_and(Value::is_null);
+                return Err(self.misfit(args, creates, &mut Met::default()).unwrap_or_else(|| format!("{why}. Write all of the call again")));
+            }
+        };
         let path = self.path_of(named);
         self.make_workdir()?;
         let plan = self.access.plan(&[], &self.workdir)?;
@@ -494,35 +530,68 @@ mod tests {
         let mut access = Access { asks_each: false, ..Access::default() };
         Privilege::ALL.into_iter().for_each(|p| access.levels.set(p, Level::Allow));
         let mut t = Tools::later(dir.to_path_buf(), true).with(access);
-        let call = |args: Value| (EDIT.to_string(), args);
-        let half = |file: &str, old: &str| call(json!({"path": file, "replace": [{"old": "two", "with": "2"}, {"old": old, "with": null}]}));
-        for (args, why) in [
-            (half("a", "three").1, "edit 2: `old` isn't in the file"),
-            (half("b", "one").1, "there is no file"),
-            (json!({"path": "a", "text": null}), "there already"),
+        let half = |file: &str, old: &str| json!({"path": file, "replace": [{"old": "two", "with": "2"}, {"old": old}]});
+        let begun = Some("text");
+        for (args, begun, why) in [
+            (half("a", "three"), None, "edit 2: `old` isn't in the file"),
+            (half("b", "one"), None, "there is no file"),
+            (json!({"path": "a", "text": null}), begun, "there already"),
         ] {
-            assert!(t.doomed()(&[call(args.clone())]), "{args}");
+            assert!(t.doomed()(EDIT, &args, begun) && !t.doomed()(SHELL, &args, begun), "{args}");
             let done = t.edit(&args, &|_, _| panic!("it asks"));
             assert!(done.files.is_none() && done.summary.contains(why) && done.summary.contains("write all of it again"), "{}", done.summary);
         }
-        for args in [
-            half("a", "one\ntwo").1,
+        for (args, begun) in [
+            (half("a", "one\ntwo"), None),
             // More than once, but `all` may follow.
-            half("a", "one").1,
-            json!({"path": "a", "replace": [{"old": null}]}),
-            // Null in full, beside what is replaced.
-            json!({"path": "a", "replace": [{"old": "two", "with": "2"}], "text": null}),
-            json!({"path": "b", "text": null}),
-            json!({"replace": [{"old": "three"}]}),
+            (half("a", "one"), None),
+            (json!({"path": "a", "replace": [{"old": "two", "with": "2"}], "text": null}), begun),
+            (json!({"path": "b", "text": null}), begun),
+            // The list is written as a text.
+            (json!({"path": "a", "replace": null}), Some("replace")),
+            (json!({"replace": [{"old": "three"}]}), None),
         ] {
-            assert!(!t.doomed()(&[call(args.clone())]), "{args}");
-        }
-        // The calls before it run first, and may make it work.
-        let last = half("a", "three");
-        for (before, stops) in [(half("a", "one"), false), ((SHELL.to_string(), json!({})), false), (half("b", "one"), true), ((VIEW.to_string(), json!({"path": "a"})), true)] {
-            assert_eq!(t.doomed()(&[before.clone(), last.clone()]), stops, "{before:?}");
+            assert!(!t.doomed()(EDIT, &args, begun), "{args}");
         }
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"one\r\ntwo\r\none\r\n");
+
+        // Null in full comes before what is replaced, and the call works.
+        let mut args = json!({"text": null, "path": "a"});
+        assert!(!t.doomed()(EDIT, &args, None), "no text began");
+        args["replace"] = json!([{"old": "two"}]);
+        assert!(!t.doomed()(EDIT, &args, None));
+        args["replace"][0]["with"] = "2".into();
+        assert!(t.edit(&args, &|_, _| panic!("it asks")).files.is_some());
+    }
+
+    /// What was found before isn't looked for again, and nothing is stopped
+    /// for what the file was: it is read again first, and when the call runs.
+    #[test]
+    fn a_file_that_changes_while_the_call_is_written() {
+        let dir = crate::testing::Temp::new("edit-changes");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let file = dir.join("a");
+        std::fs::write(&file, "one two").unwrap();
+        let mut access = Access { asks_each: false, ..Access::default() };
+        Privilege::ALL.into_iter().for_each(|p| access.levels.set(p, Level::Allow));
+        let mut t = Tools::later(dir.to_path_buf(), true).with(access);
+        let doomed = t.doomed();
+        let one = json!({"path": "a", "replace": [{"old": "one"}]});
+        let three = json!({"path": "a", "replace": [{"old": "one", "with": "1"}, {"old": "three"}]});
+        assert!(!doomed(EDIT, &one, None));
+        std::fs::write(&file, "one three").unwrap();
+        assert!(!doomed(EDIT, &three, None), "it is there now");
+        std::fs::write(&file, "one").unwrap();
+        assert!(!doomed(EDIT, &three, None), "as it was read");
+        let four = json!({"path": "a", "replace": [{"old": "four"}]});
+        assert!(doomed(EDIT, &four, None), "another reply, asked for again");
+        // Stopped, and then it would fit: the half that is there never runs.
+        std::fs::write(&file, "four").unwrap();
+        let done = t.edit(&four, &|_, _| panic!("it asks"));
+        assert!(done.files.is_none() && done.summary.contains("Write all of the call again"), "{}", done.summary);
+        // Whole, it is checked against the file as it is.
+        let whole = json!({"path": "a", "replace": [{"old": "one", "with": "1"}]});
+        assert!(t.edit(&whole, &|_, _| panic!("it asks")).summary.contains("isn't in the file"));
     }
 
     #[test]

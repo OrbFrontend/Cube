@@ -66,7 +66,7 @@ use serde_json::{Value, json};
 
 use crate::access::{self, Access, Level, Need, Privilege};
 use crate::ambient::{ApprovalScope, NEXT_FOLDER};
-use crate::changes::Effect;
+use crate::changes::{self, Effect};
 use crate::files::Files;
 use crate::proxy::Gate;
 use crate::secrets::Secret;
@@ -79,6 +79,8 @@ pub struct Tools {
     folder: PathBuf,
     /// A command has run, so the model counts on `folder`.
     used: bool,
+    /// It was told of another one (`take_moved`).
+    moved: bool,
     /// What they may do, and what you allowed.
     pub access: Access,
     /// The commands before had a `/tmp` of their own.
@@ -278,12 +280,12 @@ impl Tools {
     /// The same, but the working directory is made by the first command.
     pub(crate) fn later(workdir: PathBuf, session_approved: bool) -> Self {
         let access = Access { granted: Arc::new(AtomicBool::new(session_approved)), ..Access::default() };
-        Self { folder: workdir.clone(), workdir, used: false, access, own_tmp: false, saved: Saved::default() }
+        Self { folder: workdir.clone(), workdir, used: false, moved: false, access, own_tmp: false, saved: Saved::default() }
     }
 
     /// The same folders and access, for a look at what a call would meet.
     pub(crate) fn as_now(&self) -> Self {
-        Self { workdir: self.workdir.clone(), folder: self.folder.clone(), used: self.used, access: self.access.clone(), own_tmp: self.own_tmp, saved: Saved::default() }
+        Self { workdir: self.workdir.clone(), folder: self.folder.clone(), used: self.used, moved: false, access: self.access.clone(), own_tmp: self.own_tmp, saved: Saved::default() }
     }
 
     /// Commands may do what `access` says.
@@ -333,6 +335,12 @@ impl Tools {
         self.folder = folder;
     }
 
+    /// Whether the model was told that the next command starts in another
+    /// folder. Once.
+    pub(crate) fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
+    }
+
     /// A command ended in `folder`, or None when it couldn't say. What the
     /// model should know about where the next one starts.
     fn follow(&mut self, folder: Option<PathBuf>) -> Option<String> {
@@ -340,7 +348,7 @@ impl Tools {
         match folder {
             Some(f) if f == self.folder => None,
             Some(f) => {
-                self.folder = f;
+                (self.folder, self.moved) = (f, true);
                 Some(format!("{NEXT_FOLDER} {}", self.folder.display()))
             }
             None => Some(format!("{NEXT_FOLDER} {}: this one ended without saying where it was", self.folder.display())),
@@ -365,9 +373,9 @@ impl Tools {
         // Not run elsewhere instead: a relative path means another file there.
         if !enter(base.as_ref(), &self.folder) && (needs.is_empty() || !can_enter(&self.folder)) {
             let gone = std::mem::replace(&mut self.folder, self.workdir.clone());
-            self.used = true;
+            (self.used, self.moved) = (true, true);
             let how = if can_enter(&gone) { "closed to commands" } else { "gone" };
-            let why = format!("Not run: the working directory, {}, is {how}. The next command starts in {}", gone.display(), self.folder.display());
+            let why = format!("Not run: the working directory, {}, is {how}. {NEXT_FOLDER} {}", gone.display(), self.folder.display());
             return Err(not_run(&format!("its working directory is {how}"), why));
         }
         let mut note = unknown_args(args);
@@ -631,8 +639,9 @@ impl Ready {
         (summary, r)
     }
 
-    /// What came of the command, with where it ended and the files it touched.
-    fn ended(&self, cmd: &str, mut ran: Ran) -> Ran {
+    /// What came of the command that began at `from`, with where it ended and
+    /// the files it touched.
+    fn ended(&self, cmd: &str, from: u64, mut ran: Ran) -> Ran {
         // It may have been removed while the shell was in it, or be closed to
         // the next command.
         let at = told(&self.told).map(|f| {
@@ -652,8 +661,10 @@ impl Ready {
             // The other agents' work dirs too.
             let session = self.told.parent().and_then(access::session_of);
             let ours = |p: &Path| temporary(p) || session.as_ref().is_some_and(|s| p.starts_with(s));
-            let known = ran.touched.as_ref().and_then(|t| Effect::of(t.as_ref().ok()?, &ours));
-            ran.effect = known.unwrap_or_else(|| Effect::held_to(self.plan.as_deref(), &ours));
+            // Following it misses some: permissions, and what it had others do.
+            let seen = ran.touched.as_ref().and_then(|t| t.as_ref().ok()).is_some_and(|t| changes::changed(t, &ours));
+            let connected = self.gate.as_ref().is_some_and(|g| g.used());
+            ran.effect = if seen { Effect::Changed } else { Effect::held_to(self.plan.as_deref(), connected, from, &ours) };
         }
         if let Some(touched) = ran.touched.take() {
             // Not the command's own: the note it left for Cube.
@@ -744,6 +755,7 @@ impl Ready {
     }
 
     fn run_shell(&self, cmd: &str, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
+        let from = crate::clock::now_ms();
         let told = telling(cmd, &self.told);
         #[cfg(unix)]
         let ran = {
@@ -762,7 +774,7 @@ impl Ready {
         #[cfg(windows)]
         let ran = platform::shell::run(with.as_ref().or(self.plan.as_deref()), &told, &self.folder, Duration::from_secs_f64(timeout), halt)
             .map(|o| Ran::new(o.code.map(|c| format!("exit {c}")), timeout, o.halted, o.stdout, o.stderr));
-        ran.map_or_else(|e| Ran::said(format!("Not run: {e}")), |ran| self.ended(cmd, ran))
+        ran.map_or_else(|e| Ran::said(format!("Not run: {e}")), |ran| self.ended(cmd, from, ran))
     }
 
     /// The shell running `cmd`, not yet started.
@@ -1070,7 +1082,7 @@ pub struct Ran {
     touched: Option<Result<Touched, String>>,
     /// The files it read and changed, for you: the model isn't shown them.
     pub files: Option<Files>,
-    /// Whether it changed any.
+    /// Whether it changed any, or anything else.
     pub(crate) effect: Effect,
     /// The whole command, for you, when the log summary cuts it.
     pub command: Option<String>,

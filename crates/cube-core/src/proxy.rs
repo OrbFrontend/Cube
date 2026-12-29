@@ -44,6 +44,8 @@ pub(crate) struct Gate {
     /// One question at a time.
     asking: Mutex<()>,
     waited: Mutex<Waited>,
+    /// It was let through to a host, whatever came of that.
+    used: AtomicBool,
     over: AtomicBool,
     /// The connections open now, to end with the command.
     servers: Mutex<BTreeMap<u64, TcpStream>>,
@@ -136,6 +138,11 @@ impl Gate {
         w.before + w.since.map_or(Duration::ZERO, |s| s.elapsed())
     }
 
+    /// Whether the command may have sent something.
+    pub(crate) fn used(&self) -> bool {
+        self.used.load(Ordering::SeqCst)
+    }
+
     /// The hosts it was refused, and whether that was your answer.
     pub(crate) fn refused(&self) -> (Vec<String>, bool) {
         (lock(&self.decided).iter().filter(|(_, ok)| !**ok).map(|(h, _)| h.clone()).collect(), self.ask.is_some())
@@ -226,6 +233,7 @@ impl Gate {
         if !self.allows(&r.host) {
             return Err(("403 Forbidden", format!("the sandbox has no access to {}", r.host)));
         }
+        self.used.store(true, Ordering::SeqCst);
         let mut server = connect(&r.host, r.port).map_err(|e| {
             let why = explain(e, cube_http::proxy_to(&format!("https://{}", r.host)).is_some());
             self.note(&why);

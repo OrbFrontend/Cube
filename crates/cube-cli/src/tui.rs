@@ -3817,7 +3817,8 @@ impl App {
         let (badge, color, _) = state_shown(&s.shown_state());
         let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
         let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
-        let right = if s.cost_unknown { format!("{model}  spend unknown ") } else { format!("{model}  ${:.3}{budget} past hour ", s.spent_hour) };
+        let more = if s.spent_partial { "+" } else { "" };
+        let right = if s.cost_unknown { format!("{model}  spend unknown ") } else { format!("{model}  ${:.3}{more}{budget} past hour ", s.spent_hour) };
         let state = |text, color| Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(color).bold());
         let mut spans = vec![
             Span::styled(" Cube ", Style::new().bold()),
@@ -5305,6 +5306,14 @@ mod tests {
     fn shows(out: &str, parts: &[&str], not: &[&str]) {
         parts.iter().for_each(|p| assert!(out.contains(p), "no {p:?} in\n{out}"));
         not.iter().for_each(|p| assert!(!out.contains(p), "{p:?} in\n{out}"));
+    }
+
+    #[test]
+    fn spend_says_when_there_was_more() {
+        let a = app(Screen::Home);
+        shows(&sized(&a, 120, 20), &["$0.004 / $0.50 past hour"], &[]);
+        a.cube.shared.lock().spent_partial = true;
+        shows(&sized(&a, 120, 20), &["$0.004+ / $0.50 past hour"], &["spend unknown"]);
     }
 
     #[test]

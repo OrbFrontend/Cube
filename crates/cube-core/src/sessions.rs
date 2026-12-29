@@ -1202,6 +1202,7 @@ pub(crate) struct AgentState {
     pub images: u32,
     pub cost: f64,
     /// What it changed that the main agent has yet to hear of.
+    #[serde(deserialize_with = "Effect::read")]
     pub effect: Effect,
 }
 

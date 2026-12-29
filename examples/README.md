@@ -37,7 +37,7 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "state": "watching", "detail": null,
  "front": "Safari (Inbox)", "target": "Safari", "note": "",
  "model": "anthropic/claude-haiku-5.5",
- "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false,
+ "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false, "spent_partial": false,
  "looks": 14, "commands": 3, "action_batches": 2,
  "background": null, "agents": [], "computer": null,
  "approval": null,
@@ -46,6 +46,8 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "voice": {"hearing": "off", "speaking": false},
  "character": null}
 ```
+
+When `spent_partial` is true, `spent_hour` is a lower bound because Cube stopped a reply before its cost was reported.
 
 | `state` | `detail` | Meaning |
 |---|---|---|

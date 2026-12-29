@@ -212,10 +212,10 @@ fn nudge(reply: &ToolCall, ask: &str) -> String {
 /// A stop flag's test, as `with_halt` takes it.
 type Halt = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Whether the last of these calls, by name and arguments, can't work whatever
-/// the model still writes of it. A text it has only begun is null. As
-/// `Client::stop_doomed` takes it.
-pub type Doomed = Arc<dyn Fn(&[(String, Value)]) -> bool + Send + Sync>;
+/// Whether a call, by name and arguments so far, can't work whatever the model
+/// still writes of it. Of the arguments that are texts, the one it has only
+/// begun is null, and named last. As `Client::stop_doomed` takes it.
+pub type Doomed = Arc<dyn Fn(&str, &Value, Option<&str>) -> bool + Send + Sync>;
 
 /// Who hears the reasoning of a tool call, as `with_thoughts` takes it.
 type Thoughts = Arc<dyn Fn(Option<&str>) + Send + Sync>;
@@ -328,8 +328,9 @@ pub struct ToolCall {
     /// The reply reached its length limit in this first call, or in its words:
     /// the arguments are missing or incomplete, so the call must not run.
     pub cut_off: bool,
-    /// Cube ended the reply in its last call, which couldn't work (`Doomed`).
-    /// What it cost is unknown then, also where the provider tells.
+    /// Cube ended the reply in its only call, which couldn't work (`Doomed`).
+    /// What it cost is unknown then, also where the provider tells: `cost` has
+    /// at most that of the reply before it.
     pub stopped: bool,
 }
 
@@ -466,8 +467,9 @@ impl Client {
         self
     }
 
-    /// End the replies to come in a call that is `doomed`, asked while it is
-    /// written, on another thread. The call is there as far as it was read.
+    /// End the replies to come in their first call if it is `doomed`, asked
+    /// while it is written, on another thread. The call is there as far as it
+    /// was read.
     pub fn stop_doomed(&mut self, doomed: Option<Doomed>) {
         self.doomed = doomed;
     }
@@ -917,8 +919,12 @@ impl Client {
             stopped = stream::was_stopped(&v);
             let second;
             (called, second) = parse(&v, protocol)?;
-            // A reply that was stopped never got to say what it cost.
-            let cost = if circled { second.cost } else { reply.cost.zip(second.cost).map(|(a, b)| a + b) };
+            // A reply that Cube ended never got to say what it cost.
+            let cost = match (circled, stopped) {
+                (true, _) => second.cost,
+                (_, true) => reply.cost,
+                _ => reply.cost.zip(second.cost).map(|(a, b)| a + b),
+            };
             let prose = reply.text;
             reply = ToolCall { cost, output_tokens: reply.output_tokens + second.output_tokens, ..second };
             // Words that broke off are written again in full.
@@ -1600,6 +1606,21 @@ mod tests {
             let last = asked[1]["messages"].as_array().unwrap().last().unwrap().to_string();
             assert!(last.contains(STRAIGHT_ON), "{last}");
             assert!(!asked[1].to_string().contains("check the button"), "nothing of it is sent back");
+        }
+    }
+
+    /// Asked again after words, the model writes a call that can't work.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_stopped_retry_keeps_the_cost_before_it() {
+        for cost in [Some(0.5), None] {
+            let words = json!({"choices":[{"message":{"content":"Let me see."},"finish_reason":"stop"}],"usage":{"cost":cost}}).to_string();
+            let half = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"idle","arguments":"{\"path\":\"a\""}}]}}]});
+            let (mut c, server) = serve("/v1", vec![(200, words), (200, format!("data: {half}\n\n"))]);
+            c.stop_doomed(Some(Arc::new(|name, args, _| name == "idle" && args["path"] == "a")));
+            let call = c.one_tool_call(&turn(), &json!([])).unwrap();
+            assert_eq!((call.stopped, call.cost, call.args), (true, cost, json!({"path":"a"})));
+            assert_eq!(server.join().unwrap().len(), 2);
         }
     }
 

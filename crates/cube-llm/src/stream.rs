@@ -36,7 +36,7 @@ pub(crate) fn went_in_circles(v: &Value) -> bool {
 /// Set on a reply that ended within a call that was `Doomed`.
 const STOPPED: &str = "cube_stopped";
 
-/// Whether Cube ended this reply within its last call, whose arguments go only
+/// Whether Cube ended this reply within its only call, whose arguments go only
 /// as far as they were read. Nothing says what it cost.
 pub(crate) fn was_stopped(v: &Value) -> bool {
     v[STOPPED] == true
@@ -51,34 +51,20 @@ trait Parts {
     /// Whether the model said it is done. A server that closes early can
     /// look like a normal end.
     fn whole(&self) -> bool;
-    /// The name of each call so far and its arguments as written. The last
-    /// one may go on.
-    fn calls(&self) -> Vec<(&str, &str)>;
-    /// End the reply in its last call, with these arguments.
+    /// The first call and its arguments so far, while it is the only one.
+    fn only_call(&self) -> Option<(&str, &str)>;
+    /// End the reply in its only call, with these arguments.
     fn stop(&mut self, args: &Value);
     fn finish(self) -> Result<Value>;
 }
 
-/// The call being written, by its place in the reply.
-#[derive(Default)]
-struct Watched {
-    calls: usize,
-    last: Written,
-}
-
-impl Watched {
-    /// The arguments so far of a call that can't work any more.
-    fn stops(&mut self, calls: &[(&str, &str)], doomed: &Doomed) -> Option<Value> {
-        if calls.len() != self.calls {
-            *self = Self { calls: calls.len(), ..Self::default() };
-        }
-        let ((name, args), before) = calls.split_last()?;
-        let args = self.last.read_on(args)?;
-        let read = |(name, args): (&str, &str)| Some((name.to_string(), if args.trim().is_empty() { json!({}) } else { serde_json::from_str(args).ok()? }));
-        // One before it that isn't whole may still change what this one meets.
-        let all = before.iter().copied().chain([(*name, &*args)]).map(read).collect::<Option<Vec<_>>>()?;
-        doomed(&all).then(|| all.into_iter().next_back().unwrap_or_default().1)
-    }
+/// Any earlier call, even one whose arguments have yet to arrive, could
+/// make a later one work.
+fn stops(parts: &impl Parts, written: &mut Written, doomed: &Doomed) -> Option<Value> {
+    let (name, args) = parts.only_call()?;
+    let (read, begun) = written.read_on(args)?;
+    let read: Value = serde_json::from_str(&read).ok()?;
+    doomed(name, &read, begun).then_some(read)
 }
 
 fn invalid(e: String) -> Error {
@@ -88,7 +74,7 @@ fn invalid(e: String) -> Error {
 fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl Fn(&str), doomed: Option<&Doomed>) -> Result<String> {
     let mut body = BufReader::new(body);
     let (mut line, mut events, mut done) = (vec![], false, false);
-    let (mut circles, mut watched) = (Circles::default(), Watched::default());
+    let (mut circles, mut written) = (Circles::default(), Written::default());
     loop {
         line.clear();
         match body.read_until(b'\n', &mut line) {
@@ -130,7 +116,7 @@ fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl
                 return Ok(json!({"choices":[{"message":{"role":"assistant"}}],"content":[],"stop_reason":CIRCLES}).to_string());
             }
             parts.add(&event);
-            if let Some(args) = doomed.and_then(|d| watched.stops(&parts.calls(), d)) {
+            if let Some(args) = doomed.and_then(|d| stops(&parts, &mut written, d)) {
                 eprintln!("The call the model is writing can't work: stopped reading it.");
                 parts.stop(&args);
                 let mut reply = parts.finish()?;
@@ -217,8 +203,10 @@ impl Parts for Messages {
         text(&self.message["stop_reason"]).is_some()
     }
 
-    fn calls(&self) -> Vec<(&str, &str)> {
-        self.blocks.iter().zip(&self.inputs).filter(|(b, _)| b["type"] == "tool_use").map(|(b, input)| (b["name"].as_str().unwrap_or(""), input.as_str())).collect()
+    fn only_call(&self) -> Option<(&str, &str)> {
+        let mut calls = self.blocks.iter().zip(&self.inputs).filter(|(b, _)| b["type"] == "tool_use");
+        let (block, input) = calls.next()?;
+        calls.next().is_none().then_some((block["name"].as_str()?, input.as_str()))
     }
 
     fn stop(&mut self, args: &Value) {
@@ -330,8 +318,13 @@ impl Parts for Chat {
         !self.finish.is_null()
     }
 
-    fn calls(&self) -> Vec<(&str, &str)> {
-        self.calls.iter().map(|c| ["name", "arguments"].map(|k| c["function"][k].as_str().unwrap_or("")).into()).collect()
+    fn only_call(&self) -> Option<(&str, &str)> {
+        let [call] = self.calls.as_slice() else { return None };
+        if call["index"].as_u64().is_some_and(|i| i != 0) {
+            return None;
+        }
+        let f = &call["function"];
+        Some((f["name"].as_str()?, f["arguments"].as_str()?))
     }
 
     fn stop(&mut self, args: &Value) {
@@ -454,24 +447,46 @@ mod tests {
         assert!(read(&b": PROCESSING\n\n"[..], Protocol::OpenAi, || {}, |_| {}, None).is_err());
     }
 
-    /// It ends where the second call can't work any more: the first is whole,
-    /// and of the second there is what was read.
+    /// A piece of a call in a stream of chat/completions.
+    fn piece(i: usize, name: &str, args: &str) -> Value {
+        json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":name,"function":{"name":name,"arguments":args}}]}}]})
+    }
+
+    fn read_with(events: &[Value], protocol: Protocol, doomed: impl Fn(&str, &Value, Option<&str>) -> bool + Send + Sync + 'static) -> Value {
+        let doomed: Doomed = std::sync::Arc::new(doomed);
+        serde_json::from_str(&read(format!("{}data: [DONE]\n\n", sse(events)).as_bytes(), protocol, || {}, |_| {}, Some(&doomed)).unwrap()).unwrap()
+    }
+
+    /// It ends where its call can't work any more, and has what was read.
     #[test]
     fn a_doomed_call_ends_the_reply() {
-        let doomed: Doomed = std::sync::Arc::new(|calls| calls.len() == 2 && calls[0].1 == json!({"text":"hi"}) && calls[1].1["old"] == "b");
-        let [first, second] = [&["{\"text\":", "\"hi\"}"][..], &["{\"path\":\"a", "\",\"old\":\"b\"", ",\"with\":\"never read"]];
-        let mut m = messages(first, "tool_use");
-        m.truncate(m.len() - 2);
-        m.push(json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"u","name":"edit","input":{}}}));
-        m.extend(second.iter().map(|p| json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":p}})));
-        let piece = |i: usize, name: &str, p: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":name,"function":{"name":name,"arguments":p}}]}}]});
-        let chat: Vec<_> = first.iter().map(|p| piece(0, "tell", p)).chain(second.iter().map(|p| piece(1, "edit", p))).collect();
-        for (events, protocol) in [(m, Protocol::Anthropic), (chat, Protocol::OpenAi)] {
-            let got: Value = serde_json::from_str(&read(sse(&events).as_bytes(), protocol, || {}, |_| {}, Some(&doomed)).unwrap()).unwrap();
+        let written = ["{\"path\":\"a", "\",\"old\":\"b\"", ",\"with\":\"never read"];
+        let chat: Vec<_> = written.iter().map(|p| piece(0, "tell", p)).collect();
+        for (events, protocol) in [(messages(&written, "tool_use"), Protocol::Anthropic), (chat, Protocol::OpenAi)] {
+            let got = read_with(&events, protocol, |name, args, begun| name == "tell" && args["old"] == "b" && begun.is_none());
             let (called, reply) = crate::parse(&got, protocol).unwrap();
             assert!(called && was_stopped(&got) && !reply.cut_off);
-            assert_eq!(reply.calls().collect::<Vec<_>>(), [("tell", &json!({"text":"hi"})), ("edit", &json!({"path":"a","old":"b"}))]);
-            assert_eq!(reply.message["tool_calls"][1]["function"]["arguments"], "{\"path\":\"a\",\"old\":\"b\"}", "what is sent back is JSON");
+            assert_eq!(reply.calls().collect::<Vec<_>>(), [("tell", &json!({"path":"a","old":"b"}))]);
+            assert_eq!(reply.message["tool_calls"][0]["function"]["arguments"], "{\"path\":\"a\",\"old\":\"b\"}", "what is sent back is JSON");
+        }
+    }
+
+    /// The first may make it work, also one that has no arguments yet because
+    /// they come mixed with the second's.
+    #[test]
+    fn a_call_after_another_is_read_to_its_end() {
+        let second = ["{\"old\":\"b\"", ",\"with\":\"c\"}"];
+        let chat = [piece(0, "first", ""), piece(1, "second", second[0]), piece(0, "first", "{\"text\":\"hi\"}"), piece(1, "second", second[1])];
+        let mut m = messages(&["{\"text\":\"hi\"}"], "tool_use");
+        m.insert(m.len() - 2, json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"u","name":"second","input":{}}}));
+        for p in second {
+            m.insert(m.len() - 2, json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":p}}));
+        }
+        for (events, protocol) in [(&m[..], Protocol::Anthropic), (&chat, Protocol::OpenAi)] {
+            let got = read_with(events, protocol, |_, args, _| args["old"] == "b");
+            let (_, reply) = crate::parse(&got, protocol).unwrap();
+            assert!(!was_stopped(&got));
+            assert_eq!(reply.calls().map(|(_, args)| args.clone()).collect::<Vec<_>>(), [json!({"text":"hi"}), json!({"old":"b","with":"c"})]);
         }
     }
 

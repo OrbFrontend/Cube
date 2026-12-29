@@ -1286,6 +1286,9 @@ impl Access {
                 }
             }
         }
+        // Keep read-only Git commands from refreshing the index. A real
+        // change to the index matters when the user rewinds.
+        env.entry("GIT_OPTIONAL_LOCKS".into()).or_insert_with(|| "0".into());
         if WINDOWS {
             let there = |at: &str| self.places.home.as_ref().map(|h| h.join(at)).filter(|p| p.is_dir());
             for (k, at) in WINDOWS_AT.into_iter().filter(|_| cache.is_some()).filter_map(|(k, at)| Some((k, there(at)?))) {

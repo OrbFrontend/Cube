@@ -694,8 +694,31 @@ fn a_rewind_knows_which_commands_changed_something() {
     let reads = format!("ls -R; cat src/*; git status; git log; cat <<X\nhi\nX\necho x > {TMP}/y");
     let (any, effect) = changed(&reads);
     assert!(!any, "{effect:?}");
-    for cmd in ["echo x > src/new.rs", "echo y >> src/main.rs", "rm src/new.rs", "git -c user.name=a -c user.email=a@b commit -qam second"] {
+    for cmd in [
+        "echo x > src/new.rs", "echo y >> src/main.rs", "rm src/new.rs", "git add src/main.rs", "git restore --staged src/main.rs", "chmod 700 src/main.rs",
+        "git -c user.name=a -c user.email=a@b commit -qam second",
+    ] {
         assert!(changed(cmd).0, "{cmd}");
+    }
+    let (any, effect) = changed(&reads);
+    assert!(!any, "{effect:?}");
+}
+
+/// No look at files tells what a command sent, or had an app do.
+#[test]
+fn a_rewind_counts_what_went_out() {
+    use crate::changes::Effect;
+    let Some(mut w) = World::new("changes-out") else { return };
+    let effect = |w: &World, args: serde_json::Value| w.tools().call(&args, &|_, _| 'y', &|| false).1.unwrap().effect;
+    for need in ["network *", "desktop", "everything"] {
+        assert_eq!(effect(&w, json!({"command": "true", "needs": [need]})), Effect::Changed, "{need}");
+    }
+    // Hosts are asked about: one that was refused got nothing.
+    let get = json!({"command": "curl -s -m 5 http://host.invalid/; true"});
+    for (key, sent) in [('n', false), ('y', true)] {
+        w.access.ask_host = Some(Arc::new(move |_, _| Some(key)));
+        assert!(!matches!(effect(&w, json!({"command": "true"})), Effect::Changed));
+        assert_eq!(effect(&w, get.clone()) == Effect::Changed, sent, "{key}");
     }
 }
 
@@ -724,9 +747,10 @@ fn edits_follow_the_same_rules() {
 
     // One still being written is stopped where it can't work, but says nothing
     // of a file that is closed.
-    let half = |p: &str| [(crate::edit::EDIT.to_string(), json!({"path": p, "replace": [{"old": "not there"}]}))];
-    assert!(t.doomed()(&half("src/main.rs")) && !t.doomed()(&half("~/notes.txt")));
-    let said = t.edit(&half("~/notes.txt")[0].1, &never).summary;
+    let half = |p: &str| json!({"path": p, "replace": [{"old": "not there"}]});
+    let doomed = |t: &Tools, p: &str| t.doomed()(crate::edit::EDIT, &half(p), None);
+    assert!(doomed(&t, "src/main.rs") && !doomed(&t, "~/notes.txt"));
+    let said = t.edit(&half("~/notes.txt"), &never).summary;
     assert!(said.contains("`with`") && !said.contains("in the file"), "{said}");
 
     // Elsewhere it asks, for that file, and shows the change.

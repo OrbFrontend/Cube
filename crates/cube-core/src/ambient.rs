@@ -322,6 +322,8 @@ pub struct Shared {
     pub spent_total: f64,
     /// The last call's endpoint didn't report its cost.
     pub cost_unknown: bool,
+    /// A stopped reply in the past hour may have cost more than was reported.
+    pub spent_partial: bool,
     /// Model calls with a screenshot.
     pub looks: usize,
     /// Shell commands started.
@@ -631,9 +633,8 @@ const STARTUP: &str = "startup";
 const OPENED: &str = "session opened";
 /// Why nothing happens after going back, until you write.
 const REWOUND: &str = "Rewound. Write to go on.";
-/// How results say that something is still to come or was moved, which a
-/// rewind looks for.
-const WAKE_SET: &str = "Wake set for";
+/// How results say that something is still to come (`Changes::waits_in`), or
+/// that commands go on in another folder (`Changes::moved_in`).
 pub(crate) const LATER: &str = "Its result comes in a later turn, by itself";
 pub(crate) const NEXT_FOLDER: &str = "The next command starts in";
 /// How a pause by a security rule's Stop is marked.
@@ -2038,24 +2039,28 @@ const FAILED_LOOK_RETRIES: u32 = 2;
 /// What the model calls cost, where the endpoint says.
 #[derive(Default)]
 pub(crate) struct Spending {
-    /// The past hour's calls: when, and their cost.
-    recent: VecDeque<(Instant, f64)>,
+    /// When each call was made, its reported cost and whether Cube stopped it.
+    recent: VecDeque<(Instant, f64, bool)>,
     pub(crate) total: f64,
 }
 
 impl Spending {
-    pub(crate) fn add(&mut self, cost: Option<f64>) {
+    pub(crate) fn add(&mut self, cost: Option<f64>, stopped: bool) {
         let cost = cost.unwrap_or(0.0);
-        self.recent.push_back((Instant::now(), cost));
+        self.recent.push_back((Instant::now(), cost, stopped));
         self.total += cost;
     }
 
     /// Spent in the past hour.
     pub(crate) fn hour(&mut self) -> f64 {
-        while self.recent.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
+        while self.recent.front().is_some_and(|(t, ..)| t.elapsed() > Duration::from_secs(3600)) {
             self.recent.pop_front();
         }
-        self.recent.iter().map(|(_, c)| c).sum()
+        self.recent.iter().map(|(_, c, _)| c).sum()
+    }
+
+    pub(crate) fn partial(&self) -> bool {
+        self.recent.iter().any(|(_, _, stopped)| *stopped)
     }
 }
 
@@ -2994,17 +2999,17 @@ impl Engine<'_> {
         // The checkpoint takes the changes not saved yet.
         self.save();
         let mut transcript = Transcript::restore(&self.transcript.checkpoint(), cube_llm::Ttl::Hour)?;
-        let moves = |t: &Transcript| t.told().filter(|l| l.contains(NEXT_FOLDER)).count();
-        let moved = moves(&transcript);
         if !transcript.rewind_to(look.into()) {
             return Err(GONE.into());
         }
-        let moved = moves(&transcript) < moved;
         transcript.load_images(|n| self.link.store(|s| s.image(n)));
         // One still at work may be changing something.
         let working = self.job.is_some() || self.link.agents.unfinished().is_some();
-        self.changes.add(self.link.agents.effects(), Changes::NEXT);
         let mut now = self.state();
+        // The agents stay with this session, and so does what they did.
+        for (_, effect) in self.link.agents.effects() {
+            now.changes.add(effect, Changes::NEXT);
+        }
         // What the turns that stay say of a wake, a running command and the
         // folder may no longer be so.
         const NO_MORE: &str = "No wake is set now, and no result of an earlier shell command or agent is still to come: one shown as running has ended or was stopped.";
@@ -3022,10 +3027,15 @@ impl Engine<'_> {
         } else {
             // Nothing happened that matters here: the user wants what they
             // took back out of the conversation, and no word of it.
-            let waits = now.wake.is_some() || transcript.told().any(|l| l.starts_with(WAKE_SET) || l.contains(LATER));
-            let lines = [waits.then(|| NO_MORE.to_string()), folder.filter(|_| moved)];
+            let waits = now.wake.is_some() || now.changes.waits_before(look);
+            let folder = folder.filter(|_| now.changes.moved_since(look));
+            if folder.is_some() {
+                now.changes.moved_in(Changes::NEXT);
+            }
+            let lines = [waits.then(|| NO_MORE.to_string()), folder];
             lines.into_iter().flatten().for_each(|l| transcript.note_next(l));
         }
+        now.changes.rewound(look);
         let kept = |id: u64| transcript.looks().any(|l| l.id == u128::from(id));
         let state = sessions::State {
             heard: now.heard.into_iter().filter(|(id, ..)| kept(*id)).collect(),
@@ -3351,7 +3361,8 @@ impl Engine<'_> {
         let wake = Wake { due: now_ms() + (minutes * 60_000.0) as u64, check, late: false };
         let (at, check) = (wake.at(), &wake.check);
         self.link.log(Kind::Info, if check.is_empty() { format!("wake at {at}") } else { format!("wake at {at} ({check})") });
-        self.transcript.note(format!("{WAKE_SET} {at}: {check}"));
+        self.transcript.note(format!("Wake set for {at}: {check}"));
+        self.changes.waits_in(last_look(&self.transcript));
         self.wake = Some(wake);
         self.publish_wake();
     }
@@ -4398,8 +4409,10 @@ impl Engine<'_> {
         self.repeats.look(started);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        self.client.stop_doomed(self.ctx.opts.code.as_ref().map(|t| t.doomed()));
+        // A command still running may be creating the file an edit needs.
+        self.client.stop_doomed(self.ctx.opts.code.as_ref().filter(|_| self.job.is_none()).map(|t| t.doomed()));
         let (result, context) = self.client.call_for_look(&messages, &tools, !self.client.options.must_call());
+        self.client.stop_doomed(None);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
         if let Some(notice) = self.client.take_notice() {
@@ -4484,7 +4497,7 @@ impl Engine<'_> {
         if let Some(why) = calls::dropped(&call) {
             self.transcript.note_next(why);
         }
-        self.link.agents.spent(call.cost);
+        self.link.agents.answered(&call);
         // One that was stopped doesn't say, whatever the provider does.
         let cost_unknown = call.cost.is_none() && !call.stopped;
         if cost_unknown && !self.warned_cost {
@@ -4727,6 +4740,7 @@ impl Engine<'_> {
                     }
                     self.circles(name, args, digest, took);
                 }
+                self.told_folder(last_look(&self.transcript));
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(args, shot, view),
             EDIT if self.ctx.opts.code.is_some() => self.edit_file(args, shot, view),
@@ -4740,6 +4754,9 @@ impl Engine<'_> {
                 };
                 audit(json!({"tool": name, "args": args, "summary": said}));
                 self.transcript.note(&*said);
+                if self.link.agents.unfinished().is_some() {
+                    self.changes.waits_in(last_look(&self.transcript));
+                }
                 // The screen doesn't show it: it goes on at once.
                 self.read_result(shot, view);
                 self.circles(name, args, said, Duration::ZERO);
@@ -4929,6 +4946,7 @@ impl Engine<'_> {
             s.background = Some(shown);
         }
         self.transcript.note(format!("Still running: the user wrote meanwhile, so read that first. {LATER}. Another shell call stops it; to let it finish, use the other tools."));
+        self.changes.waits_in(last_look(&self.transcript));
         self.job = Some((at, job));
         self.follow_up = true;
         None
@@ -4945,6 +4963,14 @@ impl Engine<'_> {
     /// What the call now running changed.
     fn did(&mut self, effect: Option<Effect>) {
         self.changes.add(effect.unwrap_or_default(), last_look(&self.transcript));
+    }
+
+    /// The turn of `look` has a command's result, which may say that the next
+    /// one starts elsewhere.
+    fn told_folder(&mut self, look: u64) {
+        if self.ctx.opts.code.as_mut().is_some_and(|t| t.take_moved()) {
+            self.changes.moved_in(look);
+        }
     }
 
     /// The command that went on while you wrote, which is over or about to be.
@@ -4981,11 +5007,15 @@ impl Engine<'_> {
         for text in news.iter().flat_map(|(_, texts)| texts) {
             self.transcript.note_next(text);
         }
-        self.changes.add(self.link.agents.effects(), Changes::NEXT);
+        let did = self.link.agents.effects();
+        for (_, effect) in &did {
+            self.changes.add(effect.clone(), Changes::NEXT);
+        }
         self.repeats.fresh();
         self.unread_result = true;
         self.save();
         self.link.agents.read(news);
+        self.link.agents.took(did);
         self.look_now(self.here_key());
     }
 
@@ -5000,6 +5030,7 @@ impl Engine<'_> {
         self.log_shell(json!({"tool": crate::tools::NAME, "started": at}), &summary, Some(&mut ran));
         self.changes.add(ran.effect.clone(), Changes::NEXT);
         let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
+        self.told_folder(Changes::NEXT);
         self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
         self.unread_result = true;
         self.save();
@@ -5943,6 +5974,19 @@ mod tests {
         assert!(r[3].contains("created") && r[4].contains("isn't in the file") && r[5].contains("changed at line 1") && r[6].contains("only on its own"), "{r:?}");
     }
 
+    #[test]
+    fn partial_spending_expires_with_the_stopped_reply() {
+        let mut spent = Spending::default();
+        spent.add(Some(0.25), true);
+        spent.add(Some(0.5), false);
+        assert_eq!(spent.hour(), 0.75);
+        assert!(spent.partial());
+        spent.recent[0].0 -= Duration::from_secs(3601);
+        assert_eq!(spent.hour(), 0.5);
+        assert!(!spent.partial());
+        assert_eq!(spent.total, 0.75);
+    }
+
     /// The model is told at once, and that the reply has no cost doesn't mean
     /// that the provider never tells.
     #[test]
@@ -5960,6 +6004,9 @@ mod tests {
         assert!(r.len() == 1 && r[0].contains("`old` isn't in the file") && r[0].contains("read only up to there"), "{r:?}");
         assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "1\n");
         assert!(!texts(&h).iter().any(|t| t.contains("report what calls cost")), "{:?}", texts(&h));
+        // The next reply told its cost, and what is known stays the least it was.
+        let s = h.shared.lock();
+        assert!(s.spent_partial && !s.cost_unknown && (s.spent_total - 0.01).abs() < 1e-9);
     }
 
     /// You write while a command runs: it goes on, and what was to follow it
@@ -6565,12 +6612,11 @@ mod tests {
         crate::testing::write(&work.join("a.txt"), "a\n");
         std::fs::create_dir_all(work.join(".git")).unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        let within = || Effect::Within([work.to_str().unwrap().to_string()].into());
+        let within = || Effect::Within { from: now_ms(), at: [work.to_str().unwrap().to_string()].into() };
         let told = |e: &Engine| request(e).contains("The user rewound this conversation");
         talked(&h, &mut e);
-        // It only read, and git wrote its index.
+        // It only read.
         e.did(Some(within()));
-        crate::testing::write(&work.join(".git/index"), "x");
         let id = h.session().0;
         takes(&mut e, h.rewind(look_of_text(&h, "how is it going?")));
         assert!(h.session().0 != id && !request(&e).contains("rewound") && !request(&e).contains("No wake"));
@@ -6598,6 +6644,33 @@ mod tests {
         e.changes.add(Effect::Changed, look_of_text(&h, "how is it going?"));
         takes(&mut e, h.rewind(last));
         assert!(!told(&e));
+    }
+
+    /// Nothing was changed, but the turns that stay name a folder that isn't
+    /// the one any more, or something still to come. Only then a line says so.
+    #[test]
+    fn a_quiet_rewind_corrects_what_no_longer_holds() {
+        cube!(root, h, link, e, "rewind-corrects", Last);
+        talked(&h, &mut e);
+        let id = h.session().0;
+        let (first, second, last) = (look_of_text(&h, "watch the log"), look_of_text(&h, "how is it going?"), look_of_text(&h, "and the mail"));
+        for (waits, moved, back_to, no_more, folder) in [
+            (first, 0, second, true, false),
+            (second, 0, second, false, false),
+            (0, second, second, false, true),
+            (0, second, last, false, false),
+        ] {
+            e.changes = Changes::default();
+            e.changes.waits_in(waits);
+            e.changes.moved_in(moved);
+            e.ctx.opts.code = None;
+            e.folder = Some(root.join("sub"));
+            takes(&mut e, h.rewind(back_to));
+            let r = request(&e);
+            assert!(!r.contains("The user rewound"), "{r}");
+            assert_eq!((r.contains("No wake is set now"), r.contains(NEXT_FOLDER)), (no_more, folder), "{waits} {moved} {back_to}: {r}");
+            takes(&mut e, h.open_session(&id));
+        }
     }
 
     /// A session from another day, opened again, with a command running: the

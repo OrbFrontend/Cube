@@ -449,13 +449,22 @@ impl Hub {
 
     /// What a model call cost, whoever made it.
     pub(crate) fn spent(&self, cost: Option<f64>) {
-        let (hour, total) = {
+        self.record(cost, false);
+    }
+
+    fn record(&self, cost: Option<f64>, stopped: bool) {
+        let (hour, total, partial) = {
             let mut s = lock(&self.spending);
-            s.add(cost);
-            (s.hour(), s.total)
+            s.add(cost, stopped);
+            (s.hour(), s.total, s.partial())
         };
         let mut s = self.shared.lock();
-        (s.spent_hour, s.spent_total) = (hour, total);
+        (s.spent_hour, s.spent_total, s.spent_partial) = (hour, total, partial);
+    }
+
+    /// The same, with its reply. One that was stopped may have cost more.
+    pub(crate) fn answered(&self, call: &ToolCall) {
+        self.record(call.cost, call.stopped);
     }
 
     /// Spent in the past hour.
@@ -758,21 +767,30 @@ impl Hub {
         }
     }
 
-    /// What agents changed since the last time. One at work has yet to tell of
-    /// it, so that stays.
-    pub(crate) fn effects(&self) -> Effect {
-        let mut all = Effect::default();
-        for a in self.all() {
-            let running = a.running();
+    /// What agents changed that the main agent has yet to hear of. With those
+    /// that have ended comes the agent, for `took`: one at work has yet to
+    /// tell of it, so that stays.
+    pub(crate) fn effects(&self) -> Vec<(Option<Arc<Agent>>, Effect)> {
+        let one = |a: Arc<Agent>| {
+            let b = a.book();
+            let (ended, effect) = (b.meta.status != Status::Running, b.state.effect.clone());
+            drop(b);
+            (ended.then_some(a), effect)
+        };
+        self.all().into_iter().map(one).filter(|(_, e)| *e != Effect::Nothing).collect()
+    }
+
+    /// The main agent's session has these now, on disk too.
+    pub(crate) fn took(&self, effects: Vec<(Option<Arc<Agent>>, Effect)>) {
+        for a in effects.into_iter().filter_map(|(a, _)| a) {
             let mut b = a.book();
-            all.add(b.state.effect.clone());
-            if !running && b.state.effect != Effect::Nothing {
-                b.state.effect = Effect::Nothing;
+            // Else it was sent on just now, and may have done more.
+            if b.meta.status != Status::Running {
                 let Book { state, store, .. } = &mut *b;
+                state.effect = Effect::Nothing;
                 store.save_state(state);
             }
         }
-        all
     }
 
     /// Go on with the agents of the session open now. For the one that was
@@ -850,6 +868,9 @@ impl Hub {
             }
             let turns = b.state.turns;
             let why = b.stop.take().map(|s| s.0).unwrap_or_default();
+            let Book { state, store, .. } = &mut *b;
+            state.effect = Effect::Changed;
+            store.save_state(state);
             b.end(a, Status::Stopped, Some(format!("was stopped in the middle of a call ({why}). What that did is unknown: check before repeating it. {}", kept(turns))));
             b.store = AgentStore::default();
             drop(b);
@@ -1551,6 +1572,7 @@ impl Worker {
         let end = end.unwrap_or_else(|_| {
             if w.transcript.unfinished().is_some() {
                 w.transcript.note("This call failed inside Cube. What it did is unknown: check before repeating it.");
+                w.agent.book().state.effect = Effect::Changed;
             }
             End::Failed("it failed inside Cube".into())
         });
@@ -2106,6 +2128,7 @@ impl Worker {
         self.screen.repeats.look(t0);
         self.client.stop_doomed(self.ctx.opts.code.as_ref().map(|t| t.doomed()));
         let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
+        self.client.stop_doomed(None);
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
         self.agent.end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
@@ -2124,7 +2147,7 @@ impl Worker {
         match result {
             Ok(call) => {
                 self.transcript.fit(&self.client, context);
-                self.hub.spent(call.cost);
+                self.hub.answered(&call);
                 // Where Cube's calls go too, it says so itself.
                 if call.cost.is_none() && !call.stopped && !self.warned_cost && self.cfg.endpoint_of(Role::Agents) != self.cfg.endpoint() {
                     self.warned_cost = true;
@@ -2923,6 +2946,32 @@ mod tests {
         assert!(h.agent_log("greeter", (0, 0)).new.iter().any(|e| e.kind == Kind::Look), "its turns are only in its own");
         assert!(h.shared.lock().agents[0].context.is_some_and(|(used, most)| 0 < used && used < most));
         assert_eq!(h.shared.lock().agents[0].doing, Doing::Ended(Status::Finished));
+    }
+
+    /// What an agent changed is its own until the main agent's session has it:
+    /// a crash in between tells it twice, not never.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn what_an_agent_changed_stays_until_it_is_taken() {
+        let fake = Fake::new(|_| done("x"));
+        let (_root, _h, link, _over) = cube("effects", &fake.with_agents());
+        start(&link, "a");
+        result(&link, "a", Status::Finished);
+        assert!(link.agents.effects().is_empty(), "it did nothing");
+        let a = link.agents.find("a").unwrap();
+        let effect = Effect::Within { from: 1, at: ["/x".to_string()].into() };
+        a.book().state.effect = effect.clone();
+        for _ in 0..2 {
+            assert_eq!(link.agents.effects().into_iter().map(|e| e.1).collect::<Vec<_>>(), std::slice::from_ref(&effect));
+        }
+        // At work, it has yet to tell of it.
+        a.book().meta.status = Status::Running;
+        let did = link.agents.effects();
+        a.book().meta.status = Status::Finished;
+        link.agents.took(did);
+        assert_eq!(a.book().state.effect, effect);
+        link.agents.took(link.agents.effects());
+        assert_eq!(a.book().state.effect, Effect::Nothing);
     }
 
     /// Whoever is told that a message is read, isn't told wrong.

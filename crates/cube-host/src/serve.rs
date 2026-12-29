@@ -167,6 +167,7 @@ fn status(s: &Shared) -> Value {
         "spent_hour": s.spent_hour,
         "spent_total": s.spent_total,
         "cost_unknown": s.cost_unknown,
+        "spent_partial": s.spent_partial,
         "looks": s.looks,
         "commands": s.commands,
         "background": s.background,

@@ -2675,6 +2675,8 @@ struct Usage {
     cost: f64,
     /// Some endpoints don't report what a call cost.
     cost_unknown: bool,
+    /// Cube stopped a reply before its cost came.
+    partial: bool,
     model_ms: u128,
     prompt: u64,
     cached: u64,
@@ -2686,6 +2688,20 @@ impl Usage {
         self.cost_unknown |= cost.is_none();
         self.prompt += prompt;
         self.cached += cached;
+    }
+
+    /// One that was stopped doesn't say what it cost, whatever the provider does.
+    fn call(&mut self, call: &cube_llm::ToolCall) {
+        self.add(call.cost.or(call.stopped.then_some(0.0)), call.prompt_tokens, call.cached_tokens);
+        self.partial |= call.stopped;
+    }
+
+    /// The cost as the closing line has it. `endpoint`: where the calls went.
+    fn cost(&self, endpoint: &str) -> String {
+        if self.cost_unknown {
+            return format!("cost unknown ({endpoint} doesn’t report it)");
+        }
+        format!("cost {}${:.4}", if self.partial { "at least " } else { "" }, self.cost)
     }
 }
 
@@ -2787,7 +2803,7 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         g.hide();
     }
     let u = &t.usage;
-    let cost = if u.cost_unknown { format!("cost unknown ({} doesn’t report it)", t.client.endpoint) } else { format!("cost ${:.4}", u.cost) };
+    let cost = u.cost(&t.client.endpoint);
     say!(
         t.ctx.console,
         "pointer actions · accessibility {} · app-directed {} · borrowed cursor {} · model time {:.1}s · {cost} · {}",
@@ -2941,6 +2957,7 @@ impl Task<'_> {
         let t0 = Instant::now();
         self.client.stop_doomed(self.ctx.opts.code.as_ref().map(|t| t.doomed()));
         let (result, context) = self.client.call_for_look(&messages, &self.tools, false);
+        self.client.stop_doomed(None);
         drop(messages);
         if let Some(notice) = self.client.take_notice() {
             say!(self.ctx.console, "turn {turn}: {notice}");
@@ -2983,8 +3000,7 @@ impl Task<'_> {
             say!(self.ctx.console, "{timing}");
         }
         self.usage.model_ms += model_ms;
-        // One Cube stopped says nothing of its cost: the provider may still.
-        self.usage.add(call.cost.or(call.stopped.then_some(0.0)), call.prompt_tokens, call.cached_tokens);
+        self.usage.call(&call);
 
         if call.cut_off {
             self.bad_replies += 1;
@@ -3966,6 +3982,25 @@ pub(crate) fn run_batch(
         break;
     }
     Ok(BatchEnd::Finished(changed))
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_reply_leaves_the_cost_partial_not_unknown() {
+        let call = |cost, stopped| cube_llm::ToolCall { cost, stopped, ..Default::default() };
+        let mut u = Usage::default();
+        u.call(&call(Some(0.5), false));
+        assert_eq!(u.cost("x"), "cost $0.5000");
+        // A retry that was stopped has the cost of the reply before it.
+        u.call(&call(None, true));
+        u.call(&call(Some(0.25), true));
+        assert_eq!(u.cost("x"), "cost at least $0.7500");
+        u.call(&call(None, false));
+        assert!(u.cost("x").starts_with("cost unknown (x "));
+    }
 }
 
 #[cfg(test)]
