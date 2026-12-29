@@ -6213,7 +6213,8 @@ mod tests {
         let shows = |edits: Vec<Entry>, sent: String| {
             let [Entry { kind: Kind::Edit, text, diff: Some(d), .. }] = &edits[..] else { panic!("{edits:?}") };
             assert!(text.starts_with("changed ") && text.ends_with("settings.txt +1 −1"), "{text}");
-            assert!(d.files[0].text.contains("-host = a\n+host = b\n login = $CUBE"), "{}", d.files[0].text);
+            let login = if cfg!(windows) { "login = $env:CUBE" } else { "login = $CUBE" };
+            assert!(d.files[0].text.contains(&format!("-host = a\n+host = b\n {login}")), "{}", d.files[0].text);
             assert!(!format!("{edits:?}{sent}").contains(value));
         };
         shows(h.edits().0, request(&e));

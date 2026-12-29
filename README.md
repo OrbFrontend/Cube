@@ -3,6 +3,8 @@
 Cube lets an AI model use your desktop apps on macOS, Linux and Windows. It can read a window, click, type and scroll. It can also double as a minimal coding harness if 
 you want to use it that way.
 
+[Build your own interface](examples/README.md) on top of Cube. A GUI, a desktop pet or a script can send tasks, follow progress and handle approvals. Run `cube ambient` to use your app without the terminal UI.
+
 <div align="center">
   <p><strong>Desktop Pet Demo</strong></p>
   <video src="https://github.com/user-attachments/assets/5f773cbb-b582-445a-94b2-af2ab0a6ff0a" width="800" controls></video>

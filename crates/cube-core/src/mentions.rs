@@ -504,7 +504,8 @@ mod tests {
         assert!(attached("@empty", &base, MAX).notes[0].as_ref().unwrap().ends_with("(empty)"));
         // Cube's settings, with your keys.
         let own = std::path::absolute(cube_dirs::config()).unwrap().join("config.json");
-        let own = own.parent().unwrap().canonicalize().map_or(own.clone(), |d| d.join("config.json"));
+        // The folder is there or not: other tests make it.
+        let own = platform::sandbox::resolved(&own);
         assert!(crate::access::never_sent(&own, &base).is_some());
         assert!(crate::access::never_sent(&base, &base).is_none());
     }

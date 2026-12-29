@@ -3964,7 +3964,8 @@ impl App {
         }
         // In a short window your messages give up rows before the rest does.
         let most = (area.height as usize).saturating_sub(items.len() + 2 + 2 + 3 + 3).clamp(1, TOLD_ROWS);
-        let mut told = told(s, width, most);
+        let sees = self.cfg.tool_on("computer");
+        let mut told = told(s, sees, width, most);
         // Long values wrap while that leaves the log three rows; else each
         // is cut to one, so none pushes another out.
         let spare = area.height.saturating_sub(told.rows.len() as u16 + 2 + 3 + 5 + 2) as usize;
@@ -3983,7 +3984,7 @@ impl App {
         let now = lines.len() as u16 + 2;
         // Ctrl+R and where it goes, beside where you type: the footer is full.
         // With `computer` off it would go nowhere.
-        let (run, key) = if !self.cfg.tool_on("computer") {
+        let (run, key) = if !sees {
             ("Enter to send".to_string(), Hit::Key(KeyCode::Enter, KeyModifiers::NONE))
         } else {
             let to = if s.target.is_empty() { String::new() } else { format!(" in {}", s.target) };
@@ -4007,7 +4008,7 @@ impl App {
             None => (rest, 0),
         };
         if told.opens && self.told_open.as_ref() == newest_told(s) {
-            told = self::told(s, width, most.max(area.height.saturating_sub(now + 2 + 3 + height) as usize));
+            told = self::told(s, sees, width, most.max(area.height.saturating_sub(now + 2 + 3 + height) as usize));
         }
         let told_height = told.rows.len() as u16 + 2;
         let [now, told_area, activity, input] =
@@ -4909,12 +4910,13 @@ struct Told {
 
 /// The current conversation context in up to `TOLD_ROWS` rows, or `most` if
 /// that is less. The newest message can take up to `most`, and ends in "…"
-/// if it is longer still.
-fn told(s: &Shared, width: usize, most: usize) -> Told {
+/// if it is longer still. Before the first one it says what to send, which is
+/// about the screen only if Cube `sees` it.
+fn told(s: &Shared, sees: bool, width: usize, most: usize) -> Told {
     let usual = most.min(TOLD_ROWS);
     let said: Vec<_> = s.said.iter().chain(&s.sent).collect();
     if said.is_empty() {
-        let start = "Send an instruction or a question about what’s on screen.";
+        let start = if sees { "Send an instruction or a question about what’s on screen." } else { "Computer use is off. Send an instruction or a question." };
         return Told { title: "Your messages".into(), rows: vec![Line::styled(start, DIM).into()], opens: false };
     }
     // Newest first, whole messages, until the rows run out.

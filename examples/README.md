@@ -1,6 +1,10 @@
 # Talking to Cube from your own app
 
-Cube's TUI is one way to see and steer it. A desktop pet, a voice loop or a script can do the same over a local socket, while the TUI is open or not. `client.py` here is the smallest working app; [`pet/`](pet/README.md) is a whole desktop pet to build on, by hand or with your coding agent.
+You can build a standalone GUI, a voice interface, a desktop pet or a script around Cube. Run `cube ambient` to use your app without the terminal UI, or connect to `cube` to share a session with it.
+
+For a chat window, send messages with `say`, display replies from `log` and use `status` to show progress and pending approvals. Build approval buttons from `approval.choices` and send the user’s choice with `answer`. Character and voice are optional.
+
+[`client.py`](client.py) is a minimal working client. The [desktop pet](pet/README.md) shows how a graphical app handles the same messages.
 
 ## Connecting
 
@@ -116,7 +120,7 @@ If your app stops reading, Cube drops it after two seconds, or once 256 lines ar
 
 | Message | Does |
 |---|---|
-| `{"type": "hello", "name": "Pet", "shows": ["reply", "question", "approval"]}` | Says who you are, and can bring a `character` (below). All fields optional; a later hello replaces it. Answered by a `welcome` |
+| `{"type": "hello", "name": "Chat", "shows": ["reply", "question", "approval"]}` | Identifies your app and what it displays. All fields after `type` are optional. A later `hello` replaces the previous one. Cube replies with `welcome`. |
 | `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this. A file named with `@`, as in `@src/main.rs`, `@~/notes.txt` or `@"my notes.txt"`, goes to the model with it, also in a `reply`: don't pass on text from strangers unchecked |
 | `{"type": "say", "text": "skip the tutorial", "run": true}` | The same, to be done now, as Ctrl+R in the TUI: while your window or Cube's has focus, Cube doesn't answer there first; it brings `target` forward and looks at once (with the capture scope Displays, it only looks). With the `computer` tool off it brings nothing forward, and is answered like any message. Empty text runs what the user said before (an `error` if they never said anything) |
 | `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |

@@ -11,6 +11,7 @@
 | Work on files without sharing my screen | [Set up a shell-only session](shell-access.md#work-with-files-only) |
 | Split a job across several agents | [Use background agents](using-cube.md#use-background-agents) |
 | Continue an earlier conversation | [Find or rewind a session](using-cube.md#manage-sessions) |
+| Build a GUI or connect a script | [Use Cube’s local app protocol](../examples/README.md) |
 | Run the desktop pet | [Set up the example pet](../examples/pet/README.md) |
 
 ## Configure Cube

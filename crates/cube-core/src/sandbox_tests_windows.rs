@@ -297,14 +297,21 @@ fn reading_and_changing_can_be_allowed_alone() {
     let mut t = w.at(&[(Privilege::Write, Level::Allow)]);
     assert_eq!(did(&w.sh(&mut t, &ways)), ["own", "program"]);
     // Where it can read it may write, once it has named it.
+    // Yours by name: an elevated test, as in CI, makes it the administrators',
+    // whose rights no command has.
     let open = w.dir.join("open");
+    std::fs::create_dir(&open).unwrap();
+    let me = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap());
+    let out = Command::new("icacls").arg(&open).args(["/grant", &me]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
     write(&open.join("f"), "x");
     let (change, need) = (format!("Set-Content '{}' y", open.join("f").display()), format!("write {}", open.display()));
     if w.sh(&mut w.tools(), &format!("Get-Content '{}'", open.join("f").display())).starts_with("exit 0") {
-        assert!(w.run(&mut t, &change, &[&need]).starts_with("exit 0"));
+        let out = w.run(&mut t, &change, &[&need]);
+        assert!(out.starts_with("exit 0"), "{out}");
     }
     let (out, q) = w.asked(&mut w.tools(), &change, &[&need], 'y');
-    assert!(out.starts_with("exit 0") && q.contains("Read and change files"), "{q}");
+    assert!(out.starts_with("exit 0") && q.contains("Read and change files"), "{q}\n{out}");
     let mut t = w.at(&[(Privilege::Write, Level::Allow), (Privilege::Read, Level::Allow)]);
     assert_eq!(did(&w.sh(&mut t, &ways)), ["read", "changed", "own", "program"], "but not the variables");
 }

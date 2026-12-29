@@ -53,7 +53,7 @@ Run `cube ambient --new` for a fresh conversation. With no options, `cube ambien
 
 Type one message per line. Activity appears on standard error. While a question or approval is open, the next line answers it. For an approval, enter just `y`, `n` or `s` after [reviewing the choices](shell-access.md#answer-a-request). Slash commands are available only in the terminal interface.
 
-You can also use the [desktop pet](../examples/pet/README.md) with a running Cube. To try the pet’s reactions without calling a model or clicking anything, run `cube rehearse` and connect the pet.
+A GUI or script can [connect to Cube](../examples/README.md) in either `cube ambient` or `cube` mode. The [desktop pet](../examples/pet/README.md) is one example. To try the pet’s reactions without calling a model or clicking anything, run `cube rehearse` and connect the pet.
 
 ## Check voice and desktop access
 
