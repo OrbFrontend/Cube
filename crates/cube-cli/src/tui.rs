@@ -455,6 +455,7 @@ enum Field {
     Tools,
     /// Opens the panel with what shell commands may do.
     Access,
+    Yolo,
     Quiet,
     MinLook,
     BusyLook,
@@ -469,13 +470,14 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 16] = [
+const FIELDS: [(Field, &str, &str); 17] = [
     (Field::Model(Role::Cube), "Model", "Choose where Cube’s requests go: the endpoint, API key, model and request options."),
     (Field::Model(Role::Agents), "Subagent model", "Background agents use this once the agents tool is on. It is the same as Cube’s until you give them an endpoint, model or request options of their own. Del goes back to Cube’s."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
     (Field::Access, "Shell access", "Choose when shell commands need permission to access files, the network, apps and environment variables. Enable the shell in Tools."),
+    (Field::Yolo, "YOLO mode", cube_core::os::YOLO_HELP),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
     (Field::Screen, "Capture scope", ""),
     (Field::Cursor, "Borrow cursor", "Let Cube move your pointer when you’re idle, for example to drag an item. Human-like moves it the way a hand would, which is slower."),
@@ -490,7 +492,7 @@ const FIELDS: [(Field, &str, &str); 16] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 3)], [("Looks and actions", 5), ("App", 4)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 4)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups. The second
 /// ones start side by side.
 const COLUMN_ROWS: u16 = 12;
@@ -506,8 +508,12 @@ const SAME_MODEL: &str = "Same as Cube’s";
 
 impl Field {
     /// ←→ step through values (shown in ‹ ›).
-    fn steps(self) -> bool {
-        !matches!(self, Field::Model(_) | Field::Tools | Field::Security | Field::Access)
+    fn steps(self, c: &Config) -> bool {
+        !matches!(self, Field::Model(_) | Field::Tools | Field::Security | Field::Access) && !self.lacks_shell(c)
+    }
+    /// It is about shell commands alone, and there are none: no key changes it.
+    fn lacks_shell(self, c: &Config) -> bool {
+        self == Field::Yolo && !c.tool_on(cube_core::tools::NAME)
     }
     /// What the setting does, or what the choice it is on does.
     fn help(self, c: &Config) -> &'static str {
@@ -530,7 +536,10 @@ impl Field {
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools if c.tools_on().is_empty() => "None".into(),
             Field::Tools => c.tools_on().join(", "),
+            Field::Access if c.yolo => "Not used in YOLO mode".into(),
             Field::Access => access_line(c),
+            Field::Yolo if self.lacks_shell(c) => "Enable the shell in Tools".into(),
+            Field::Yolo => onoff(c.yolo),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
             // What counts, where the minimum is longer.
@@ -558,6 +567,8 @@ impl Field {
                 let now = (c.allow_cursor, c.allow_cursor && c.human_cursor);
                 (c.allow_cursor, c.human_cursor) = step(&[(false, false), (true, false), (true, true)], &now, way);
             }
+            Field::Yolo if self.lacks_shell(c) => {}
+            Field::Yolo => c.yolo = !c.yolo,
             Field::Suggest => c.suggest = !c.suggest,
             Field::Notify => c.notify = !c.notify,
             Field::Speak => c.speak = !c.speak,
@@ -630,6 +641,11 @@ const NOT_LIMITED: &str = if cfg!(windows) { "Not limited on Windows" } else { "
 
 /// What a row of Shell access is about, and what its choice does.
 fn access_help(c: &Config, row: AccessRow) -> String {
+    let unused = if c.yolo { "Not used while YOLO mode is on. " } else { "" };
+    format!("{unused}{}", row_help(c, row))
+}
+
+fn row_help(c: &Config, row: AccessRow) -> String {
     let p = match row {
         AccessRow::Each if c.ask_commands => return "Cube asks before each command, unless you allow all for the session. Windows can’t limit everything below, so read what a command does.".into(),
         AccessRow::Each => return "Commands start without asking. Cube still asks before one goes past what is set below.".into(),
@@ -3797,7 +3813,8 @@ impl App {
             },
             Screen::Settings { sel } => match FIELDS[*sel].0 {
                 Field::Model(Role::Agents) => &[enter("open"), CHOOSE, del("use Cube’s"), RECHECK, tab("help"), esc("back")],
-                field => &[if field.steps() { CHANGE } else { enter("open") }, CHOOSE, RECHECK, tab("help"), esc("back")],
+                field if field.lacks_shell(&self.cfg) => &[CHOOSE, RECHECK, tab("help"), esc("back")],
+                field => &[if field.steps(&self.cfg) { CHANGE } else { enter("open") }, CHOOSE, RECHECK, tab("help"), esc("back")],
             },
             Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
             Screen::Update if self.offer.is_some() => &[QUIT],
@@ -3888,6 +3905,9 @@ impl App {
         };
         if let Some((what, color)) = voice {
             spans.extend([Span::raw(" "), state(what, color)]);
+        }
+        if self.cfg.yolo && self.cfg.tool_on(cube_core::tools::NAME) {
+            spans.extend([Span::raw(" "), state("YOLO", Color::LightRed)]);
         }
         let used: usize = spans.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
         spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
@@ -4310,7 +4330,7 @@ impl App {
             let on = i == sel;
             let label = Span::raw(row_label(on, label, pad));
             let room = (row.width as usize).saturating_sub(label.width());
-            let steps = on && fl.steps();
+            let steps = on && fl.steps(&self.cfg);
             let value = fl.value(&self.cfg);
             let shown = ellipsize(&value, room.saturating_sub(if steps { 4 } else { 0 }));
             if self.picker.is_none() && opts.is_none() {
@@ -4328,7 +4348,11 @@ impl App {
                 _ => Line::from(arrows(steps, shown)),
             };
             let mut spans = vec![label];
-            spans.extend(cyan(value));
+            if fl == Field::Yolo && self.cfg.yolo && !fl.lacks_shell(&self.cfg) {
+                spans.extend(value.spans.into_iter().map(|s| s.patch_style(Style::new().yellow())));
+            } else {
+                spans.extend(cyan(value));
+            }
             Line::from(spans)
         };
         let title = with_facts("Settings", (pane.max() > 0).then(|| pane.range()));
@@ -5770,6 +5794,38 @@ mod tests {
         assert_eq!(a.cfg.shell_also.hosts, ["github.com", "a.org"]);
         press(&mut a, KeyCode::Esc);
         assert!(a.panel.is_none() && render(&a).contains("▸ Shell access"));
+    }
+
+    /// One key turns it on and off, and it shows on every screen while
+    /// commands can run. While they can't, the row says what to turn on first.
+    #[test]
+    fn yolo_mode_is_a_setting_and_shows() {
+        let (mut a, rx) = app_with(settings(Field::Yolo));
+        let no_shell = |a: &mut App| {
+            a.cfg.set_tool(cube_core::tools::NAME, false);
+            let was = a.cfg.clone();
+            let out = render(a);
+            shows(&out, &[], &[" YOLO  ", "‹", "←→ Enter"]);
+            // The row itself: the help below says it, too.
+            shows(out.lines().find(|l| l.contains("▸ YOLO mode")).unwrap(), &["Enable the shell in Tools"], &[]);
+            press_keys(a, [KeyCode::Left, KeyCode::Right, KeyCode::Enter]);
+            assert!(a.cfg == was && rx.try_recv().is_err());
+        };
+        no_shell(&mut a);
+        a.cfg.set_tool(cube_core::tools::NAME, true);
+        shows(&render(&a), &["▸ YOLO mode", "All set to", "‹ Off ›", "←→ Enter"], &[" YOLO  "]);
+        press(&mut a, KeyCode::Right);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.yolo));
+        shows(&render(&a), &[" YOLO  ", "Not used in YOLO mode"], &["All set to"]);
+        a.screen = Screen::Home;
+        shows(&render(&a), &[" YOLO  "], &[]);
+        a.cfg.set_tool(cube_core::tools::NAME, false);
+        shows(&render(&a), &[], &[" YOLO  "]);
+        a.screen = settings(Field::Yolo);
+        no_shell(&mut a);
+        a.cfg.set_tool(cube_core::tools::NAME, true);
+        press(&mut a, KeyCode::Left);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if !c.yolo));
     }
 
     #[test]

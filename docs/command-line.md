@@ -34,7 +34,7 @@ This example gives Cube a folder for a report and keeps your usual shell permiss
 cube agent --code --workdir ./reports "Save a summary of the open document as summary.txt in the work folder."
 ```
 
-For `--allow`, choose from `write`, `read`, `network`, `desktop` and `env`. A grant like `--allow read,network` lets commands read personal files and send them over the network. Leave out `--allow` to use your saved permissions.
+For `--allow`, choose from `write`, `read`, `network`, `desktop` and `env`. A grant like `--allow read,network` lets commands read personal files and send them over the network. Leave out `--allow` to use your saved permissions. If [YOLO mode](shell-access.md#run-without-limits-yolo-mode) is on in Settings, it applies here too.
 
 ## Open a conversation
 

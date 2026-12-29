@@ -18,6 +18,9 @@
 //! `shell`). It limits files and variables there, but not the network, so
 //! each command asks as well, unless the user turns that off.
 //!
+//! In YOLO mode a command is held to nothing and in no sandbox, on Linux and
+//! macOS alike: a child of Cube's with a session of its own (lab 88).
+//!
 //! The shell is Cube's choice, never the user's login shell: the model writes
 //! one syntax, and the user's startup files (~/.zshenv, $BASH_ENV) stay out,
 //! so a command behaves the same on every machine.
@@ -205,6 +208,31 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
         args["why"] = json!({"type":"string","description":"Briefly explain to the user why the command needs these permissions."});
     }
     tool
+}
+
+/// What asks you for the password of `sudo -A`: a program of your choice, or
+/// one that desktops come with. None: nothing can.
+#[cfg(unix)]
+fn askpass() -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if set("DISPLAY").is_none() && set("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    let named = |name: &str| set(name).map(PathBuf::from).filter(|p| p.is_file());
+    named("SUDO_ASKPASS").or_else(|| named("SSH_ASKPASS")).or_else(|| ["ssh-askpass", "ksshaskpass"].into_iter().find_map(platform::sandbox::program))
+}
+
+/// What commands can do in YOLO mode, for the tool's description.
+#[cfg(windows)]
+pub(crate) fn yolo_facts() -> String {
+    "Runs with all of the user's permissions, in no sandbox.".into()
+}
+
+/// What commands can do in YOLO mode, for the tool's description.
+#[cfg(unix)]
+pub(crate) fn yolo_facts() -> String {
+    let asks = if askpass().is_some() { " `sudo -A` asks the user for it in a dialog: leave time for that in `timeout_s`." } else { "" };
+    format!("Runs with all of the user's permissions, in no sandbox: any file, /dev, services, the network and `sudo`. There is no terminal for sudo to read a password from.{asks} `sudo -S` reads it from stdin.")
 }
 
 pub fn view_schema() -> Value {
@@ -516,6 +544,8 @@ impl Tools {
             cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note, gate, secrets: vec![],
             #[cfg(unix)]
             named,
+            #[cfg(unix)]
+            yolo: self.access.yolo && plan.is_none(),
             limits: plan.is_some().then(|| self.access.clone()),
             private: access::private(&self.workdir),
             base,
@@ -550,6 +580,9 @@ pub struct Ready {
     /// It asked for the network: without, it doesn't run.
     #[cfg(unix)]
     named: bool,
+    /// It starts in no sandbox at all.
+    #[cfg(unix)]
+    yolo: bool,
 }
 
 /// How a call asks you: what about, the question, and one of the scope's keys.
@@ -761,8 +794,11 @@ impl Ready {
         let ran = {
             // An earlier command could have left a pipe there, for this one to wait on.
             let _ = std::fs::remove_file(&self.told);
-            self.command(&told).map(|c| run(c, timeout, halt))
+            let launch = if self.yolo { Ok(self.unboxed(&told)) } else { self.command(&told) };
+            launch.map(|c| run(c, timeout, halt))
         };
+        // No plan means no sandbox and no limits, as `unboxed` on the others:
+        // so in YOLO mode, and with all of it allowed.
         #[cfg(windows)]
         let with = (!self.secrets.is_empty()).then(|| {
             // Without a plan: one that limits nothing, for its variables.
@@ -777,6 +813,43 @@ impl Ready {
         ran.map_or_else(|e| Ran::said(format!("Not run: {e}")), |ran| self.ended(cmd, from, ran))
     }
 
+    /// The shell running `cmd` in no sandbox, not yet started: with Cube's own
+    /// rights and all of /dev. bwrap has a /dev of its own, and takes away what
+    /// sudo needs, as `Trace` and `sandbox-exec` do.
+    #[cfg(unix)]
+    fn unboxed(&self, cmd: &str) -> Launch {
+        // Nothing holds its processes but their group, whose number is this
+        // shell's. It ends them when Cube is gone: fd 0 is a socket whose other
+        // end is Cube's. SIGTERM first, as in `stop_group`.
+        const INIT: &str = r#"
+            exec 3<&0
+            { read x <&3; trap '' TERM; kill -s TERM -- "-$$"; sleep 2; kill -s KILL -- "-$$"; } >/dev/null 2>&1 &
+            lifeline=$!
+            "$0" "$@" </dev/null 3<&-
+            status=$?
+            { kill -9 $lifeline; wait $lifeline; } 2>/dev/null
+            exit "$status"
+        "#;
+        #[cfg(target_os = "linux")]
+        let (sh, start) = (shell().1, [shell().1.as_os_str(), "-c".as_ref()]);
+        #[cfg(target_os = "macos")]
+        let (sh, start) = (Path::new("/bin/sh"), ["/bin/zsh", "-f", "-c"]);
+        let mut command = Command::new(sh);
+        command.arg("-c").arg(INIT).args(start).arg(cmd).current_dir(&self.folder);
+        command.env_remove("BASH_ENV").env_remove("ENV").envs(self.secrets.iter().map(|s| s.variable()));
+        if let Some(asks) = askpass() {
+            command.env("SUDO_ASKPASS", asks);
+        }
+        Launch {
+            command,
+            #[cfg(target_os = "linux")]
+            plan: None,
+            network: None,
+            named: false,
+            yolo: true,
+        }
+    }
+
     /// The shell running `cmd`, not yet started.
     #[cfg(target_os = "macos")]
     fn command(&self, cmd: &str) -> Result<Launch, String> {
@@ -785,7 +858,7 @@ impl Ready {
         let start = ["/bin/zsh", "-f", "-c", cmd].map(Into::into);
         let mut boxed = platform::sandbox::command(self.plan.as_deref(), &start, &self.folder)?;
         boxed.command.envs(self.secrets.iter().map(|s| s.variable()));
-        Ok(Launch { command: boxed.command, network: boxed.door.zip(self.gate.clone()), named: self.named })
+        Ok(Launch { command: boxed.command, network: boxed.door.zip(self.gate.clone()), named: self.named, yolo: false })
     }
 
     #[cfg(target_os = "linux")]
@@ -813,7 +886,7 @@ impl Ready {
         let mut command = boxed.command;
         // In its environment, not its arguments: those every user can read.
         command.env_remove("BASH_ENV").env_remove("ENV").envs(self.secrets.iter().map(|s| s.variable()));
-        Ok(Launch { command, plan: self.plan.clone(), network: boxed.door.zip(self.gate.clone()), named: self.named })
+        Ok(Launch { command, plan: self.plan.clone(), network: boxed.door.zip(self.gate.clone()), named: self.named, yolo: false })
     }
 }
 
@@ -847,26 +920,36 @@ struct Launch {
     network: Option<(platform::sandbox::Door, Arc<Gate>)>,
     /// It doesn't go on without that.
     named: bool,
+    /// It is in no sandbox (`Ready::unboxed`).
+    yolo: bool,
 }
 
 /// Run until the timeout or `halt`, and stop the command's processes before returning.
 #[cfg(unix)]
 fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     let mut cmd = launch.command;
-    #[cfg(target_os = "linux")]
-    let (leftovers, stdin) = match UnixStream::pair() {
-        Ok((ours, its)) => (Some(ours), Stdio::from(std::os::fd::OwnedFd::from(its))),
-        Err(e) => return Ran::said(format!("Could not create the shell status socket: {e}")),
+    let yolo = launch.yolo;
+    let (leftovers, stdin) = if cfg!(target_os = "linux") || yolo {
+        match UnixStream::pair() {
+            Ok((ours, its)) => (Some(ours), Stdio::from(std::os::fd::OwnedFd::from(its))),
+            Err(e) => return Ran::said(format!("Could not create the shell status socket: {e}")),
+        }
+    } else {
+        (None, Stdio::null())
     };
-    #[cfg(target_os = "macos")]
-    let (leftovers, stdin) = (None, Stdio::null());
-    // A group of its own, so `stop` ends the whole of it. On macOS a session
-    // too: no terminal, so sudo and ssh say so instead of writing a prompt
-    // over Cube's screen and waiting. On Linux bwrap's --new-session does that.
+    // A group of its own, so `stop` ends the whole of it. On macOS and in YOLO
+    // mode a session too: no terminal, so sudo and ssh say so instead of writing
+    // a prompt over Cube's screen and waiting. Else bwrap's --new-session does that.
     #[cfg(target_os = "linux")]
-    cmd.process_group(0);
-    #[cfg(target_os = "linux")]
-    let trace = platform::files::Trace::on(&mut cmd, launch.plan);
+    let trace = if yolo {
+        // SAFETY: a plain system call between fork and exec.
+        unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        // Following its files takes no_new_privs: no sudo.
+        None
+    } else {
+        cmd.process_group(0);
+        Some(platform::files::Trace::on(&mut cmd, launch.plan))
+    };
     #[cfg(target_os = "macos")]
     if let Err(e) = platform::left::guard() {
         eprintln!("If Cube is killed, what this command started keeps running: {e}");
@@ -879,25 +962,28 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
     match child {
         Ok(mut child) => {
             #[cfg(target_os = "linux")]
-            let watch = trace.start();
+            let watch = trace.map(platform::files::Trace::start);
             let mut open = None;
             if let Some((door, gate)) = launch.network {
                 match door.open().and_then(|l| l.map(|l| gate.serve(&l).map(|()| l).map_err(|e| e.to_string())).transpose()) {
                     Ok(listener) => open = listener.map(|l| (l, gate)),
                     // The door's end closes and the command starts, so first this.
                     Err(e) if launch.named => {
-                        stop(&mut child, true, None);
+                        stop(&mut child, true, None, yolo);
                         return Ran::said(format!("Not run: {e}"));
                     }
                     Err(e) => eprintln!("{e}"),
                 }
             }
-            let ran = collect(child, timeout, halt, leftovers, open.as_ref().map(|(_, g)| &**g));
+            let ran = collect(child, timeout, halt, leftovers, open.as_ref().map(|(_, g)| &**g), yolo);
             if let Some((listener, gate)) = open {
                 gate.end(&listener);
             }
             #[cfg(target_os = "linux")]
-            let ran = Ran { touched: Some(watch.finish()), ..ran }.or_no_sandbox();
+            let ran = match watch {
+                Some(watch) => Ran { touched: Some(watch.finish()), ..ran }.or_no_sandbox(),
+                None => ran,
+            };
             ran
         }
         Err(e) => Ran::said(format!("Could not start the shell command: {e}")),
@@ -905,7 +991,7 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
 }
 
 #[cfg(unix)]
-fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<UnixStream>, gate: Option<&Gate>) -> Ran {
+fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<UnixStream>, gate: Option<&Gate>, yolo: bool) -> Ran {
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let ends = ending(&child);
@@ -944,7 +1030,8 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
         }
     };
 
-    let stopped = stop(&mut child, status.is_none(), leftovers);
+    let group = child.id();
+    let stopped = stop(&mut child, status.is_none(), leftovers, yolo);
     // A process that left the group may still have a pipe open.
     let end = Instant::now() + Duration::from_secs(1);
     let mut open = true;
@@ -970,6 +1057,9 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
     if open {
         ran.add("Stopped reading output because a pipe stayed open.");
     }
+    if yolo && group_left(group as libc::pid_t) {
+        ran.add(&format!("Some processes it started, as root or another user, could not be stopped and still run: process group {group}."));
+    }
     ran
 }
 
@@ -989,8 +1079,56 @@ fn ending(child: &Child) -> Option<std::os::fd::OwnedFd> {
     }
 }
 
+/// Whether process group `pgid` still has anyone, us not being allowed to
+/// signal them included.
 #[cfg(unix)]
-fn stop(child: &mut Child, timed_out: bool, leftovers: Option<UnixStream>) -> bool {
+fn group_left(pgid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { libc::killpg(pgid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// How long what a command in no sandbox left gets to end by itself.
+#[cfg(unix)]
+const GRACE: Duration = Duration::from_secs(2);
+
+/// End the process group of `child`, and say whether there was anyone but it.
+/// We can't signal what sudo runs as root, but sudo passes SIGTERM on. Killed
+/// at once, it would leave that running (lab 88).
+#[cfg(unix)]
+fn stop_group(child: &mut Child, timed_out: bool) -> bool {
+    let pgid = child.id() as libc::pid_t;
+    // SAFETY: plain calls. The group is the child's own (`setsid`).
+    let signal = |s| unsafe { libc::killpg(pgid, s) == 0 };
+    let ended = |child: &mut Child, within: Duration| {
+        let end = Instant::now() + within;
+        loop {
+            // Not waited for, it would count as one of them.
+            let _ = child.try_wait();
+            if !group_left(pgid) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let any = signal(libc::SIGTERM);
+    if any && !ended(child, GRACE) && signal(libc::SIGKILL) {
+        ended(child, GRACE);
+    }
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    any
+}
+
+#[cfg(unix)]
+fn stop(child: &mut Child, timed_out: bool, leftovers: Option<UnixStream>, yolo: bool) -> bool {
+    if yolo {
+        return stop_group(child, timed_out);
+    }
     // After a normal exit the shell is reaped, so a successful kill
     // means there were other processes in its group.
     let pgid = child.id() as libc::pid_t;
@@ -1200,6 +1338,17 @@ impl Tools {
         }
     }
 
+    /// In YOLO mode, with all else on Block and each command to be asked for.
+    /// In a folder of its own each time: tests run at once.
+    fn in_yolo() -> (crate::testing::Temp, Self) {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let (dir, mut t) = Self::in_temp(&format!("cube-yolo-{}", COUNT.fetch_add(1, Ordering::Relaxed)), false);
+        let mut cfg = crate::config::Config { yolo: true, ask_commands: true, ..Default::default() };
+        Privilege::ALL.into_iter().for_each(|p| cfg.shell_access.set(p, Level::Block));
+        t.access = cfg.access(Arc::default());
+        (dir, t)
+    }
+
     /// What runs commands in the work dir, held to what is open by default
     /// where that is possible.
     #[cfg(unix)]
@@ -1236,6 +1385,7 @@ fn started(program: &str, args: &[&str]) -> Launch {
         plan: None,
         network: None,
         named: false,
+        yolo: false,
     }
 }
 
@@ -1301,7 +1451,7 @@ mod process_tests {
         let mut child = Command::new("true").process_group(0).stderr(Stdio::piped()).spawn().unwrap();
         child.stdout = Some(OwnedFd::from(reader).into());
         let start = Instant::now();
-        let out = collect(child, 10.0, &|| false, None, None).text();
+        let out = collect(child, 10.0, &|| false, None, None, false).text();
         assert!(start.elapsed() < SOON);
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
     }
@@ -1401,6 +1551,94 @@ mod process_tests {
         assert!(elapsed < SOON, "{elapsed:?}");
         assert!(out.starts_with("Command stopped: the user stopped Cube\nIts processes were stopped."), "{out}");
         assert!(out.contains("stdout:\nbefore\n") && !out.contains("\nafter"), "{out}");
+    }
+
+    /// What the model reads of `cmd` in YOLO mode, with all else on Block:
+    /// nobody is asked.
+    fn yolo_command(cmd: &str, timeout: f64) -> String {
+        let (_dir, mut t) = Tools::in_yolo();
+        let args = json!({"command": cmd, "timeout_s": timeout});
+        t.call(&args, &|_, q| panic!("asked: {q}"), &|| false).1.unwrap().text()
+    }
+
+    /// It has what Cube has, a terminal aside.
+    #[test]
+    fn yolo_is_in_no_sandbox() {
+        let out = yolo_command("if read x </dev/tty; then echo read; else echo none; fi 2>/dev/null; exit 7", 30.0);
+        assert_eq!(out, "exit 7\nstdout:\nnone\n");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let own = |p: &str| std::fs::read_link(p).unwrap().display().to_string();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let rights = |s: &str| s.lines().filter(|l| ["NoNewPrivs", "Seccomp:", "Groups", "CapBnd"].iter().any(|n| l.starts_with(n))).map(str::to_string).collect::<Vec<_>>();
+            let out = yolo_command("cat /proc/self/status; readlink /proc/self/ns/pid /proc/self/ns/user /proc/self/ns/mnt; stat -c 'dev %d' /dev", 30.0);
+            assert_eq!(rights(&out), rights(&status));
+            for ns in ["pid", "user", "mnt"] {
+                assert!(out.contains(&own(&format!("/proc/self/ns/{ns}"))), "{ns}: {out}");
+            }
+            assert!(out.contains(&format!("dev {}\n", std::fs::metadata("/dev").unwrap().dev())), "{out}");
+        }
+    }
+
+    /// What it starts ends with it, also what is deaf to SIGTERM.
+    #[test]
+    fn yolo_leaves_nothing_running() {
+        let (left, deaf, late) = (own("35.1"), own("35.2"), own("35.3"));
+        let out = yolo_command(&format!("echo hi; sleep {left} & (trap '' TERM; exec sleep {deaf}) &"), 30.0);
+        assert!(out.starts_with("exit 0\nBackground processes") && out.contains("stdout:\nhi\n"), "{out}");
+        let start = Instant::now();
+        let out = yolo_command(&format!("echo before; sleep {late}; echo after"), 1.0);
+        assert!(out.starts_with("Command stopped after the 1 s timeout") && !out.contains("\nafter") && !out.contains("could not be stopped"), "{out}");
+        assert!(start.elapsed() < SOON);
+        [left, deaf, late].iter().for_each(|s| assert_sleep_gone(s));
+    }
+
+    /// Also when Cube is killed outright. This test binary is that Cube, too.
+    #[test]
+    fn yolo_ends_with_cube() {
+        if let Ok(s) = std::env::var("CUBE_TEST_YOLO") {
+            yolo_command(&format!("sleep {s}"), 40.0);
+            return;
+        }
+        let s = own("36.1");
+        let mut cube = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tools::process_tests::yolo_ends_with_cube"])
+            .env("CUBE_TEST_YOLO", &s)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = |runs: bool| {
+            let end = Instant::now() + SOON;
+            while find_sleep(&s).status.success() != runs {
+                assert!(Instant::now() < end, "sleep {s} runs: {}", !runs);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        until(true);
+        cube.kill().unwrap();
+        cube.wait().unwrap();
+        until(false);
+    }
+
+    /// By hand, where sudo takes no password or `SSH_ASKPASS` gives it: it
+    /// works, and what it runs as root ends at the timeout (lab 88).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs sudo that nobody has to answer"]
+    fn yolo_runs_sudo() {
+        assert_eq!(yolo_command("sudo -A id -u", 30.0), "exit 0\nstdout:\n0\n");
+        let s = own("37.1");
+        let out = yolo_command(&format!("sudo -A sleep {s}"), 2.0);
+        assert!(out.starts_with("Command stopped after the 2 s timeout") && !out.contains("could not be stopped"), "{out}");
+        assert_sleep_gone(&s);
+        // One that can't be reached is told of.
+        let out = yolo_command(&format!("sudo -A sh -c 'trap \"\" TERM; sleep {s} & exit' >/dev/null 2>&1"), 30.0);
+        assert!(out.contains("could not be stopped"), "{out}");
+        let group = out.split("process group ").nth(1).and_then(|g| g.split('.').next()).unwrap();
+        let out = yolo_command(&format!("sudo -A kill -9 -- -{group}"), 30.0);
+        assert!(out.starts_with("exit 0"), "{out}");
+        assert_sleep_gone(&s);
     }
 
     #[test]
@@ -1602,6 +1840,17 @@ mod tests {
         let (_, result) = t.call(&json!({"command": "echo late > late.txt"}), &|_, _| 'y', &|| true);
         assert_eq!(result.unwrap().text(), format!("{HALTED}: it was not run"));
         assert!(!dir.join("late.txt").exists());
+    }
+
+    /// On every OS: nothing holds a command, and nobody is asked, whatever
+    /// Shell access says.
+    #[test]
+    fn yolo_has_no_plan() {
+        let (_dir, mut t) = Tools::in_yolo();
+        assert!(!t.may_ask());
+        let ready = t.approve(&json!({"command": "echo hi"}), &|_, q| panic!("asked: {q}"));
+        let ready = ready.unwrap_or_else(|e| panic!("not approved: {}", e.0));
+        assert!(ready.plan.is_none() && ready.base.is_none() && ready.limits.is_none());
     }
 
     #[test]

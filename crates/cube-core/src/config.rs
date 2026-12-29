@@ -78,6 +78,9 @@ pub struct Config {
     pub shell_access: crate::access::Levels,
     /// What is open to them besides.
     pub shell_also: crate::access::Also,
+    /// Shell commands run in no sandbox, with all you may do, and ask nothing:
+    /// the three above don't count.
+    pub yolo: bool,
     /// Act only after this many seconds without a click, key or scroll from you.
     pub quiet_secs: f64,
     /// Look no more often than this, except right after a step of Cube's that worked.
@@ -133,6 +136,7 @@ impl Default for Config {
             ask_commands: true,
             shell_access: Default::default(),
             shell_also: Default::default(),
+            yolo: false,
             quiet_secs: 1.5,
             min_look_secs: 3.0,
             busy_look_secs: 30.0,
@@ -419,9 +423,10 @@ impl Config {
     pub fn access(&self, granted: std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::access::Access {
         let in_use = [Role::Cube, Role::Agents].map(|r| self.key_of(r).0);
         crate::access::Access {
-            levels: self.shell_access.clone(),
+            levels: if self.yolo { crate::access::Levels::open() } else { self.shell_access.clone() },
             also: self.shell_also.clone(),
-            asks_each: self.ask_commands && !crate::access::all_limited(),
+            asks_each: self.ask_commands && !crate::access::all_limited() && !self.yolo,
+            yolo: self.yolo,
             granted,
             works_in: crate::tools::launched(),
             keys: self.api_keys.values().cloned().chain(in_use).chain([self.speech_key.clone()]).filter(|k| !k.trim().is_empty()).collect(),
@@ -431,7 +436,7 @@ impl Config {
 
     /// Whether commands may do the same with `other`.
     pub fn same_access(&self, other: &Self) -> bool {
-        self.ask_commands == other.ask_commands && self.shell_access == other.shell_access && self.shell_also == other.shell_also
+        self.yolo == other.yolo && self.ask_commands == other.ask_commands && self.shell_access == other.shell_access && self.shell_also == other.shell_also
     }
 
     /// What a provider can refuse: the endpoint, the key and the model.

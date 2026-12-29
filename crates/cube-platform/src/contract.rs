@@ -240,6 +240,7 @@ fn contract() {
         let _: fn(crate::sandbox::Door) -> Result<Option<std::net::TcpListener>, String> = crate::sandbox::Door::open;
         // The user's temporary folder, whatever TMPDIR says.
         let _: fn() -> Option<&'static std::path::Path> = crate::sandbox::temp;
+        let _: fn(&str) -> Option<std::path::PathBuf> = crate::sandbox::program;
     }
     #[cfg(windows)]
     {

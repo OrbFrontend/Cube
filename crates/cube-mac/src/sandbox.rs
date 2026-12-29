@@ -17,6 +17,7 @@ use std::io::{Error, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -73,6 +74,18 @@ pub fn command(plan: Option<&Plan>, run: &[OsString], folder: &Path) -> Result<B
         c.envs(roots.as_ref().map(|r| (k, r)));
     }
     Ok(Boxed { command: c, door: door.map(|d| Door(d.2)) })
+}
+
+/// An executable on PATH, then in the usual folders: an app started from the
+/// Finder has a short PATH, without Homebrew's.
+pub fn program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let fixed = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from);
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .chain(fixed)
+        .map(|d| d.join(name))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 // ---- the rules --------------------------------------------------------------

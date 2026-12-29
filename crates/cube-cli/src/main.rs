@@ -505,7 +505,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     if let Some(e) = cfg.not_ready() {
         return Err(e);
     }
-    let mut levels = cfg.shell_access.clone();
+    let mut access = cfg.access(Arc::default());
     if let Some(list) = &allow {
         if !code_on {
             return Err("Use --code to enable shell commands before using --allow.".into());
@@ -514,10 +514,10 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
             let Some(p) = Privilege::ALL.into_iter().find(|p| access::name(*p) == name) else {
                 return Err(format!("--allow {name}: expected {}", Privilege::ALL.map(access::name).join(", ")));
             };
-            levels.set(p, access::Level::Allow);
+            access.levels.set(p, access::Level::Allow);
         }
     }
-    for note in levels.notes.iter().chain(&cfg.shell_also.notes).filter(|_| code_on) {
+    for note in cfg.shell_access.notes.iter().chain(&cfg.shell_also.notes).filter(|_| code_on) {
         eprintln!("Shell access · {note}");
     }
     let console = Arc::new(agent::Terminal { home: agent::home_pid() });
@@ -529,7 +529,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
         let asks = console.clone();
         let ask_host: access::AskHost = Arc::new(move |q, over| asks.choose_until(q, &ambient::CHOICES, over));
-        let access = access::Access { levels, works_in: start.clone(), ask_host: Some(ask_host), ..cfg.access(Arc::default()) };
+        let access = access::Access { works_in: start.clone(), ask_host: Some(ask_host), ..access };
         Some(tools::Tools::new(scratch, false)?.with(access).starting_in(start))
     } else {
         None

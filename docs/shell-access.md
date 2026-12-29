@@ -48,7 +48,7 @@ If a command uses a [key or password you pasted](privacy.md#paste-keys-and-passw
 
 In always-on mode, unanswered requests expire after two minutes. Start a new session with `/clear` to end a session-wide grant.
 
-**Full access** runs a command outside the sandbox with your permissions. Even **Allow once** does this if the request says **Full access**. Commands also run outside the sandbox when every permission Cube can limit is allowed. With the default settings, pressing **s** has that effect for the session.
+**Full access** runs a command outside the sandbox with your permissions. Even **Allow once** does this if the request says **Full access**. Commands also run outside the sandbox when every permission Cube can limit is allowed. With the default settings, pressing **s** has that effect for the session. On macOS and Linux, `sudo` still doesn’t work then, and on Linux most of `/dev` is missing: that takes [YOLO mode](#run-without-limits-yolo-mode).
 
 ## Set permissions and exceptions
 
@@ -63,6 +63,16 @@ Use **↑** and **↓** to select a permission and **←** or **→** to change 
 | **Environment variables** | Read additional variables that might hold tokens or passwords | **Shared variables** |
 
 To save an exception, select its list, press **Enter**, type comma-separated entries and press **Enter** again. Exceptions apply even with **Block**. For example, add `~/Documents/Reference` to **Readable paths** to let commands consult that folder without opening all your personal files. On Windows use `~\Documents\Reference`. Select the list and press **Del** to clear it.
+
+## Run without limits (YOLO mode)
+
+Some work can’t be done in a sandbox, such as finding out why a device in `/dev` doesn’t respond, or anything that takes `sudo`. For that, turn on **Settings › YOLO mode**. Commands then run as if you had typed them in the terminal where you started Cube, and Cube doesn’t ask before commands or edits. **Shell access** isn’t used, not even what you set to **Block**. The mode also applies to background agents and to `cube agent --code`, and stays on until you turn it off. While it’s on, the top of the screen shows **YOLO**.
+
+**A mistake can cost you any file you own, and with `sudo` the whole system.** Text on your screen or in a file can also mislead the model. Turn the mode off when you’re done.
+
+- **`sudo` with a password** — Commands have no terminal to ask in. On a Linux desktop with an askpass program, such as `ksshaskpass` or `ssh-askpass`, the model can use `sudo -A`: a dialog asks you, and neither Cube nor the model gets the password. sudo asks again for each command. Without such a program, [paste the password in a message](privacy.md#paste-keys-and-passwords). Cube hides it from the model and asks you before each command that uses it.
+- **Activity** doesn’t list the files a command read or changed. Cube’s own edits still appear.
+- Commands and what they start in the background end as usual. A program that detaches itself keeps running, and so can one that runs as root and ignores the request to stop. Cube then tells the model.
 
 ## If a command is blocked
 

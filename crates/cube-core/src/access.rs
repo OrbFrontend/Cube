@@ -102,6 +102,11 @@ pub struct Levels {
 }
 
 impl Levels {
+    /// Everything on Allow.
+    pub(crate) fn open() -> Self {
+        Self { by: [Level::Allow; 5], ..Self::default() }
+    }
+
     pub fn get(&self, p: Privilege) -> Level {
         self.by[p as usize]
     }
@@ -276,6 +281,9 @@ pub struct Access {
     pub also: Also,
     /// Ask before each command, whatever it needs: for where not all can be limited.
     pub asks_each: bool,
+    /// YOLO mode, with every level on Allow (`Config::access`): a command that
+    /// is held to nothing also starts in no sandbox at all (`tools`, lab 88).
+    pub yolo: bool,
     /// Session-wide shell approval, shared by Cube and its agents.
     pub granted: Arc<AtomicBool>,
     /// Where Cube works, which decides the work folder. A command's `cd`
@@ -293,11 +301,12 @@ impl Default for Access {
     fn default() -> Self {
         // Where a plan adds to the permissions of your files, they would keep
         // that: tests of other things have no plan there.
-        let levels = if cfg!(all(test, windows)) { Levels { by: [Level::Allow; 5], ..Levels::default() } } else { Levels::default() };
+        let levels = if cfg!(all(test, windows)) { Levels::open() } else { Levels::default() };
         Self {
             levels,
             also: Also::default(),
             asks_each: true,
+            yolo: false,
             granted: Arc::default(),
             works_in: None,
             session: None,
@@ -1344,6 +1353,9 @@ impl Access {
     /// you allow at a prompt is told with that command's result.
     pub fn facts(&self, work: &Path) -> String {
         let allow = |p| self.levels.get(p) == Level::Allow;
+        if self.yolo {
+            return crate::tools::yolo_facts();
+        }
         if self.levels.all(Level::Allow) {
             return "Can read and write user files anywhere and access the network.".into();
         }
