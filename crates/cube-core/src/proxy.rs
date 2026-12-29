@@ -463,11 +463,14 @@ mod tests {
         });
         let g = Gate::new(vec!["known.io".into()], Some(ask), Arc::default());
         assert!(g.allows("known.io") && g.waited().is_zero());
+        let start = Instant::now();
         std::thread::scope(|s| {
             let both = [s.spawn(|| g.allows("good.io")), s.spawn(|| g.allows("good.io"))];
             assert!(both.into_iter().all(|t| t.join().unwrap()));
         });
-        assert!((100..190).contains(&g.waited().as_millis()), "{:?}", g.waited());
+        // No longer than it took: two that wait at once count once.
+        let (waited, took) = (g.waited(), start.elapsed());
+        assert!(waited >= Duration::from_millis(100) && waited <= took, "{waited:?} of {took:?}");
         assert!(!g.allows("bad.io") && !g.allows("bad.io"));
         assert_eq!(asked.lock().unwrap().len(), 2);
         assert_eq!(g.refused(), (vec!["bad.io".to_string()], true));

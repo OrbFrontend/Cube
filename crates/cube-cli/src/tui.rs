@@ -5548,7 +5548,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn screens_use_characters_the_console_has() {
-        const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’•…–—−";
+        const KNOWN: &str = "─│╭╮╰╯═║╔╗╚╝ ●▸♦√×└ ←→↑↓ ‹›“”’·•…–—−";
         let with = |screen: Screen, change: &dyn Fn(&mut App)| {
             let mut a = app(screen);
             change(&mut a);
