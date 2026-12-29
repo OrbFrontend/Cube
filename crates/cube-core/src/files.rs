@@ -172,7 +172,7 @@ impl Files {
 
 const FOLLOWED: &str = "a new AGENTS.md is followed in later sessions";
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::home_dir().filter(|h| h.parent().is_some())
 }
 
@@ -367,6 +367,11 @@ fn is_quiet(path: &Path, home: Option<&Path>) -> bool {
     if parts.next().is_some() {
         return !parts.next().is_some_and(|c| c == "hooks" || c == "config");
     }
+    is_cache(path, home)
+}
+
+/// What programs keep to save work, and make again if it's gone.
+pub(crate) fn is_cache(path: &Path, home: Option<&Path>) -> bool {
     path.iter().any(|c| c == "__pycache__")
         || home.and_then(|h| path.strip_prefix(h).ok()).is_some_and(|p| [".cache", ".cargo", ".rustup", ".npm", ".nvm", "go/pkg"].iter().any(|d| p.starts_with(d)))
 }

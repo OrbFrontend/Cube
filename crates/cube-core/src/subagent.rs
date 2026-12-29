@@ -50,8 +50,9 @@ use serde_json::{Value, json};
 
 use crate::access::{Access, Privilege};
 use crate::agent::{self, BatchEnd, Completion, Ctx, DeadSpots, Gate, Interruption, MarkUse, Observation, OnInput, Plan, Scope};
-use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking, edit_log, shell_log};
+use crate::ambient::{APPROVAL_TIMEOUT, Approval, ApprovalScope, Board, Entry, Frontend, Kind, LATER, LOG_KEPT, Notice, Pause, Place, SECURITY_PAUSE, STOPPED_DURING, SWITCH_WITHIN, Spending, State, THUMB_SIDE, Thinking, edit_log, shell_log};
 use crate::calls;
+use crate::changes::Effect;
 use crate::clock;
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Desk, Turn, Who};
@@ -757,6 +758,23 @@ impl Hub {
         }
     }
 
+    /// What agents changed since the last time. One at work has yet to tell of
+    /// it, so that stays.
+    pub(crate) fn effects(&self) -> Effect {
+        let mut all = Effect::default();
+        for a in self.all() {
+            let running = a.running();
+            let mut b = a.book();
+            all.add(b.state.effect.clone());
+            if !running && b.state.effect != Effect::Nothing {
+                b.state.effect = Effect::Nothing;
+                let Book { state, store, .. } = &mut *b;
+                store.save_state(state);
+            }
+        }
+        all
+    }
+
     /// Go on with the agents of the session open now. For the one that was
     /// open they are here already.
     pub(crate) fn enter(&self) {
@@ -942,7 +960,7 @@ impl Hub {
         }
         self.publish();
         Ok(match by {
-            None => format!("Started agent {name}. Its result comes in a later turn, by itself: go on with something else, or idle."),
+            None => format!("Started agent {name}. {LATER}: go on with something else, or idle."),
             Some(_) => format!("Started agent {name}. Its result comes to you as a message: go on with something else, or `{WAIT}`."),
         })
     }
@@ -1242,6 +1260,8 @@ fn revive(l: LoadedAgent, older: &[Arc<Agent>]) -> Arc<Agent> {
     transcript.keep_changes();
     if during.is_some() || book.store.damaged() {
         let Book { state, store, .. } = &mut book;
+        // What it did then is unknown.
+        state.effect = Effect::Changed;
         store.save(&mut transcript, state, true);
     }
     book.parked = Some(transcript);
@@ -2345,6 +2365,7 @@ impl Worker {
         {
             let mut b = self.agent.book();
             b.state.acted_on_screen = number;
+            b.state.effect.add(plan.effect());
         }
         self.log(Kind::Act, format!("{steps}  (acted after {} ms)", started.elapsed().as_millis()));
         let mut quiet_since = watch::now();
@@ -2674,6 +2695,9 @@ impl Worker {
             Err(not_run) => *not_run,
         };
         self.log_shell(json!({"tool": tools::NAME, "args": args}), &summary, result.as_mut());
+        if let Some(ran) = &result {
+            self.agent.book().state.effect.add(ran.effect.clone());
+        }
         let digest = result.as_ref().map(|r| r.digest());
         // None: you said no.
         self.went(result.is_some());
@@ -2730,6 +2754,9 @@ impl Worker {
         let mut edited = code.edit(args, &self.approval(&unanswered));
         self.ctx.opts.code = Some(code);
         self.went(!edited.declined);
+        if edited.files.is_some() {
+            self.agent.book().state.effect.add(Effect::Changed);
+        }
         let entry = audit(&self.agent, json!({"tool": EDIT, "path": edited.path, "summary": edited.summary}));
         edit_log(entry, &mut edited).into_iter().for_each(|e| self.hub.log(&self.agent, e));
         if edited.declined && unanswered.get() {

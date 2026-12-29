@@ -675,6 +675,30 @@ fn edit_asked(t: &mut Tools, args: serde_json::Value, key: char) -> (String, Str
     (done.summary, question.into_inner())
 }
 
+/// A rewind isn't told to the model after commands that only read, git's
+/// included, and is after one that wrote or deleted.
+#[test]
+fn a_rewind_knows_which_commands_changed_something() {
+    use crate::changes::Changes;
+    let Some(w) = World::new("changes") else { return };
+    let mut t = w.tools();
+    let mut changed = |cmd: &str| {
+        std::thread::sleep(Duration::from_millis(20));
+        let since = crate::clock::now_ms();
+        let ran = t.call(&json!({ "command": cmd }), &|_, _| 'n', &|| false).1.unwrap();
+        assert!(ran.worked(), "{cmd}: {}", ran.brief());
+        let mut changes = Changes::default();
+        changes.add(ran.effect.clone(), since);
+        (changes.since(since), ran.effect)
+    };
+    let reads = format!("ls -R; cat src/*; git status; git log; cat <<X\nhi\nX\necho x > {TMP}/y");
+    let (any, effect) = changed(&reads);
+    assert!(!any, "{effect:?}");
+    for cmd in ["echo x > src/new.rs", "echo y >> src/main.rs", "rm src/new.rs", "git -c user.name=a -c user.email=a@b commit -qam second"] {
+        assert!(changed(cmd).0, "{cmd}");
+    }
+}
+
 /// The edit tool changes what a command could, without a command.
 #[test]
 fn edits_follow_the_same_rules() {

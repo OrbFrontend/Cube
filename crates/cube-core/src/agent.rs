@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::ahead::{self, Ahead, Early};
 use crate::calls;
+use crate::changes::Effect;
 use crate::desk::{Acting, Who};
 use crate::repeats::{Circles, Did, Repeats};
 use crate::triage::{self, Failure};
@@ -3395,6 +3396,13 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// What it changes, for all Cube knows, once it runs: not what it only
+    /// looks at or brings forward.
+    pub(crate) fn effect(&self) -> Effect {
+        let looks = |st: &Value| matches!(st["action"].as_str(), Some("wait" | "scroll" | "hover" | "zoom" | "open_app" | "window" | "display"));
+        if self.steps.iter().all(looks) { Effect::Nothing } else { Effect::Changed }
+    }
+
     /// Its steps, to tell whether they are done again and again.
     pub(crate) fn did(&self, marks: &[Mark], frame: &Frame) -> Vec<Did> {
         let did = |st: &Value| {

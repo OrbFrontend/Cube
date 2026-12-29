@@ -116,6 +116,7 @@ use crate::edit::EDIT;
 use crate::tools::Job;
 use crate::agent::{self, BatchEnd, Ctx, DeadSpots, Observation, OnInput, Plan, Scope};
 use crate::calls;
+use crate::changes::{Changes, Effect};
 use crate::clock::{self, now_ms};
 use crate::config::{Config, Role};
 use crate::desk::{Acting, Who};
@@ -630,6 +631,11 @@ const STARTUP: &str = "startup";
 const OPENED: &str = "session opened";
 /// Why nothing happens after going back, until you write.
 const REWOUND: &str = "Rewound. Write to go on.";
+/// How results say that something is still to come or was moved, which a
+/// rewind looks for.
+const WAKE_SET: &str = "Wake set for";
+pub(crate) const LATER: &str = "Its result comes in a later turn, by itself";
+pub(crate) const NEXT_FOLDER: &str = "The next command starts in";
 /// How a pause by a security rule's Stop is marked.
 pub const SECURITY_PAUSE: &str = "a security rule";
 
@@ -1245,11 +1251,17 @@ impl Parked {
     fn revive(l: Loaded) -> Self {
         let Loaded { mut transcript, mut state, last, .. } = l;
         // These may have done something; what else was called did nothing.
-        if let Some("computer" | "ask" | crate::tools::NAME | EDIT) = transcript.unfinished() {
+        let during = transcript.unfinished().map(str::to_string);
+        if let Some("computer" | "ask" | crate::tools::NAME | EDIT) = during.as_deref() {
             transcript.note(STOPPED_DURING);
+        }
+        // The call is in the last turn. What a command did, the next one tells.
+        if let Some("computer" | crate::tools::NAME | EDIT) = during.as_deref() {
+            state.changes.add(Effect::Changed, last_look(&transcript));
         }
         transcript.finish();
         if let Some(at) = state.job.take() {
+            state.changes.add(Effect::Changed, Changes::NEXT);
             transcript.note_next(format!("The shell command from {at} was still running when Cube stopped. What it did is unknown: check before repeating it."));
         }
         if !transcript.is_empty() || !state.earlier.is_empty() || !state.unread.is_empty() {
@@ -1257,6 +1269,11 @@ impl Parked {
         }
         Self { transcript, state }
     }
+}
+
+/// The id of the look whose turn is the last. 0: there is none.
+fn last_look(transcript: &Transcript) -> u64 {
+    transcript.looks().last().map_or(0, |l| l.id as u64)
 }
 
 /// The result of a call that hadn't ended when Cube did. It is never run again.
@@ -2133,6 +2150,8 @@ struct Engine<'a> {
     work: PathBuf,
     /// The session was closed then, and the model hasn't heard.
     closed: Option<u64>,
+    /// What was changed since when, for a rewind.
+    changes: Changes,
     /// The conversation is from disk: before its first request it is fitted
     /// to the model in use.
     refit: bool,
@@ -2421,6 +2440,7 @@ impl<'a> Engine<'a> {
             folder: None,
             work,
             closed: None,
+            changes: Changes::default(),
             refit: false,
             wake: None,
             woke: None,
@@ -2974,26 +2994,45 @@ impl Engine<'_> {
         // The checkpoint takes the changes not saved yet.
         self.save();
         let mut transcript = Transcript::restore(&self.transcript.checkpoint(), cube_llm::Ttl::Hour)?;
+        let moves = |t: &Transcript| t.told().filter(|l| l.contains(NEXT_FOLDER)).count();
+        let moved = moves(&transcript);
         if !transcript.rewind_to(look.into()) {
             return Err(GONE.into());
         }
+        let moved = moves(&transcript) < moved;
         transcript.load_images(|n| self.link.store(|s| s.image(n)));
-        let now = self.state();
+        // One still at work may be changing something.
+        let working = self.job.is_some() || self.link.agents.unfinished().is_some();
+        self.changes.add(self.link.agents.effects(), Changes::NEXT);
+        let mut now = self.state();
         // What the turns that stay say of a wake, a running command and the
         // folder may no longer be so.
-        let folder = now.folder.as_ref().map(|f| format!(" The next shell command starts in {f}.")).unwrap_or_default();
-        transcript.note_next(format!(
-            "The user rewound this conversation to before their message of {}. Some of what you did is no longer shown here, such as everything after that message, but it did happen. \
-             Check the current state before relying on earlier results or repeating an action. \
-             No wake is set now, and no result of an earlier shell command or agent is still to come: one shown as running has ended or was stopped.{folder}",
-            dated(look, &clock)
-        ));
+        const NO_MORE: &str = "No wake is set now, and no result of an earlier shell command or agent is still to come: one shown as running has ended or was stopped.";
+        let folder = now.folder.as_ref().map(|f| format!("{NEXT_FOLDER} {f}."));
+        if working || now.changes.since(look) {
+            transcript.note_next(format!(
+                "The user rewound this conversation to before their message of {}. Some of what you did is no longer shown here, such as everything after that message, but it did happen. \
+                 Check the current state before relying on earlier results or repeating an action. \
+                 {NO_MORE}{}",
+                dated(look, &clock),
+                folder.map(|f| format!(" {f}")).unwrap_or_default()
+            ));
+            // Going back to before the look that says so has to say it again.
+            now.changes.add(Effect::Changed, Changes::NEXT);
+        } else {
+            // Nothing happened that matters here: the user wants what they
+            // took back out of the conversation, and no word of it.
+            let waits = now.wake.is_some() || transcript.told().any(|l| l.starts_with(WAKE_SET) || l.contains(LATER));
+            let lines = [waits.then(|| NO_MORE.to_string()), folder.filter(|_| moved)];
+            lines.into_iter().flatten().for_each(|l| transcript.note_next(l));
+        }
         let kept = |id: u64| transcript.looks().any(|l| l.id == u128::from(id));
         let state = sessions::State {
             heard: now.heard.into_iter().filter(|(id, ..)| kept(*id)).collect(),
             earlier: now.earlier,
             folder: now.folder,
             ended: Some(REWOUND.into()),
+            changes: now.changes,
             ..Default::default()
         };
         let store = self.link.store(|s| s.fork(look, &text, &mut transcript, state.clone()))?;
@@ -3039,6 +3078,7 @@ impl Engine<'_> {
         self.answered = state.images;
         self.ended = state.ended;
         self.closed = state.closed;
+        self.changes = state.changes;
         self.wake = state.wake.map(|w| Wake { late: w.due < now_ms(), due: w.due, check: w.check });
         // Its own folder, and no approval from another session.
         self.work = work_dir(self.link);
@@ -3082,6 +3122,7 @@ impl Engine<'_> {
             ended: self.ended.clone(),
             job: self.job.as_ref().map(|(at, _)| at.clone()),
             closed: self.closed,
+            changes: self.changes.clone(),
         }
     }
 
@@ -3310,7 +3351,7 @@ impl Engine<'_> {
         let wake = Wake { due: now_ms() + (minutes * 60_000.0) as u64, check, late: false };
         let (at, check) = (wake.at(), &wake.check);
         self.link.log(Kind::Info, if check.is_empty() { format!("wake at {at}") } else { format!("wake at {at} ({check})") });
-        self.transcript.note(format!("Wake set for {at}: {check}"));
+        self.transcript.note(format!("{WAKE_SET} {at}: {check}"));
         self.wake = Some(wake);
         self.publish_wake();
     }
@@ -4433,6 +4474,7 @@ impl Engine<'_> {
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let looked = look.jpeg.is_some();
         self.show_next &= !looked;
+        self.changes.told_in(look.id as u64);
         self.transcript.push(&self.client, look, &call);
         self.transcript.fit(&self.client, context);
         self.publish_context();
@@ -4666,6 +4708,7 @@ impl Engine<'_> {
                 };
                 let took = since.elapsed();
                 self.log_shell(json!({"tool": name, "args": args}), &summary, result.as_mut());
+                self.did(result.as_ref().map(|r| r.effect.clone()));
                 if result.is_none() && self.sync_pause() {
                     // Pausing closed the approval: not a decline.
                     self.transcript.note(summary);
@@ -4746,6 +4789,7 @@ impl Engine<'_> {
             plan.make(tools, &ask, &|| pause.is_on() || abort.load(Ordering::SeqCst))
         };
         self.log_shell(json!({"tool": crate::tools::NAME, "worktree": name}), &summary, ran.as_mut());
+        self.did(ran.map(|r| r.effect));
         match made {
             Made::Yes(start) => Ok((plan.at, start)),
             Made::No(why) => Err(why),
@@ -4837,6 +4881,7 @@ impl Engine<'_> {
         let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
         let mut edited = self.ctx.prepare_shell().edit(args, &ask);
         self.went(!edited.declined);
+        self.did(edited.files.is_some().then_some(Effect::Changed));
         let entry = json!({"tool": EDIT, "path": edited.path, "summary": edited.summary});
         edit_log(entry, &mut edited).into_iter().for_each(|e| self.link.shared.lock().push_log(e));
         if edited.declined && unanswered.get() {
@@ -4883,7 +4928,7 @@ impl Engine<'_> {
             s.push_log(Entry { more: whole, ..Entry::new(clock(), Kind::Info, format!("Still running while Cube reads what you wrote: {name:?}")) });
             s.background = Some(shown);
         }
-        self.transcript.note("Still running: the user wrote meanwhile, so read that first. Its result comes in a later turn, by itself. Another shell call stops it; to let it finish, use the other tools.");
+        self.transcript.note(format!("Still running: the user wrote meanwhile, so read that first. {LATER}. Another shell call stops it; to let it finish, use the other tools."));
         self.job = Some((at, job));
         self.follow_up = true;
         None
@@ -4895,6 +4940,11 @@ impl Engine<'_> {
     fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut crate::tools::Ran>) {
         entry["summary"] = summary.into();
         shell_log(entry, summary, ran).into_iter().for_each(|e| self.link.shared.lock().push_log(e));
+    }
+
+    /// What the call now running changed.
+    fn did(&mut self, effect: Option<Effect>) {
+        self.changes.add(effect.unwrap_or_default(), last_look(&self.transcript));
     }
 
     /// The command that went on while you wrote, which is over or about to be.
@@ -4931,6 +4981,7 @@ impl Engine<'_> {
         for text in news.iter().flat_map(|(_, texts)| texts) {
             self.transcript.note_next(text);
         }
+        self.changes.add(self.link.agents.effects(), Changes::NEXT);
         self.repeats.fresh();
         self.unread_result = true;
         self.save();
@@ -4947,6 +4998,7 @@ impl Engine<'_> {
     /// call was answered long ago.
     fn job_ended(&mut self, at: &str, (summary, mut ran): (String, crate::tools::Ran)) {
         self.log_shell(json!({"tool": crate::tools::NAME, "started": at}), &summary, Some(&mut ran));
+        self.changes.add(ran.effect.clone(), Changes::NEXT);
         let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
         self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
         self.unread_result = true;
@@ -5303,6 +5355,7 @@ impl Engine<'_> {
         let seen = agent::Seen { frame: planned.clone(), sample, focus: read.focus.clone() };
         let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.wrote().then_some(agent::Interruption::Message) }, &mut acting);
         link.agents.main_acted();
+        self.did(acted.then(|| plan.effect()));
         let (took, picture) = (since.elapsed(), frame.digest());
         // Named before you get your app back below: then it's another view.
         let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
@@ -5699,6 +5752,7 @@ mod tests {
         e.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let mut call = said_call(name);
         call.message = json!({"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":name,"arguments":"{}"}}]});
+        e.changes.told_in(look.id as u64);
         e.transcript.push(&e.client, look, &call);
         e.publish_said();
         e.save();
@@ -6480,7 +6534,7 @@ mod tests {
             assert_eq!(news, [Kind::User, Kind::Info], "the rest isn't said or sent again");
         }
         let r = request(&e);
-        assert_eq!(r.matches("The user rewound this conversation").count(), 1);
+        assert!(!r.contains("rewound") && r.contains("No wake is set now"), "nothing was changed: {r}");
         assert!(!r.contains("Cube was closed") && !r.contains("how is it going?") && e.closed.is_none());
         // Its images are its own, and a new one gets a number of its own.
         assert_eq!((h.next_image(), link.store(|s| s.image(1))), (2, Some(jpeg.clone())));
@@ -6499,6 +6553,51 @@ mod tests {
         assert_eq!((e.transcript.looks().count(), e.unread().len(), e.client.session == route), (turns, 1, true));
         assert!(!request(&e).contains("rewound") && e.wake.is_some());
         assert!(texts(&h).iter().any(|t| t == "the mail is read"));
+    }
+
+    /// The model hears of a rewind only if something may have changed since:
+    /// for a command nobody followed, by what is newer where it could write.
+    /// The note goes with the look that has it, and is then said again.
+    #[test]
+    fn a_rewind_is_told_only_if_something_changed() {
+        cube!(root, h, link, e, "rewind-told", Last);
+        let work = crate::testing::Temp::made("ambient-rewind-work");
+        crate::testing::write(&work.join("a.txt"), "a\n");
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let within = || Effect::Within([work.to_str().unwrap().to_string()].into());
+        let told = |e: &Engine| request(e).contains("The user rewound this conversation");
+        talked(&h, &mut e);
+        // It only read, and git wrote its index.
+        e.did(Some(within()));
+        crate::testing::write(&work.join(".git/index"), "x");
+        let id = h.session().0;
+        takes(&mut e, h.rewind(look_of_text(&h, "how is it going?")));
+        assert!(h.session().0 != id && !request(&e).contains("rewound") && !request(&e).contains("No wake"));
+        // The same, and a file is new.
+        takes(&mut e, h.open_session(&id));
+        crate::testing::write(&work.join("b.txt"), "b\n");
+        takes(&mut e, h.rewind(look_of_text(&h, "how is it going?")));
+        assert!(told(&e));
+        takes(&mut e, h.say("another way"));
+        std::thread::sleep(Duration::from_millis(2));
+        reads(&mut e, "tell");
+        takes(&mut e, h.say("and on"));
+        std::thread::sleep(Duration::from_millis(2));
+        reads(&mut e, "tell");
+        let again = |e: &mut Engine, text| {
+            takes(e, h.rewind(look_of_text(&h, text)));
+            request(e).matches("The user rewound this conversation").count()
+        };
+        assert_eq!(again(&mut e, "and on"), 1, "the first note stays, and is enough");
+        assert_eq!(again(&mut e, "another way"), 1);
+        // What was changed before the message is still in the conversation.
+        takes(&mut e, h.open_session(&id));
+        let last = look_of_text(&h, "and the mail");
+        e.changes = Changes::default();
+        e.changes.add(Effect::Changed, look_of_text(&h, "how is it going?"));
+        takes(&mut e, h.rewind(last));
+        assert!(!told(&e));
     }
 
     /// A session from another day, opened again, with a command running: the
@@ -6537,7 +6636,7 @@ mod tests {
         takes(&mut e, h.rewind(point.look));
         assert!(e.job.is_none() && h.shared.lock().background.is_none() && !e.unread_result);
         let r = request(&e);
-        assert!(r.contains(&format!("their message of {day}")) && r.contains("was stopped. The next shell command starts in"), "{r}");
+        assert!(r.contains(&format!("their message of {day}")) && r.contains("was stopped. The next command starts in"), "{r}");
         assert!(!r.contains("Cube was closed") && !r.contains("still running when Cube stopped"));
         let log = texts(&h);
         assert!(log.iter().any(|t| t == "watch the log") && !log.iter().any(|t| t == "how is it going?"), "{log:?}");

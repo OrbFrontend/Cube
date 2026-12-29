@@ -914,6 +914,12 @@ impl Transcript {
         self.turns.iter().map(|t| &t.look)
     }
 
+    /// What came of the calls still in the conversation, and what the looks
+    /// say ahead of what they show, the next one's too.
+    pub fn told(&self) -> impl Iterator<Item = &str> {
+        self.turns.iter().flat_map(|t| std::iter::once(t.look.preface.as_str()).chain(t.call.lines().map(|l| l.text.as_str()))).chain(self.next.iter().map(String::as_str))
+    }
+
     /// Go back to before the look with this id: it goes, and all that came
     /// after it. The summary before the turns stays. False, with nothing
     /// changed, if no turn has it: it was summarized, say.

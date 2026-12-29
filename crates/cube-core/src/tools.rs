@@ -65,7 +65,8 @@ use platform::output::{Output, settle_lines};
 use serde_json::{Value, json};
 
 use crate::access::{self, Access, Level, Need, Privilege};
-use crate::ambient::ApprovalScope;
+use crate::ambient::{ApprovalScope, NEXT_FOLDER};
+use crate::changes::Effect;
 use crate::files::Files;
 use crate::proxy::Gate;
 use crate::secrets::Secret;
@@ -340,9 +341,9 @@ impl Tools {
             Some(f) if f == self.folder => None,
             Some(f) => {
                 self.folder = f;
-                Some(format!("The next command starts in {}", self.folder.display()))
+                Some(format!("{NEXT_FOLDER} {}", self.folder.display()))
             }
-            None => Some(format!("The next command starts in {}: this one ended without saying where it was", self.folder.display())),
+            None => Some(format!("{NEXT_FOLDER} {}: this one ended without saying where it was", self.folder.display())),
         }
     }
 
@@ -646,6 +647,14 @@ impl Ready {
             }
             open
         });
+        let temporary = |p: &Path| p.starts_with(&self.private) || self.told.parent().is_some_and(|w| p.starts_with(w));
+        if ran.output.is_some() {
+            // The other agents' work dirs too.
+            let session = self.told.parent().and_then(access::session_of);
+            let ours = |p: &Path| temporary(p) || session.as_ref().is_some_and(|s| p.starts_with(s));
+            let known = ran.touched.as_ref().and_then(|t| Effect::of(t.as_ref().ok()?, &ours));
+            ran.effect = known.unwrap_or_else(|| Effect::held_to(self.plan.as_deref(), &ours));
+        }
         if let Some(touched) = ran.touched.take() {
             // Not the command's own: the note it left for Cube.
             let mut own = HashSet::new();
@@ -653,7 +662,7 @@ impl Ready {
                 t.created.retain(|p| *p != self.told);
                 self.as_seen(t, &mut own)
             });
-            let temporary = |p: &Path| own.contains(p) || p.starts_with(&self.private) || self.told.parent().is_some_and(|w| p.starts_with(w));
+            let temporary = |p: &Path| own.contains(p) || temporary(p);
             let work = self.limits.as_ref().map(|a| a.work_folder().unwrap_or_default());
             let held = work.as_deref().zip(self.base.as_ref().or(self.plan.as_deref()));
             ran.files = Some(Files::new(touched, cmd, ran.ended_in.as_deref().unwrap_or(&self.folder), held, &temporary));
@@ -1061,6 +1070,8 @@ pub struct Ran {
     touched: Option<Result<Touched, String>>,
     /// The files it read and changed, for you: the model isn't shown them.
     pub files: Option<Files>,
+    /// Whether it changed any.
+    pub(crate) effect: Effect,
     /// The whole command, for you, when the log summary cuts it.
     pub command: Option<String>,
 }
@@ -1095,7 +1106,7 @@ impl Ran {
 
     /// Nothing ran, and this is why.
     fn said(why: String) -> Self {
-        Self { status: why, output: None, started_in: None, ended_in: None, touched: None, files: None, command: None }
+        Self { status: why, output: None, started_in: None, ended_in: None, touched: None, files: None, effect: Effect::Nothing, command: None }
     }
 
     /// It ran, and said that it worked.

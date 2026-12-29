@@ -55,6 +55,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::ambient::{Entry, Kind, LOG_KEPT};
+use crate::changes::{Changes, Effect};
 use crate::clock;
 use crate::diff::Edits;
 use crate::config::{Locked, Said, create_private, lock_file};
@@ -131,6 +132,9 @@ pub(crate) struct State {
     pub job: Option<String>,
     /// When Cube closed, until the model has been told.
     pub closed: Option<u64>,
+    /// What was changed, for a rewind.
+    #[serde(default = "Changes::unknown")]
+    pub changes: Changes,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1197,6 +1201,8 @@ pub(crate) struct AgentState {
     /// Images it opened.
     pub images: u32,
     pub cost: f64,
+    /// What it changed that the main agent has yet to hear of.
+    pub effect: Effect,
 }
 
 /// A message to an agent.
