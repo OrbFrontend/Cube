@@ -176,7 +176,7 @@ Other event types include the following.
 | `{"type":"pause"}` or `{"type":"resume"}` | Pause or resume Cube. |
 | `{"type":"stop_agent","name":"price-check"}` | Stop an active agent and its children. Its conversation remains available. |
 | `{"type":"forget"}` | Start a new session. Prior sessions remain available if saved. Activity clears, spending carries over and `seq` keeps increasing. |
-| `{"type":"listen"}` | Start microphone input or finish listening. Cube sends the transcription as a question response or a new message. Include `"download":true` to permit the initial Whisper download of about 250 MB. |
+| `{"type":"listen"}` | Start microphone input or finish listening. Cube sends the transcription as a question response or a new message. Include `"download":true` to permit downloads: TinyASR the first time (about 40 MB), then a language pack (about 35 MB) whenever you speak a language it doesn’t have yet. |
 | `{"type":"hush"}` | Stop reading aloud. |
 
 **Review input before forwarding it.** Both `say` and `reply` can include local files through [`@` references](../docs/using-cube.md#include-files). Don’t forward untrusted text automatically. To attach an image or long paste, save it privately and reference its path. Your app handles drafts, path completion and slash commands. Cube treats `say` text literally.

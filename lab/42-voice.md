@@ -27,3 +27,7 @@ Talking to Cube should not need typing in its terminal, and its replies can be h
 ## Not tested yet
 - Recording from a real microphone (Ctrl+T, `cube hear` with no file, `listen`): it asks for the terminal's microphone permission on macOS.
 - Linux and Windows audio on their machines.
+
+## Superseded
+
+Whisper was replaced by TinyASR (see [lab 92](92-tinyasr.md)): language packs of about 35 MB instead of 250 MB, tinylid for language detection, no 30 s window or ONNX decoder. The notes above are as built.

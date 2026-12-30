@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Other people's code, kept as it is: not linted or tested with Cube's.
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"

@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-/// What `record` returns: Whisper's rate.
+/// What `record` returns: TinyASR's rate.
 pub const RECORD_RATE: u32 = 16_000;
 
 /// The longest to listen at once, for `record`: a room that never goes quiet
@@ -288,7 +288,7 @@ mod imp {
     use cpal::{SampleFormat, Stream, StreamConfig};
 
     use super::{Ended, Moment, listen, resample};
-    use crate::whisper::err;
+    use crate::tinyasr::err;
 
     /// An input stream that mixes to mono into `into`.
     fn input(device: &cpal::Device, config: StreamConfig, format: SampleFormat, into: Arc<Mutex<Vec<f32>>>) -> Result<Stream, String> {

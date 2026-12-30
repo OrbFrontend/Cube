@@ -71,8 +71,8 @@ uses only Settings, never these variables; --model overrides the model for one t
 have an endpoint and model of their own.{SETUP}
 
 Voice
-  cube hear [FILE.wav]       Print what Whisper hears: what you say now (until you
-                             pause), or a 16-bit WAV. The first use downloads it (250 MB).
+  cube hear [FILE.wav]       Print what TinyASR hears: what you say now (until you
+                             pause), or a 16-bit WAV. The first use downloads it (about 40 MB).
   cube speak TEXT...         Say TEXT in the voice set in Settings
   In the TUI, Ctrl+T talks to Cube instead of typing; Speak replies says its replies aloud.
 

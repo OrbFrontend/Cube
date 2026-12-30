@@ -391,7 +391,7 @@ pub struct RewindPoint {
 pub enum Hearing {
     #[default]
     Off,
-    /// About to listen, or downloading Whisper the first time.
+    /// About to listen, or downloading TinyASR the first time.
     Preparing,
     /// Recording until you pause.
     Listening,

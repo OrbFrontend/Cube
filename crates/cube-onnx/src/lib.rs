@@ -1,4 +1,4 @@
-//! ONNX Runtime for Cube's local models (Myna OCR, Whisper), and their weights.
+//! ONNX Runtime for Cube's local models (Myna OCR, TinyASR), and their weights.
 //!
 //! The runtime is set up once per process and shared. On Apple Silicon it is
 //! linked in; elsewhere it is loaded at run time (`ORT_DYLIB_PATH`, else the
@@ -31,7 +31,7 @@ pub fn runtime() -> Option<&'static str> {
 
 /// The shared environment, set up on first use.
 pub fn environment() -> Result<&'static Environment, String> {
-    // Two models loading at once (OCR and Whisper) must not set it up twice.
+    // Two models loading at once (OCR and TinyASR) must not set it up twice.
     static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = LOADING.lock().unwrap_or_else(|e| e.into_inner());
     if ENV.get().is_none() {
@@ -145,7 +145,7 @@ pub fn session_on(path: &Path, threads: usize) -> Result<Session, String> {
 
 /// Hide stderr (fd 2) while `f` runs. Other threads' stderr is hidden for
 /// that moment too. One at a time: two models loading at once (OCR and
-/// Whisper) would otherwise save each other's /dev/null as the stderr to
+/// TinyASR) would otherwise save each other's /dev/null as the stderr to
 /// put back. Put back even if `f` panics.
 #[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
 fn quiet_stderr<T>(f: impl FnOnce() -> T) -> T {
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_resume() {
-        let url = "https://huggingface.co/openai/whisper-tiny/resolve/main/vocab.json";
+        let url = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/tinylid.bin.gz";
         let http = agent(None);
         let path = std::env::temp_dir().join(format!("cube-onnx-live-{}", std::process::id()));
         let get = |part: &mut Part| part.fetch(&http, url).map_err(|_| "failed").unwrap();

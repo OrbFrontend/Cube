@@ -2527,7 +2527,7 @@ impl App {
         // Talk instead of typing: a message, or the answer to a question.
         // An approval takes only its keys.
         if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) && self.shared.lock().pending.is_none() {
-            // Your own key: it may download Whisper the first time (the log says so).
+            // Your own key: it may download TinyASR the first time (the log says so).
             self.voice.listen(true);
             return true;
         }

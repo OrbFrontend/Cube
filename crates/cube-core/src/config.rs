@@ -108,8 +108,8 @@ pub struct Config {
     pub speech_key: String,
     pub speech_model: String,
     pub speech_voice: String,
-    /// The language you talk to Cube in, as a Whisper code ("en", "vi").
-    /// Empty: whichever it hears.
+    /// The language you talk to Cube in, as a tag ("en", "pt-BR"). Empty, or one
+    /// TinyASR has no pack for: whichever it hears.
     pub voice_language: String,
     /// Ask GitHub for a newer release at start; the TUI then offers it (builds from source never update).
     pub check_updates: bool,

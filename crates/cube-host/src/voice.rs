@@ -1,9 +1,8 @@
 //! Talking with Cube. Ctrl+T in the TUI, or `listen` from an app, records
-//! what you say until you pause (or press it again); Whisper turns it into
+//! what you say until you pause (or press it again); TinyASR turns it into
 //! text, which reaches Cube as if typed: a reply when Cube asked a question,
 //! else a message. With Speak on, what Cube tells you and asks is said aloud.
 
-use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,7 +14,7 @@ use cube_core::ambient::{self, Entry, Handle, Hearing, Kind};
 use cube_core::config::Config;
 use cube_voice::speak::{self, Speech};
 use cube_voice::audio::{self, Moment};
-use cube_voice::whisper::{self, Cancel, Transcript};
+use cube_voice::tinyasr::{self, Cancel, NotRead, Pack, Pinned, TinyAsr, Transcript};
 
 /// The frontends' handle on the microphone and the voice.
 #[derive(Clone)]
@@ -29,7 +28,7 @@ struct Inner {
     done: AtomicBool,
     /// Stop saying what's being said.
     hush: AtomicBool,
-    /// The listening asked for may download Whisper (250 MB) if it must.
+    /// The listening asked for may download what it needs of TinyASR.
     may_download: AtomicBool,
     /// The voice is no longer wanted: its threads end.
     stopped: AtomicBool,
@@ -55,11 +54,6 @@ pub fn speech(c: &Config) -> Speech {
     Speech { url: c.speech_url.clone(), key: c.speech_key.clone(), model: c.speech_model.clone(), voice: c.speech_voice.clone() }
 }
 
-/// Whether Whisper is downloaded: the first `listen` downloads it otherwise.
-pub fn downloaded() -> bool {
-    whisper::models_dir().is_ok_and(|d| whisper::downloaded(&d))
-}
-
 /// Start the voice: one thread to listen when asked, one to speak.
 pub fn start(cube: Handle, cfg: &Config) -> Voice {
     let (voice, asks) = Voice::new(cube, cfg);
@@ -74,28 +68,30 @@ pub fn start(cube: Handle, cfg: &Config) -> Voice {
 /// How long quitting waits for the voice to fall silent.
 const ENDS_WITHIN: Duration = Duration::from_millis(500);
 
-const TO_DOWNLOAD: &str = "Whisper has to be downloaded first (250 MB)";
+const TO_DOWNLOAD: &str = "it has to be downloaded first (about 40 MB)";
 
 /// Why there is no transcript.
 #[derive(Debug, PartialEq)]
 enum NotHeard {
-    /// Whisper's files are missing or damaged.
+    /// The files every language needs are missing or damaged.
     Damaged(String),
+    /// What was said is in a language of this pack, which is missing or damaged.
+    Needs(&'static Pack, Vec<f32>),
     Failed(String),
 }
 
 /// A recording to transcribe, and where the text goes.
-type Job = (Vec<f32>, Arc<Cancel>, Sender<Result<Transcript, String>>);
+type Job = (Vec<f32>, Arc<Cancel>, Sender<Result<Transcript, NotHeard>>);
 
 /// Record with `record` and transcribe what was said; None: nothing was.
 /// The model loads (once) and runs on a thread of its own. It starts on each
 /// pause that may be the end: if it was, the text is ready sooner; if you go
-/// on, that run is cancelled, so it never costs more than the pause's time.
+/// on, that run is cancelled, and ends after the piece it is at.
 /// `record` gets a flag that says loading failed: end the recording then.
 fn listen<M: Send>(
     model: &mut Option<M>,
     load: impl FnOnce() -> Result<M, NotHeard> + Send,
-    transcribe: impl Fn(&mut M, &[f32], &Cancel) -> Result<Transcript, String> + Send,
+    transcribe: impl Fn(&mut M, &[f32], &Cancel) -> Result<Transcript, NotRead> + Send,
     record: impl FnOnce(&AtomicBool, &mut dyn FnMut(Moment)) -> Result<(Vec<f32>, audio::Ended), String>,
 ) -> Result<Option<Transcript>, NotHeard> {
     let failed = &AtomicBool::new(false);
@@ -107,7 +103,11 @@ fn listen<M: Send>(
                 None => model.insert(load().inspect_err(|_| failed.store(true, Ordering::SeqCst))?),
             };
             for (samples, cancel, text) in todo {
-                let _ = text.send(transcribe(model, &samples, &cancel));
+                let heard = transcribe(model, &samples, &cancel).map_err(|e| match e {
+                    NotRead::Needs(pack) => NotHeard::Needs(pack, samples),
+                    NotRead::Failed(e) => NotHeard::Failed(e),
+                });
+                let _ = text.send(heard);
             }
             Ok(())
         });
@@ -135,13 +135,13 @@ fn listen<M: Send>(
                 if let Some((cancel, _)) = draft {
                     cancel.cancel();
                 }
-                other.map(|_| None)
+                other.map(|_| None).map_err(NotHeard::Failed)
             }
         };
         drop(jobs);
         // Why loading failed comes first: the recording ended for it.
-        worker.join().unwrap_or_else(|_| Err(NotHeard::Failed("Whisper stopped working".into())))?;
-        text.and_then(Option::transpose).map_err(NotHeard::Failed)
+        worker.join().unwrap_or_else(|_| Err(NotHeard::Failed("TinyASR stopped working".into())))?;
+        text.and_then(Option::transpose)
     })
 }
 
@@ -164,8 +164,9 @@ impl Voice {
     }
 
     /// Start listening, hushing the voice first. While listening: stop, and
-    /// send what was said. Whisper is downloaded (250 MB, once) only if
-    /// `may_download`: else, until it is, listening fails and says why.
+    /// send what was said. TinyASR (about 40 MB) and packs for more languages
+    /// are downloaded, once, only if `may_download`: else, until they are,
+    /// listening fails and says why.
     pub fn listen(&self, may_download: bool) {
         let mut s = self.0.cube.shared.lock();
         match s.hearing {
@@ -179,6 +180,12 @@ impl Voice {
             }
             Hearing::Preparing | Hearing::Transcribing => {}
         }
+    }
+
+    /// Whether listening can start without a download.
+    pub fn downloaded(&self) -> bool {
+        let language = self.0.settings.lock().unwrap().language.clone();
+        tinyasr::models_dir().is_ok_and(|d| tinyasr::downloaded(&d, &language))
     }
 
     /// Stop saying what's being said.
@@ -240,59 +247,62 @@ impl Voice {
     }
 
     /// Record until you pause, and say what you said. The microphone opens at
-    /// once: Whisper loads meanwhile. Only a download comes before it.
-    fn hear(&self, model: &mut Option<whisper::Whisper>) -> Result<String, String> {
-        let dir = whisper::models_dir()?;
-        if model.is_none() && !whisper::downloaded(&dir) {
-            self.download(&dir)?;
+    /// once: TinyASR loads meanwhile. Only a download comes before it, or after
+    /// it if you turn out to speak a language whose pack isn't there.
+    fn hear(&self, model: &mut Option<TinyAsr>) -> Result<String, String> {
+        let dir = tinyasr::models_dir()?;
+        let language = self.0.settings.lock().unwrap().language.clone();
+        if !tinyasr::downloaded(&dir, &language) {
+            self.download(&dir, "TinyASR for speech (about 40 MB, once)", &[&tinyasr::SHARED, &tinyasr::expected(&language).weights])?;
         }
-        let heard = match self.record(model, &dir) {
+        let heard = match self.record(model, &dir, &language) {
             // Found damaged while you talked: what you said is lost.
             Err(NotHeard::Damaged(_)) if self.0.may_download.load(Ordering::SeqCst) => {
                 self.hearing(Hearing::Preparing);
-                self.download(&dir)?;
+                self.download(&dir, "TinyASR again", &[&tinyasr::SHARED])?;
                 self.0.done.store(false, Ordering::SeqCst);
                 // `stop` sets `stopped` before `done`: seen clear here, its `done` still comes.
                 if self.0.stopped.load(Ordering::SeqCst) {
                     return Ok(String::new());
                 }
-                self.log(Kind::Info, "Voice: Whisper is repaired, say it again".into());
-                self.record(model, &dir)
+                self.log(Kind::Info, "Voice: TinyASR is repaired, say it again".into());
+                self.record(model, &dir, &language)
             }
             heard => heard,
         };
-        let heard = match heard {
-            Ok(Some(h)) => h,
-            Ok(None) => return Ok(String::new()),
-            Err(NotHeard::Damaged(e)) => return Err(format!("{e}: {TO_DOWNLOAD}")),
-            Err(NotHeard::Failed(e)) => return Err(e),
-        };
-        if !heard.complete {
-            self.log(Kind::Info, "Voice: what you said was cut off, longer than Whisper’s budget. Only the start is sent.".into());
+        match heard {
+            Ok(heard) => Ok(heard.map(|h| h.text).unwrap_or_default()),
+            // What you said is kept meanwhile.
+            Err(NotHeard::Needs(pack, samples)) => {
+                self.hearing(Hearing::Preparing);
+                self.download(&dir, &format!("TinyASR's language pack {} (about 35 MB, once)", pack.name), &[&pack.weights])?;
+                self.hearing(Hearing::Transcribing);
+                let model = model.as_mut().expect("loaded: it named the pack");
+                Ok(model.transcribe(&samples, &language, &Cancel::default()).map_err(|e| e.to_string())?.text)
+            }
+            Err(NotHeard::Damaged(e)) => Err(format!("{e}: {TO_DOWNLOAD}")),
+            Err(NotHeard::Failed(e)) => Err(e),
         }
-        Ok(heard.text)
     }
 
-    /// Fetch Whisper's missing or damaged files, if the listening asked for may.
-    fn download(&self, dir: &Path) -> Result<(), String> {
+    /// Fetch the files of `weights` that are missing or damaged, if the
+    /// listening asked for may.
+    fn download(&self, dir: &Path, what: &str, weights: &[&Pinned]) -> Result<(), String> {
         if !self.0.may_download.load(Ordering::SeqCst) {
-            return whisper::WEIGHTS.verify(dir).map_err(|e| format!("{e}: {TO_DOWNLOAD}"));
+            return weights.iter().try_for_each(|w| w.verify(dir)).map_err(|e| format!("{e}: {TO_DOWNLOAD}"));
         }
-        self.log(Kind::Info, format!("Downloading Whisper for speech (250 MB, once) to {}", dir.display()));
-        whisper::WEIGHTS.fetch(dir)
+        self.log(Kind::Info, format!("Downloading {what} to {}", dir.display()));
+        weights.iter().try_for_each(|w| w.fetch(dir))
     }
 
-    fn record(&self, model: &mut Option<whisper::Whisper>, dir: &Path) -> Result<Option<Transcript>, NotHeard> {
-        let language = self.0.settings.lock().unwrap().language.clone();
+    fn record(&self, model: &mut Option<TinyAsr>, dir: &Path, language: &str) -> Result<Option<Transcript>, NotHeard> {
         let load = || {
-            whisper::WEIGHTS.verify(dir).map_err(NotHeard::Damaged)?;
-            whisper::Whisper::load(dir).map_err(NotHeard::Failed)
+            tinyasr::SHARED.verify(dir).map_err(NotHeard::Damaged)?;
+            let mut model = TinyAsr::load(dir).map_err(NotHeard::Failed)?;
+            model.prepare(language);
+            Ok(model)
         };
-        let done = RefCell::new(whisper::Read::new());
-        let transcribe = move |w: &mut whisper::Whisper, samples: &[f32], cancel: &Cancel| {
-            let language = Some(language.as_str()).filter(|l| !l.is_empty());
-            whisper::in_parts(samples, language, &mut done.borrow_mut(), |part, language| w.transcribe(part, language, cancel))
-        };
+        let transcribe = |w: &mut TinyAsr, samples: &[f32], cancel: &Cancel| w.transcribe(samples, language, cancel);
         self.hearing(Hearing::Listening);
         let recorder = |failed: &AtomicBool, on: &mut dyn FnMut(Moment)| {
             let recorded = audio::record(&|| self.0.done.load(Ordering::SeqCst) || failed.load(Ordering::SeqCst), audio::LONGEST, on);
@@ -369,11 +379,14 @@ mod tests {
             runs.lock().unwrap().push(samples.len());
             while samples.len() % 2 == 1 {
                 if cancel.cancelled() {
-                    return Err("cancelled".into());
+                    return Err(NotRead::Failed("cancelled".into()));
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Ok(Transcript { text: samples.len().to_string(), complete: true, language: None })
+            if samples.len() == 6 {
+                return Err(NotRead::Needs(tinyasr::expected("fr")));
+            }
+            Ok(Transcript { text: samples.len().to_string(), language: "en" })
         };
         let heard = listen(model, load, transcribe, record).map(|t| t.map(|t| t.text));
         (heard, runs.into_inner().unwrap())
@@ -410,6 +423,12 @@ mod tests {
         });
         assert_eq!((heard, runs), (Err(NotHeard::Damaged("bad file".into())), vec![]));
         assert!(model.is_none());
+    }
+
+    #[test]
+    fn what_was_said_is_kept_when_its_language_needs_a_pack() {
+        let (heard, _) = listened(&mut Some(()), || Ok(()), |_, _| Ok((said(6), Ended::Paused)));
+        assert_eq!(heard, Err(NotHeard::Needs(tinyasr::expected("fr"), said(6))));
     }
 
     #[test]

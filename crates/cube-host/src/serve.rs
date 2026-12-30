@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use crate::settings::Settings;
 use crate::sock::{self, BindError, Stream};
-use crate::voice::{self, Voice};
+use crate::voice::Voice;
 
 /// The protocol's version, in every `status` and `welcome`: it counts up
 /// when a change would break an app written for the last one.
@@ -534,12 +534,13 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         "permissions" => return permissions().map(Some),
         "stop_agent" => cube.stop_agent(v["name"].as_str().ok_or("needs the agent's \"name\"")?)?,
         "listen" => {
-            // The first time, listening downloads Whisper (250 MB): only when
+            // The first time, listening downloads TinyASR (about 40 MB): only when
             // the app says so. Missing files are turned down here; damaged
-            // ones, which only reading them shows, by the voice.
+            // ones, which only reading them shows, by the voice, and so is the
+            // pack of another language, which only listening shows.
             let download = v["download"].as_bool() == Some(true);
-            if !download && !voice::downloaded() {
-                return Err("Whisper isn't downloaded yet (250 MB, once): send \"download\": true to get it now".into());
+            if !download && !reach.voice.downloaded() {
+                return Err("TinyASR isn't downloaded yet (about 40 MB, once): send \"download\": true to get it now".into());
             }
             reach.voice.listen(download);
         }
