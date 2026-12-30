@@ -753,8 +753,8 @@ pub fn scroll_shift(before: &Frame, after: &Frame, (nx, ny): (f64, f64), asked_d
         let score = error as f64 / count as f64;
         if score < best {
             (second, best, shift) = (best, score, dy);
-            // A repeated header and footer can agree perfectly far from the point.
-            supported = dy == 0 || near_columns >= 3 && len - dy.unsigned_abs() as usize >= len.div_ceil(3);
+            // A header or footer can agree perfectly far from the point, also at 0.
+            supported = near_columns >= 3 && len - dy.unsigned_abs() as usize >= len.div_ceil(3);
         } else {
             second = second.min(score);
         }
@@ -913,6 +913,26 @@ mod tests {
         let resized = a.scaled(50);
         assert_eq!(diff(&a, &resized, Some((0.0, 0.0))).near, Some(1.0));
         assert!(changed_more_than(&a, &resized, 0.25));
+    }
+
+    /// Text on the left, blank on the right, under a toolbar that never moves.
+    #[test]
+    fn a_fixed_toolbar_is_no_sign_that_the_page_stood_still() {
+        let page = |scrolled: usize| {
+            frame(1440, 800, |x, y| {
+                let ink = |y: usize| {
+                    let n = [y as u32 / 3, x as u32 / 3].into_iter().fold(7u32, |n, v| (n ^ v).wrapping_mul(0x9e37_79b1).rotate_left(13) ^ n >> 7);
+                    n.wrapping_mul(0x85eb_ca6b) >> 31 == 0
+                };
+                let dark = if y < 66 { ink(y) } else { (20..500).contains(&x) && ink(1000 + y + scrolled) };
+                if dark { 0 } else { 255 }
+            })
+        };
+        let (before, after) = (page(0), page(300));
+        let (text, blank) = ((150.0 / 1.44, 500.0), (700.0 / 1.44, 500.0));
+        assert_eq!(scroll_shift(&before, &after, text, 300), Some(300));
+        assert_eq!(scroll_shift(&before, &after, blank, 300), None, "nothing at the point to tell by");
+        assert_eq!(scroll_shift(&before, &before, text, 300), Some(0));
     }
 
     /// The wrong mail would be deleted.

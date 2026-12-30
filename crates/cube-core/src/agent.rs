@@ -4541,6 +4541,32 @@ pub(crate) mod tests {
         assert_eq!([388, -100, 0].map(|d| screen_dy(&frame, d)), [776, -200, 0]);
     }
 
+    /// A scroll that did nothing blocks the next one there.
+    #[test]
+    fn a_scroll_over_a_blank_part_of_the_page_counts_when_the_page_moved() {
+        let page = |scrolled: usize| {
+            let (w, h) = (1440, 800);
+            let mut rgba = vec![255u8; w * h * 4];
+            for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let ink = |y: usize| {
+                    let n = [y as u32 / 3, x as u32 / 3].into_iter().fold(7u32, |n, v| (n ^ v).wrapping_mul(0x9e37_79b1).rotate_left(13) ^ n >> 7);
+                    n.wrapping_mul(0x85eb_ca6b) >> 31 == 0
+                };
+                // A toolbar that stays, and text on the left that scrolls.
+                if if y < 66 { ink(y) } else { (20..500).contains(&x) && ink(1000 + y + scrolled) } {
+                    p.fill(0);
+                }
+            }
+            Frame::new(w, h, rgba, ax::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 })
+        };
+        let (before, after) = (page(0), page(300));
+        for at in [(150.0 / 1.44, 500.0), (700.0 / 1.44, 500.0)] {
+            assert!(judge_scroll(&before, &after, at, 300, true, &after).0, "moved, at {at:?}");
+            assert!(!judge_scroll(&before, &before, at, 300, true, &before).0, "stood still, at {at:?}");
+        }
+    }
+
     #[test]
     fn approvals_name_what_ids_point_at() {
         let marks = vec![Mark { id: "a3".into(), text: "Send".into(), x: 0.0, y: 0.0, w: 10.0, h: 10.0 }];
