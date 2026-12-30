@@ -1,6 +1,6 @@
 # 90: A GUI in the TUI's place
 
-Date: 2026-12-29. Box: macOS 27.2, screen locked. Run with the real binary, a `HOME` of its own and a fake endpoint on loopback.
+Date: 2026-12-29 and 30. Box: macOS 27.2. Run with the real binary, a `HOME` of its own and a fake endpoint on loopback.
 
 ## Problem
 Anyone may build a GUI on `cube ambient`, but the TUI, in Cube's own process, could do more than the socket let an app do. And on macOS Cube took the app in front at its start for its terminal. Started by an app in the background, that is whatever the user works in: Cube would never capture it or act on it.
@@ -19,6 +19,7 @@ Left to the app: slash commands, lists after `@`, drafts, and pasted images, whi
 | | before | now |
 |---|---|---|
 | `--app`, screen locked, a message sent | "No desktop to work on from here", and a model call | held: "Screen locked" ✅ |
+| `--app`, started by a program without a window: is the app in front one to work in? | not until another came to the front, 0 of 5 | within 0.25 s, 5 of 5 ✅ |
 | `pause` while `models` waits 1.5 s for the endpoint | | answered at once ✅ |
 | an endpoint that says the key back in its error | | the key is hidden ✅ |
 
@@ -27,5 +28,4 @@ Left to the app: slash commands, lists after `@`, drafts, and pasted images, whi
 - One socket for each user: a second Cube can't be reached by an app.
 
 ## Not tested
-- The app in front not taken for the terminal: the screen was locked, so none was in front. What was seen is that Cube takes the process that started it instead.
 - Windows and Linux: clippy only. A real GUI.
