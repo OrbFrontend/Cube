@@ -276,6 +276,8 @@ fn contract() {
         let _: fn() -> Vec<(bool, String, String)> = session::setup;
         let _: fn() -> Result<String, String> = session::grant_capture;
         let _: fn() -> bool = screen::kwin_capture_allowed;
+        // The CPU time of a process and those under it.
+        let _: fn(u32) -> Duration = crate::cpu::used;
         let _: fn(&mut std::process::Command, Option<std::sync::Arc<crate::sandbox::Plan>>) -> crate::files::Trace = crate::files::Trace::on;
         let _: fn(crate::files::Trace) -> crate::files::Watch = crate::files::Trace::start;
         let _: fn(crate::files::Watch) -> Result<crate::files::Touched, String> = crate::files::Watch::finish;

@@ -8,6 +8,7 @@ pub mod ax;
 mod bus;
 mod cast;
 pub mod clipboard;
+pub mod cpu;
 mod desk;
 pub mod files;
 mod generic;

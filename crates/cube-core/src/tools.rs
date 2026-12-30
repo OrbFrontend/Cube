@@ -53,7 +53,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 #[cfg(unix)]
@@ -542,7 +542,7 @@ impl Tools {
         #[cfg(unix)]
         let named = needs.iter().any(|n| matches!(n, Need::Network(_)));
         Ready {
-            cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note, gate, secrets: vec![],
+            cmd: cmd.into(), timeout, folder: self.folder.clone(), told, note, gate, secrets: vec![], quiet: Arc::default(),
             #[cfg(unix)]
             named,
             #[cfg(unix)]
@@ -584,6 +584,9 @@ pub struct Ready {
     /// It starts in no sandbox at all.
     #[cfg(unix)]
     yolo: bool,
+    /// How long it has only waited, in ms, also while it runs. It stays 0 where
+    /// Cube can't tell (macOS, Windows).
+    pub(crate) quiet: Arc<AtomicU64>,
 }
 
 /// How a call asks you: what about, the question, and one of the scope's keys.
@@ -796,7 +799,7 @@ impl Ready {
             // An earlier command could have left a pipe there, for this one to wait on.
             let _ = std::fs::remove_file(&self.told);
             let launch = if self.yolo { Ok(self.unboxed(&told)) } else { self.command(&told) };
-            launch.map(|c| run(c, timeout, halt))
+            launch.map(|c| run(c, timeout, halt, &self.quiet))
         };
         // No plan means no sandbox and no limits, as `unboxed` on the others:
         // so in YOLO mode, and with all of it allowed.
@@ -942,7 +945,7 @@ impl Launch {
 
 /// Run until the timeout or `halt`, and stop the command's processes before returning.
 #[cfg(unix)]
-fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
+fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool, quiet: &AtomicU64) -> Ran {
     let mut cmd = launch.command;
     let yolo = launch.yolo;
     let (leftovers, stdin) = if cfg!(target_os = "linux") || yolo {
@@ -991,7 +994,7 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
                     Err(e) => eprintln!("{e}"),
                 }
             }
-            let ran = collect(child, timeout, halt, leftovers, open.as_ref().map(|(_, g)| &**g), yolo);
+            let ran = collect(child, timeout, halt, leftovers, open.as_ref().map(|(_, g)| &**g), yolo, quiet);
             if let Some((listener, gate)) = open {
                 gate.end(&listener);
             }
@@ -1007,7 +1010,7 @@ fn run(launch: Launch, timeout: f64, halt: &dyn Fn() -> bool) -> Ran {
 }
 
 #[cfg(unix)]
-fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<UnixStream>, gate: Option<&Gate>, yolo: bool) -> Ran {
+fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: Option<UnixStream>, gate: Option<&Gate>, yolo: bool, quiet: &AtomicU64) -> Ran {
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let ends = ending(&child);
@@ -1032,6 +1035,10 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
     let waited = || gate.map_or(Duration::ZERO, Gate::waited);
     let start = Instant::now();
     let mut halted = false;
+    #[cfg(target_os = "linux")]
+    let mut looks = Quiet::of(child.id(), quiet);
+    #[cfg(not(target_os = "linux"))]
+    let _ = quiet;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -1041,6 +1048,8 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
                     break None;
                 }
                 pump(false);
+                #[cfg(target_os = "linux")]
+                looks.look(waited());
             }
             _ => break None,
         }
@@ -1071,6 +1080,41 @@ fn collect(mut child: Child, timeout: f64, halt: &dyn Fn() -> bool, leftovers: O
         ran.add(&format!("Some processes it started, as root or another user, could not be stopped and still run: process group {group}."));
     }
     ran
+}
+
+/// How long a command waited instead of working: it slept, or stood behind a
+/// lock. It only looks, once a second (lab 93).
+#[cfg(target_os = "linux")]
+struct Quiet<'a> {
+    pid: u32,
+    /// The last look, and the CPU time used by then.
+    at: Instant,
+    used: Duration,
+    /// How long it had waited for you by then: that doesn't count.
+    asked: Duration,
+    /// See `Ready::quiet`.
+    time: &'a AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Quiet<'a> {
+    fn of(pid: u32, time: &'a AtomicU64) -> Self {
+        Self { pid, at: Instant::now(), used: Duration::ZERO, asked: Duration::ZERO, time }
+    }
+
+    fn look(&mut self, asked: Duration) {
+        let past = self.at.elapsed();
+        if past < Duration::from_secs(1) {
+            return;
+        }
+        let used = platform::cpu::used(self.pid);
+        // Less than before: a process ended that nobody waited for. What was
+        // done meanwhile can't be told, so it isn't called waiting.
+        if asked == self.asked && used.checked_sub(self.used).is_some_and(|new| new < past / 20) {
+            self.time.fetch_add(past.as_millis() as u64, Ordering::Relaxed);
+        }
+        (self.at, self.used, self.asked) = (Instant::now(), used, asked);
+    }
 }
 
 /// What becomes readable when `child` ends, where there is such a thing.
@@ -1427,7 +1471,7 @@ mod process_tests {
 
     #[test]
     fn stopping_a_job_ends_its_processes() {
-        let job = Job::start(|halt| ("sleep".into(), run(started("sleep", &[&own("38.2")]), 30.0, halt)), || false);
+        let job = Job::start(|halt| ("sleep".into(), run(started("sleep", &[&own("38.2")]), 30.0, halt, &AtomicU64::new(0))), || false);
         assert!(job.wait(Duration::from_millis(300)).is_none(), "it goes on");
         let start = Instant::now();
         let out = job.stop("another shell call replaced it").1.text();
@@ -1462,7 +1506,7 @@ mod process_tests {
         let mut child = Command::new("true").process_group(0).stderr(Stdio::piped()).spawn().unwrap();
         child.stdout = Some(OwnedFd::from(reader).into());
         let start = Instant::now();
-        let out = collect(child, 10.0, &|| false, None, None, false).text();
+        let out = collect(child, 10.0, &|| false, None, None, false, &AtomicU64::new(0)).text();
         assert!(start.elapsed() < SOON);
         assert!(out.contains("pipe stayed open") && out.contains("stdout:\npartial"), "{out}");
     }

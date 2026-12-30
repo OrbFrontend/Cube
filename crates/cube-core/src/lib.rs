@@ -36,6 +36,7 @@ mod sandbox_tests_windows;
 pub mod secrets;
 pub mod security;
 pub mod sessions;
+mod stalls;
 pub mod subagent;
 #[cfg(test)]
 mod testing;

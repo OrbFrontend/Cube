@@ -147,6 +147,8 @@ Agents share shell approvals and make [separate model requests](models.md#manage
 
 An agent can start other agents, up to 128 running at once across the group. Results go back to the agent that requested them or to the next active parent. Cube reports back to you. Stopping an agent also stops its children. Quitting or switching sessions stops them all.
 
+If an agent spends about 3 minutes only waiting, such as for another agent’s file, Cube tells the agent it works for and notes it in **Activity**. It isn’t stopped automatically, because a slow download can look the same. On macOS and Windows, Cube notices only agents that wait for a reply.
+
 ### Give an agent its own copy of a repository
 
 Agents normally share your work folder. For overlapping edits in Git, ask “Give each agent its own worktree.” This requires **shell**. A [worktree](https://git-scm.com/docs/git-worktree) gives the agent a separate checkout and branch.

@@ -1142,3 +1142,24 @@ mod mac {
         assert!(sh(&mut t, "cat <<X\nhere\nX").contains("here"), "zsh keeps it in a file");
     }
 }
+
+/// A command that waits is told from one that works, also if it is ended
+/// (lab 93).
+#[cfg(target_os = "linux")]
+#[test]
+fn time_a_command_only_waits_is_known() {
+    let Some(w) = World::new("quiet") else { return };
+    let quiet = |cmd: &str, timeout: f64| {
+        let args = json!({"command": cmd, "timeout_s": timeout});
+        let ready = w.tools().approve(&args, &|_, _| panic!("asked")).unwrap_or_else(|e| panic!("{}", e.0));
+        ready.run(&|| false);
+        Duration::from_millis(ready.quiet.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let (slept, ended, busy) = std::thread::scope(|s| {
+        let all = [("sleep 4", 20.0), ("sleep 30", 4.0), ("timeout 4 sh -c 'while :; do :; done'; :", 20.0)].map(|(c, t)| s.spawn(move || quiet(c, t)));
+        let [a, b, c] = all.map(|t| t.join().unwrap());
+        (a, b, c)
+    });
+    assert!(slept >= Duration::from_secs(2) && ended >= Duration::from_secs(2), "{slept:?} {ended:?}");
+    assert!(busy < slept / 2, "{busy:?}");
+}

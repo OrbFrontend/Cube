@@ -5004,11 +5004,13 @@ impl Engine<'_> {
     /// What agents wrote or came to: the next turn reads it, as it does a
     /// command's end. Theirs until it is saved here.
     fn collect_agents(&mut self) {
+        // First: who wrote is not in it.
+        let stalled = self.link.agents.stalled(None);
         let news = self.link.agents.unread();
-        if news.is_empty() {
+        if news.is_empty() && stalled.is_none() {
             return;
         }
-        for text in news.iter().flat_map(|(_, texts)| texts) {
+        for text in news.iter().flat_map(|(_, texts)| texts).chain(&stalled) {
             self.transcript.note_next(text);
         }
         let did = self.link.agents.effects();

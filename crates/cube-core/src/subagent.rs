@@ -28,6 +28,8 @@
 //!   `message` starts it again where it left off.
 //! - What the main agent hasn't read stays with the agent it is from
 //!   (`AgentMeta::unread`), on disk too, until the main one's conversation has it.
+//! - One that waits for long and gets nowhere is told of to whoever it works for
+//!   (`stalls`), so that two that wait for each other don't do so for hours.
 //! - An agent that panics is one that failed: the others don't notice.
 //!
 //! Locks: the roster, then an agent's `Book`, then that of one above it, then
@@ -60,6 +62,7 @@ use crate::edit::EDIT;
 use crate::holds::Holds;
 use crate::repeats::{Circles, Repeats};
 use crate::sessions::{self, AgentMeta, AgentState, AgentStore, LoadedAgent, Message};
+use crate::stalls::{STALLED, Waits};
 use crate::tools::{self, Job, NotShown, Ran};
 
 /// The name in `config::TOOLS` that turns them on.
@@ -243,6 +246,8 @@ struct Book {
     doing: Doing,
     /// See `Shown::context`.
     context: Option<(u64, u64)>,
+    /// Since it last got on: it changed a file, or read a message.
+    waits: Waits,
 }
 
 impl Agent {
@@ -383,6 +388,8 @@ pub(crate) struct Hub {
     wrote: Mutex<Option<Instant>>,
     /// `REPLY_WITHIN`, unless a test is in a hurry.
     pub(crate) reply_within: Mutex<Duration>,
+    /// The same for `STALLED`.
+    pub(crate) stalled_after: Mutex<Duration>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -421,6 +428,7 @@ impl Hub {
             notices: Default::default(),
             wrote: Mutex::default(),
             reply_within: Mutex::new(REPLY_WITHIN),
+            stalled_after: Mutex::new(STALLED),
         })
     }
 
@@ -772,6 +780,68 @@ impl Hub {
         }
     }
 
+    /// `agent` waited for `time`, in `what`.
+    fn waited(&self, agent: &Agent, what: &str, time: Duration) {
+        let limit = *lock(&self.stalled_after);
+        let told = {
+            let mut b = agent.book();
+            b.waits.add(what, time, limit).then(|| b.waits.time())
+        };
+        if let Some(time) = told {
+            self.log(agent, Entry::new(now(), Kind::Agent, format!("{} has spent {time} waiting", agent.name)));
+        }
+    }
+
+    /// Those at work that have waited for long, and whose results go to `by`:
+    /// None for the main agent.
+    fn stuck(&self, by: Option<&Arc<Agent>>) -> Vec<Arc<Agent>> {
+        let limit = *lock(&self.stalled_after);
+        let mut all = self.all();
+        all.retain(|a| {
+            let on = { let b = a.book(); b.waits.stuck(limit) && b.meta.status == Status::Running && b.stop.is_none() };
+            on && match (a.reports_to(), by) {
+                (None, None) => true,
+                (Some(above), Some(by)) => Arc::ptr_eq(above, by),
+                _ => false,
+            }
+        });
+        all
+    }
+
+    /// Whether `stalled` has something for `by`.
+    fn stalls(&self, by: &Arc<Agent>) -> bool {
+        self.stuck(Some(by)).iter().any(|a| a.book().waits.due())
+    }
+
+    /// What `by` is to hear of agents that wait and get nowhere, once each
+    /// time: how it is now, of all of them, as they may wait for each other. It
+    /// says what Cube saw and no more: it doesn't know what they wait for.
+    /// One that has just written to `by` says more itself.
+    pub(crate) fn stalled(&self, by: Option<&Arc<Agent>>) -> Option<String> {
+        let limit = *lock(&self.stalled_after);
+        let mut stuck = self.stuck(by);
+        if !stuck.iter().any(|a| a.book().waits.due()) {
+            return None;
+        }
+        stuck.retain(|a| {
+            let wrote = by.is_some_and(|by| by.book().state.inbox.iter().any(|m| m.from == a.name));
+            let mut b = a.book();
+            let tells = !wrote && (by.is_some() || b.meta.unread.is_empty());
+            if !tells {
+                b.waits.told(limit);
+            }
+            tells
+        });
+        stuck.iter().any(|a| a.book().waits.due()).then(|| {
+            let each = |a: &Arc<Agent>| {
+                let mut b = a.book();
+                b.waits.told(limit);
+                format!("\n{}: {}, last {}", a.name, b.waits.time(), quoted(&crate::secrets::scrub(&b.waits.last(), true).0))
+            };
+            format!("AGENTS THAT WAIT ({}), in commands that use next to no CPU or for an answer, since they last read a message or, as far as Cube can tell, edited a file. Cube doesn't know whether what they wait for will come.{}", now(), stuck.iter().map(each).collect::<String>())
+        })
+    }
+
     /// What agents changed that the main agent has yet to hear of. With those
     /// that have ended comes the agent, for `took`: one at work has yet to
     /// tell of it, so that stays.
@@ -976,7 +1046,7 @@ impl Hub {
             };
             let mut transcript = Transcript::new("", Ttl::Short);
             transcript.keep_changes();
-            let book = Book { log_id: next_log(), log_dropped: 0, meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), thinking: Thinking::default(), doing: Doing::Thinking };
+            let book = Book { log_id: next_log(), log_dropped: 0, meta, context: None, state: AgentState::default(), store: AgentStore::new(dir.as_deref(), n), parked: Some(transcript), run: 0, stop: None, log: VecDeque::new(), thinking: Thinking::default(), doing: Doing::Thinking, waits: Waits::default() };
             let agent = Arc::new(Agent { n, name: name.into(), by: by.cloned(), lent: at.lent, stopping: AtomicBool::new(false), book: Mutex::new(book) });
             r.agents.push(agent.clone());
             let who = by.map(|b| format!(" by {}", b.name)).unwrap_or_default();
@@ -1015,6 +1085,7 @@ impl Hub {
         }
         b.run += 1;
         b.stop = None;
+        b.waits = Waits::default();
         agent.stopping.store(false, Ordering::SeqCst);
         (b.meta.status, b.meta.since, b.doing) = (Status::Running, clock::now_ms(), Doing::Thinking);
         let Book { meta, state, store, parked, .. } = &mut *b;
@@ -1277,7 +1348,7 @@ fn revive(l: LoadedAgent, older: &[Arc<Agent>]) -> Arc<Agent> {
     transcript.load_images(|_| None);
     let name = meta.name.clone();
     let context = (state.turns > 0).then(|| (transcript.tokens(), transcript.context()));
-    let mut book = Book { log_id: next_log(), log_dropped: 0, doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into(), thinking: Thinking::default() };
+    let mut book = Book { log_id: next_log(), log_dropped: 0, doing: Doing::Ended(meta.status), context, meta, state, store, parked: None, run: 0, stop: None, log: log.into(), thinking: Thinking::default(), waits: Waits::default() };
     let during = transcript.unfinished().map(str::to_string);
     if during.is_some() {
         transcript.note(STOPPED_DURING);
@@ -1304,6 +1375,9 @@ fn revive(l: LoadedAgent, older: &[Arc<Agent>]) -> Arc<Agent> {
     Arc::new(agent)
 }
 
+/// `wait` is for agents it started. Its conversation is kept, so ending costs
+/// it nothing, and nobody waits for one that waits itself.
+const NOT_YOURS: &str = "Not done: no agent you started is at work. If you need what another agent has yet to make, report with `done` what you have and what is left: whoever gave you the task can send you on once it is there.";
 const NOT_ON_SCREEN: &str = "Agents don't use the screen with the user's settings now: it takes the computer tool on, and Capture scope Auto window or Displays. Go on without it.";
 const NOTHING_TO_DO: &str = "an agent could do nothing now: the shell tool is off, and agents use the screen only with the computer tool on and Capture scope set to Auto window or Displays";
 
@@ -2109,6 +2183,9 @@ impl Worker {
             id: agent::look_id(),
             ..Look::default()
         };
+        if let Some(text) = self.hub.stalled(Some(&self.agent)) {
+            self.transcript.note_next(text);
+        }
         let shot = match screen {
             Some(turn) => match self.see(turn, &mut look) {
                 Some(s) => Some(s),
@@ -2132,6 +2209,9 @@ impl Worker {
             b.state.cost += call.cost.unwrap_or(0.0);
             // In the conversation from now on. More may have come since.
             b.state.inbox.drain(..inbox.len());
+            if !inbox.is_empty() {
+                b.waits = Waits::default();
+            }
             if shot.is_some() {
                 b.state.shown.push(number);
             }
@@ -2650,7 +2730,10 @@ impl Worker {
                 break "The wait was cut short.";
             }
             if !working {
-                break if waits { "No agent you started is at work any more." } else { "Not done: no agent you started is at work." };
+                break if waits { "No agent you started is at work any more." } else { NOT_YOURS };
+            }
+            if self.hub.stalls(&self.agent) {
+                break "An agent under you has waited for long.";
             }
             std::thread::sleep(SLICE);
         };
@@ -2705,7 +2788,8 @@ impl Worker {
     fn wait_for_reply(&mut self, to: &str, other: Option<&Agent>) -> String {
         let within = *lock(&self.hub.reply_within);
         self.give_back(false);
-        self.doing(Doing::Waiting(format!("an answer from {to}")));
+        let what = format!("an answer from {to}");
+        self.doing(Doing::Waiting(what.clone()));
         let since = Instant::now();
         loop {
             if !self.agent.book().state.inbox.is_empty() {
@@ -2721,6 +2805,7 @@ impl Worker {
                 return format!("No answer in {} minutes. Go on without it, or report what you have.", within.as_secs() / 60);
             }
             std::thread::sleep(SLICE);
+            self.hub.waited(&self.agent, &what, SLICE);
         }
     }
 
@@ -2749,15 +2834,24 @@ impl Worker {
                 self.doing(Doing::Running(ready.shown()));
                 self.hub.shared.lock().commands += 1;
                 let (pause, abort, agent) = (self.hub.pause.clone(), self.hub.abort.clone(), self.agent.clone());
+                let (quiet, name, mut had) = (ready.quiet.clone(), format!("Shell {:?}", ready.name()), 0);
                 let since = Instant::now();
                 // On a thread of its own: on Linux a command ends with the thread that started it.
                 let job = Job::start(move |halt| ready.run(halt), move || pause.is_on() || abort.load(Ordering::SeqCst) || agent.stopping());
                 let (summary, ran) = loop {
-                    if let Some(ended) = job.wait(SLICE) {
+                    let ended = job.wait(SLICE);
+                    // While it runs: one loop can wait for as long as many commands.
+                    let now = quiet.load(Ordering::Relaxed);
+                    self.hub.waited(&self.agent, &name, Duration::from_millis(now - had));
+                    had = now;
+                    if let Some(ended) = ended {
                         break ended;
                     }
                 };
                 took = since.elapsed();
+                if ran.files.as_ref().is_some_and(|f| f.edits.is_some()) {
+                    self.agent.book().waits = Waits::default();
+                }
                 (summary, Some(ran))
             }
             Err(not_run) => *not_run,
@@ -2823,7 +2917,9 @@ impl Worker {
         self.ctx.opts.code = Some(code);
         self.went(!edited.declined);
         if edited.files.is_some() {
-            self.agent.book().state.effect.add(Effect::Changed);
+            let mut b = self.agent.book();
+            b.state.effect.add(Effect::Changed);
+            b.waits = Waits::default();
         }
         let entry = audit(&self.agent, json!({"tool": EDIT, "path": edited.path, "summary": edited.summary}));
         edit_log(entry, &mut edited).into_iter().for_each(|e| self.hub.log(&self.agent, e));
@@ -3080,6 +3176,62 @@ mod tests {
             assert!(result(&link, name, Status::Finished).contains("gave up waiting"));
         }
         assert!(fake.asked().iter().any(|r| told(r).contains("No answer in 0 minutes.")));
+    }
+
+    /// One waits for an answer, the other in a command: the main agent hears of
+    /// both at once, and of neither once they got on.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn two_that_wait_for_each_other_are_told_of_together() {
+        let fake = Fake::new(|r| match who(r).as_str() {
+            _ if told(r).contains("): stop waiting") => done("stopped waiting"),
+            "a" => Answer::Call(MESSAGE, json!({"to": "b", "text": "is it there?", "wait_for_reply": true})),
+            _ => Answer::Call(tools::NAME, json!({"command": "sleep 60", "timeout_s": 60})),
+        });
+        let (_root, h, link, _over) = cube("stalled", &fake.with_agents());
+        *lock(&link.agents.stalled_after) = Duration::from_millis(300);
+        start(&link, "b");
+        start(&link, "a");
+        let [a, b] = ["a", "b"].map(|n| link.agents.find(n).unwrap());
+        let waits = |a: &Arc<Agent>| a.book().waits.due();
+        if cfg!(not(target_os = "linux")) {
+            link.agents.waited(&b, "Shell \"sleep 60\"", Duration::from_secs(1));
+        }
+        until("both are stuck, b in the middle of its command", || waits(&a) && waits(&b));
+        let heard = link.agents.stalled(None).unwrap();
+        assert!(heard.contains("\na: ") && heard.contains("an answer from b") && heard.contains("\nb: ") && heard.contains("sleep 60"), "{heard}");
+        assert!(h.shared.lock().log().iter().any(|e| e.agent.as_deref() == Some("a") && e.text.contains(" waiting")), "you see it, too");
+        // It is told of again, unless it got on before anyone read that.
+        until("a is due again", || a.book().waits.due());
+        says(&link, "a", "stop waiting");
+        result(&link, "a", Status::Finished);
+        assert!(link.agents.stalled(None).is_none_or(|t| !t.contains("\na: ")));
+    }
+
+    /// Whoever started an agent hears of it, in its `wait` too, and not the
+    /// main one. What an agent wrote itself says more.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn one_that_waits_is_told_of_to_whoever_it_works_for() {
+        let fake = Fake::new(|r| match (who(r).as_str(), turn(r)) {
+            ("top", 0) => Answer::Call(START, json!({"name": "own", "task": "wait"})),
+            ("top", _) if !told(r).contains("\nown: ") => Answer::Call(WAIT, json!({})),
+            ("top", _) if !told(r).contains("Stopped agent own") => Answer::Call(STOP, json!({"name": "own", "why": "stuck"})),
+            ("top", _) => done("stopped it"),
+            _ => Answer::Call(MESSAGE, json!({"to": "main", "text": "well?", "wait_for_reply": true})),
+        });
+        let (_root, _h, link, _over) = cube("stalled-under", &fake.with_agents());
+        *lock(&link.agents.stalled_after) = Duration::from_millis(300);
+        start(&link, "lone");
+        start(&link, "top");
+        assert!(result(&link, "top", Status::Finished).contains("stopped it"));
+        let lone = link.agents.find("lone").unwrap();
+        until("lone is due", || lone.book().waits.due());
+        assert_eq!(link.agents.stalled(None), None, "its question is there to read");
+        link.agents.read(link.agents.unread());
+        until("lone is due again", || lone.book().waits.due());
+        let heard = link.agents.stalled(None).unwrap();
+        assert!(heard.contains("\nlone: ") && !heard.contains("\nown: "), "{heard}");
     }
 
     #[test]
