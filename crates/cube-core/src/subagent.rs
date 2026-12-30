@@ -3574,7 +3574,9 @@ mod tests {
     #[test]
     fn only_the_main_agent_gives_worktrees() {
         let has = |tools: &[Value]| tools.iter().find(|t| t["function"]["name"] == START).unwrap()["function"]["parameters"]["properties"].get("worktree").is_some();
-        assert!(has(&main_tools(&[tools::NAME], Scope::Window)) && !has(&main_tools(&[COMPUTER], Scope::Auto)), "it takes the shell");
+        assert!(has(&main_tools(&[tools::NAME], Scope::Window)), "it takes the shell");
+        // Without a desktop, agents that only have the screen can't be started.
+        assert!(!on_screen(Scope::Auto) || !has(&main_tools(&[COMPUTER], Scope::Auto)), "it takes the shell");
         let here = Path::new("/");
         assert!(!has(agent_tools(&[tools::NAME], Scope::Window, here, here, &Access::default()).as_array().unwrap()));
         let meta = AgentMeta { worktree: Some("/p/.cube/worktrees/fix".into()), ..AgentMeta::default() };
