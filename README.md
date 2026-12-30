@@ -1,8 +1,6 @@
 # Cube
 
-Cube lets an AI model work in your desktop apps on macOS, Linux and Windows. Ask it to type a list in a document, summarize a window or watch a download. You can also give it access to a project folder to edit files and run commands.
-
-[First task](docs/getting-started.md) · [User guide](docs/README.md) · [Command line](docs/command-line.md) · [Build an app](examples/README.md)
+Cube lets an AI model work in your desktop apps on macOS, Linux and Windows. Ask it to type a list in a document, summarize a window or watch a download. It can also double as a minimal coding harness if you want to use it that way.
 
 ## Install Cube
 
