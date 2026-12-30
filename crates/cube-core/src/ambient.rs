@@ -1706,7 +1706,8 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
         lines.push(agent::POINTING.into());
     }
     if has("idle") {
-        lines.push("Use idle to wait for an event, or when a look needs neither words nor action.".into());
+        let turn = if has("computer") { "look" } else { "turn" };
+        lines.push(format!("Use idle to wait for an event, or when a {turn} needs neither words nor action."));
         if has("computer") {
             let report = if has(TELL) { "put tell before idle" } else { "write alongside idle" };
             lines.push(format!("Use idle with watch true to see changes until the user writes. To report and keep watching, {report} with watch true. Use watch false to stop."));
@@ -4549,7 +4550,7 @@ impl Engine<'_> {
             if i > 0 {
                 self.transcript.next_call();
             }
-            let stop = if i > 0 { self.held_back(flips) } else { None };
+            let stop = if i > 0 { self.held_back(name, flips) } else { None };
             match (stop, plan[i].as_ref()) {
                 (Some(why), _) | (None, Some(&calls::Not::Fits(why))) => {
                     self.transcript.note(why);
@@ -4588,15 +4589,15 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Why the next call of the same reply doesn't run now. `flips`: the pause
+    /// Why `name`, the next call of the same reply, doesn't run now. `flips`: the pause
     /// switch as it was when the model was asked. Resumed since, it was still
     /// asked for before you paused.
-    fn held_back(&mut self, flips: u64) -> Option<&'static str> {
+    fn held_back(&mut self, name: &str, flips: u64) -> Option<&'static str> {
         if self.link.abort.load(Ordering::SeqCst) || self.link.leaving() || self.link.wanted() {
             return Some(CLOSED_BEFORE);
         }
         if self.sync_pause() || self.link.pause.flips.load(Ordering::SeqCst) != flips {
-            return Some(PAUSED_BEFORE);
+            return Some(paused_before(name));
         }
         if self.link.wrote() {
             self.follow_up = true;
@@ -4654,7 +4655,7 @@ impl Engine<'_> {
         let acts = acts(name);
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {name} call"));
-            self.transcript.note(PAUSED_BEFORE);
+            self.transcript.note(paused_before(name));
             self.unread_result = self.sight == Sight::Off || crate::tools::with_shell(name) || subagent::ours(name);
             return Ok(());
         }
@@ -5353,7 +5354,7 @@ impl Engine<'_> {
         match self.wait_for_quiet(Duration::from_secs(10)) {
             Ok(()) => {}
             Err(None) => {
-                self.transcript.note(PAUSED_BEFORE);
+                self.transcript.note(PAUSED_ACTING);
                 return Ok(());
             }
             Err(Some(why)) => {
@@ -5555,7 +5556,13 @@ fn seen_view(ctx: &Ctx) -> (i32, u32, Option<u32>) {
 }
 
 /// The model's call didn't run because you paused.
-const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Look again after they resume.";
+const PAUSED_BEFORE: &str = "Not done: the user paused Cube before this ran. Make the call again after they resume if it still fits.";
+/// The same for `computer`: the screen may be another by then.
+const PAUSED_ACTING: &str = "Not done: the user paused Cube before this ran. Look again after they resume.";
+
+fn paused_before(name: &str) -> &'static str {
+    if name == "computer" { PAUSED_ACTING } else { PAUSED_BEFORE }
+}
 
 /// The model's call didn't run because you quit, or went to another session.
 const CLOSED_BEFORE: &str = "Not done: the user closed this session before this ran.";
