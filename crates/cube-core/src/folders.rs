@@ -189,6 +189,10 @@ impl Finder {
         }
         // Another Cube may have added some.
         self.recent = read(kept);
+        // Most starts are in the same folder as the last: nothing to write.
+        if self.recent.first().is_some_and(|r| r == folder) {
+            return;
+        }
         self.recent.retain(|r| r != folder);
         self.recent.insert(0, folder.into());
         self.recent.truncate(RECENT + 1);

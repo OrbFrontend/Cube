@@ -68,8 +68,10 @@ use cube_host::{Settings, Voice};
 pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
     let cfg = Config::load();
     // Now, while it is in front (macOS): an update may end behind another app.
+    // On a thread: the first call to the window server takes ~0.1 s, which the
+    // first frame would wait for.
     #[cfg(target_os = "macos")]
-    let _ = TERMINAL.set(platform::session::terminal_pid());
+    std::thread::spawn(|| TERMINAL.set(platform::session::terminal_pid()));
     // Anything printed to stderr would scribble over the screen.
     let log_path = redirect_stderr();
     let (host, link) = cube_host::start(&cfg);
@@ -1719,6 +1721,7 @@ fn ui_main(cube: Handle, voice: Voice, settings: Settings, log_path: String, off
     if update::just_updated() {
         app.flash = green(format!("Updated to {}", update::version()));
     }
+    let opened = Instant::now();
     let mut input = true;
     let mut wide = vec![];
     let mut copying: Option<mpsc::Receiver<(String, Result<(), String>)>> = None;
@@ -1762,7 +1765,9 @@ fn ui_main(cube: Handle, voice: Voice, settings: Settings, log_path: String, off
             break Err(e.to_string());
         }
         input = false;
-        let next = held.take().map_or_else(|| read(Duration::from_millis(120)), |ev| Ok(Some(ev)));
+        // Show soon that Cube is ready. Not for long: a dialog can hold it up.
+        let wait = if opened.elapsed() < Duration::from_secs(1) && app.starting() { 15 } else { 120 };
+        let next = held.take().map_or_else(|| read(Duration::from_millis(wait)), |ev| Ok(Some(ev)));
         let ev = match next {
             Ok(Some(ev)) => ev,
             Ok(None) => continue,
@@ -2363,6 +2368,11 @@ impl App {
         };
         let now = (self.shared.version(), left);
         self.drawn.replace(now) != now
+    }
+
+    /// The engine or the check of what Cube can reach isn't done yet.
+    fn starting(&self) -> bool {
+        self.perms.checking.is_some() || matches!(self.shared.lock().state, State::Starting)
     }
 
     /// An endpoint stepped to: shown and saved, sent to the engine by `settle`.
