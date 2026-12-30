@@ -13,6 +13,7 @@ pub enum Command {
     Diff,
     Resume,
     Model,
+    Effort,
     Update,
     Help,
     Exit,
@@ -38,6 +39,7 @@ pub const COMMANDS: &[Entry] = &[
     Entry { command: Command::Diff, name: "diff", takes: None, about: "See what changed in your files in this session" },
     Entry { command: Command::Resume, name: "resume", takes: None, about: "Open, rename or delete an older session" },
     Entry { command: Command::Model, name: "model", takes: None, about: "Choose the model" },
+    Entry { command: Command::Effort, name: "effort", takes: Some("level"), about: "Set the reasoning effort" },
     Entry { command: Command::Update, name: "update", takes: None, about: "Install a newer version, if there is one" },
     Entry { command: Command::Help, name: "help", takes: None, about: "Commands and keys" },
     Entry { command: Command::Exit, name: "exit", takes: None, about: "Quit Cube" },
@@ -98,9 +100,57 @@ pub fn folder(input: &str) -> Option<&str> {
     input.strip_prefix("/cd").filter(|rest| rest.starts_with(char::is_whitespace)).map(str::trim)
 }
 
+/// What was typed of the level for `/effort`, once its name is: `Some("")`
+/// for a space and nothing after it, `Some("h")` for a partial level, `None`
+/// for anything else, including bare `/effort`.
+pub fn effort_argument(input: &str) -> Option<&str> {
+    input.strip_prefix("/effort").filter(|rest| rest.starts_with(char::is_whitespace)).map(str::trim)
+}
+
+/// The levels to offer for `typed`, in the order given, with the provider
+/// default first. `None` is the default; a level is offered only when it
+/// starts with what was typed, case-insensitively.
+pub fn effort_levels<'a>(typed: &str, levels: &[&'a str]) -> Vec<Option<&'a str>> {
+    let typed = typed.to_ascii_lowercase();
+    std::iter::once(None).chain(levels.iter().copied().map(Some)).filter(|level| level.unwrap_or("default").to_ascii_lowercase().starts_with(&typed)).collect()
+}
+
 /// The commands `input` may be the start of, while it is only that: a slash
 /// and the start of a name.
 pub fn matching(input: &str) -> Vec<&'static Entry> {
     let Some(name) = input.strip_prefix('/') else { return vec![] };
     COMMANDS.iter().filter(|c| c.name.starts_with(name)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_parses_like_other_commands_with_text() {
+        assert_eq!(parse("/effort"), Parsed::Command(Command::Effort, None));
+        assert_eq!(parse("/effort high"), Parsed::Command(Command::Effort, Some("high".into())));
+        assert_eq!(parse("/effortx"), Parsed::Wrong(format!("There is no command /effortx. {LITERALLY}")));
+        assert_eq!(effort_argument("/effort"), None);
+        assert_eq!(effort_argument("/effort "), Some(""));
+        assert_eq!(effort_argument("/effort h"), Some("h"));
+        assert_eq!(effort_argument("/effort high"), Some("high"));
+        assert_eq!(effort_argument("/model"), None);
+    }
+
+    #[test]
+    fn effort_levels_filter_by_prefix_and_offer_default_first() {
+        let levels = ["none", "minimal", "low", "medium", "high", "xhigh"];
+        assert_eq!(effort_levels("", &levels), vec![None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh")]);
+        assert_eq!(effort_levels("h", &levels), vec![Some("high")]);
+        assert_eq!(effort_levels("H", &levels), vec![Some("high")]);
+        assert_eq!(effort_levels("d", &levels), vec![None]);
+        assert_eq!(effort_levels("de", &levels), vec![None]);
+        assert_eq!(effort_levels("m", &levels), vec![Some("minimal"), Some("medium")]);
+        assert_eq!(effort_levels("ultra", &levels), Vec::<Option<&str>>::new());
+        // Anthropic takes no `none` or `minimal`, and adds `max`.
+        let anthropic = ["low", "medium", "high", "xhigh", "max"];
+        assert_eq!(effort_levels("", &anthropic), vec![None, Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")]);
+        assert_eq!(effort_levels("ma", &anthropic), vec![Some("max")]);
+    }
 }

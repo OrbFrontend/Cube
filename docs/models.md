@@ -47,14 +47,14 @@ Cube saves one key per URL and separate request options for each model at that U
 
 ## Set the reasoning effort
 
-In **Settings › Model**, select **Reasoning effort** and use **←** or **→**. Higher effort can increase latency and cost. **Provider default** leaves the choice to the server.
+In **Settings › Model**, select **Reasoning effort** and use **←** or **→**. Or type `/effort` in the message box and pick a level from the list; it sets the same option at once. Higher effort can increase latency and cost. **Provider default** leaves the choice to the server.
 
 | Protocol | Levels Cube offers |
 | --- | --- |
 | OpenAI-compatible | none, minimal, low, medium, high, xhigh. Press **Enter** to type a custom level. |
 | Anthropic | low, medium, high, xhigh, max |
 
-If a model rejects a level, Cube tries lower levels first, then higher ones, then the provider default. Check **Activity** for the fallback. To keep it after a restart, choose that level in Settings. Cube leaves any effort you set in **Extra fields** unchanged.
+If a model rejects a level, Cube tries lower levels first, then higher ones, then the provider default. Check **Activity** for the fallback. The choice is saved, so it stays after a restart. Cube leaves any effort you set in **Extra fields** unchanged.
 
 ## Set a different model for background agents
 

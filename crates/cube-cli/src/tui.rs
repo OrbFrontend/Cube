@@ -1066,6 +1066,8 @@ enum Choice {
     Folder(Folder),
     /// A file or folder, as `mentions::Finder` lists it.
     File(String),
+    /// A reasoning effort level for `/effort`; `None` is the provider default.
+    Effort(Option<&'static str>),
 }
 
 /// The folders found for `/cd`, and what for: they are looked up on disk, and
@@ -3033,12 +3035,21 @@ impl App {
         let found: Vec<Choice> = match commands::folder(&input) {
             Some(typed) if new => self.folders_for(typed).into_iter().map(Choice::Folder).collect(),
             Some(_) => vec![],
-            // Commands take no files.
-            None if matches!(commands::parse(&input), Parsed::Message) => match mentions::typing(&self.input.text, self.input.at) {
-                Some((_, typed)) => self.files_for(&typed).into_iter().map(Choice::File).collect(),
-                None => vec![],
+            None => match commands::effort_argument(&input) {
+                Some(typed) => {
+                    // A level is one word, as `set_effort` takes: filter on
+                    // the first word only, so `high extra` still offers high.
+                    let first = typed.split_whitespace().next().unwrap_or_default();
+                    let protocol = protocol_of(&self.cfg, Role::Cube);
+                    commands::effort_levels(first, efforts(protocol)).into_iter().map(Choice::Effort).collect()
+                }
+                // Commands take no files.
+                None if matches!(commands::parse(&input), Parsed::Message) => match mentions::typing(&self.input.text, self.input.at) {
+                    Some((_, typed)) => self.files_for(&typed).into_iter().map(Choice::File).collect(),
+                    None => vec![],
+                },
+                None => commands::matching(&input).into_iter().filter(|c| new || c.command != Command::Cd).map(Choice::Command).collect(),
             },
-            None => commands::matching(&input).into_iter().filter(|c| new || c.command != Command::Cd).map(Choice::Command).collect(),
         };
         let sel = if same { self.slash.sel.min(found.len().saturating_sub(1)) } else { 0 };
         (found, sel)
@@ -3063,6 +3074,9 @@ impl App {
             KeyCode::Enter if let Choice::Folder(f) = &found[sel] => {
                 let folder = files::shown(&f.path);
                 self.command(Command::Cd, Some(&folder));
+            }
+            KeyCode::Enter if let Choice::Effort(level) = &found[sel] => {
+                self.command(Command::Effort, Some(level.unwrap_or("default")));
             }
             // Typed in full, it is sent with the message.
             KeyCode::Enter if let Choice::File(f) = &found[sel] && self.typed_whole(f) => return false,
@@ -3107,6 +3121,7 @@ impl App {
                 format!("/cd {folder}{end}")
             }
             Some(Choice::File(f)) => return self.fill_file(f),
+            Some(Choice::Effort(level)) => format!("/effort {}", level.unwrap_or("default")),
             None => return,
         };
         self.input.set(&text);
@@ -3172,6 +3187,7 @@ impl App {
                 self.open_picker(Role::Cube);
                 self.picker_only = true;
             }
+            Command::Effort => done = self.set_effort(text),
             Command::Update => done = self.open_update(),
             Command::Help => self.open_help(None),
             Command::Exit => self.exits = self.may_quit(),
@@ -3204,6 +3220,37 @@ impl App {
         }
         let shell = if self.cfg.tool_on(cube_core::tools::NAME) { "" } else { ". Turn on the shell in Settings › Tools to use it." };
         self.flash = green(format!("Working in {}{shell}", files::shown(&folder)));
+        true
+    }
+
+    /// Set the reasoning effort for Cube's model, as in Settings › Model.
+    /// Without a level, put `/effort ` in the box so the levels can be
+    /// picked; with one, set it at once and take effect on the next model
+    /// call. False leaves what was typed for correcting.
+    fn set_effort(&mut self, typed: Option<&str>) -> bool {
+        let Some(typed) = typed.map(str::trim).filter(|t| !t.is_empty()) else {
+            self.input.set("/effort ");
+            return false;
+        };
+        // A level is one word; anything after it is ignored.
+        let level = typed.split_whitespace().next().unwrap_or_default();
+        let mut cfg = self.cfg.clone();
+        let mut o = cfg.options_of(Role::Cube);
+        if level.eq_ignore_ascii_case("default") {
+            o.reasoning = None;
+        } else if let Err(e) = Opt::Reasoning.set_text(&mut o, protocol_of(&cfg, Role::Cube), level) {
+            self.flash = red(e);
+            return false;
+        }
+        // `effort()` returns `Some` whenever `takes()` holds, so `None`
+        // here is only the provider default.
+        let level = o.reasoning.clone();
+        cfg.set_options(Role::Cube, o);
+        self.commit(cfg);
+        self.flash = match &level {
+            Some(level) => green(format!("Reasoning effort set to {level}")),
+            None => green("Reasoning effort set to provider default"),
+        };
         true
     }
 
@@ -3783,6 +3830,7 @@ impl App {
                     Choice::File(f) if mentions::typing(&self.input.text, self.input.at).is_some_and(|(_, typed)| mentions::is_folder(f) && typed != *f) => ("look inside", "look inside"),
                     Choice::File(_) => ("fill in", "fill in"),
                     Choice::Folder(_) => ("work there", "look inside"),
+                    Choice::Effort(_) => ("set", "fill in"),
                     Choice::Command(_) if matches!(commands::parse(&self.input.value()), Parsed::Command(..)) => ("run", "fill in"),
                     Choice::Command(_) => ("fill in", "fill in"),
                 };
@@ -3880,6 +3928,46 @@ impl App {
         self.last.borrow_mut().clone_from(f.buffer_mut());
     }
 
+    /// The banner over every screen: `◆ Cube` with the state badge (and a
+    /// voice or YOLO badge beside it), the model and what it has spent past
+    /// the hour on the right. The state itself is explained in the Now
+    /// panel, not repeated here.
+    fn draw_banner(&self, f: &mut Frame, head: Rect, s: &Shared) {
+        let (badge, color, _) = state_shown(&s.shown_state());
+        let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
+        let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
+        let more = if s.spent_partial { "+" } else { "" };
+        let mut right = if s.cost_unknown { format!("{model}  spend unknown ") } else { format!("{model}  ${:.3}{more}{budget} past hour ", s.spent_hour) };
+        let badge_span = |text: &str, color: Color| Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(color).bold());
+        let mut left: Vec<Span> = vec![Span::styled(" ◆ Cube ", Style::new().bold()), badge_span(badge, color)];
+        let voice = match s.hearing {
+            Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),
+            Hearing::Off => None,
+            Hearing::Preparing => Some(("GETTING READY TO LISTEN", Color::Blue)),
+            Hearing::Listening => Some(("LISTENING", Color::LightRed)),
+            Hearing::Transcribing => Some(("TRANSCRIBING", Color::Magenta)),
+        };
+        if let Some((what, color)) = voice {
+            left.push(Span::raw(" "));
+            left.push(badge_span(what, color));
+        }
+        if self.cfg.yolo && self.cfg.tool_on(cube_core::tools::NAME) {
+            left.push(Span::raw(" "));
+            left.push(badge_span("YOLO", Color::LightRed));
+        }
+        // The spend is cut to what the badges leave, never pushed off the
+        // edge of a narrow window.
+        let room = (head.width as usize).saturating_sub(left.iter().map(|x| x.width()).sum::<usize>());
+        if room > 4 && right.width() > room {
+            right = ellipsize(right.trim_end(), room);
+        }
+        if room > 4 {
+            left.push(Span::raw(" ".repeat(room.saturating_sub(right.width()))));
+            left.push(Span::styled(right, DIM));
+        }
+        f.render_widget(Line::from(left), Rect { height: 1, ..head });
+    }
+
     fn draw_screen(&self, f: &mut Frame) {
         // Before `Shared` is locked: an agent locks it while it holds its own log.
         if let Screen::Agents(AgentList { open: Some(name), rows, .. }) = &self.screen {
@@ -3898,34 +3986,8 @@ impl App {
         let (_, rows) = pack_keys(&keys, area.width);
         let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(rows.len() as u16)]).areas(area);
 
-        // Header: name, state badge, model and spend.
-        let (badge, color, _) = state_shown(&s.shown_state());
-        let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
-        let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
-        let more = if s.spent_partial { "+" } else { "" };
-        let right = if s.cost_unknown { format!("{model}  spend unknown ") } else { format!("{model}  ${:.3}{more}{budget} past hour ", s.spent_hour) };
-        let state = |text, color| Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(color).bold());
-        let mut spans = vec![
-            Span::styled(" Cube ", Style::new().bold()),
-            state(badge, color),
-        ];
-        let voice = match s.hearing {
-            Hearing::Off if s.speaking => Some(("SPEAKING", Color::Cyan)),
-            Hearing::Off => None,
-            Hearing::Preparing => Some(("GETTING READY TO LISTEN", Color::Blue)),
-            Hearing::Listening => Some(("LISTENING", Color::LightRed)),
-            Hearing::Transcribing => Some(("TRANSCRIBING", Color::Magenta)),
-        };
-        if let Some((what, color)) = voice {
-            spans.extend([Span::raw(" "), state(what, color)]);
-        }
-        if self.cfg.yolo && self.cfg.tool_on(cube_core::tools::NAME) {
-            spans.extend([Span::raw(" "), state("YOLO", Color::LightRed)]);
-        }
-        let used: usize = spans.iter().map(|x| x.width()).sum::<usize>() + right.chars().count();
-        spans.push(Span::raw(" ".repeat((head.width as usize).saturating_sub(used))));
-        spans.push(Span::styled(right, DIM));
-        f.render_widget(Line::from(spans), head);
+        // The banner: name, state badge, model and spend.
+        self.draw_banner(f, head, &s);
 
         match &self.screen {
             _ if let State::Question(q) = &s.state => {
@@ -4167,11 +4229,22 @@ impl App {
                     ellipsize(&(ellipsize_start(&files::shown(&f.path), width.saturating_sub(why.width())) + why), width)
                 }
                 Choice::File(f) => ellipsize_start(f, width),
+                Choice::Effort(level) => {
+                    let current = self.cfg.options_of(Role::Cube).reasoning;
+                    let is_current = match (level, &current) {
+                        (None, None) => true,
+                        (Some(l), Some(c)) => l.eq_ignore_ascii_case(c),
+                        _ => false,
+                    };
+                    let mark = if is_current { cube_core::os::YES } else { " " };
+                    ellipsize(&format!("{mark} /effort {}", level.unwrap_or("default")), width)
+                }
             }
         });
         let title = match found.first() {
             Some(Choice::Folder(_)) => "Folders (type part of a name)",
             Some(Choice::File(_)) => "Files (type part of a name, or a path)",
+            Some(Choice::Effort(_)) => "Reasoning effort (type part of a level)",
             _ => "Commands",
         };
         self.boxed(f, area, title, lines.into_iter().map(Row::from).collect());
@@ -6121,5 +6194,69 @@ mod tests {
         let shown = render(&a);
         assert!(shown.contains("Saved (••••1234)") && !shown.contains("secret") && a.perms.key == KeySource::Settings, "{shown}");
         assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("API key saved"), "a new key isn't a new endpoint");
+    }
+
+    #[test]
+    fn effort_command_sets_the_reasoning_effort_directly() {
+        let (mut a, rx) = app_with(Screen::Home);
+        // Bare `/effort` opens the level list instead of sending anything.
+        run(&mut a, "/effort");
+        assert_eq!(a.input.value(), "/effort ");
+        shows(&render(&a), &["Reasoning effort (type part of a level)", "/effort default", "/effort high"], &[]);
+        // A partial level is completed from the list, then set.
+        type_text(&mut a, "h");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("high"));
+        assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("Reasoning effort set to high"));
+        assert!(a.input.value().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.options().reasoning.as_deref() == Some("high")));
+        // `default` clears it again, back to the provider's own level.
+        run(&mut a, "/effort DEFAULT");
+        assert_eq!(a.cfg.options().reasoning, None);
+        assert_eq!(a.flash.as_ref().map(|f| f.0.as_str()), Some("Reasoning effort set to provider default"));
+        // A level the protocol takes, typed in full, is set as typed.
+        run(&mut a, "/effort xhigh");
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("xhigh"));
+        // Clicking a level fills it in, and Enter then sets it.
+        a.input = Editor::new("/effort ");
+        tap(&mut a, "/effort low");
+        assert_eq!(a.input.value(), "/effort low");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("low"));
+        // The level in use is marked in the list.
+        a.input = Editor::new("/effort ");
+        assert!(render(&a).contains(&format!("{} /effort low", cube_core::os::YES)), "current level not marked");
+        // Tab fills the selected level in, and Enter sets it.
+        press_keys(&mut a, [KeyCode::Down; 4]);
+        press(&mut a, KeyCode::Tab);
+        assert_eq!(a.input.value(), "/effort medium");
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("medium"));
+        // Extra words after a level are ignored, as the list filters on the first word.
+        run(&mut a, "/effort high extra");
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn effort_levels_follow_the_protocol_and_can_be_navigated() {
+        let (mut a, _rx) = app_with(Screen::Home);
+        // Default endpoint is OpenAI-compatible: all six levels, plus default.
+        a.input = Editor::new("/effort ");
+        shows(&render(&a), &["/effort default", "/effort none", "/effort minimal", "/effort low", "/effort medium", "/effort high", "/effort xhigh"], &[]);
+        // Down to `high` and Enter sets it.
+        press_keys(&mut a, [KeyCode::Down; 5]);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("high"));
+        // On Anthropic's Messages protocol only its levels are offered.
+        given(&mut a, |c| c.endpoint = "https://api.anthropic.com/v1/messages".into());
+        a.input = Editor::new("/effort ma");
+        shows(&render(&a), &["/effort max"], &["/effort none", "/effort minimal"]);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("max"));
+        // A level Anthropic does not take is refused and stays to correct.
+        run(&mut a, "/effort none");
+        assert_eq!(a.cfg.options().reasoning.as_deref(), Some("max"));
+        assert_eq!(a.input.value(), "/effort none");
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("Anthropic doesn’t take “none”")), "{:?}", a.flash);
     }
 }
