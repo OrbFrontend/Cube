@@ -2,64 +2,74 @@
 
 # Install Cube and try your first task
 
-You need a desktop and a model that accepts images and can call tools. You can use a provider account with an API key or run a model on your computer.
-
-**Cube can act in your apps without asking first.** For your first task, close sensitive windows and use a blank document. Use a separate user account or a virtual machine if you need to isolate your files and accounts.
+You’ll need a desktop and a model that can read screenshots and call tools. You can use a hosted provider with an API key or a model server running on your computer. **Installing Cube doesn’t install a language model.**
 
 ## Install
 
-Run the command for your system. You can also [download a release](https://github.com/OrbFrontend/Cube/releases), extract the archive and keep the files together.
+The installers download the latest release for your system and check its checksum. Run the command for your system, then open a new terminal and run `cube --version`.
 
 ### macOS and Linux
 
-Run the [installer](../install.sh) in a terminal.
+Run the [shell installer](../install.sh) in a terminal.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.sh | sh
 ```
 
+If the terminal can’t find `cube`, check that `~/.local/bin` is on your `PATH`.
+
 ### Windows
 
-Run the [installer](../install.ps1) in PowerShell.
+Run the [Windows installer](../install.ps1) in PowerShell.
 
 ```powershell
 irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex
 ```
 
-Open a new terminal and run `cube --version`. If the command is missing, check that `~/.local/bin` on macOS or Linux, or `%LOCALAPPDATA%\Programs\Cube` on Windows, is on your PATH. For a manual download, run the executable from the extracted folder.
+If PowerShell can’t find `cube`, reopen the terminal and check that `%LOCALAPPDATA%\Programs\Cube` is on your `PATH`.
+
+### Manual download
+
+[Download the archive](https://github.com/OrbFrontend/Cube/releases) for your operating system and processor (x86_64 or arm64). Extract the whole folder and keep its files together. From that folder, use `./cube` on macOS or Linux and `.\cube.exe` in PowerShell wherever this guide says `cube`.
 
 ## Enable desktop access
 
-| System | What to do |
+| System | Steps |
 | --- | --- |
-| macOS | In **System Settings › Privacy & Security**, allow your terminal app under **Accessibility**, **Screen Recording** and **Input Monitoring**. Restart the terminal. On an Intel Mac, run `brew install onnxruntime` for text recognition and voice. |
-| Linux | Use KDE, GNOME, Hyprland, Sway or X11. Run `cube setup` and follow the prompts for capture, input and the pause shortcut. On KDE, if setup requests it, run `cube grant-capture` and check again. |
+| macOS | In **System Settings › Privacy & Security**, grant your terminal app **Accessibility**, **Screen Recording** and **Input Monitoring**. Restart the terminal. On Intel Macs, run `brew install onnxruntime` if you want text recognition or voice. |
+| Linux | On KDE, GNOME, Hyprland, Sway or X11, run `cube setup` and follow the prompts for capture, input and the pause shortcut. On KDE, run `cube grant-capture` if prompted, then repeat setup. On Wayland, check whether the sharing prompt includes a whole display. |
 | Windows | Run `cube setup` to check desktop access and the shell. Open the apps you want Cube to use without administrator privileges. |
 
-If setup flags a missing API key or model, continue to the next step. You can run `cube setup` again on Linux or Windows after saving your settings.
+If setup reports a missing key or model, configure it below. To recheck access, press **r** on the main Settings page.
 
 ## Connect a model
 
-1. Run `cube`. Press **Tab**, select **Model** and press **Enter**.
-2. On **Endpoint**, use **←** or **→** to choose your provider. For a local model, start its server first. See [Models and costs](models.md) for custom URLs.
-3. If your provider needs a key, select **API key**, press **Enter**, paste the key and press **Enter** to save it.
-4. Select **Model** and press **Enter**. Choose a model from the list or type its ID if the list is empty. Press **Enter** to confirm.
-5. Press **Esc** to leave the panel and **Esc** again to return to chat.
+1. Run `cube`. Press **Tab**, highlight **Model** and press **Enter**.
+2. Choose where requests go.
+   - **Local server** — Start the server and load a model. Keep `http://localhost:8080/v1` for llama.cpp if it matches your server. Otherwise press **Enter** on **Endpoint**, replace the address and press **Enter** to save.
+   - **Hosted provider** — Find the [URL for your provider](models.md#choose-a-provider). Press **Enter** on **Endpoint**, replace the local address with that URL and press **Enter**.
+3. If the server requires a key, select **API key**, press **Enter**, paste it and press **Enter** again.
+4. Select **Model** and press **Enter**. Type to filter the list. Highlight the model you want and press **Enter**. If nothing is listed, type the exact model ID and press **Enter**.
+5. Press **Esc** twice to return to chat.
 
 ## Try a task
 
+**Close sensitive windows first.** Cube can send screenshots to your model and click or type without asking. Press **Esc** on Cube’s main screen to pause or resume. Learn the [pause shortcut for your system](privacy.md#pause-or-take-over) before switching apps.
+
 1. Open a blank document in a text editor. Click in the document, then switch back to Cube.
-2. Check the app named above the message box. If it is the wrong app, switch to the editor and back again.
-3. Type the following request and press **Ctrl+R** to switch to that app and run it.
+2. Check the app name beside **Ctrl+R** above the message box. If it’s wrong, visit the editor and switch back.
+3. Type this request and press **Ctrl+R**.
 
    > Type a three-item packing list for a day hike in this blank document. Leave it open and unsaved.
 
-4. Let go of the keyboard and mouse. Look for the list in the editor and Cube’s reply in the terminal. To interrupt, click or press a key. To pause, use the [shortcut for your desktop](privacy.md#pause-or-take-over).
+4. Let go of the keyboard and mouse. Cube should bring the editor forward and type the list. Check the document and the reply in Cube.
 
-For an ordinary message, press **Enter**. Cube can answer without looking at your screen. [Learn the everyday controls](using-cube.md).
+If Cube doesn’t switch apps, check that **Settings › Tools › computer** is on and **Capture scope** is **Active window**. If the app won’t come forward, press **Enter** to send the request and switch to it yourself. If the model doesn’t answer, [check the connection](models.md#if-the-model-doesnt-answer).
+
+For the next message, try **Enter**. Cube can answer directly or use its tools. With **Active window**, [the first window you switch to after sending](privacy.md#the-window-you-go-to-after-a-message) can go to the model even for a general question.
 
 ## Update Cube
 
-By default, Cube checks for a new release at startup, in the background. If there is one, the main screen shows an **Update** line and you can keep working. When you’re ready, type `/update` to see what’s new, then press **y** to update and restart, or **n** for not now. Turn off **Settings › Check for updates** to skip the startup check.
+Release builds check for updates at startup by default. When you see **Update**, type `/update` to see what changed. Press **y** to install and restart or **n** to keep working. Turn off **Settings › Check for updates** to skip the startup check.
 
-Run `cube update --check` to check manually and `cube update` to install the latest release. Restart Cube after updating. You can also rerun the installer to repair an installation.
+From a terminal, use `cube update --check` to check or `cube update` to install. Restart any open instances afterward. You can also rerun the installer. If you built Cube from source, update your checkout and rebuild it.

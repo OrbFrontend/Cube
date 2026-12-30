@@ -2,58 +2,70 @@
 
 # Models and costs
 
-Press **Tab** in Cube and open **Model**. Use **↑** and **↓** to move between settings. Cube saves your choices as you make them.
+Press **Tab** in Cube and open **Model**. The **Endpoint** is the server that receives your requests. The **Model** is the model that server runs for you. For desktop tasks, choose one that understands screenshots and can call tools.
 
 ## Choose a provider
 
-On **Endpoint**, press **←** or **→** to select a preset. To use a different OpenAI-compatible or Anthropic server, press **Enter**, replace the URL and press **Enter** again.
+Cube offers **llama.cpp** at `http://localhost:8080/v1` by default. If you use it, start the server and load a model first. For another local server, such as Ollama or LM Studio, use the OpenAI-compatible URL your server provides.
 
-| Where you run the model | What to choose |
+To use a hosted provider, **enter its URL yourself**. These are the addresses Cube recognizes.
+
+| Provider | Endpoint to enter | Optional key variable |
+| --- | --- | --- |
+| OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| Anthropic | `https://api.anthropic.com/v1/messages` | `ANTHROPIC_API_KEY` |
+| Google AI Studio | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+
+1. Select **Endpoint** and press **Enter**. Replace the URL and press **Enter** to save. **←** and **→** cycle through llama.cpp and addresses you’ve added.
+2. Check the address before adding credentials. Open **API key**, paste your key and press **Enter**. Leave this blank if your local server accepts requests without a key. Cube expects a key for remote servers.
+3. Open **Model**. Type to search, use **↑** or **↓** to select a match and press **Enter**. If there are no matches, **Enter** saves exactly what you typed.
+4. Press **Esc** twice to return to chat. Use `/model` to switch models at the same endpoint later.
+
+Cube saves one key per URL and separate request options for each model at that URL. To remove a saved key, submit a blank **API key**. To remove a custom endpoint and its saved settings, highlight **Endpoint**, press **Del** and review the confirmation.
+
+## If the model doesn’t answer
+
+| Symptom | What to check |
 | --- | --- |
-| Hosted provider | Select OpenRouter, Anthropic, OpenAI or Google AI Studio. Enter the provider’s key under **API key**. |
-| On this computer | Start your server and load a model. Pick Ollama, LM Studio or llama.cpp. Check that the address and port match your server. Leave the key blank if the server accepts requests without one. |
-
-Check the endpoint before entering a key. Cube saves one key per endpoint and uses it for all models there. To delete a saved key, open **API key** and submit an empty value.
-
-Open **Model** in this panel and type to search the list. Select a model and press **Enter**. If there’s no match, enter the exact model ID your server accepts. For desktop work, choose a model that understands screenshots and can call tools. Use `/model` in chat to switch models at the current endpoint.
-
-**If a model rejects a request**, check that it accepts images and tools. If you changed request options such as **Temperature** or **Max output tokens**, select each changed option and press **Del** to reset it. Cube remembers options for each model at each endpoint.
-
-## Set the reasoning effort
-
-In **Settings › Model**, highlight **Reasoning effort** and press **←** or **→**. More effort can help with hard tasks, but replies take longer and cost more. **Provider default** leaves the choice to the provider.
-
-| Endpoint | Levels |
-| --- | --- |
-| OpenAI-compatible | none, minimal, low, medium, high, xhigh. If your provider has another level, press **Enter** and type it. |
-| Anthropic | low, medium, high, xhigh, max. |
-
-Few models support every level. If yours rejects one, Cube uses the next lower level it accepts, or the next higher if there is none. If it accepts none, Cube leaves the choice to the provider. An **info** entry in **Activity** says what Cube uses instead. Your setting stays as it is, so Cube tries it again the next time you start it. To stop that, choose the level named in the entry.
-
-Cube doesn’t adjust an effort you set under **Extra fields**. If the provider rejects it, you see the error.
-
-## Set a different model for background agents
-
-Open **Settings › Subagent model** to choose an endpoint, model or request options for [background agents](using-cube.md#use-background-agents). If you choose another provider, the work you delegate can be sent there. To restore Cube’s choices, highlight **Subagent model** in Settings and press **Del**.
+| Connection refused | If the URL starts with `localhost`, check that your server is running and the port matches. If you meant to use a hosted model, enter its URL above. |
+| Model list unavailable | Verify the URL and key. If the server doesn’t list models, enter the model ID manually. |
+| Chat works but `cube agent` fails | Single tasks ignore model environment variables. Save the endpoint, key and model in Settings. |
+| Provider rejects the request | Check support for images and tools. Highlight any options you changed, such as **Temperature**, **Max output tokens** or **Extra fields**, and press **Del** to reset each one. |
+| Cube waits after several requests | Check the **State** line and [hourly budget](#manage-costs). |
 
 ## Manage costs
 
-- **Hourly model budget** starts at $0.50. In always-on mode, Cube waits when costs reported over the past 60 minutes reach the limit. Use **←** or **→** to adjust it. Zero removes the limit.
-- **Suggest messages** makes an extra short request after a reply. Switch it off to skip those requests.
-- Increase **Minimum time between looks** to space out screenshots. Once you’re idle, Cube can still look right after a step that changed the screen. Increase **Look interval while you’re busy** for less frequent looks while you type or use the mouse. See [when Cube looks](using-cube.md#know-when-cube-looks-and-acts).
-- Each background agent makes its own requests. Agents together can use up to 80% of the hourly budget.
+**Settings › Hourly model budget** starts at **$0.50**. In `cube` and `cube ambient`, Cube waits when reported costs over the last 60 minutes reach the limit. Use **←** or **→** to change it. Zero removes the limit.
 
-**Only reported costs count.** If Cube shows “spend unknown”, check usage with your provider. A “+” after the hourly amount means Cube stopped a reply before the provider reported its cost. Actual spending may be higher. For a single `cube agent` task, use [`--steps`](command-line.md#run-one-task) to limit model turns.
+**Actual charges can be higher.** A request can take you over the limit. “Spend unknown” means the provider hasn’t reported costs. A **+** after the hourly amount means Cube stopped a reply before it received the cost. Check your provider’s usage page for charges.
+
+- Turn off **Suggest messages** to skip the extra request Cube can make after a reply to draft your next message.
+- [Space out screen checks](using-cube.md#know-when-cube-looks-and-acts) to reduce requests while Cube watches a window.
+- [Background agents](using-cube.md#use-background-agents) make their own requests. Agents wait when **total reported spend**, including Cube’s own requests, reaches 80% of the hourly budget. With the default budget, that’s $0.40.
+- For `cube agent`, use [`--steps`](command-line.md#run-one-task) to limit model turns. The hourly budget applies to ongoing conversations.
+
+## Set the reasoning effort
+
+In **Settings › Model**, select **Reasoning effort** and use **←** or **→**. Higher effort can increase latency and cost. **Provider default** leaves the choice to the server.
+
+| Protocol | Levels Cube offers |
+| --- | --- |
+| OpenAI-compatible | none, minimal, low, medium, high, xhigh. Press **Enter** to type a custom level. |
+| Anthropic | low, medium, high, xhigh, max |
+
+If a model rejects a level, Cube tries lower levels first, then higher ones, then the provider default. Check **Activity** for the fallback. To keep it after a restart, choose that level in Settings. Cube leaves any effort you set in **Extra fields** unchanged.
+
+## Set a different model for background agents
+
+Agents use Cube’s model by default. Open **Settings › Subagent model** to choose another endpoint, model or request options. A different provider can receive the work you delegate. To use Cube’s settings again, highlight **Subagent model** on the main Settings page and press **Del**.
 
 ## Use environment variables
 
-For `cube` and `cube ambient`, saved settings take priority. For values you leave unset, Cube can use the following variables.
+For `cube` and `cube ambient`, saved settings take priority. Cube fills in missing values as follows.
 
-| Variable | Purpose |
-| --- | --- |
-| `CUBE_LLM_URL` | Endpoint URL. The default is OpenRouter. |
-| `CUBE_MODEL` | Model ID for Cube. |
-| `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Key for the matching provider. |
-| `CUBE_API_KEY` | Fallback key for Cube’s active endpoint. Check the URL before switching providers with this variable set. |
+- **Endpoint** comes from `CUBE_LLM_URL`, then the local llama.cpp address.
+- **Model** comes from `CUBE_MODEL`, then the provider default if Cube has one.
+- **API key** comes from the matching provider variable in the table above, then `CUBE_API_KEY`. That fallback can go to **any active endpoint**, including a local server. It doesn’t apply to an agent using a different endpoint.
 
-**If chat works but `cube agent` reports a missing key or model**, save the endpoint, key and model in **Settings › Model**. Single tasks ignore these environment variables. Use `--model ID` to override the saved model for one task.
+If you clear a saved value, Cube can use the environment variable again. `cube agent` uses only saved model settings and the optional `--model ID` override.

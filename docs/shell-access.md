@@ -2,90 +2,92 @@
 
 # Shell access
 
-Turn on **Settings › Tools › shell** to let Cube run commands, edit files, open images and follow project instructions. It’s off by default. Use **Settings › Shell access** to decide when commands need your permission.
+Turn on **Settings › Tools › shell** to let Cube run commands, edit files, open images and follow project instructions. It’s off by default. Commands use zsh on macOS, Bash or sh on Linux, and PowerShell on Windows.
 
-**The sandbox applies to shell commands.** With **computer** enabled, Cube can open a terminal and type commands there without an approval prompt. For shell work without desktop control, turn off **computer** and keep **Desktop and services** blocked where available.
+**Desktop control is a separate permission.** With **computer** on, Cube can type commands into a terminal app without a shell approval prompt. To work without desktop control, turn off **computer** and block **Desktop and services** where available.
 
 ## Work with files only
 
-Suppose you want an inventory of a folder of photos.
+For a first task, try creating an inventory of a folder of photos.
 
-1. Run `cube`. Before sending a message, type `/cd` and part of the folder name. Use **Tab** to look inside a folder and **Enter** to select it.
-2. Press **Tab** for Settings. Open **Tools**, turn off **computer** and turn on **shell**. Press **Esc** to go back.
-3. Open **Shell access**. On macOS and Linux, set **Desktop and services** and **Network** to **Block**. Check **Allowed hosts** for any saved exceptions. [On Windows](#windows-limits), keep **Run commands** at **Ask** and review each command.
-4. Return to chat and ask, “List the image filenames and sizes in this folder in a new file called inventory.csv. Leave the images unopened.”
-5. Check the new file in the folder. On Linux, expand the command in the activity log to see which files it read or changed.
+1. Run `cube`. Before your first message, type `/cd` followed by a space and part of the folder name. Use **Tab** to browse and **Enter** to select the folder.
+2. Press **Tab** for Settings. Open **Tools**, turn off **computer** and turn on **shell**. Press **Esc** to return to Settings.
+3. Check that **YOLO mode** is off. Open **Shell access**. On macOS and Linux, set **Desktop and services** and **Network** to **Block** and check **Allowed hosts** for exceptions. [On Windows](#windows-limits), keep **Run commands** on **Ask** and review every command.
+4. Return to chat and send “List the image filenames and sizes in this folder in a new file called inventory.csv. Leave the images unopened.”
+5. Open `inventory.csv` to verify the result. Use [`/diff`](using-cube.md#review-file-changes) to inspect changes Cube tracked.
 
-The model can see command output, including filenames. If Cube opens an image, it sends the image to the model without redaction. These settings carry over to later conversations. When you’re done, turn **shell** off and restore any settings you changed for this exercise.
+Command output, including filenames, can go to your model. Blocking command network access still lets Cube contact your model provider. Images opened from disk go to the model without redaction. Your settings persist, so turn **shell** off when you’re done if you won’t need it again.
 
 ## Choose the work folder
 
-By default, commands can read, edit and delete files in the folder where you started Cube. They can run installed programs and use temporary files. **Inside a Git repository, the entire repository is writable**, even if you started in a subfolder. This includes Git settings and hooks. Review changes before running builds or Git commands yourself.
+By default, commands can read, edit and delete files in the folder where you started Cube. They can also run installed programs and use temporary files. Choose a dedicated project folder.
 
-Starting in your home folder gives commands no work folder. Choose a specific folder with `/cd` before your first message. If you’ve already started chatting, use `/clear` first. A command that changes directories gains no extra access. If Cube asks to start a background agent in another folder, approving makes that folder writable for the agent and those it starts. An agent with [its own worktree](using-cube.md#give-an-agent-its-own-copy-of-a-repository) can change that worktree and the repository’s Git data, but only read the rest of the work folder.
+- **In a Git repository**, the writable area normally includes the entire repository, even if you start in a subfolder. This includes Git settings and hooks. Review changes before running builds or Git commands.
+- **In your home folder**, Cube grants no default work folder. Use `/cd` before your first message. If you’ve already started chatting, use `/clear` first.
+- **Between commands**, a shell `cd` changes where the next command starts. It doesn’t expand file permissions. Each command runs in a fresh shell, so variables you set in one don’t carry over.
+- **For a background agent**, approving another work folder makes it writable for that agent and its children. A [Git worktree](using-cube.md#give-an-agent-its-own-copy-of-a-repository) lets an agent edit a separate checkout.
 
-For recurring instructions, put an `AGENTS.md` in the folder where Cube starts work. In a Git repository, Cube also reads instructions from the repository root down to that folder. More specific instructions take precedence, and your messages come first. Review those files in unfamiliar projects. Cube normally needs extra permission to change instructions it follows.
+For recurring instructions, add `AGENTS.md` to your starting folder. In Git repositories, Cube reads instructions from the repository root down to that folder. Cube includes up to 32 KiB of instructions. More specific instructions take precedence, and your messages come first. Inspect these files before working in an unfamiliar project. Cube normally needs extra permission to change instructions it follows.
 
 ## Let Cube edit files
 
-With the shell on, Cube and its background agents also have an edit tool. It replaces exact text in a file or creates a new one. If the text isn’t there, or is there more than once, nothing changes and Cube is told why. You can see each edit in **Activity** and with [`/diff`](using-cube.md#review-file-changes).
+With **shell** enabled, Cube and its agents can create files or replace an exact passage. By default, the passage must occur exactly once. Cube can also request a replacement of every match. If any replacement fails, the file stays unchanged. Review successful edits in **Activity** or `/diff`.
 
-The edit tool follows the same permissions as commands. Files a command may change are edited without a prompt. For any other file, such as one outside the work folder or an `AGENTS.md` Cube follows, **Change files** decides, and the request shows the change before it is made. If the file changes while you read the request, Cube leaves it alone. Cube’s own settings stay closed. If **Run commands** is on **Ask**, as it is by default on Windows, Cube asks before each edit too.
+The edit tool follows the shell’s file permissions. In the default macOS and Linux sandbox, Cube can edit writable project files immediately. **Change files** controls extra access. When Cube asks for an edit, review the proposed change. If the file changes while you’re reading, Cube skips the edit. On Windows, **Run commands › Ask** also prompts before each edit.
 
 ## Answer a request
 
-On macOS and Linux, commands within the default permissions run without a prompt. **Ask** applies to extra access. When Cube asks, read the command, working directory, requested access and reason. For a new file, the request may cover its containing folder. If that’s too broad, decline and ask Cube to save the file in the work folder instead.
+Read the command, working directory, requested access and reason. For a new file, the request may cover its containing folder. If that’s too broad, decline and ask Cube to use the work folder.
 
-| Key | Choice | Effect |
+| Key | Choice | What you grant |
 | --- | --- | --- |
-| **y** | **Allow once** | Grant the access shown for this request. |
-| **n** | **Decline** | Skip the command. If it’s already running and asks about a host, block that connection. The command can continue. |
-| **s** | **Allow all this session** | Grant **every** permission set to **Ask** for all commands and background agents until the session ends. Blocked permissions stay blocked. Saved settings stay the same. |
+| **y** | **Allow once** | Only the access shown for this request. Check for **Full access** before accepting. |
+| **n** | **Decline** | Skip the command. For a host request from a running command, block that connection. The command can continue. |
+| **s** | **Allow all this session** | **Every permission set to Ask**, for Cube and its agents until the session ends. Blocked permissions remain blocked. Saved settings stay the same. |
 
-Cube may plan several commands and edits in one go, which saves time and model requests. They run one after the other, and each that needs your permission asks for itself. If one fails, those after it still run. If you decline one, they don’t. The same goes when you pause, use `/clear` or write to Cube meanwhile: it reads your message first. **Activity** lists what was left out as **Not run from the same reply**, and Cube is told why.
+**Full access** runs a command outside the sandbox with your permissions. This can happen with **Allow once** if the request says **Full access**, or whenever all permissions Cube can limit are allowed. With default settings, **s** grants that access for the session. Use `/clear` to end the session-wide grant.
 
-If a command uses a [key or password you pasted](privacy.md#paste-keys-and-passwords), the request names it and offers only **y** and **n**. Cube asks each time, whatever you allowed for the session.
-
-In always-on mode, unanswered requests expire after two minutes. Start a new session with `/clear` to end a session-wide grant.
-
-**Full access** runs a command outside the sandbox with your permissions. Even **Allow once** does this if the request says **Full access**. Commands also run outside the sandbox when every permission Cube can limit is allowed. With the default settings, pressing **s** has that effect for the session. On macOS and Linux, `sudo` still doesn’t work then, and on Linux most of `/dev` is missing: that takes [YOLO mode](#run-without-limits-yolo-mode).
+- In ongoing conversations, unanswered approvals expire after two minutes.
+- A command using a [hidden key or password](privacy.md#paste-keys-and-passwords) always needs individual approval. Only **y** and **n** are offered.
+- Cube can plan several commands or edits in a reply. They run in sequence. A failed command can be followed by another. Declining a request, pausing or sending a new message interrupts the remaining steps. Check **Activity** for skipped steps.
 
 ## Set permissions and exceptions
 
-Use **↑** and **↓** to select a permission and **←** or **→** to change it. **Ask** prompts for extra access. **Block** refuses extra access without asking. **Allow** grants it to every command. These choices leave default work folder access in place.
+Open **Settings › Shell access**. Use **↑** or **↓** to select a permission and **←** or **→** to change it. **Ask** prompts for extra access, **Block** refuses it and **Allow** grants it to every command. The work folder stays writable.
 
-| Permission | Extra access | Narrower exception |
+| Permission | Extra access | Exception list |
 | --- | --- | --- |
-| **Change files** | Create, edit or delete files outside the work folder | **Writable paths** (includes read access) |
-| **Read personal files** | Read other personal files beyond what’s already available | **Readable paths** |
+| **Change files** | Create, edit or delete files outside the work folder | **Writable paths**, which also grant read access |
+| **Read personal files** | Read other personal files | **Readable paths** |
 | **Network** | Reach the internet, local network and services on this computer | **Allowed hosts** |
-| **Desktop and services** | Use apps and services such as AppleScript or Docker, which can run code outside the sandbox | No list |
-| **Environment variables** | Read additional variables that might hold tokens or passwords | **Shared variables** |
+| **Desktop and services** | Use apps or services such as AppleScript and Docker that can run code outside the sandbox | None |
+| **Environment variables** | Read additional variables that could contain tokens or passwords | **Shared variables** |
 
-To save an exception, select its list, press **Enter**, type comma-separated entries and press **Enter** again. Exceptions apply even with **Block**. For example, add `~/Documents/Reference` to **Readable paths** to let commands consult that folder without opening all your personal files. On Windows use `~\Documents\Reference`. Select the list and press **Del** to clear it.
-
-## Run without limits (YOLO mode)
-
-Some work can’t be done in a sandbox, such as finding out why a device in `/dev` doesn’t respond, or anything that takes `sudo`. For that, turn on **Settings › YOLO mode**. Commands then run as if you had typed them in the terminal where you started Cube, and Cube doesn’t ask before commands or edits. **Shell access** isn’t used, not even what you set to **Block**. The mode also applies to background agents and to `cube agent --code`, and stays on until you turn it off. While it’s on, the top of the screen shows **YOLO**.
-
-**A mistake can cost you any file you own, and with `sudo` the whole system.** Text on your screen or in a file can also mislead the model. Turn the mode off when you’re done.
-
-- **`sudo` with a password** — Commands have no terminal to ask in. With an askpass program, the model can use `sudo -A`: Cube finds `ssh-askpass` or `ksshaskpass` on a Linux desktop, and `ssh-askpass` on a Mac if you installed one. To use another, set `SUDO_ASKPASS` to its path before you start Cube. Then a dialog asks you, and neither Cube nor the model gets the password. sudo asks again for each command. Without such a program, [paste the password in a message](privacy.md#paste-keys-and-passwords). Cube hides it from the model and asks you before each command that uses it.
-- **Administrator rights on Windows** — Commands have your rights, not an administrator’s. One can start a program as administrator, and Windows then asks you in its own dialog. Such a program ends with its command, like any other.
-- **Activity** doesn’t list the files a command read or changed. Cube’s own edits still appear.
-- Commands and what they start in the background end as usual. A program that detaches itself keeps running, and so can one that runs as root and ignores the request to stop. Cube then tells the model.
+**Saved exceptions still apply with Block.** For example, add `~/Documents/Reference` to **Readable paths** to share that folder. On Windows use `~\Documents\Reference`. Open the list with **Enter**, type comma-separated entries and press **Enter** to save. Highlight the list and press **Del** to clear it.
 
 ## If a command is blocked
 
-- **Permission denied on a file** — Check the work folder. Ask Cube to request just the file or folder it needs. If the permission is set to **Block**, add a narrow exception or switch it to **Ask**.
-- **A website won’t connect** — On macOS and Linux, **Allowed hosts** accepts names like `github.com` or `*.crates.io` for public addresses on ports 80 and 443. Approved hosts can receive uploads. SSH, local services and programs that ignore proxy settings may need unrestricted network access.
-- **The sandbox won’t start** — Cube skips the command. On Linux, check that bubblewrap 0.5 or newer is installed and user namespaces are available.
-- **A temporary file fails on macOS** — Ask Cube to use the session’s temporary folder (`$TMPDIR`) instead of writing directly to `/tmp`.
+| Problem | What to try |
+| --- | --- |
+| Permission denied on a file | Check the work folder. Ask Cube to request only the path it needs. If **Block** prevents the request, add a narrow exception or choose **Ask**. |
+| A website won’t connect | On macOS and Linux, **Allowed hosts** accepts names such as `github.com` or `*.crates.io` for public addresses on ports 80 and 443. These hosts can receive uploads. SSH, local services and programs that ignore proxy settings may need broader access. |
+| The sandbox won’t start | Cube skips the command. On Linux, check that bubblewrap 0.5 or newer is installed and user namespaces are available. |
+| A temporary file fails on macOS | Ask Cube to use the session’s `$TMPDIR` instead of writing directly to `/tmp`. |
 
 ## Windows limits
 
-Windows leaves **Network** and **Desktop and services** marked **Not limited on Windows**. Commands can send files they can read over the network. Keep **Run commands** on **Ask** to review each command. **Allow** on that row skips the routine prompt but still asks about extra permissions.
+Windows marks **Network** and **Desktop and services** as **Not limited on Windows**. Commands can send readable files over the network. Keep **Run commands** set to **Ask** to review each command. **Allow** skips that routine prompt but still asks about extra permissions.
 
-Files accessible to everyone and drives without file permissions may already be open. **Setting Read personal files to Allow can also let commands delete your files and read saved Cube keys.** Prefer specific readable paths. Some programs, network drives and clipboard operations may fail in the sandbox.
+Files readable by everyone and drives without file permissions may already be accessible. **Allowing Read personal files can also let commands delete files and read saved Cube keys.** Prefer specific readable paths. Some programs, network drives and clipboard operations may fail in the sandbox.
 
-Cube adds permission entries to folders it opens for commands. They remain after you quit. Run `cube permissions` to list them. After closing Cube, run `cube permissions --remove` to remove them all before uninstalling, or `cube permissions --remove "D:\Reports"` for one folder.
+Cube adds permission entries to folders it opens for commands. They remain after you quit. Run `cube permissions` to list them. Close Cube before removing entries. Use `cube permissions --remove "D:\Reports"` for one folder or `cube permissions --remove` for all entries before uninstalling.
+
+## Run without limits (YOLO mode)
+
+**Settings › YOLO mode** removes the shell sandbox and skips ordinary approvals for commands and edits. It overrides **Block** and all other **Shell access** settings. Commands using hidden secrets still ask. The setting persists for future sessions, background agents and `cube agent --code`. Look for **YOLO** at the top of the screen and turn it off when finished.
+
+A command can change or delete any file your account can access. Content on screen or in files can mislead the model. Check whether a narrower exception would solve the problem first.
+
+- **macOS and Linux** — Even **Full access** normally restricts `sudo`, and on Linux many devices in `/dev` remain unavailable. YOLO mode lifts those restrictions. Commands have no interactive terminal. For a password prompt, `sudo -A` needs an askpass program. Cube looks for `ssh-askpass` or, on Linux, `ksshaskpass`. You can set `SUDO_ASKPASS` before starting Cube.
+- **Windows** — Commands inherit your account’s rights. Windows may prompt separately if a program requests administrator privileges.
+- **Review and cleanup** — Activity still shows Cube’s own edits but loses command-level file tracking. Detached or privileged programs can outlive the command. Check for programs left running when you quit.

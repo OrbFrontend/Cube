@@ -1,47 +1,48 @@
 # Cube
 
-Cube lets an AI model use your desktop apps on macOS, Linux and Windows. It can read a window, click, type and scroll. It can also double as a minimal coding harness if 
-you want to use it that way.
+Cube lets an AI model work in your desktop apps on macOS, Linux and Windows. Ask it to type a list in a document, summarize a window or watch a download. You can also give it access to a project folder to edit files and run commands.
 
-[Build your own interface](examples/README.md) on top of Cube. A GUI, a desktop pet or a script can send tasks, follow progress and handle approvals. Run `cube ambient` to use your app without the terminal UI.
+[First task](docs/getting-started.md) · [User guide](docs/README.md) · [Command line](docs/command-line.md) · [Build an app](examples/README.md)
 
-<div align="center">
-  <p><strong>Desktop Pet Demo</strong></p>
-  <video src="https://github.com/user-attachments/assets/5f773cbb-b582-445a-94b2-af2ab0a6ff0a" width="800" controls></video>
-</div>
+## Install Cube
 
-<div align="center">
-  <img src="cube.png" alt="Cube's terminal UI after a task" width="800">
-</div>
+Use the installer for your system or [download a release](https://github.com/OrbFrontend/Cube/releases) and keep the extracted files together.
 
-## Getting started
-
-Run the command for your system. You can also [download a release](https://github.com/OrbFrontend/Cube/releases), extract the archive and keep the files together.
-
-### macOS and Linux
-
-Run the [installer](../install.sh) in a terminal.
+**macOS and Linux** — [View the installer](install.sh)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.sh | sh
 ```
 
-### Windows
-
-Run the [installer](../install.ps1) in PowerShell.
+**Windows PowerShell** — [View the installer](install.ps1)
 
 ```powershell
 irm https://raw.githubusercontent.com/OrbFrontend/Cube/main/install.ps1 | iex
 ```
 
-Open a new terminal and run `cube --version`. If the command is missing, check that `~/.local/bin` on macOS or Linux, or `%LOCALAPPDATA%\Programs\Cube` on Windows, is on your PATH. For a manual download, run the executable from the extracted folder.
+## Start a conversation
 
+1. Open a new terminal and run `cube --version`. On Linux and Windows, run `cube setup`. On macOS, [grant your terminal desktop access](docs/getting-started.md#enable-desktop-access).
+2. Run `cube`, press **Tab** for Settings and open **Model**. The default endpoint is a local llama.cpp server. Start your own server or [enter a hosted provider’s URL and API key](docs/models.md#choose-a-provider). Open **Model** in that panel and choose a model that can read images and use tools.
+3. Return to chat with **Esc** twice. Press **Enter** to send a message or **Ctrl+R** to [try a task in a blank document](docs/getting-started.md#try-a-task).
 
-## Using Cube
+**Cube can click and type without asking.** With the default settings, the model can see the first window you switch to after each message. Press **Esc** on the main screen to pause. [Choose what to share or turn off desktop access](docs/privacy.md#choose-what-to-share).
 
-Run `cube` to start a conversation. Press **Tab** for Settings or type `/help` for commands and shortcuts.
+<div align="center">
+  <img src="cube.png" alt="Cube's terminal interface after a task" width="800">
+</div>
 
-[User guide](docs/README.md)
+## Use Cube your way
+
+- [Work in the terminal](docs/using-cube.md) with text, images or voice. Type `/help` for shortcuts.
+- [Run one task](docs/command-line.md#run-one-task) with `cube agent` or [work on files without sharing your screen](docs/shell-access.md#work-with-files-only).
+- [Connect a script or GUI](examples/README.md) to Cube. Run `cube ambient` to use your interface on its own.
+
+### [Desktop pet demo](examples/pet/README.md)
+
+<div align="center">
+  <video src="https://github.com/user-attachments/assets/5f773cbb-b582-445a-94b2-af2ab0a6ff0a" width="800" controls></video>
+</div>
 
 ## License
 

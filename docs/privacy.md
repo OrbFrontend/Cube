@@ -2,106 +2,106 @@
 
 # Privacy and desktop control
 
-**Cube can click, type and submit forms without asking first.** Stay nearby while it works. Close private windows and sign out of accounts you don’t want it to use. For a separate desktop and files, run Cube in a virtual machine or under another user account.
+**Cube can click, type and submit forms without asking first.** Stay nearby, close private windows and sign out of accounts you don’t want it to use. For stronger separation, run Cube under another user account or in a virtual machine.
 
 ## Pause or take over
 
-Click or press a key to interrupt desktop actions. Cube can act again once you’re idle. To keep it paused, press **Esc** on Cube’s main screen. Press **Esc** there again to resume. An open menu or question takes **Esc** first.
+Click or press a key to interrupt desktop actions. Cube can act again once you’re idle. **To keep Cube paused, press Esc on the main screen.** Press it again to resume. An open menu or question takes **Esc** first.
 
 | System | Pause or resume from another app | Cancel a single `cube agent` task |
 | --- | --- | --- |
 | macOS | Tap **right Option** twice | **Esc** |
-| Linux | Use the desktop shortcut configured by `cube setup`, or run `cube pause` | Use the desktop shortcut. **Esc** also works on X11. |
+| Linux | Use the shortcut configured by `cube setup` or run `cube pause` | Use the shortcut. **Esc** also works on X11. |
 | Windows | Tap **right Ctrl** twice | **Esc** |
 
-Pausing closes open requests and stops desktop actions before the next step. It won’t undo actions already taken. Verify what happened in the app before resuming. To give yourself more time between typing and Cube taking over, increase **Settings › Idle time before desktop actions**.
+Pausing cancels the current model request, closes open questions and approvals, and stops desktop actions before the next step. Check the app before resuming. Actions already taken stay in effect.
 
 ## Choose what to share
 
-In always-on mode, a new conversation starts without a screenshot or window title. Cube can start looking when the model requests the **computer** tool or you run a desktop action with **Ctrl+R**. With **Active window**, Cube also looks once at [the first window you go to after each message](#the-window-you-go-to-after-a-message). A single [`cube agent` task](command-line.md#run-one-task) starts with a screenshot.
+For a new `cube` or `cube ambient` conversation, press **Tab** and open **Tools** before your first message. Settings carry over between conversations.
 
-When Cube looks, your chosen model receives a screenshot, text read from it, available controls and recent context. Choose **Settings › Capture scope** before you start.
+| If you want to… | Choose these settings |
+| --- | --- |
+| Chat without desktop or command access | Turn off **computer** and **shell**. [Attachments](#files-you-include) still work. |
+| Work with files without automatic screenshots | Turn off **computer** and follow the [shell-only setup](shell-access.md#work-with-files-only). |
+| Let Cube see and control apps | Leave **computer** on and choose **Capture scope** below. |
+
+**`cube agent` always starts with desktop access** and takes a screenshot for the task. See [Run one task](command-line.md#run-one-task).
+
+### Capture scope
+
+An ongoing conversation starts without a screenshot or window title. Cube can look when the model requests desktop access, when you press **Ctrl+R**, or when you show it a window as described below. A look can send the model a screenshot, recognized text, available controls and recent context.
 
 | Scope | What the model can see |
 | --- | --- |
-| **Active window** (default) | One app window at a time, including the first one you go to after each message. Background agents have no screen access. |
-| **Auto window** | One window at a time and the titles of other open windows while using the screen. Before looking, Cube or a background agent can request a list of app names and window IDs to choose a window. Switching windows yourself stops automatic switching until you write again. |
-| **Displays** | A full display at a time, starting with the active window’s display. Other apps and notifications on that display can appear too. Cube looks even while its own terminal is in front. On Linux and Windows the terminal is in the picture too, with whatever it shows. |
+| **Active window** (default) | One window at a time, including the first window you visit after a message. Background agents can’t use the screen. |
+| **Auto window** | One window at a time, plus titles of other open windows during screen use. Cube and background agents can request app names and window IDs to choose a window. Switching windows yourself stops automatic switching until you write again. |
+| **Displays** | A full display at a time, starting with the active window’s display. Other apps and notifications can appear, including Cube’s own terminal on Linux and Windows. |
 
-On some Linux Wayland desktops, sharing a window supplies the whole display. Check the sharing prompt. On GNOME, Auto window behaves like Active window for switching apps.
+On some Wayland desktops, window sharing supplies a whole display. Check the sharing prompt. On GNOME, **Auto window** behaves like **Active window** for switching and the first look after a message.
 
 ### The window you go to after a message
 
-With **Active window**, you can write “sort these files” and then switch to your file manager. Cube sends that window to the model as soon as you switch, so it knows which files you mean.
+With **Active window**, you can send “Summarize this document” and switch to the document. Cube can immediately send that window to the model. This happens once per message or answer, **even for a question unrelated to the screen**. If another app is already in front when you send a voice request, that app can be the one shared.
 
-This happens once for each message or answer you send, **even if the message has nothing to do with the screen**. If an app is already in front when you write, for example when you speak to Cube, that app’s window is sent. Other windows you go to afterwards aren’t.
+To visit a private window, pause Cube first and leave that window before resuming. The pending look can happen when you resume. To prevent automatic looks, turn off **computer**. If a **Hold** rule matches the window, Cube skips this initial look and tells the model why.
 
-Before you switch to a private window, pause Cube with **Esc**, and leave that window before you resume: the look comes then. To prevent these looks, choose another scope or turn off **computer** in **Tools**. On GNOME, **Auto window** makes them too. If the text on screen matches a **Hold** rule, Cube skips this look and tells the model why.
+### Earlier messages and connected apps
 
-For chat without desktop control, press **Tab**, open **Tools** and turn off **computer**. Leave **shell** off too if you don't want commands accessing files or apps. For file work, see [Work with files only](shell-access.md#work-with-files-only).
+Turning off **computer** removes previous automatic screenshots, window listings and computer calls from new model requests. Turning it back on can make retained views available again. Messages, summaries, attachments and tool results can still contain earlier information. Use `/clear` to start a fresh conversation.
 
-While **computer** is off, Cube omits earlier automatic screenshots, window listings and computer calls from new model requests. Switching it back on can make retained views available again. Messages, attachments, summaries and other tool results can still contain information from earlier work. Start a new conversation to leave that history behind.
-
-With **Suggest messages** enabled, Cube sends the latest chat message and the visible reply in a separate request to draft a follow-up. It leaves out the rest of the conversation, attached files, images and tool definitions for desktop and shell actions. You decide whether to send the draft.
-
-**Borrow cursor** is off by default. Enable it if an app ignores clicks or Cube needs to drag something. Cube may move your real pointer when you’re idle. On macOS and Windows, a separate pointer also shows where Cube is aiming.
-
-**Human-like** also moves your real pointer, [the way a hand would](using-cube.md#choose-how-cube-uses-your-pointer).
+- **Suggest messages** is on by default. The terminal can send your latest message and Cube’s visible reply in a separate request for a suggested follow-up. It leaves out attachments, images, tool definitions and the rest of the chat.
+- **Desktop notifications** can display replies and approval requests outside Cube. Turn them off in Settings if others can see your screen.
+- [Connected apps](../examples/README.md) running under your account can read activity, change settings and approve commands. Only run clients you trust.
+- [Background agents](models.md#set-a-different-model-for-background-agents) can use a different model provider. Check **Subagent model** before delegating private work.
 
 ## Hide sensitive text
 
-In **Settings › Security**, highlight a rule and use **←** or **→** to choose what happens when Cube detects a match on screen.
+In **Settings › Security**, highlight a rule and use **←** or **→** to choose how Cube responds to a match on screen.
 
-| Action | Result |
+| Action | What happens |
 | --- | --- |
-| **Redact** | Black out the matching text and continue. |
-| **Hold** | Withhold the screen until you hide the matching text, then continue. |
-| **Stop** | Pause always-on mode or end a single task. |
-| **Off** | Ignore this rule. |
+| **Redact** | Cube blacks out the matching text and continues. |
+| **Hold** | Cube withholds the view until you hide the matching text, then continues. |
+| **Stop** | Cube pauses an ongoing conversation or ends a single task. |
+| **Off** | Cube ignores this rule. |
 
-To add a rule, choose **+ Add a rule**. Enter a name, then a regular expression such as `(?i)confidential`. Press **Enter** after each field. Leave **Until** blank for one match, or enter an ending pattern to cover multiple lines. Choose the action for your new rule.
+To create a rule, choose **+ Add a rule**. Enter a name and a regular expression, such as `(?i)confidential`. Press **Enter** after each field. Leave **Until** blank for a single match or enter an ending pattern for a range of lines. Choose the action.
 
-Cube also masks matches from enabled rules in window titles and shell output sent to the model, and [hides them in your messages](#paste-keys-and-passwords). Small or stylized text can slip through. **Images you attach or ask Cube to open from disk go to the model without redaction.** Check them yourself before sharing.
+Enabled rules also mask matching text in window titles and command output sent to the model. **Detection can miss text**, especially if it’s small or stylized. Images you attach or open from disk bypass screen redaction.
 
 ## Files you include
 
-When you [name a file with `@`](using-cube.md#include-files), its text goes to the model as part of your message, even if it is outside the work folder and shell access is off. Matches of your enabled security rules are masked, but Cube can’t recognize every secret, so check files such as `.env` before you include them. Images go without redaction. Cube never sends its own settings this way, as they can hold your keys.
+[An `@` reference](using-cube.md#include-files) can send text, a folder listing or an image to the model. It works outside the work folder and with **shell** off. Cube excludes its own settings and masks text that matches enabled rules. Check the file yourself, especially if it contains credentials. Images go to the model without redaction.
 
-If sessions are saved, the contents are saved with them.
+Saved conversations can include the attachment’s contents. Review pasted messages for unintended `@` references before sending.
 
 ## Paste keys and passwords
 
-When you paste or type a secret in a message, Cube replaces it with a name such as `$CUBE_SECRET_GITHUB_TOKEN_7F3K` before saving or sending the message. The model and the saved session get the name. This is automatic, and also covers answers to Cube’s questions, drafts, `/compact` instructions, session names and `cube agent` goals.
+Enter provider keys in **Settings › Model › API key**. Avoid putting passwords in chat, images or command-line arguments. Your terminal can retain the original `cube agent` goal in its history.
 
-Cube hides:
+When Cube recognizes a secret in a message, it substitutes a name such as `$CUBE_SECRET_GITHUB_TOKEN_7F3K` before saving or sending it. The same protection applies to answers, drafts, `/compact` instructions, session names and single-task goals.
 
-- Text matching a rule in **Settings › Security** that isn’t **Off**, including your own rules. The built-in rules cover private keys and tokens from common services.
-- Values that the text around them identifies, such as `DB_PASSWORD=…`, `Authorization: Bearer …`, `postgres://user:…@host` or “my password is …”.
-- Long random-looking text. Commit hashes, UUIDs and other hexadecimal text stay visible unless a word such as `token` or `password` introduces them.
+- **After pasting**, check the message box for substitutions. **Ctrl+Z** can undo masking and expose the original value. Typed secrets are checked when you press **Enter**.
+- **Detection has limits.** Cube looks for enabled security patterns, labeled values such as `DB_PASSWORD=…` and long random-looking strings. Short, unlabeled passwords and hexadecimal values can slip through.
+- **Before a shell command uses a hidden value**, Cube shows the command and asks each time, even with session-wide approval or YOLO mode. The command can save the secret or send it anywhere it can connect. Read it carefully.
+- **Afterward**, Cube tries to mask the value, fragments and common encodings in command output. It keeps the original value in memory until it quits. After restarting, old placeholders no longer work. Cube can’t type a hidden value into an app for you.
 
-**Check the message before you send it.** After a paste, the message box shows what was hidden. Press **Ctrl+Z** once to show the text again and send it as it is. A secret you type is hidden when you press **Enter**.
-
-If a command needs the secret, Cube asks you first and shows the command. **Allow once** gives the value to that command only. Cube asks every time, even after **Allow all this session** or with every permission on **Allow**. Cube then removes the value from the output the model reads, including parts of it and common encodings such as Base64.
-
-Know the limits:
-
-- **A command you allow can do anything with the secret**, including saving it to a file or sending it to a website. Read the command before you press **y**.
-- Detection can miss a secret, especially a short password with nothing around it that identifies it. Write it as `password="…"`, with quotes, so Cube recognizes it. It needs at least four characters.
-- Cube keeps the values in memory until it quits. After a restart, paste the secret again. A command that uses an old name won’t run.
-- Pasted images aren’t checked. Cube can’t type a hidden secret into an app for you.
-- A goal passed to `cube agent` can stay in your terminal’s own history.
-- Sessions saved by earlier versions can still contain secrets. Delete those sessions with `/resume` and replace the keys.
+If you discover an exposed key in an older session, replace the key and [delete the session](using-cube.md#manage-sessions).
 
 ## Manage saved data
 
-- **Settings › Save sessions** is on by default. Saved conversations can include messages, replies, pasted images, [files you included](#files-you-include), window titles, command output and the lines Cube [changed in your files](using-cube.md#review-file-changes). In those lines, Cube hides what your security rules find and the secrets you pasted, but it can’t recognize every secret. Cube’s automatic screenshots are excluded. Turn this setting off before a private conversation. Use [`/resume` to delete older sessions](using-cube.md#manage-sessions).
-- **Debug mode** separately keeps the last 50 screen views with screenshots, conversations and replies in `looks/`. It’s off in GitHub releases and on in builds from source. Set `CUBE_DEBUG=0` before starting Cube to disable it.
-- **Settings and logs** can contain keys, file paths and action details even when session saving is off. Keep the folder private. If you use `cube agent --save`, check the folder you chose for task screenshots too.
+| Data | What to check |
+| --- | --- |
+| Conversations | **Save sessions** is on by default. Sessions can contain messages, replies, attached files and images, window titles, command output and [changed lines](using-cube.md#review-file-changes). Automatic screenshots are excluded. Saved model context can retain reasoning even when the visible **thought** entries disappear. Turn saving off before a private conversation. Delete existing sessions through `/resume`. |
+| Debug captures | Debug mode keeps the last 50 looks, including screenshots, conversations and replies, in `looks/`. It’s off in GitHub releases and on in source builds by default. Set `CUBE_DEBUG=0` before startup to disable it. |
+| Manual screenshots | `cube agent --save` and `cube shot` write to the location you choose. Check those folders separately. |
+| Settings and logs | Settings can contain keys. Logs can include paths and action details even with session saving off. Keep the folder private. |
 
-| System | Settings and logs |
+| System | Settings and logs folder |
 | --- | --- |
 | macOS | `~/Library/Application Support/Cube` |
-| Linux | `~/.config/cube` or `$XDG_CONFIG_HOME/cube` |
+| Linux | `$XDG_CONFIG_HOME/cube` or `~/.config/cube` |
 | Windows | `%APPDATA%\Cube` |
 
-Local settings control what Cube saves on your computer. Check your model provider’s own retention settings for data sent there.
+Deleting local data doesn’t remove information already sent to a provider. Check the provider’s retention settings separately.

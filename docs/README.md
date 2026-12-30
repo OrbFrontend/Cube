@@ -1,24 +1,26 @@
 # Cube user guide
 
-[Install Cube and try your first task](getting-started.md) on macOS, Linux or Windows. If Cube is already running, press **Tab** for Settings or type `/help` in the message box.
+[Install Cube and try your first task](getting-started.md). If Cube is already open, press **Tab** for Settings or type `/help` in the message box.
 
-## Choose how to work
+**To pause Cube**, press **Esc** on the main screen or use your [desktop shortcut](privacy.md#pause-or-take-over). Clicking or typing interrupts desktop actions only until you’re idle again.
 
-| I want to… | Start here |
+## Choose a way to work
+
+| What you want to do | Where to start |
 | --- | --- |
-| Talk to Cube while I work | [Send a message, an image or a voice request](using-cube.md) |
-| Give Cube one task and exit | [Run `cube agent`](command-line.md#run-one-task) |
-| Work on files without sharing my screen | [Set up a shell-only session](shell-access.md#work-with-files-only) |
-| Split a job across several agents | [Use background agents](using-cube.md#use-background-agents) |
-| Continue an earlier conversation | [Find or rewind a session](using-cube.md#manage-sessions) |
-| Build a GUI or connect a script | [Use Cube’s local app protocol](../examples/README.md) |
-| Run the desktop pet | [Set up the example pet](../examples/pet/README.md) |
+| Chat, give instructions or watch for a change | [Work with Cube](using-cube.md) |
+| Share a document or image | [Include files](using-cube.md#include-files) |
+| Give a voice instruction | [Speak to Cube](using-cube.md#speak-to-cube) |
+| Run one desktop task and exit | [Use `cube agent`](command-line.md#run-one-task) |
+| Edit files without sharing your screen | [Set up a shell-only session](shell-access.md#work-with-files-only) |
+| Split work across agents | [Use background agents](using-cube.md#use-background-agents) |
+| Review changes or retry an instruction | [Inspect file changes](using-cube.md#review-file-changes) or [rewind a session](using-cube.md#manage-sessions) |
+| Use your own interface | [Connect an app](../examples/README.md) or [run the desktop pet](../examples/pet/README.md) |
 
-## Configure Cube
+## Settings and troubleshooting
 
-- [Models and costs](models.md) covers hosted providers, local servers, API keys and the hourly budget.
-- [Privacy and desktop control](privacy.md) explains how to pause Cube, choose a window, hide sensitive text and manage saved data.
-- [Shell access](shell-access.md) explains the work folder, approval prompts, exceptions and Windows limits.
-- [Command line](command-line.md) covers task options, saved sessions, voice and desktop checks.
-
-**Need to stop desktop actions?** Click or press a key to interrupt. To keep Cube paused, press **Esc** on the main screen or use your [desktop shortcut](privacy.md#pause-or-take-over).
+- **Model connection** — [Find your endpoint URL](models.md#choose-a-provider), [fix a failed request](models.md#if-the-model-doesnt-answer) or [manage costs](models.md#manage-costs).
+- **Desktop access** — [Check system permissions](getting-started.md#enable-desktop-access), [choose a window or display](privacy.md#choose-what-to-share) or [enable pointer movement](using-cube.md#choose-how-cube-uses-your-pointer).
+- **Privacy** — [Hide sensitive text](privacy.md#hide-sensitive-text) and [check what Cube saves](privacy.md#manage-saved-data).
+- **Shell permissions** — [Review an approval](shell-access.md#answer-a-request) or [troubleshoot a blocked command](shell-access.md#if-a-command-is-blocked).
+- **Terminal commands** — [Compare startup modes and options](command-line.md) or [update Cube](getting-started.md#update-cube).

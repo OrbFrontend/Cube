@@ -1,61 +1,60 @@
-# Talking to Cube from your own app
+[Cube user guide](../docs/README.md)
 
-You can build a standalone GUI, a voice interface, a desktop pet or a script around Cube. Run `cube ambient` to use your app without the terminal UI, or connect to `cube` to share a session with it.
+# Connect an app to Cube
 
-For a chat window, send messages with `say`, display replies from `log` and use `status` to show progress and pending approvals. Build approval buttons from `approval.choices` and send the user’s choice with `answer`. Character and voice are optional. For an app that takes the place of the TUI, see also [Settings, sessions and permissions](#settings-sessions-and-permissions) and [The conversation in detail](#the-conversation-in-detail).
+Build a chat window, voice interface or [desktop pet](pet/README.md) using Cube’s local connection. Run `cube` to share the terminal session or `cube ambient --new` for a fresh conversation without the terminal interface.
 
-[`client.py`](client.py) is a minimal working client. The [desktop pet](pet/README.md) shows how a graphical app handles the same messages.
+**Only run clients you trust.** A client running as your user can read conversation activity, change settings and approve commands. Keep private messages out of application logs and render model text safely.
+
+## Try the Python client
+
+1. [Configure a model](../docs/models.md) and start Cube.
+2. In a second terminal at the repository root, run `python3 examples/client.py` with Python 3.9 or later.
+3. Type a message and press **Enter**. While Cube is asking a question or waiting for approval, the next line answers that request. Read the offered choices first.
+
+[client.py](client.py) shows the connection and message loop. For a graphical example, see the [pet connection code](pet/src-tauri/src/link.rs).
+
+## Build a chat window
+
+1. [Connect](#connecting) and read the initial `status`. Keep reading while you send requests.
+2. Send `hello` to identify your app. List only the notifications your interface handles.
+3. Send user messages with `say`. Display `log` entries whose `kind` is `reply`.
+4. Render each new `status` as a complete replacement. Use `reply` for questions and `answer` for [approvals](#handle-approvals).
+
+```jsonl
+{"type":"hello","name":"Chat","shows":["reply","question","approval"]}
+{"type":"say","text":"What can you help me with?","request":1}
+```
+
+For a complete interface, see [settings and sessions](#settings-sessions-and-permissions), [conversation details](#the-conversation-in-detail) and [shipping Cube with your app](#shipping-cube-inside-your-app).
 
 ## Connecting
 
-While `cube` or `cube ambient` runs, it listens on a Unix socket, or a named pipe on Windows:
+Use the Unix socket on macOS and Linux or the named pipe on Windows.
 
-| OS | Socket |
-|---|---|
+| System | Address |
+| --- | --- |
 | macOS | `~/Library/Application Support/Cube/cube.sock` |
-| Linux | `$XDG_RUNTIME_DIR/cube/cube.sock`; without `XDG_RUNTIME_DIR`, `$XDG_CONFIG_HOME/cube/cube.sock` (else `~/.config/cube/cube.sock`) |
+| Linux | `$XDG_RUNTIME_DIR/cube/cube.sock`. Without a runtime directory, use `$XDG_CONFIG_HOME/cube/cube.sock` or `~/.config/cube/cube.sock`. |
 | Windows | `\\.\pipe\cube-%USERNAME%` |
 
-On Windows, open the pipe for overlapped (asynchronous) I/O, as Node, tokio and Python's `asyncio` do. On a plain handle, such as Python's `open()`, a read that waits for Cube holds up every write. A pipe that is busy is free again in a moment: try again.
+On Windows, use overlapped (asynchronous) I/O, as in Python’s `asyncio`. A blocking read on a plain handle can prevent writes. Retry a busy pipe.
 
-With several Cubes running, the first has the socket. When it ends, your connection does too, and within a second or so another Cube takes the socket (up to 15 s if the first was killed): connect again.
+When several instances run, the first owns the connection. Reconnect if it closes. Another instance usually takes over within a second, or up to 15 seconds after an abrupt exit.
 
-Only your user can open it. Anything that connects can do what you can in the TUI, approving shell commands included.
+### Message format
 
-Messages are JSON objects, one per line, both ways. A line you send may be at most 64 KiB (a longer one ends the connection); Cube's own lines can be longer, a `status` with many messages in it. Your app needs no permissions of its own (Screen Recording, Accessibility): Cube has them.
-
-**Versions.** Every `status` carries `"protocol": 1`, as does the `welcome` that answers `hello`. The number goes up only for a change that would break an app written for the one before; new fields and new message types can appear without it, so ignore what you don't know.
-
-## Shipping Cube inside your app
-
-Your user can open one app and never see a second program: put the `cube` binary in your app, and have the app start it. In Tauri that is a sidecar (`externalBin`).
-
-1. Connect to the socket. If a Cube answers, use that one: it may be the user's own, in a terminal.
-2. If none does, start `cube ambient --app` and try to connect until you can.
-3. If the connection ends, begin again at 1.
-
-With `--app`:
-
-- **Your app takes the terminal's place.** The process that started Cube counts as Cube's own, also before it has a window or connects: the model can't act on it. If your windows belong to another process, that one should connect, or be the `pid` in `hello`.
-- **Cube quits when its stdin closes.** Give it a pipe, write nothing to it and keep it open. To quit, close it and wait: Cube saves and is gone within a moment, at most about 5 seconds. If your app crashes, the system closes the pipe, so no Cube is left behind. With no pipe (stdin from `/dev/null`) it quits at once.
-- **It runs without an API key or a model.** `state` is then `unavailable`, `detail` says why, and it starts once `settings` give it what it needs. Without `--app`, `cube ambient` ends with an error.
-- **It ends with an error if another Cube has the socket**, which can happen if two start at once: connect to that one.
-- Activity isn't printed. Errors go to stderr: read it, or send it to a file. A pipe nobody reads fills up, and then holds up Cube.
-- It doesn't look for updates.
-
-It continues the last session. Add `--new`, `--resume ID` or `--paused` to start otherwise. Shell commands start in the folder Cube was started in, so choose it when you start the process.
-
-**Permissions on macOS.** The system asks which app is responsible for a process. For a Cube your app starts that should be your app, so your app is the one to list under Accessibility, Screen Recording and Input Monitoring. Sign both programs with the same stable identity, or macOS forgets the grants with each build. We haven't tested this with a signed app yet: try it early. `permissions` tells you what Cube can reach.
-
-**Updates.** Ship a new `cube` with your app's own updates. Inside a Mac app (`NAME.app/Contents/…`) `cube update` refuses, as changing the file would break the app's signature. On Linux and Windows it doesn't know that it is part of an app.
-
-On Windows, start it with `CREATE_NO_WINDOW`, or a console window opens.
+- Exchange one UTF-8 JSON object per line. Examples below may wrap for readability. Serialize each object on one line before sending.
+- Limit lines you send to Cube to 64 KiB. Longer lines close the connection. Allow larger incoming messages, particularly `status` and `history`.
+- Read continuously. Cube can disconnect a slow client after a two-second write timeout or when its queue of 256 messages fills.
+- Check `protocol` in `status` or `welcome`. Version 1 allows new fields and message types. Ignore unknown additions.
+- Include a string or numeric `request` to match a response to a request. Cube echoes it in the response, including `error`. For actions without their own response, you get `done` only if you supplied `request`. It confirms acceptance. Follow `status` and `log` for the outcome.
 
 ## What Cube sends
 
-On connect: one `status`, then the last 100 `log` entries, before anything else (a `welcome` included). Entries from before Cube was restarted, or from an older session the user opened, aren't sent: they are no news. `seq` skips their numbers, and those of the model's reasoning, unless your app asks for it in `hello`. After that, a `status` whenever anything in it changes, and each new `log` entry.
+On connection you receive one `status` followed by eligible entries from the last 100 activity records, before any `welcome`. This initial batch excludes restored history and model reasoning. Cube then sends updated status and new activity. Sequence numbers can have gaps because of filtering. Request `history` to rebuild the conversation.
 
-**`status`**: the whole picture. Re-render from it; there's nothing to merge.
+### Status
 
 ```json
 {"type": "status", "protocol": 1,
@@ -74,120 +73,146 @@ On connect: one `status`, then the last 100 `log` entries, before anything else 
  "character": null}
 ```
 
-`session` is the one open now; its title is empty until something is said. When its `id` changes, another one was opened: clear your log and ask for its `history`. `settings` counts up when the settings change: ask for them again if you show them. A Cube without these two fields is too old for the messages under [Settings, sessions and permissions](#settings-sessions-and-permissions).
+| Field | How to use it |
+| --- | --- |
+| `session` | When `id` changes, clear the displayed log and request `history`. While `new` is true you can choose a work folder. |
+| `settings` | Version counter. Request fresh settings when it changes. |
+| `folder`, `context` | Next command’s starting folder and token usage (`used` and `most`). Both can be null. |
+| `front`, `target` | Last window Cube followed and app for an immediate run. `target` is empty before a suitable app is available and with **Displays**. |
+| `said`, `unread`, `wake` | User messages, number still unread and next scheduled check, if any |
+| `spent_hour`, `spent_total` | Reported spend. Check `cost_unknown` for missing costs. With `spent_partial`, the hourly figure is a lower bound. |
+| `background` | A shell command still running while Cube handles another message, or null |
+| `voice` | `hearing` is `off`, `preparing`, `listening` or `transcribing`. `speaking` indicates audible replies. |
+| `character` | Active character name or null |
 
-`session.new` is true until something is said in it. `folder` is where the next shell command starts, or null while the shell is off. `context` is how many tokens the conversation takes and how many it may, or null before the first look. A Cube without `folder` in its `status` is too old for the messages under [The conversation in detail](#the-conversation-in-detail).
+Older servers can omit fields. Check for `session` and `settings` before using session and settings controls, and `folder` before requesting detailed conversation data.
 
-`waits` says what the state waits for, or is null: `next_look` (Cube may not look again before `at`), `quiet` (until the user stops typing or using the mouse, but if there is an `at` it checks the screen then), `change` (until the screen changes), `quiet_to_act` (`quiet`, with steps to do) or `other` (`text` says what). `at` is in milliseconds since 1970, to the second.
+### State and timing
 
-When `spent_partial` is true, `spent_hour` is a lower bound because Cube stopped a reply before its cost was reported.
+| `state` | Meaning |
+| --- | --- |
+| `starting`, `unavailable` | Loading or unable to start. Show `detail` for the reason. |
+| `pausing`, `paused`, `resuming` | User-controlled pause. `detail` can identify how it was paused. |
+| `held` | Waiting for a condition to clear, such as a locked screen. Show `detail`. |
+| `ready`, `ended` | No active screen work. A new message can continue the conversation. |
+| `watching`, `yielding` | Waiting for a change, the next check or a break in user activity |
+| `looking`, `thinking` | Model request with or without a new screenshot, respectively |
+| `acting` | Desktop input is in progress. Move overlays aside or let clicks through. |
+| `running` | Shell command in `detail` |
+| `question`, `approval` | Display the question in `detail` or the request in `approval`. |
+| `waiting_for_app` | Waiting for the app in `detail` to come forward |
 
-| `state` | `detail` | Meaning |
-|---|---|---|
-| `starting` | | Loading settings |
-| `unavailable` | why | No engine, e.g. no API key |
-| `paused` | how | Paused by the user, until they resume |
-| `pausing`, `resuming` | | Switching |
-| `held` | why | Waiting on its own: screen locked, password field, Cube's window in front… |
-| `ready` | why | Cube doesn't see the screen and needs nothing: messages are answered |
-| `ended` | why | The conversation stopped, as after the user rewound it; Cube looks again when the user writes |
-| `watching` | | Cube sees the screen, and waits for something worth a look |
-| `yielding` | | The user is busy; Cube waits for a quiet moment |
-| `looking` | what | A model call with a screenshot |
-| `thinking` | | A model call without a new screenshot, to read what the user wrote or what a shell command gave. What comes of it, a reply or another command, isn't known yet |
-| `acting` | | Clicking and typing. **Get out of the way** (see below) |
-| `running` | the command | Running a shell command |
-| `approval` | | Waiting on `approval` |
-| `question` | the question | Waiting for the user's answer |
-| `waiting_for_app` | app | Waiting for this app to be in front: the user switches back to it, or Cube is bringing it forward |
+`waits` is null or describes the delay. Its `for` value can be `next_look`, `quiet`, `change`, `quiet_to_act` (steps pending) or `other` (see `text`). An optional `at` gives the next check in Unix milliseconds, rounded up to the second.
 
-`approval`, while one is open:
+### Handle approvals
 
 ```json
 {"id": 4, "scope": "shell", "question": "Run this shell command?\nls",
  "choices": [{"key": "y", "label": "Allow once"}, {"key": "s", "label": "Allow all this session"}, {"key": "n", "label": "Decline"}], "agent": null}
 ```
 
-`agent` names the background agent that asks, or is null for Cube itself. The question names it too. Requests come one at a time: the next has another `id`, so ignore a click or key that comes right after it appears.
+Render the full `question` and every button in `choices` with the supplied label. Send `answer` only after a deliberate selection, using the displayed `id` and choice key. Discard stale clicks when the ID changes. The first valid answer from any client or the terminal wins. Unanswered requests expire after two minutes.
 
-`front` is the window Cube last followed. `target` is where a run goes (`say` with `run`): the last app the user was in that Cube may act on, or `""` if there is none yet. It is always `""` with the capture scope Displays, where a run looks at the display as it is.
+`agent` names the requesting agent or is null. `scope` identifies the decision.
 
-`background` is a shell command that goes on while Cube does what `state` says, because the user wrote while it ran, or null.
+| Scope | Decision |
+| --- | --- |
+| `shell` | Run a command, edit a file or open an image |
+| `access` | Grant extra access or a work folder for an agent |
+| `network` | Let a running command connect to a host |
+| `secret` | Let one command use a hidden secret. No session-wide choice is available. |
 
-`agents` are the background agents of this session, in the order they were started, those that ended included:
+**Allow all this session** (`s`) grants every shell permission set to **Ask** to Cube and all its agents. Blocked permissions stay blocked. [Review the full effects](../docs/shell-access.md#answer-a-request).
+
+### Background agents
+
+`agents` lists agents in start order, including completed ones. A single entry looks like this.
 
 ```json
 {"name": "price-check", "task": "Compare three prices", "state": "waiting", "detail": "the computer",
  "since": "14:05:01", "turns": 4, "cost": 0.02, "context": {"used": 9100, "most": 128000}}
 ```
 
-Their `state` is `thinking`, `running` (`detail`: the shell command), `waiting` (for what), `approval`, `acting`, `held` (why), `paused`, `finished`, `failed` or `stopped`. While one is acting, Cube's own `state` is `acting` too. `since` is when it was started, or ended.
+Agent states are `thinking`, `running`, `waiting`, `approval`, `acting`, `held`, `paused`, `finished`, `failed` and `stopped`. `detail` can supply a command or reason for waiting. `since` gives the start or end time. While an agent acts on the desktop, Cube’s overall state is also `acting`.
 
-`computer` says who has the mouse and keyboard while an agent has them or waits for them, else it is null: `{"agent": "mail-search", "why": "reading the invoice list", "since": "14:05:01", "waiting": ["price-check"]}`. `agent` is null while Cube itself has them, or nobody (then `since` is empty).
+`computer` describes desktop ownership and the queue, or is null. Its `agent` is null when Cube itself has control or nobody does. In the latter case `since` is empty.
 
-`voice.hearing` is `off`, `preparing` (about to listen, or downloading Whisper the first time), `listening` or `transcribing`; `speaking` is true while Cube says a reply aloud.
+```json
+{"agent":"mail-search","why":"reading the invoice list","since":"14:05:01","waiting":["price-check"]}
+```
 
-`character` is who the latest replies are from: the name of a character an app brought (see `hello`), or null for Cube itself. If the key isn't there at all, this Cube is too old to know characters.
-
-The `scope` field identifies what needs approval. Use `shell` for a command or image, `access` for extra permissions or a background agent’s work folder, `network` when a running command is waiting to connect to a host, and `secret` for a command that uses a key or password you pasted. `secret` has no `s` choice, so build buttons from `choices`.
-
-`s` (**Allow all this session**) grants every shell permission set to Ask for Cube and its background agents until the session ends. Permissions set to Block stay blocked. Cube declines unanswered requests after two minutes.
-
-**`log`**: one activity entry. `seq` counts up by one; a gap means entries were dropped.
+### Activity and responses
 
 ```json
 {"type": "log", "seq": 118, "clock": "14:02:15", "kind": "reply", "text": "**Skipped** the tutorial.", "spoken": "Skipped the tutorial."}
 ```
 
-The `text` of a `reply` can be Markdown. `spoken` is the same reply for a voice to read: only its words, with a sentence for each heading, list item and table row. It is empty when there is nothing to say. Only a `reply` has it; if one doesn't, this Cube is older, so say `text`.
+Each `log` event has a `seq` number. Use `entry` for expanded content when `details` is true. An optional `agent` identifies the source.
 
-A `reply` can have an `expression` too: the face the character makes while saying it, one of those its app listed.
+| `kind` | Content |
+| --- | --- |
+| `you`, `reply` | User message or Cube’s reply, including questions. Replies can contain Markdown, a plain `spoken` version for speech and an optional `expression`. An empty `spoken` means silence. |
+| `look`, `actions`, `step` | Screen check, desktop action batch or individual step |
+| `shell`, `edits`, `files` | Command or image activity, recorded edits and other files accessed. [Coverage varies by platform](../docs/using-cube.md#review-file-changes). |
+| `agent`, `skip`, `hold`, `pause`, `info`, `error` | Agent updates, skipped actions, delays, pauses and diagnostics |
+| `thought`, `ended` | Optional reasoning or a legacy conversation ending |
 
-`kind`: `reply` (Cube talking to the user: all the model writes outside its tools, and its questions), `ended` (why the model ended the conversation, only in sessions from older versions), `you` (what the user said), `look`, `actions` (a batch of desktop actions), `step` (one of them), `shell` (a shell command and how it ended, an image file the model opened, or an edit of a file that wasn't made), `skip`, `hold`, `pause`, `agent` (a background agent started, ended, or sent a message), `info` (also a background agent that got or gave back the computer), `error`. An entry about what a background agent did has its name as `agent`. After a shell command (Linux): `edits` (what it changed in the project it worked in, such as "changed src/a.rs +3 −1") and `files` (the other files it changed or read). `edits` also comes when the model changes a file with its edit tool, on every OS.
+Other event types include the following.
 
-An entry with `"details": true` has more to it than its `text`: the whole command, the list of files, or the changed lines. Ask for them with `entry`.
-
-**`thinking`**: a piece of what the model thinks while it answers, only for an app that said `"reasoning": true`: `{"type": "thinking", "new": true, "text": "The user wants"}`. With `new` it is the start of another thought, else it goes after the last piece. Once the model is done, the whole thought comes as a `log` entry of the kind `thought`: show that in its place.
-
-**`welcome`**: the answer to each `hello`: `{"type": "welcome", "protocol": 1, "id": 3}`. `id` names your connection while it lasts.
-
-**`error`**: a line you sent that Cube couldn't use, with why: `{"type": "error", "text": "unknown type \"dance\"", "line": "…"}`. There is no `line` when yours was about settings, as it may hold a key.
-
-**`done`**: a message with a `request` was taken, and has no answer of its own.
-
-**Which answer is for what.** Any message may have a `request`, a number or a text of your choice. The answer to it, an `error` included, has the same one. Without it, a message that needs no answer gets none. `done` means that Cube took the message, not that it has carried it out: that shows in `status` and the log.
-
-If your app stops reading, Cube drops it after two seconds, or once 256 lines are waiting for it, so it never holds up Cube or other apps.
+- `welcome` answers each `hello` with `protocol` and an `id` valid for this connection.
+- `thinking` streams provider-supplied reasoning to clients that opted in. Start a new buffer when `new` is true, otherwise append `text`. Replace it with the completed `thought` log entry.
+- `error` describes a rejected request in `text`. It may echo the original `line`. Settings errors omit that line.
+- `done` acknowledges a [numbered or named request](#message-format) with no other response.
 
 ## What you send
 
-| Message | Does |
-|---|---|
-| `{"type": "hello", "name": "Chat", "shows": ["reply", "question", "approval"]}` | Identifies your app and what it displays. All fields after `type` are optional. A later `hello` replaces the previous one. Cube replies with `welcome`. |
-| `{"type": "say", "text": "skip the tutorial"}` | A message to Cube, as typed in the TUI. Your own speech-to-text can send this. A file named with `@`, as in `@src/main.rs`, `@~/notes.txt` or `@"my notes.txt"`, goes to the model with it, also in a `reply`: don't pass on text from strangers unchecked |
-| `{"type": "say", "text": "skip the tutorial", "run": true}` | The same, to be done now, as Ctrl+R in the TUI: while your window or Cube's has focus, Cube doesn't answer there first; it brings `target` forward and looks at once (with the capture scope Displays, it only looks). With the `computer` tool off it brings nothing forward, and is answered like any message. Empty text runs what the user said before (an `error` if they never said anything) |
-| `{"type": "reply", "text": "the second one"}` | Answers the open question (empty text dismisses it). With none open, an `error` |
-| `{"type": "answer", "id": 4, "choice": "y"}` | Answers approval 4 with one of its `choices` keys (one character, any case). The first answer from any app or the TUI wins. An answer to an approval that isn't open, or with a key it doesn't offer, gets an `error` |
-| `{"type": "pause"}`, `{"type": "resume"}` | Pause or resume. The log says "paused (NAME)" |
-| `{"type": "stop_agent", "name": "price-check"}` | Stops a background agent. Its conversation is kept, and Cube can let it go on. With no such agent at work, an `error` |
-| `{"type": "forget"}` | Starts a new session, as Ctrl+L in the TUI: `said`, the activity log, `note`, `looks`, `commands` and `action_batches` start empty. The session before is kept, and the user can open it again in the TUI. Spending stays, and `seq` counts on. If your app shows the log, clear it when you send this |
-| `{"type": "listen"}` | Cube's own speech-to-text, as Ctrl+T in the TUI: listens on the default microphone until the user pauses, then sends what they said as a `reply` if a question is open, else as a `say`. Sent while listening: stop now and send it. The first time, Whisper has to be downloaded (250 MB): until it is, `listen` gets an `error` unless it says `"download": true` |
-| `{"type": "hush"}` | Stop saying what's being said aloud |
+| Message | Effect |
+| --- | --- |
+| `{"type":"hello","name":"Chat","shows":["reply","question","approval"]}` | Identify your app. A new `hello` replaces the previous one. Expect `welcome`. |
+| `{"type":"say","text":"Summarize this document"}` | Send a user message. |
+| `{"type":"say","text":"Add a heading","run":true}` | Start an immediate run like **Ctrl+R**. Cube brings `target` forward unless using **Displays**. Empty text reuses the last instruction if one exists. With **computer** off, send ordinary messages instead. |
+| `{"type":"reply","text":"The second one"}` | Answer the open question. Empty text dismisses it. An absent question returns an error. |
+| `{"type":"answer","id":4,"choice":"n"}` | Answer the pending approval using a key from its `choices`. Invalid keys and stale IDs return errors. |
+| `{"type":"pause"}` or `{"type":"resume"}` | Pause or resume Cube. |
+| `{"type":"stop_agent","name":"price-check"}` | Stop an active agent and its children. Its conversation remains available. |
+| `{"type":"forget"}` | Start a new session. Prior sessions remain available if saved. Activity clears, spending carries over and `seq` keeps increasing. |
+| `{"type":"listen"}` | Start microphone input or finish listening. Cube sends the transcription as a question response or a new message. Include `"download":true` to permit the initial Whisper download of about 250 MB. |
+| `{"type":"hush"}` | Stop reading aloud. |
+
+**Review input before forwarding it.** Both `say` and `reply` can include local files through [`@` references](../docs/using-cube.md#include-files). Don’t forward untrusted text automatically. To attach an image or long paste, save it privately and reference its path. Your app handles drafts, path completion and slash commands. Cube treats `say` text literally.
+
+### Options for hello
+
+Only `type` is required. Use these fields to customize the connection.
+
+- `name` identifies your app when it pauses Cube.
+- `pid` identifies the process that owns your windows if it differs from the connecting process. Cube treats these windows as its own and refuses desktop actions on them. On macOS, it also excludes them from capture. Windows apps can request `WDA_EXCLUDEFROMCAPTURE` with `SetWindowDisplayAffinity`. On Linux, assume windows may appear.
+- `shows` lists notifications your app handles (`reply`, `question`, `approval`). Cube suppresses those desktop notifications while connected.
+- `reasoning` set to `true` opts into `thinking` events and `thought` entries in live logs, `history` and `agent_log`. Live reasoning entries aren’t restored when you reopen a session.
+- `speaks` set to `true` silences Cube’s voice so your app can read `spoken`. Stop playback when `voice.hearing` leaves `off` to avoid microphone feedback.
+- `character` supplies a name, persona and optional expressions for replies and questions. Approvals retain Cube’s wording. The last connected character to send `hello` takes priority. When it disconnects, the previous character resumes.
+
+```json
+{"type":"hello","character":{"name":"Rex","persona":"Rex is a cheerful beagle.","expressions":["glad","stern"]}}
+```
+
+Keep the persona short because the model reads it repeatedly. The limits are 8,000 characters for the persona, 40 for a name and 40 distinct expressions of up to 40 characters each. Provide a default face for replies without an expression.
 
 ### Settings, sessions and permissions
 
-These are for an app that takes the place of the TUI. Each is answered with a message of the type shown, or an `error`.
+| Request | Response or action |
+| --- | --- |
+| `{"type":"settings"}` | `settings` returns the current configuration without key values. |
+| `{"type":"settings","settings":{"speak":true}}` | Apply a partial update and return `settings`. Validation failures leave settings unchanged. A save failure can leave changes active until exit. |
+| `{"type":"models"}` | `models` lists IDs from the active endpoint. Add `"agents":true` for the agents’ endpoint. This request runs asynchronously. |
+| `{"type":"permissions"}` | `permissions` reports desktop access. `fix` may suggest a Linux capture command. |
+| `{"type":"sessions"}` | `sessions` lists saved sessions, most recent first. |
+| `{"type":"open","id":"…"}` | Open a saved session paused. Confirm the change in `status.session.id`, then send `resume` to continue. Opening another instance’s session stops its running command. Check the log for failures. |
+| `{"type":"rename","id":"…","title":"Invoices"}` | Rename a saved session. |
+| `{"type":"delete","id":"…","keep":true}` | `deleted` reports the outcome. Ask the user first. With `keep`, scratch files move to `kept`. Otherwise they’re deleted. Deleting the open session starts a new one. |
+| `{"type":"history"}` | `history` returns up to 500 recent entries including restored history. |
 
-| Message | Answer |
-|---|---|
-| `{"type": "settings"}` | `settings`: all settings but the keys |
-| `{"type": "settings", "settings": {"speak": true}}` | Changes the settings named and no others, saves them, and answers with `settings`. If one is wrong, nothing changes |
-| `{"type": "sessions"}` | `sessions`: the saved ones, last used first |
-| `{"type": "open", "id": "…"}` | None. Opens a saved session, paused: send `resume` to go on. `session` in `status` changes once it is open; if it can't be opened, the log says why. If another Cube has it open, that one lets it go, and the command it runs there stops |
-| `{"type": "rename", "id": "…", "title": "Invoices"}` | None |
-| `{"type": "delete", "id": "…", "keep": true}` | `deleted`. There is no undo, so ask the user first. With `keep`, files that its shell commands left are moved to the folder in `kept`, else they go too. Deleting the open session starts a new one |
-| `{"type": "history"}` | `history`: the open session's log, with what was said before it was opened here |
-| `{"type": "permissions"}` | `permissions`: what Cube can reach on this desktop |
+#### Read and change settings
 
 ```json
 {"type": "settings", "version": 2,
@@ -198,9 +223,9 @@ These are for an app that takes the place of the TUI. Each is answered with a me
  "endpoints": ["http://localhost:8080/v1", "https://api.example.com/v1"]}
 ```
 
-The names in `settings` are those in Cube's `config.json`. **Keys go in but never come out**: `keys` lists the endpoints that have one saved, and `speech_key` says whether there is one. `in_use.key` is `settings`, `environment`, `not_needed` (an endpoint on this computer) or `missing`. `missing` says why Cube can't start yet, or is null.
+Field names match `config.json`. The `keys` list names endpoints with a saved key. `speech_key` indicates whether a speech key exists. `in_use.key` is `settings`, `environment`, `not_needed` or `missing`. Show `missing` to explain why Cube can’t start.
 
-A change is a [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396): objects are merged, lists are replaced whole, and `null` puts a setting back to its default. To set up an endpoint in one go:
+Use a [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396) for updates. Objects merge, arrays replace existing arrays and `null` restores a default or removes a map entry. For example, to configure a provider, replace the placeholders below with the user’s values.
 
 ```json
 {"type": "settings", "settings": {
@@ -209,63 +234,62 @@ A change is a [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396): object
   "models": {"https://api.example.com/v1": "some-model"}}}
 ```
 
-The log says which settings an app changed. `yolo`, `shell_access` and `security` decide what Cube may do and see, so change them only when the user asks for it.
+Cube logs the names of changed settings. Only change permissions such as `yolo`, `shell_access` or `security` at the user’s request.
 
-```json
-{"type": "sessions", "sessions": [
- {"id": "20261229-140150-4242-0", "title": "skip the tutorial", "used": 1798552935000, "bytes": 48213, "files": 0,
-  "open": true, "elsewhere": false, "runs": null}]}
-{"type": "history", "session": "20261229-140150-4242-0", "next": 119, "entries": [
- {"type": "log", "seq": 118, "at": 1798552935000, "clock": "14:02:15", "kind": "reply", "text": "…", "spoken": "…"}]}
-{"type": "deleted", "id": "20261229-140150-4242-0", "kept": null}
-{"type": "permissions", "ready": false, "accessibility": true, "screen": false, "input": true, "fix": null}
+#### Session and permission responses
+
+```jsonl
+{"type":"sessions","sessions":[{"id":"20261229-140150-4242-0","title":"skip the tutorial","used":1798552935000,"bytes":48213,"files":0,"open":true,"elsewhere":false,"runs":null}]}
+{"type":"history","session":"20261229-140150-4242-0","next":119,"entries":[{"type":"log","seq":118,"at":1798552935000,"clock":"14:02:15","kind":"reply","text":"…","spoken":"…"}]}
+{"type":"deleted","id":"20261229-140150-4242-0","kept":null}
+{"type":"permissions","ready":false,"accessibility":true,"screen":false,"input":true,"fix":null}
 ```
 
-`used` and `at` are milliseconds since 1970. `files` counts what the session's shell commands left. `elsewhere` is true while another Cube has the session open, and `runs` is the command it runs there. `history` has at most the newest 500 entries. Those from `next` on come as `log` lines; if one with a lower `seq` comes after it, you have it already. `fix` is a command that makes screen capture work better (Linux), or null.
+`used` and `at` are Unix milliseconds. `files` counts scratch files. `elsewhere` indicates another instance has the session open and `runs` names its command, if any. After loading `history`, ignore duplicate live entries below `next` for that session.
 
 ### The conversation in detail
 
-What else the TUI shows and does. Each is answered with a message of the type shown, or an `error`.
+| Request | Response or action |
+| --- | --- |
+| `{"type":"entry","seq":118}` | `entry` includes details for a retained record. Older entries outside the 500-entry window return an error. |
+| `{"type":"changes"}` | `changes` groups recorded edits by file, like `/diff`. Refresh after `edits`. Files restored to their original state drop out. |
+| `{"type":"agent_log","name":"price-check"}` | `agent_log` returns up to 500 recent entries. Include the previous `of` and `next` for incremental updates. Restart if `of` changes because the name now refers to a different agent. |
+| `{"type":"rewind"}` | `rewind` lists available points, oldest first. Use `texts` to prefill a new draft. |
+| `{"type":"rewind","look":1798552935000}` | Start a session before those messages. Changes to apps and files remain in place. |
+| `{"type":"compact","focus":"the plan"}` | Summarize the conversation. `focus` is optional. Resume first if paused. Check the log for completion. |
+| `{"type":"folder","path":"~/project"}` | Set a work folder while `session.new` is true. |
 
-| Message | Answer |
-|---|---|
-| `{"type": "entry", "seq": 118}` | `entry`: a `log` entry with its details. An `error` once it is no longer among the newest 500 |
-| `{"type": "changes"}` | `changes`: what was changed in the user's files in this session, by file, as `/diff` in the TUI. A file that is again as it was is left out. On macOS and Windows only what the edit tool changed is in it: Cube can't see there what shell commands change. Ask again after an `edits` entry |
-| `{"type": "agent_log", "name": "price-check"}` | `agent_log`: what a background agent did, its newest 500 entries. Send the `of` and `next` of the last answer to get only what is new. If `of` is another one then, it is another agent of that name: start over |
-| `{"type": "rewind"}` | `rewind`: where the conversation can go back to, oldest first |
-| `{"type": "rewind", "look": 1798552935000}` | None. Goes back to before the messages of that point, in a new session. The one before is kept. What was done isn't undone. `texts` has the messages, for the user to change and send again |
-| `{"type": "compact", "focus": "the plan"}` | None. Summarizes the conversation now, to free up context. `focus`, what to keep in particular, is optional. The log says when it is done. An `error` while Cube is paused |
-| `{"type": "folder", "path": "~/project"}` | None. Works in that folder, as if Cube had been started there. Only while `session.new` is true |
-| `{"type": "models"}` | `models`: those the endpoint in use lists, fetched with its saved key. `"agents": true` asks for the background agents' endpoint. It can take a while: Cube does what else you send meanwhile |
-
-```json
-{"type": "entry", "seq": 118, "at": 1798552935000, "clock": "14:02:15", "kind": "edits", "text": "changed src/a.rs +1 −1", "details": true,
- "more": null, "unlisted": 0, "files": [
-  {"path": "/home/me/project/src/a.rs", "what": "changed", "lines": {"added": 1, "removed": 1}, "text": "@@ -1 +1 @@\n-old\n+new", "cut": 0, "why": null}]}
-{"type": "changes", "session": "20261229-140150-4242-0", "unlisted": 0, "files": [
-  {"path": "/home/me/project/src/a.rs", "what": "changed", "changes": [{"at": 1798552935000, "clock": "14:02:15", "agent": null, "…": "as in files above"}]}]}
-{"type": "agent_log", "name": "price-check", "of": 3, "next": 12, "thinking": null, "entries": [{"type": "log", "seq": 11, "…": "as an entry"}]}
-{"type": "rewind", "points": [{"look": 1798552935000, "clock": "14:02:11", "texts": ["skip the tutorial"]}]}
-{"type": "models", "agents": false, "endpoint": "https://api.example.com/v1", "models": ["some-model"]}
+```jsonl
+{"type":"entry","seq":118,"at":1798552935000,"clock":"14:02:15","kind":"edits","text":"changed src/a.rs +1 −1","details":true,"more":null,"unlisted":0,"files":[{"path":"/home/me/project/src/a.rs","what":"changed","lines":{"added":1,"removed":1},"text":"@@ -1 +1 @@\n-old\n+new","cut":0,"why":null}]}
+{"type":"changes","session":"20261229-140150-4242-0","unlisted":0,"files":[{"path":"/home/me/project/src/a.rs","what":"changed","changes":[{"at":1798552935000,"clock":"14:02:15","agent":null,"…":"as in files above"}]}]}
+{"type":"agent_log","name":"price-check","of":3,"next":12,"thinking":null,"entries":[{"type":"log","seq":11,"…":"as an entry"}]}
+{"type":"rewind","points":[{"look":1798552935000,"clock":"14:02:11","texts":["skip the tutorial"]}]}
+{"type":"models","agents":false,"endpoint":"https://api.example.com/v1","models":["some-model"]}
 ```
 
-`more` is the text that goes under an entry, or null. `text` of a file has its changed lines as `diff -u` does. `cut` counts the changed lines left out for their length, `why` says why there are none ("binary"), and `unlisted` counts files that are only counted. `what` is `changed`, `created` or `deleted`.
+`more` contains expanded text or null. A file’s `what` is `changed`, `created` or `deleted`. Its `text` contains unified diff lines, `cut` counts omitted lines and `why` can explain why lines are missing. `unlisted` counts additional files omitted from the list.
 
-**What your app can do itself.** An image or a long text the user pastes: save it to a file and name that in the message, as in `@"/tmp/pasted 1.png"`. Commands that begin with a slash, lists of files after an `@`, and drafts are up to your app as well: what you send with `say` is always a message.
+## Shipping Cube inside your app
 
-What `hello` does:
+Bundle the `cube` executable and its release files with your app. Tauri can launch it as a sidecar using `externalBin`.
 
-- **`pid`**: the process whose windows are yours, if it isn't the one connected (Cube asks the socket for that one). From the moment you connect, Cube treats those windows as its own, as it does its terminal: the model can't click them, and Cube holds while your app has focus. On macOS they're also left out of screenshots. On Windows your app can do that itself, with `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`). Linux can't, so there the model may see yours.
-- **`shows`**: what your app shows the user itself: `reply` (Cube's messages), `question`, `approval`. Cube sends no desktop notification for those while you're connected. It still notifies about the rest.
-- **`name`**: how pausing from your app is described.
-- **`character`**: who Cube is to the user while you're connected, `{"name": "Rex", "persona": "Rex is an old beagle…", "expressions": ["glad", "stern"]}`. Cube writes its messages and questions as them. What it does, when it looks and the words of approvals don't change, and the conversation goes on. `persona` (8,000 characters at most) is read by the model at every look, so keep it short. `expressions` is optional: the model picks one for each message, but may leave it out, so have a default face. Of several apps with a character, the last to say hello has the word; when it leaves, the one before does.
-- **`reasoning`**: `true` to get what the model thinks: `thinking` as it comes, and entries of the kind `thought` in `log`, `history` and `agent_log`. It isn't saved with the session.
-- **`speaks`**: `true` if your app says Cube's replies aloud (their `spoken`). Cube's own voice then stays quiet. Stop at once when `voice.hearing` isn't `off`, or the microphone hears you.
+1. Try the local connection first. If an existing instance answers, use it.
+2. Otherwise start `cube ambient --app` and retry the connection. If another instance wins the race for the socket, the new process exits with an error. Connect to the existing one.
+3. Keep the child’s standard input pipe open without writing to it. Use the socket for messages. Drain standard error so the child can’t block on errors.
+4. To stop your child, close the pipe and wait for exit. Cube allows about five seconds for shutdown. If the connection ends unexpectedly, return to step 1.
+
+With `--app`, Cube treats the parent process as part of its interface immediately. If another process owns the windows, supply its `pid` in `hello`. A closed input stream such as `/dev/null` causes immediate shutdown.
+
+Cube can start in `unavailable` without a key or model in this mode. Show `detail` and let the user [configure settings](#read-and-change-settings). Regular `cube ambient` exits if required model settings are missing.
+
+The default session is the last saved one. You can add `--new`, `--resume ID` or `--paused`. Choose the child’s working directory deliberately. It sets the starting folder for shell commands.
+
+- **macOS** — Check `permissions` early. The parent app may need Accessibility, Screen Recording and Input Monitoring grants. Use stable signing identities. The signed-app flow hasn’t been verified.
+- **Windows** — Use `CREATE_NO_WINDOW` to avoid opening a console.
+- **Updates** — Ship Cube updates with your app. `--app` skips startup checks. `cube update` refuses to modify a macOS app bundle. Linux and Windows don’t detect bundling this way.
 
 ## For an always-on-top pet
 
-- **Never take focus when you show or animate.** While your window has focus Cube holds, which is right while the user types into it and wrong otherwise. Use a non-activating panel (macOS), `WS_EX_NOACTIVATE` (Windows), or your toolkit's "don't focus on show".
-- **While `state` is `acting`, let clicks through** (or move aside). Cube sometimes clicks with the real cursor, and a click that lands on your window is lost.
-- Connect before you open a window.
+Connect before showing a window. Avoid taking focus while showing or animating the pet. Use a non-activating panel on macOS, `WS_EX_NOACTIVATE` on Windows or your toolkit’s equivalent. While `state` is `acting`, let clicks through or move the pet aside.
 
-`cube rehearse` checks these. It plays every state to your app, with no model and no clicks, and says what your app got wrong.
+[Run a rehearsal](pet/README.md#try-it-without-a-model) to test replies, questions, approvals, focus and reconnection without calling a model or controlling the desktop.
