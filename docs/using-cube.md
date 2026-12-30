@@ -112,7 +112,7 @@ Connected apps can [opt in to reasoning](../examples/README.md#what-cube-sends).
 
 ## Review file changes
 
-Open an **edits** entry in **Activity** for added and removed lines. Use `/diff` to review changes across the session, including background agents. Scroll with **↑**, **↓**, **PgUp** and **PgDn**. Press **Esc** to return.
+An **edits** entry in **Activity** shows the added and removed lines. Click a long one to see the rest. Use `/diff` to review changes across the session, including background agents. Scroll with **↑**, **↓**, **PgUp** and **PgDn**. Press **Esc** to return.
 
 **Check the coverage before relying on the list.**
 

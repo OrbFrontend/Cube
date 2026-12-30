@@ -1019,7 +1019,7 @@ struct App {
     opt_list: RefCell<Pane>,
     now_view: RefCell<Pane>,
     log_view: Cell<LogView>,
-    reply_rows: RefCell<ReplyRows>,
+    tall_rows: RefCell<TallRows>,
     /// Clickable regions of the last frame.
     hits: RefCell<Vec<(Rect, Hit)>>,
     /// Text that can be selected in the last frame, and the frame itself.
@@ -1187,15 +1187,16 @@ struct LogView {
     last: u64,
 }
 
-/// How many rows each reply in the activity log takes, by its number, in a
-/// log this wide: laying out all their Markdown for every frame would be slow.
+/// How many rows each reply and each diff in the activity log takes, by the
+/// entry's number, in a log this wide: laying them all out for every frame
+/// would be slow.
 #[derive(Default)]
-struct ReplyRows {
+struct TallRows {
     width: usize,
     rows: HashMap<u64, usize>,
 }
 
-impl ReplyRows {
+impl TallRows {
     /// Forget those of another width, and entries before number `oldest`.
     fn keep(&mut self, width: usize, oldest: u64) {
         if self.width != width {
@@ -2128,7 +2129,7 @@ impl App {
     fn new(cube: Handle, voice: Voice, settings: Settings, log_path: String) -> Self {
         let (cfg, settings_seen) = settings.now();
         let perms = Perms { key: cfg.api_key().1, reach: None, checking: None };
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), reply_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), tall_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -3728,7 +3729,7 @@ impl App {
     }
 
     /// Move the expanded entry to the next older (or newer) entry that
-    /// opens. Past the newest, everything but replies is one line again.
+    /// opens. Past the newest, none is.
     fn expand_next(&mut self, older: bool) {
         let s = self.shared.lock();
         let log = activity_entries(&s);
@@ -4221,7 +4222,8 @@ impl App {
     }
 
     /// The log's rows on screen (see `LogView`): an entry is one line, except
-    /// replies and the open one, wrapped in full, and what the model thinks now. The title says what is below.
+    /// replies and the open one, wrapped in full, edits, with their diff, and
+    /// what the model thinks now. The title says what is below.
     /// Each line comes with what a click on it does, if anything.
     fn activity(&self, s: &Shared, rows: usize, width: usize) -> (String, Vec<Row>, Vec<Option<Hit>>) {
         let log = activity_entries(s);
@@ -4229,8 +4231,8 @@ impl App {
         let open = self.expanded.and_then(|id| log.iter().position(|e| e.0 == id));
         // The last entry's rows, if it is still coming in and isn't open.
         let live = log.last().filter(|e| e.0 == LIVE && open != Some(n - 1)).map(|e| live_rows(e.1, LIVE_ROWS.min(rows / 2).max(1), width));
-        let mut replies = self.reply_rows.borrow_mut();
-        replies.keep(width, s.log_dropped());
+        let mut talls = self.tall_rows.borrow_mut();
+        talls.keep(width, s.log_dropped());
         // Laid out once: a diff can have hundreds of rows.
         let opened = open.map(|o| entry_lines(log[o].1, true, width));
         // Where each entry starts, counting lines from the oldest, and the end.
@@ -4238,8 +4240,8 @@ impl App {
         for (i, &(id, e)) in log.iter().enumerate() {
             let tall = match &live {
                 Some(rows) if i + 1 == n => rows.len(),
-                _ if e.kind == Kind::Tell => replies.of(id, e),
                 _ if open == Some(i) => opened.as_ref().map_or(1, Vec::len),
+                _ if e.kind == Kind::Tell || e.diff.is_some() => talls.of(id, e),
                 _ => 1,
             };
             starts.push(starts[i] + tall);
@@ -4830,7 +4832,7 @@ impl App {
             "Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit.",
             "PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it.",
             "Drag over text to copy it. ↑ or a click selects an activity entry, Ctrl+O copies it.",
-            "An edits entry opens to the lines added and removed. /diff shows all changes in this session.",
+            "An edits entry shows the lines added and removed. If there are many, click it to see the rest. /diff shows all changes in this session.",
             cube_core::os::SELECT_TEXT,
         ];
         let mut t = vec![];
@@ -5051,6 +5053,7 @@ fn told(s: &Shared, sees: bool, width: usize, most: usize) -> Told {
 
 /// One activity entry: a line, or when `open` or a reply, its full text
 /// wrapped under the tag, which stands out when `open`. A collapsed line that doesn't fit ends in "…".
+/// What changed in files always shows, but cut if long and not `open`.
 fn entry_lines(e: &ambient::Entry, open: bool, width: usize) -> Vec<Row> {
     let tag = if open { kind_style(e.kind).add_modifier(Modifier::REVERSED) } else { kind_style(e.kind) };
     entry_rows(e, open || e.kind == Kind::Tell, tag, width)
@@ -5066,14 +5069,10 @@ const FILES_SHOWN: usize = 20;
 fn agent_entry(e: ambient::Entry, width: usize) -> Vec<Row> {
     let long = e.kind == Kind::Files && e.more.as_ref().is_some_and(|m| m.lines().nth(FILES_SHOWN).is_some());
     let more = if long { None } else { e.more };
-    let diff = e.diff.as_ref().map(|d| diffs::log_rows(d, entry_room(width)));
     // Its name is in the title.
-    let e = ambient::Entry { agent: None, more, diff: None, ..e };
-    if let Some(diff) = diff {
-        let line = wrap_rows(&e.text, entry_room(width)).into_iter().map(Row::from);
-        return tagged(&e, line.chain(diff).collect(), kind_style(e.kind));
-    }
+    let e = ambient::Entry { agent: None, more, ..e };
     match e.kind {
+        kind if e.diff.is_some() => entry_rows(&e, false, kind_style(kind), width),
         Kind::Look | Kind::Thought => entry_rows(&e, true, DIM, width).into_iter().map(|r| r.style(DIM)).collect(),
         kind => entry_rows(&e, true, kind_style(kind), width),
     }
@@ -5084,11 +5083,12 @@ fn entry_rows(e: &ambient::Entry, open: bool, tag_style: Style, width: usize) ->
     // Only the model writes Markdown: the rest shows as it is.
     let prose = matches!(e.kind, Kind::Tell | Kind::End | Kind::Thought);
     let body: Vec<Row> = match (open, prose) {
-        (true, true) => markdown::rows(&e.text, room),
-        (true, false) if let Some(d) = &e.diff => {
-            let line = entry_text(e).lines().flat_map(|l| wrap_rows(l, room)).map(Row::from).collect::<Vec<_>>();
-            line.into_iter().chain(diffs::entry_rows(d, room)).collect()
+        _ if let Some(d) = &e.diff => {
+            let mut rows: Vec<Row> = entry_text(e).lines().flat_map(|l| wrap_rows(l, room)).map(Row::from).collect();
+            rows.extend(if open { diffs::entry_rows(d, room) } else { diffs::log_rows(d, room) });
+            rows
         }
+        (true, true) => markdown::rows(&e.text, room),
         (true, false) => entry_text(e).lines().chain(e.more.iter().flat_map(|m| m.lines())).flat_map(|l| wrap_rows(l, room)).map(Row::from).collect(),
         (false, _) => {
             let text = if prose { one_line(&markdown::plain(&e.text)) } else { one_line(&entry_text(e)) };
@@ -5411,6 +5411,34 @@ mod tests {
     fn shows(out: &str, parts: &[&str], not: &[&str]) {
         parts.iter().for_each(|p| assert!(out.contains(p), "no {p:?} in\n{out}"));
         not.iter().for_each(|p| assert!(!out.contains(p), "{p:?} in\n{out}"));
+    }
+
+    /// A diff shows under its entry as it comes. A long one is cut until its
+    /// entry is opened, and nothing before it is out of reach.
+    #[test]
+    fn edits_show_their_lines() {
+        let a = &mut app(Screen::Home);
+        let edit = |a: &App, file: &str, n: usize| {
+            let text: String = (1..=n).map(|i| format!("+{file} line {i}.\n")).collect();
+            let edits = serde_json::json!({"files": [{"path": file, "what": "changed", "lines": [n, 0], "text": text}]});
+            let diff = Some(Arc::new(serde_json::from_value(edits).unwrap()));
+            a.shared.lock().push_log(ambient::Entry { diff, ..ambient::Entry::new("14:02:12", Kind::Edit, format!("changed {file} +{n}")) });
+        };
+        edit(a, "a.rs", 3);
+        shows(&sized(a, 100, 50), &["changed a.rs +3", "+a.rs line 1.", "+a.rs line 3.", "The guard accepted"], &[]);
+        edit(a, "b.rs", 200);
+        shows(&sized(a, 100, 50), &["+b.rs line 9.", "more lines"], &["b.rs line 200."]);
+        press(a, KeyCode::Up);
+        sized(a, 100, 50);
+        a.scroll_log(isize::MAX / 2);
+        shows(&sized(a, 100, 50), &["+b.rs line 200."], &["more lines"]);
+        press(a, KeyCode::Down);
+        shows(&sized(a, 100, 50), &["more lines"], &["b.rs line 200."]);
+        for _ in 0..20 {
+            press(a, KeyCode::PageUp);
+            sized(a, 100, 50);
+        }
+        shows(&sized(a, 100, 50), &["Resumed via Esc", "+a.rs line 1."], &[]);
     }
 
     #[test]

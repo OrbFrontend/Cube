@@ -1,4 +1,4 @@
-//! What changed in files, drawn: under an opened `edits` entry, and in `/diff`.
+//! What changed in files, drawn: under an `edits` entry, and in `/diff`.
 
 use cube_core::ambient::{Entry, Kind, Shared};
 use cube_core::diff::{Changed, Edits, FileDiff, by_file, counts};
@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use crate::select::Row;
 use crate::tui::{DIM, wrap_hard};
 
-/// Rows of a diff in an agent's log, where every entry is open.
+/// Rows of a diff in a log, under an entry that isn't open.
 const IN_A_LOG: usize = 40;
 
 /// Whether Cube sees which files a command changes.
@@ -99,7 +99,7 @@ fn more_files(n: usize) -> String {
     if n == 1 { "1 more file".into() } else { format!("{n} more files") }
 }
 
-/// The same in an agent's log, cut where it would fill it.
+/// The same under an entry that isn't open, cut where it would fill the log.
 pub fn log_rows(edits: &Edits, width: usize) -> Vec<Row> {
     let mut rows = entry_rows(edits, width);
     let left = rows.len().saturating_sub(IN_A_LOG);
