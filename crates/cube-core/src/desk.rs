@@ -48,9 +48,9 @@ impl Claim {
         Self { who, why: why.split_whitespace().collect::<Vec<_>>().join(" "), since: now, at: clock::time(clock::now_ms()) }
     }
 
-    /// "agent mail-search (reading the invoice list, since 14:05:01)".
+    // Reasons are for the local UI. They can include user or task text.
     fn says(&self) -> String {
-        if self.why.is_empty() { format!("{} (since {})", self.who, self.at) } else { format!("{} ({}, since {})", self.who, self.why, self.at) }
+        format!("{} (since {})", self.who, self.at)
     }
 }
 
@@ -127,8 +127,8 @@ impl Desk {
         }
     }
 
-    /// The main agent acts: it has it from now. An agent that had it is told
-    /// why, and is first in line to get it back.
+    /// The main agent acts: it has it from now. An agent that had it
+    /// is first in line to get it back.
     pub(crate) fn take(&mut self, why: &str, now: Instant) {
         self.acted = Some(now);
         if self.turn_of(&Who::Main).is_some() {
@@ -136,8 +136,7 @@ impl Desk {
         }
         let claim = Claim::new(Who::Main, why, now);
         if let Some(had) = self.holder.take() {
-            let reason = if claim.why.is_empty() { String::new() } else { format!(": {}", claim.why) };
-            self.lost.push((had.who.clone(), format!("The main agent took the computer at {}{reason}. You are first in line to get it back.", claim.at)));
+            self.lost.push((had.who.clone(), format!("The main agent took the computer at {}. You are first in line to get it back.", claim.at)));
             self.line.push_front(had);
         }
         self.hand_to(claim, now);
@@ -206,7 +205,7 @@ impl Desk {
         }
     }
 
-    /// For the one who has it: who waits, and why.
+    /// For the one who has it: who waits.
     pub(crate) fn waiting(&self) -> Option<String> {
         let all: Vec<String> = self.line.iter().map(Claim::says).collect();
         (!all.is_empty()).then(|| all.join(", "))
@@ -275,7 +274,7 @@ mod tests {
         d.holder().map(|c| c.who.clone())
     }
 
-    /// The main agent takes it from an agent, which is told why and gets it
+    /// The main agent takes it from an agent, which gets it
     /// back before those who waited longer.
     #[test]
     fn the_main_agent_takes_over_and_gives_back() {
@@ -287,7 +286,9 @@ mod tests {
         d.take("you asked for a song", t + secs(1));
         assert_eq!(has(&d), Some(Who::Main));
         let lost = d.told_lost(&a).unwrap();
-        assert!(lost.starts_with("The main agent took the computer at ") && lost.contains(": you asked for a song.") && lost.contains("first in line"), "{lost}");
+        assert!(lost.starts_with("The main agent took the computer at ") && !lost.contains("song") && lost.contains("first in line"), "{lost}");
+        assert!(!d.describe(&b).contains("song"));
+        assert!(!d.waiting().unwrap().contains("prices"));
         assert_eq!(d.told_lost(&a), None, "told once");
         assert!(d.describe(&a).ends_with("You are first in line."));
         // It keeps it while it acts, a minute after, and while it has you to read.

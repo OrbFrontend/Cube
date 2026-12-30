@@ -170,8 +170,9 @@ pub fn launched() -> Option<PathBuf> {
     std::env::current_dir().ok()
 }
 
-/// `start`: where the first command starts; `scratch`: the work dir.
-pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
+/// `start`: where the first command starts; `scratch`: the work dir;
+/// `computer`: whether that tool is on. Off, nothing suggests scripting apps.
+pub fn schema(start: &Path, scratch: &Path, access: &Access, computer: bool) -> Value {
     #[cfg(target_os = "linux")]
     let (shell, _) = shell();
     #[cfg(target_os = "macos")]
@@ -182,6 +183,7 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
     let shell = "Windows PowerShell";
     let scripting = if cfg!(target_os = "macos") {
         match access.levels.get(Privilege::Desktop) {
+            _ if !computer => "",
             Level::Allow => " `osascript` scripts apps directly (AppleScript or JXA).",
             Level::Ask => " With `desktop` in `needs`, `osascript` scripts apps directly (AppleScript or JXA).",
             Level::Block => "",
@@ -194,14 +196,13 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access) -> Value {
     let folders = if start == scratch {
         format!("The first starts in {}, an empty directory for temporary files.", scratch.display())
     } else {
-        let why = if launched().is_some_and(|d| d == start) { "where the user started Cube" } else { "which the user chose" };
-        format!("The first starts in {}, {why}. Put temporary files in {} instead.", start.display(), scratch.display())
+        format!("The first starts in {}. Put temporary files in {}.", start.display(), scratch.display())
     };
     let mut tool = json!({"type":"function","function":{"name":NAME,
         "description":format!("Run a command in a fresh {shell} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. {folders} {}{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", access.facts(scratch)),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}});
-    if let Some(help) = access.needs_help() {
+    if let Some(help) = access.needs_help(computer) {
         let args = &mut tool["function"]["parameters"]["properties"];
         // Texts, not objects: optional keys inside those come out garbled (lab 50).
         args["needs"] = json!({"type":"array","items":{"type":"string"},"description":help});
@@ -747,7 +748,7 @@ impl Ready {
     fn limited(&self, ran: &Ran) -> Option<String> {
         let access = self.limits.as_ref()?;
         ran.output.as_ref()?;
-        let asks = access.needs_help().is_some();
+        let asks = access.needs_help(false).is_some();
         let (hosts, asked) = self.gate.as_ref().map(|g| g.refused()).unwrap_or_default();
         let mut lines = vec![];
         if !hosts.is_empty() {

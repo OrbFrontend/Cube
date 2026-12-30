@@ -42,7 +42,7 @@ pub(crate) const RULES: &str = "Each look, call a tool.";
 pub(crate) const POINTING: &str = "Prefer listed target IDs (t7, a3). Otherwise aim at the centre in screenshot pixels from top left. Zoom for precision. IDs and pixels always refer to the current view, even when zoomed.
 Focus fields before typing. Batch every step you can plan from this screenshot: click a field, select all, type, tab, type. End the batch where the next target depends on what an earlier step opens or moves. The next screenshot waits for the screen to settle, so finish on the action itself.";
 
-pub(crate) const ASK: &str = "Use ask when stuck, when intent is unclear or when only the user can supply missing information. Skip routine confirmations.";
+pub(crate) const ASK: &str = "Use ask when stuck, when intent is unclear or when only the user can supply missing information.";
 
 pub(crate) fn display_view() -> &'static str {
     if screen::HIDES_WINDOWS {
@@ -52,12 +52,19 @@ pub(crate) fn display_view() -> &'static str {
     }
 }
 
-pub(crate) fn system(screen: bool) -> String {
+pub(crate) fn system(screen: bool, shell: bool) -> String {
     let view = if screen {
         format!("Work on the display shown. Clicking another app brings it forward. Keys, typing and menus go to the front app. {} \
                  Use display to view another listed monitor. It ends the batch.", display_view())
     } else {
         "Work in the front window.".into()
+    };
+    let mut on = vec!["computer", "done"];
+    let proof = if shell {
+        on.push(crate::tools::NAME);
+        "For file or command results, describe the verification in summary. If you used computer or have no file or command result, cite screenshot evidence."
+    } else {
+        "For success, cite screenshot evidence."
     };
     format!("You operate the user's {}. {view}
 {RULES} {}
@@ -65,8 +72,8 @@ Use open_app to launch or switch apps ({}). It ends the batch. Menu commands nee
 {POINTING} If an action had no visible effect, try another method.
 Other tabs' titles don't prove progress. Reuse earlier results across apps unless newer evidence contradicts them.
 {ASK}
-Call done as soon as the screenshot shows the goal is met. For success, cite each part's look number and what it shows. Include a look after the last action. Use success=false if clearly impossible.",
-        crate::os::COMPUTER, crate::calls::rule(&["computer", "done"]), crate::os::APP_EXAMPLES)
+Call done when verified. {proof} Cite each visual result by look number and what it shows, including a look after the last computer action. Use success=false if clearly impossible.",
+        crate::os::COMPUTER, crate::calls::rule(&on), crate::os::APP_EXAMPLES)
 }
 
 /// Which view changes the model may request, shared by the schema and executor.
@@ -175,7 +182,8 @@ pub(crate) fn ask_tool() -> Value {
     }})
 }
 
-pub(crate) fn tools(screen: bool) -> Value {
+pub(crate) fn tools(screen: bool, shell: bool) -> Value {
+    let evidence = if shell { "Required for success after computer use or without file or command results." } else { "Required for success." };
     json!([
         computer_tool(Navigation::task(screen)),
         {"type":"function","function":{
@@ -183,7 +191,7 @@ pub(crate) fn tools(screen: bool) -> Value {
             "description":"Finish the task.",
             "parameters":{"type":"object","required":["success","summary"],"properties":{
                 "success":{"type":"boolean"},"summary":{"type":"string","minLength":1},
-                "evidence":{"type":"array","description":"Required for success.","items":{"type":"object","required":["look","shows"],"properties":{
+                "evidence":{"type":"array","description":evidence,"items":{"type":"object","required":["look","shows"],"properties":{
                     "look":{"type":"integer"},"shows":{"type":"string","minLength":1}}}}}}
         }},
         ask_tool()
@@ -704,7 +712,7 @@ impl Ctx {
     pub(crate) fn app_list(&self) -> String {
         let app = |w: &WindowInfo| Some(w.pid).filter(|p| *p != 0).and_then(ax::app_name).unwrap_or_else(|| "(unknown app)".into());
         let listed = self.open_windows().into_iter().map(|w| format!("w{} {}", w.id, app(&w)));
-        listed.collect::<Vec<_>>().join(", ")
+        self.opts.guard.scrub(&listed.collect::<Vec<_>>().join(", ")).0
     }
 
     /// The other open windows than the one the model looks at, by id with
@@ -2675,7 +2683,9 @@ struct Task<'a> {
     idle_batches: usize,
     /// The looks the model was shown, by number (the turn).
     shown: Vec<usize>,
-    /// The last turn that acted: its look came before that action.
+    /// A command ran, an edit changed a file or an image was opened.
+    file_result: bool,
+    /// The last turn that acted on screen: its look came before that action.
     acted: usize,
     /// Invalid `done` calls so far.
     refused_done: usize,
@@ -2780,15 +2790,16 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     if let Some(d) = &save_dir {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let (system, mut tools) = (system(ctx.opts.scope == Scope::Displays), tools(ctx.opts.scope == Scope::Displays));
+    let (display, shell) = (ctx.opts.scope == Scope::Displays, ctx.opts.code.is_some());
+    let (system, mut tools) = (system(display, shell), tools(display, shell));
     if let Some(t) = &ctx.opts.code {
-        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir, &t.access));
+        tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir, &t.access, true));
         tools.as_array_mut().expect("a list of tools").extend(crate::tools::beside_shell(&t.access));
     }
     let frame = ctx.capture()?;
     let mut t = Task {
         goal, client, ctx, save_dir, system, tools, transcript: Transcript::new(head, cube_llm::Ttl::Short), frame, look_sample: None, look_focus: None, dead: vec![], repeats: Repeats::default(), looping: false, quiet_since,
-        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], acted: 0, refused_done: 0, end: None, usage: Usage::default(), images: vec![], viewed: 0, rest: Ok(()),
+        bad_replies: 0, stalled: 0, changed: false, idle_batches: 0, shown: vec![], file_result: false, acted: 0, refused_done: 0, end: None, usage: Usage::default(), images: vec![], viewed: 0, rest: Ok(()),
     };
     let mut result = Ok(());
     let mut last = 0;
@@ -2910,10 +2921,10 @@ impl Task<'_> {
     /// Before a turn's look, so the time a summary takes never comes
     /// between a look and the action it led to.
     fn compact(&mut self) {
-        let (client, tools, u) = (&self.client, &self.tools, &mut self.usage);
+        let (client, u) = (&self.client, &mut self.usage);
         let t0 = Instant::now();
-        let done = self.transcript.compact(client, &self.system, &mut |m| {
-            let p = client.prose(Piece::Summary, m, tools)?;
+        let done = self.transcript.compact(client, &mut |m| {
+            let p = client.prose(Piece::Summary, m)?;
             u.add(p.cost, p.prompt_tokens, p.cached_tokens);
             Ok(p.text)
         });
@@ -2967,6 +2978,7 @@ impl Task<'_> {
             number: Some(turn),
             preface: String::new(),
             text: format!("In front: {}", guard.scrub(&self.ctx.view_text(&app, true)).0),
+            view_hint: false,
             detail: guard.scrub(&std::mem::take(&mut seen.listing)).0,
             caption: shot_caption(self.ctx.shot_of(), frame) + if settled { "" } else { STILL_CHANGING } + &hidden,
             jpeg: Some(jpeg),
@@ -3107,7 +3119,6 @@ impl Task<'_> {
                 };
             }
             name if name == crate::tools::NAME && self.ctx.opts.code.is_some() => {
-                self.acted = turn;
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
                 let mut took = Duration::ZERO;
@@ -3128,6 +3139,7 @@ impl Task<'_> {
                 for files in audit_shell(entry, result.as_mut()).into_iter().flat_map(|f| [f.edits, f.rest]).flatten() {
                     say!(self.ctx.console, "turn {turn}: {} {}", crate::os::STEP, files.line);
                 }
+                self.file_result |= result.as_ref().is_some_and(|r| r.started_in.is_some());
                 let digest = result.as_ref().map(|r| r.digest());
                 // None: you said no.
                 self.went(result.is_some());
@@ -3135,11 +3147,11 @@ impl Task<'_> {
                 return self.after_shell(name, args, digest, took);
             }
             crate::edit::EDIT if self.ctx.opts.code.is_some() => {
-                self.acted = turn;
                 let console = self.ctx.console.clone();
                 let quiet = std::cell::Cell::new(self.quiet_since);
                 let mut edited = self.ctx.prepare_shell().edit(args, &approval(&*console, &quiet));
                 self.quiet_since = quiet.get();
+                self.file_result |= edited.changed;
                 self.went(!edited.declined);
                 let entry = json!({"ts": now_secs(), "turn": turn, "tool": name, "path": edited.path, "summary": edited.summary});
                 for e in crate::ambient::edit_log(entry, &mut edited) {
@@ -3154,6 +3166,7 @@ impl Task<'_> {
                 let viewed = self.ctx.prepare_shell().view(args, &approval(&*console, &quiet));
                 self.quiet_since = quiet.get();
                 self.went(!matches!(viewed, Err(crate::tools::NotShown::Declined(_))));
+                self.file_result |= viewed.is_ok();
                 let (summary, picture) = note_view(&mut self.transcript, viewed, |jpeg| {
                     self.viewed += 1;
                     self.images.push(cube_llm::transcript::Image { number: self.viewed, jpeg });
@@ -3205,7 +3218,7 @@ impl Task<'_> {
     fn done(&mut self, turn: usize, args: &Value) -> bool {
         audit(json!({"ts": now_secs(), "turn": turn, "done": args}));
         let summary = args["summary"].as_str().unwrap_or("").trim();
-        match check_done(args, Some((&self.shown, self.acted))) {
+        match task_done(args, &self.shown, self.acted, self.file_result) {
             Ok(Completion::Failed) => {
                 say!(self.ctx.console, "Task ended · {summary}");
                 self.end = Some((triage::Outcome::Failed(None), summary.into()));
@@ -3359,7 +3372,7 @@ pub(crate) const NOTHING_CHANGED: &str = "NOTE: your last action changed nothing
 
 /// After batches that were all `wait`.
 pub(crate) fn only_waited(turns: usize) -> String {
-    format!("NOTE: you have only waited for {turns} turns in a row. Waiting changes nothing. If the goal is met, call done now; otherwise act.")
+    format!("You have waited for {turns} turns. Check whether the goal is met before waiting again.")
 }
 
 /// How many times an invalid `done` may be refused before the task
@@ -3369,6 +3382,12 @@ pub(crate) const DONE_REFUSALS: usize = 2;
 pub(crate) enum Completion {
     Failed,
     Finished(Vec<(usize, String)>),
+}
+
+/// A file-only task can be verified from tool results. After any computer
+/// action, a later view is still required even if the task also used files.
+fn task_done(args: &Value, shown: &[usize], acted: usize, file_result: bool) -> Result<Completion, String> {
+    check_done(args, (acted > 0 || !file_result).then_some((shown, acted)))
 }
 
 /// `screen`: the looks that showed the screen, and the last turn that acted on
@@ -4139,7 +4158,7 @@ pub(crate) mod tests {
     #[test]
     fn steps_have_a_branch_per_shape_with_every_key_required() {
         for screen in [false, true] {
-            let t = tools(screen);
+            let t = tools(screen, false);
             let mut expected = vec!["click", "double_click", "right_click", "hover", "drag", "scroll", "type_text", "key", "menu", "open_app"];
             if screen {
                 expected.push("display");
@@ -4231,6 +4250,10 @@ pub(crate) mod tests {
             assert!(check(args).is_err());
         }
         assert!(matches!(check(json!({"success":false,"summary":"Unavailable"})), Ok(Completion::Failed)));
+        let files = json!({"success":true,"summary":"Verified the output file."});
+        assert!(task_done(&files, &[1, 2], 0, true).is_ok());
+        assert!(task_done(&files, &[1, 2], 0, false).is_err());
+        assert!(task_done(&files, &[1, 2], 1, true).is_err());
         let ok = json!({"success":true,"summary":"Done","evidence":[{"look":"Look 2","shows":"after"}]});
         assert!(matches!(check(ok), Ok(Completion::Finished(_))));
     }

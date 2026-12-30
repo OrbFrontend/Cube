@@ -94,7 +94,6 @@
 //! wake, command or agent brings the model back. A `wake` in 0 minutes cancels
 //! the one that is set.
 
-use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::PathBuf;
@@ -1680,30 +1679,26 @@ pub fn clock_at(at: Instant) -> String {
 
 /// Always-on decisions use the current view and message history. The tool
 /// schemas supply the action names, arguments and limits; the prompt names
-/// only the tools that are on (`on`, as `tools` takes it). A character comes
+/// only the tools that are on (`on`, as `tools` takes it), and with `computer`
+/// off says nothing of the screen. A character comes
 /// last: how to write to the user, after all that says what to do.
 fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> String {
     let has = |t: &str| on.contains(&t);
     let mut lines = vec![format!("You are Cube on the user's {}.", crate::os::COMPUTER)];
     if has("computer") {
         lines.push(match scope {
-            Scope::Displays => format!("Work on the display shown. Click another app only to reach a requested target. Keys, typing and menus go to the front app, which changes on click. While Cube's terminal or a connected app is in front they are refused: click the app you want first. {}", agent::display_view()),
-            Scope::Auto => "Work in the front window. Use window to switch to a listed window, even in a chat without a screenshot. You'll see it on the next look.".into(),
-            Scope::Window => "Stay in the front window. Never switch apps.".into(),
+            Scope::Displays => format!("Work on the display shown. Click another app only to reach a requested target. Keys, typing and menus go to the front app. If Cube is in front, click the target app first. {}", agent::display_view()),
+            Scope::Auto => "Work in the front window. Use window to switch to a listed one.".into(),
+            Scope::Window => "Work within the window shown.".into(),
         });
-        lines.push("You see the screen only from your call of computer until you use another tool. Take it only when the task needs it: the user's other work is private.".into());
-        if scope == Scope::Window {
-            lines.push("You are also shown, once, the first window the user goes to after writing: “this” or “these files” may mean what is in it.".into());
-        }
+        lines.push("Use the screen only when the task needs it. The user's other work is private.".into());
     }
-    lines.push("Read FROM THE USER first. Follow earlier requests until changed. Answer and act on each event once.".into());
     if has(TELL) {
-        lines.push(format!("{} {}", agent::RULES, calls::rule(on)));
-        lines.push("Use tell for everything you write to the user: answers, requested findings, blockers. It hands the turn to them, so finish the work first.".into());
+        lines.push("Call a tool each turn. Use tell alone for a final answer or blocker. For a progress update, put tell before your other calls.".into());
     } else {
-        lines.push(format!("Each look, call a tool or reply in words. The user reads all you write outside tools. {}", calls::rule(on)));
-        lines.push("To say something and keep working, write it beside your next calls. Words alone hand the turn to the user: reply that way once the work is done or blocked. A result or timer you wait for still brings you back.".into());
+        lines.push("The user sees your text. Write alongside calls for progress, or reply in words alone when done or blocked.".into());
     }
+    lines.push(calls::rule(on));
     if has("ask") {
         lines.push(agent::ASK.into());
     }
@@ -1713,8 +1708,8 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
     if has("idle") {
         lines.push("Use idle to wait for an event, or when a look needs neither words nor action.".into());
         if has("computer") {
-let words = if has(TELL) { "" } else { ", reply in words alone" };
-            lines.push(format!("To wait for something on screen, call idle with watch true: you then see the window again whenever it changes, until you use another tool{words} or the user writes. To report something and keep watching, write it beside idle with watch true."));
+            let report = if has(TELL) { "put tell before idle" } else { "write alongside idle" };
+            lines.push(format!("Use idle with watch true to see changes until the user writes. To report and keep watching, {report} with watch true. Use watch false to stop."));
         }
     }
     let waking: Vec<_> = ["idle", "computer"].into_iter().filter(|t| has(t)).collect();
@@ -1722,15 +1717,17 @@ let words = if has(TELL) { "" } else { ", reply in words alone" };
         lines.push(subagent::PROMPT.into());
     }
     if !waking.is_empty() {
-        lines.push(format!("On {}, you can set wake to check later even if the screen stays still. A new wake replaces the previous one, and minutes 0 cancels it. Cancel a wake once its purpose is met.", waking.join(" or ")));
+        lines.push(format!("Set wake on {} for one reminder. It replaces any previous wake. Cancel with minutes 0 when no longer needed.", waking.join(" or ")));
     }
     if let Some(Character { name, persona, expressions }) = character {
         lines.push(format!("\nSpeak to the user as {name}. This character affects only your wording. The rules above still determine what to do and when to speak.\n\n{name}:\n{persona}"));
         if !expressions.is_empty() {
             let faces = expressions.iter().map(|e| format!("[{e}]")).collect::<Vec<_>>().join(" ");
-            lines.push(format!("\nStart each message to the user with {name}'s face while saying it, one of: {faces}"));
+            let ask = if has("ask") { " For ask, use only the expression field for the face." } else { "" };
+            lines.push(format!("Start each reply with one face from {faces}.{ask}"));
         }
     }
+    lines.retain(|s| !s.is_empty());
     lines.join("\n")
 }
 
@@ -1764,15 +1761,22 @@ fn words(call: &cube_llm::ToolCall) -> Option<String> {
 /// `work` is the shell's folder for temporary files, `access` what it may do.
 fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access) -> Value {
     let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name) && *name != subagent::TOOL).map(|&(name, _)| match name {
-        "computer" => agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto)),
+        "computer" => {
+            let mut tool = agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto));
+            let p = &mut tool["function"]["parameters"]["properties"];
+            p["note"]["description"] = json!("What you need to see or what you are doing.");
+            p["steps"]["minItems"] = json!(0);
+            p["steps"]["description"] = json!("Use [] to request a view without acting.");
+            tool
+        }
         "ask" => agent::ask_tool(),
         "idle" => json!({"type":"function","function":{"name":"idle","description":"Wait without acting.",
             "parameters":{"type":"object","required":["note"],"properties":{"note":{"type":"string","description":"One brief observation."}}}}}),
-        crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work, access),
+        crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work, access, on.contains(&"computer")),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
     if on.contains(&TELL) {
-        out.push(json!({"type":"function","function":{"name":TELL,"description":"Write to the user and hand them the turn.",
+        out.push(json!({"type":"function","function":{"name":TELL,"description":"Write to the user. Only a standalone tell hands them the turn.",
             "parameters":{"type":"object","required":["message"],"properties":{"message":{"type":"string","minLength":1}}}}}));
     }
     if on.contains(&crate::tools::NAME) {
@@ -2066,10 +2070,6 @@ struct Engine<'a> {
     link: &'a Link,
     ctx: Ctx,
     client: Client,
-    /// The system prompt and tools of the last look this model answered. A
-    /// summary sends them as they were, also if the settings changed since:
-    /// it reads the conversation from the prompt cache, which they begin.
-    sent: Option<(String, Value)>,
     /// Paused, as far as the engine has caught up with `link.pause`.
     paused: bool,
     /// Since when, and how (clock time, how).
@@ -2173,7 +2173,7 @@ struct Engine<'a> {
     target_win: Option<u32>,
     /// A run waiting for its look.
     run: Option<Run>,
-    /// What it is for, for an agent that has the computer then.
+    /// Short reason for the local computer ownership display.
     run_why: String,
     /// Agents have had the computer since then: their names.
     lent: Option<(String, Vec<String>)>,
@@ -2187,8 +2187,8 @@ struct Engine<'a> {
     show_next: bool,
     /// Who Cube wrote to the user as in the last model call.
     character: Option<Character>,
-    /// The model replied to you, and no next message was suggested since.
-    replied: bool,
+    /// Visible reply, without character tags, awaiting a possible suggestion.
+    replied: Option<String>,
     /// One was, since the model last did anything: this ends the call that
     /// writes it.
     suggesting: Option<Arc<AtomicBool>>,
@@ -2310,7 +2310,7 @@ impl Wake {
     /// What the model reads once it is due.
     fn says(&self) -> String {
         let late = if self.late { "came due while Cube was closed, so it is late" } else { "is due" };
-        format!("Your wake for {} {late}: {}", self.at(), self.check)
+        format!("Your wake for {} {late}: {}", self.at(), self.check.replace('\n', "\n  "))
     }
 
     /// `due` as a clock time, as the model and the TUI see it.
@@ -2401,7 +2401,6 @@ impl<'a> Engine<'a> {
             link,
             ctx,
             client,
-            sent: None,
             paused: false,
             paused_at: None,
             quit: false,
@@ -2456,7 +2455,7 @@ impl<'a> Engine<'a> {
             place: None,
             left: false,
             character: None,
-            replied: false,
+            replied: None,
             suggesting: None,
         }
     }
@@ -2606,7 +2605,7 @@ impl Engine<'_> {
         if !cfg.same_endpoint(&self.cfg) {
             // A new endpoint or key: what was learned about the old one goes.
             self.client = self.link.client(&cfg);
-            self.sent = None;
+            self.drop_suggestion();
             self.warned_cost = false;
             // Looks that failed on the old endpoint or key say nothing about this one.
             self.failed_looks = 0;
@@ -2614,7 +2613,7 @@ impl Engine<'_> {
             self.link.log(Kind::Info, format!("endpoint: {}, model: {}", self.client.endpoint, self.client.model));
         } else if cfg.model() != self.client.model {
             self.failed_looks = 0;
-            self.sent = None;
+            self.drop_suggestion();
             self.client.model = cfg.model();
             self.link.shared.lock().model = self.client.model.clone();
         }
@@ -2651,11 +2650,16 @@ impl Engine<'_> {
             self.stop_job("the user turned the shell off");
         }
         // The project's instructions come and go with the shell.
-        if cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) {
+        if cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || !cfg.same_access(&self.cfg) || cfg.rules() != self.cfg.rules() {
             self.project = None;
             self.set_head();
         }
+        self.transcript.hide_views(if cfg.tool_on("computer") { &[] } else { &["computer"] });
+        if !cfg.tool_on("idle") && self.sight == Sight::Watching {
+            self.set_sight(Sight::Off);
+        }
         if !cfg.tool_on("computer") {
+            self.ran_at = None;
             self.set_sight(Sight::Off);
         }
         if cfg.tools != self.cfg.tools {
@@ -2717,8 +2721,8 @@ impl Engine<'_> {
         self.inbox.push((at, text));
         self.reopen();
         // Each message starts without the screen.
-        if self.sight == Sight::Watching {
-            self.transcript.note_next("You stopped watching the screen as the user wrote. Call idle with watch to go on.");
+        if self.sight == Sight::Watching && self.cfg.tool_on("idle") {
+            self.transcript.note_next("The new message stopped your watch. Resume it only if still needed.");
         }
         self.set_sight(Sight::Off);
         self.show_next = true;
@@ -2756,7 +2760,7 @@ impl Engine<'_> {
     /// Run: take in what you wrote, if anything, then bring back the app
     /// you were in and look (`Run`). Asked at `at`.
     fn go(&mut self, text: Option<String>, at: Instant, images: Vec<Pasted>) {
-        self.run_why = text.clone().unwrap_or_else(|| "the user asked for it now".into());
+        self.run_why = "the user asked for it now".into();
         match text {
             Some(t) => self.hear(t, clock::ms_at(at), images),
             None => {
@@ -2869,7 +2873,7 @@ impl Engine<'_> {
             }
             Some(c) => {
                 let on = self.tools_on();
-                let wait = if on.contains(&"idle") { "idle with a wake, or wait longer in one command" } else { "wait longer in one command" };
+                let wait = if on.contains(&"idle") { "use idle with a wake" } else if on.contains(&crate::tools::NAME) { "wait longer in one command" } else { "report what is pending" };
                 let stuck = if on.contains(&"ask") { ", or use ask if you need the user" } else { "" };
                 self.transcript.note(agent::in_circles(c, wait, stuck));
             }
@@ -3073,6 +3077,7 @@ impl Engine<'_> {
         self.woke = None;
         self.drop_suggestion();
         self.transcript = transcript;
+        self.transcript.hide_views(if self.cfg.tool_on("computer") { &[] } else { &["computer"] });
         self.transcript.keep_changes();
         self.refit = !self.transcript.is_empty();
         // Read again: the files may have changed since.
@@ -3164,7 +3169,7 @@ impl Engine<'_> {
     /// only shown, never sent by itself, and the conversation doesn't have it.
     /// What you do meanwhile comes first; a call that fails is just no suggestion.
     fn suggest(&mut self) {
-        if !self.replied {
+        if self.replied.is_none() {
             return;
         }
         let due = !self.inbox.is_empty() || self.unread_result || self.follow_up || self.after_batch.is_some() || self.woke.is_some() || self.run.is_some();
@@ -3173,19 +3178,18 @@ impl Engine<'_> {
         if due || waits || self.paused || self.link.pause.is_on() || self.link.wrote() {
             return;
         }
-        self.replied = false;
+        let Some(reply) = self.replied.take() else { return };
         if !self.cfg.suggest || !self.link.shared.lock().suggests || self.over_budget() || self.link.holds.on(&self.client) {
             return;
         }
-        // As the reply was asked for, or the prompt cache doesn't hold.
-        let Some((system, tools)) = &self.sent else { return };
-        let (messages, tools) = (self.transcript.suggest(&self.client, system), tools.clone());
+        let Some(user) = self.heard.last().map(|(_, _, m)| m).or_else(|| self.earlier.last().map(|(_, m)| m)) else { return };
+        let messages = cube_llm::transcript::suggestion(&self.client, user, &reply);
         let stop = Arc::new(AtomicBool::new(false));
         self.suggesting = Some(stop.clone());
         let halt = stop.clone();
         let client = self.client.beside(move || halt.load(Ordering::SeqCst));
         let (shared, agents) = (self.link.shared.clone(), self.link.agents.clone());
-        std::thread::spawn(move || match client.prose(Piece::Message, &messages, &tools) {
+        std::thread::spawn(move || match client.prose(Piece::Message, &messages) {
             Ok(p) => {
                 agents.spent(p.cost);
                 let text = suggestion(&p.text);
@@ -3203,7 +3207,7 @@ impl Engine<'_> {
     /// The conversation went on: what was suggested, or is being written, is
     /// from before.
     fn drop_suggestion(&mut self) {
-        self.replied = false;
+        self.replied = None;
         if let Some(stop) = self.suggesting.take() {
             stop.store(true, Ordering::SeqCst);
         }
@@ -3232,8 +3236,8 @@ impl Engine<'_> {
     fn compact(&mut self) {
         // Spent: the oldest turns keep a line each instead.
         let spent = self.over_budget();
-        let done = self.summarize(|t, client, system, write| {
-            t.compact(client, system, &mut |m| if spent { Err("Hourly model budget reached.".into()) } else { write(m) })
+        let done = self.summarize(|t, client, write| {
+            t.compact(client, &mut |m| if spent { Err("Hourly model budget reached.".into()) } else { write(m) })
         });
         match done.note {
             Some(note) => {
@@ -3264,7 +3268,7 @@ impl Engine<'_> {
             self.transcript.fit(&self.client, listed);
         }
         let before = self.transcript.tokens();
-        let done = self.summarize(|t, client, system, write| t.compact_now(client, system, focus, write));
+        let done = self.summarize(|t, client, write| t.compact_now(client, focus, write));
         match done {
             Ok(done) => {
                 self.retired(&done.looks);
@@ -3279,27 +3283,21 @@ impl Engine<'_> {
         self.link.set_state(shown);
     }
 
-    /// Shorten the conversation with `how`, which has the model write the
-    /// summary with what it is given: the system prompt and a model call.
-    fn summarize<T>(&mut self, how: impl FnOnce(&mut Transcript, &Client, &str, &mut Write) -> T) -> T {
-        // Nothing sent yet: what the next look will send.
-        let (sent, new) = (self.sent.take(), OnceCell::new());
-        let (system, tools) = sent.as_ref().unwrap_or_else(|| new.get_or_init(|| self.wording()));
+    /// Account for the summary even if it turns out too long to use.
+    fn summarize<T>(&mut self, how: impl FnOnce(&mut Transcript, &Client, &mut Write) -> T) -> T {
         let (client, agents) = (&self.client, &self.link.agents);
-        let done = how(&mut self.transcript, client, system, &mut |m| {
-            let p = client.prose(Piece::Summary, m, tools)?;
-            // Also for a summary that can't be used.
+        how(&mut self.transcript, client, &mut |m| {
+            let p = client.prose(Piece::Summary, m)?;
             agents.spent(p.cost);
             Ok(p.text)
-        });
-        self.sent = sent;
-        done
+        })
     }
 
     /// The system prompt and tools, by the settings as they are.
-    fn wording(&self) -> (String, Value) {
-        let (on, scope, who) = (self.tools_on(), self.scope(), self.character.as_ref());
-        (system_prompt(&on, scope, who), tools(&on, scope, who, &self.work, &self.ctx.opts.code.as_ref().map(|t| t.access.clone()).unwrap_or_default()))
+    fn wording(&self, on: &[&str]) -> (String, Value) {
+        let (scope, who) = (self.scope(), self.character.as_ref());
+        let access = self.ctx.opts.code.as_ref().map(|t| t.access.clone()).unwrap_or_default();
+        (system_prompt(on, scope, who), tools(on, scope, who, &self.work, &access))
     }
 
     /// The turns of these looks are in the summary now: keep what the user
@@ -3437,6 +3435,12 @@ impl Engine<'_> {
         }
         if self.no_desktop {
             on.retain(|t| *t != "computer");
+        }
+        if on.contains(&subagent::TOOL) && !self.link.agents.has_agents()
+            && (!(on.contains(&crate::tools::NAME) || on.contains(&"computer") && subagent::on_screen(self.scope()))
+                || self.cfg.not_ready_of(Role::Agents).is_some())
+        {
+            on.retain(|t| *t != subagent::TOOL);
         }
         if !on.is_empty() && self.client.options.must_call() {
             on.push(TELL);
@@ -3740,7 +3744,7 @@ impl Engine<'_> {
             self.until = Some(format!("{} {}", w.why, w.then));
             return Err(w.why);
         }
-        if let Some((name, why)) = self.link.agents.on_screen() {
+        if let Some((name, _)) = self.link.agents.on_screen() {
             let since = clock();
             let lent = self.lent.get_or_insert_with(|| (since, vec![]));
             if !lent.1.contains(&name) {
@@ -3750,8 +3754,7 @@ impl Engine<'_> {
             if !self.inbox.is_empty() {
                 self.settle_in();
             }
-            let why = if why.is_empty() { String::new() } else { format!(": {why}") };
-            return Err(format!("{LENT}{name} is using the computer{why}"));
+            return Err(format!("{LENT}{name} is using the computer"));
         }
         if let Some((since, names)) = self.lent.take() {
             // The windows it left in front are no move of yours.
@@ -4244,13 +4247,10 @@ impl Engine<'_> {
         self.link.set_state(State::Thinking);
         let said = self.unread();
         let on = self.tools_on();
-        let mut windows = None;
-        if self.scope() == Scope::Auto && on.contains(&"computer") && !why.starts_with(LENT) && why != AWAY {
-            self.ctx.hidden = self.own_pids();
-            windows = Some(self.ctx.app_list()).filter(|l| !l.is_empty());
-        }
         let woke = self.woke.as_ref().map(Wake::says);
-        let mut look = chat_look(&said, woke.as_deref(), why, &on, windows.as_deref());
+        // Suppress desktop status and navigation when the tool is off.
+        let why = self.cfg.tool_on("computer").then_some(why);
+        let mut look = chat_look(&said, woke.as_deref(), why, &on, self.scope() == Scope::Auto);
         if self.shows_next() {
             look.text.push_str(SHOWN_NEXT);
         }
@@ -4286,7 +4286,8 @@ impl Engine<'_> {
     /// the model in use, which may hold less than the one before.
     fn catch_up(&mut self) {
         if let Some(at) = self.closed.take() {
-            self.transcript.note_next(format!("Cube was closed on {} and this conversation resumed on {}. Windows and what is on screen may have changed.", clock::stamp(at), clock::stamp(now_ms())));
+            let screen = if self.cfg.tool_on("computer") { " Windows and what is on screen may have changed." } else { "" };
+            self.transcript.note_next(format!("Cube was closed on {} and this conversation resumed on {}.{screen}", clock::stamp(at), clock::stamp(now_ms())));
         }
         if std::mem::take(&mut self.refit) {
             let listed = self.client.context_tokens();
@@ -4391,13 +4392,16 @@ impl Engine<'_> {
         if let Some((at, _)) = &self.job {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
-        if self.tools_on().contains(&subagent::TOOL) {
+        let on = self.tools_on();
+        if on.contains(&subagent::TOOL) {
             look.text.push_str(&self.link.agents.roster(None));
         }
         let attached = self.bring(&mut look, &said);
         self.meet_character();
-        let (system, tools) = self.wording();
-        self.ctx.note_zoom_exit(&mut self.transcript);
+        let (system, tools) = self.wording(&on);
+        if on.contains(&"computer") {
+            self.ctx.note_zoom_exit(&mut self.transcript);
+        }
         // Another agent is finding out whether the provider is back.
         let Some(leave) = self.link.holds.go(&self.client, Instant::now()) else {
             self.relook_view(view);
@@ -4421,9 +4425,6 @@ impl Engine<'_> {
             self.link.shared.lock().thinking = Thinking::default();
         } else {
             self.link.shared.lock().end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
-        }
-        if result.is_ok() {
-            self.sent = Some((system, tools));
         }
         let timing = match &shot {
             Some(s) if look.jpeg.is_some() => {
@@ -4517,7 +4518,7 @@ impl Engine<'_> {
         }
         if let Some(said) = &words {
             let (face, text) = self.character.as_ref().map_or((None, said.as_str()), |c| c.face(said));
-            self.replied = !acts;
+            self.replied = (!acts).then(|| text.to_string());
             self.link.tell(text, face);
             if !acts && self.notify(Notice::Reply) {
                 session::notify("Cube", text);
@@ -4694,6 +4695,10 @@ impl Engine<'_> {
                 self.put_question(q, expression, view);
             }
             "computer" if shot.is_none() => self.act_from_chat(turn, args, view),
+            "computer" if args["steps"].as_array().is_some_and(Vec::is_empty) => {
+                self.transcript.note("Requested a fresh view.");
+                self.relook();
+            }
             "computer" => {
                 if !note.is_empty() {
                     self.link.log(Kind::Look, line());
@@ -5029,7 +5034,8 @@ impl Engine<'_> {
         self.changes.add(ran.effect.clone(), Changes::NEXT);
         let lines = agent::shell_lines(&self.ctx.opts.guard, summary, ran, self.ctx.opts.code.as_mut());
         self.told_folder(Changes::NEXT);
-        self.transcript.note_next(format!("The shell command from {at} has ended. {}", lines.join("\n")));
+        let output = lines.join("\n").replace('\n', "\n  ");
+        self.transcript.note_next(format!("The shell command from {at} has ended. Output and status:\n  {output}"));
         self.unread_result = true;
         self.save();
     }
@@ -5040,6 +5046,7 @@ impl Engine<'_> {
     /// there, unless you're typing or moved to another window. In Displays it
     /// looks at the display as it is.
     fn act_from_chat(&mut self, turn: usize, args: &Value, view: u32) {
+        let skipped = if args["steps"].as_array().is_some_and(Vec::is_empty) { "" } else { "Steps skipped without a current view. " };
         if self.on_displays() {
             if self.sight == Sight::Off {
                 self.set_sight(Sight::Working);
@@ -5047,17 +5054,27 @@ impl Engine<'_> {
             self.run_why = args["note"].as_str().unwrap_or("").into();
             self.run_on_display();
             self.link.log(Kind::Info, "The model takes the screen, looking at the display");
-            self.transcript.note("Not run: there was no screenshot. You see the display in your next look.");
+            self.transcript.note(format!("{skipped}Your next look shows the display."));
             return;
         }
         let step = &args["steps"][0];
+        if self.ctx.picks_windows() && step["action"] == "window" {
+            self.ctx.hidden = self.own_pids();
+            if step["text"] == "list" {
+                let list = self.ctx.app_list();
+                self.transcript.note(format!("Open windows: {}", if list.is_empty() { "none" } else { &list }));
+                self.unread_result = true;
+                self.circles("computer", args, list, Duration::ZERO);
+                return;
+            }
+        }
         // The window you're in, if it's neither Cube's nor an agent's.
         let front = ax::frontmost_pid().ok().filter(|p| self.own(*p).is_none() && self.link.agents.on_screen().is_none());
         let front = front.and_then(|p| screen::pick_window(p, None, ax::main_window_frame(p))).map(|w| (w.pid, w.id));
         if front.is_some_and(|(pid, id)| pid != UNKNOWN && id != 0) && self.sight == Sight::Off && self.shows_next() {
             // You went there while the model thought: the next check shows it.
             self.link.log(Kind::Info, "The model takes the screen, looking at the window you went to");
-            self.transcript.note("Not run: there was no screenshot. You see the window the user is in now in your next look.");
+            self.transcript.note(format!("{skipped}Your next look shows the current window."));
             self.next_check = Instant::now();
             return;
         }
@@ -5124,11 +5141,11 @@ impl Engine<'_> {
             (None, Some((_, app))) if quiet => {
                 self.run = Some(if front.is_some() { Run::Look } else { Run::Switch(by) });
                 self.link.log(Kind::Info, format!("The model takes the screen, {} {app}", if front.is_some() { "looking at" } else { "switching to" }));
-                self.transcript.note(format!("Not run: there was no screenshot. You see {app} in your next look."));
+                self.transcript.note(format!("{skipped}Your next look shows {app}."));
             }
             _ if front.is_some() => {
                 self.link.log(Kind::Yield, "Held back the model’s computer call until you pause");
-                self.transcript.note("Not run: there was no screenshot, and the user is busy in the front app. Cube looks once they pause.");
+                self.transcript.note(format!("{skipped}Cube looks once the user pauses."));
                 self.relook();
             }
             (chosen, Some((_, app))) => {
@@ -5142,11 +5159,11 @@ impl Engine<'_> {
                 };
                 self.run = Some(Run::WhenStill(by));
                 self.link.log(Kind::Yield, format!("The model takes the screen once you’re still, switching to {name}"));
-                self.transcript.note(format!("Not run yet: the user is busy in Cube's window. Cube brings {name} to the front once they pause, or you see it once they go to it. Any other steps were not run."));
+                self.transcript.note(format!("Cube brings {name} to the front once the user pauses or goes there. No other steps run."));
             }
             _ => {
                 self.link.log(Kind::Yield, "Held back the model’s computer call until you’re back in an app");
-                self.transcript.note("Not run: nothing is done on screen while the user is in Cube's window. Cube looks once the user is back in an app.");
+                self.transcript.note("Cube looks once the user is back in an app. No steps ran.");
             }
         }
     }
@@ -5561,6 +5578,7 @@ pub(crate) fn no_answer(pause: &Pause, request: &str) -> String {
 fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing: &str, caption: &str, frame: &Frame, jpeg: Vec<u8>) -> Look {
     Look {
         zoomed: frame.zoom.is_some(),
+        view_hint: false,
         number: None,
         preface: from_user(said),
         text: format!("Now {}.{} In front: {window}", clock(), woke.map(|w| format!(" {w}.")).unwrap_or_default()),
@@ -5576,7 +5594,8 @@ fn look_of(said: &[(String, String)], woke: Option<&str>, window: &str, listing:
 /// The turn after a shell command that left the view as it was.
 fn same_look_of(others: &str) -> Look {
     Look {
-        text: format!("Now {}. The screen hasn't changed so far since your last screenshot: it and its ids still hold. Go on from the result above.", clock()),
+        view_hint: true,
+        text: format!("Now {}. The last screenshot and its IDs still apply.", clock()),
         detail: others.into(),
         id: agent::look_id(),
         ..Look::default()
@@ -5584,34 +5603,28 @@ fn same_look_of(others: &str) -> Look {
 }
 
 /// A chat: what the user said, if anything (else it is for a command's
-/// result), why there is no screenshot (`why`), what the tools in `on` can do
-/// now, and in Auto window the apps whose `windows` the model can go to.
-fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&str], windows: Option<&str>) -> Look {
-    let works = if on.contains(&crate::tools::NAME) { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
-    let then = if !said.is_empty() {
-        "Answer now if the message calls for it."
-    } else if woke.is_some() {
-        "Do now what needs no screenshot."
-    } else {
-        "Go on from the result above."
-    };
+/// result), why there is no screenshot (`why`; None with `computer` off, when
+/// there never is one), and how to request a view when available.
+fn chat_look(said: &[(String, String)], woke: Option<&str>, why: Option<&str>, on: &[&str], auto: bool) -> Look {
     let news = woke.is_some();
     let woke = woke.map(|w| format!(" {w}.")).unwrap_or_default();
-    let desktop = if why.starts_with(LENT) && on.contains(&"computer") {
-        " Call computer if you need it yourself: you take it from the agent after its batch, and see the screen on your next look."
-    } else if why == AWAY && on.contains(&"computer") {
+    let desktop = if why.is_some_and(|w| w.starts_with(LENT)) && on.contains(&"computer") {
+        " To take over after its batch, call computer with steps []."
+    } else if why == Some(AWAY) && on.contains(&"computer") {
         " You see your window again once the user is back in it or writes."
-    } else if windows.is_some() {
-        " Only if the task needs the screen, call computer: a window step goes to a listed window, others wait until you see it on your next look."
+    } else if auto && on.contains(&"computer") {
+        " To look, call computer with steps [] or one window step. Use window with text list to get app IDs first. Other steps are discarded."
     } else if on.contains(&"computer") {
-        " Only if the task needs the screen, call computer: you see it on your next look, and steps wait until then."
+        " To look, call computer with steps []. Other steps are discarded."
     } else {
         ""
     };
+    let view_hint = why.is_some();
+    let why = why.map(|w| format!(" {w}: no screenshot.")).unwrap_or_default();
     Look {
         preface: from_user(said),
-        text: format!("Now {}.{woke} {why}: no screenshot.{desktop}{works} {then}", clock()),
-        detail: windows.map(|w| format!("Open windows: {w}")).unwrap_or_default(),
+        view_hint,
+        text: format!("Now {}.{woke}{why}{desktop}", clock()),
         id: agent::look_id(),
         news,
         ..Default::default()
@@ -5619,21 +5632,22 @@ fn chat_look(said: &[(String, String)], woke: Option<&str>, why: &str, on: &[&st
 }
 
 /// Added to a chat while the next window you go to will be shown (`Engine::shows_next`).
-const SHOWN_NEXT: &str = " The next window the user goes to is shown to you as soon as they do. If the message is about something you can't see, like “these files”, don't guess what it is or search for it: call computer to see the window they are in or were last in, or wait for the next one.";
+const SHOWN_NEXT: &str = " The next window the user visits may appear once. If “this” is unclear, look before guessing.";
 
 /// Added to the look that comes because you went to a window (`Sight::Shown`).
 fn shown_note(on: &[&str]) -> String {
-    let done = if on.contains(&"idle") { "call idle with watch false" } else { "say so in a few words" };
+    let done = if on.contains(&"idle") { "call idle with watch false" } else if on.contains(&TELL) { "use tell briefly" } else { "say so briefly" };
     format!(" The user went to this window after writing, so it is shown to you once. If what they asked is about it, go on with that now. If it isn't, or it is already done, {done}.")
 }
 
 /// The turn after a shell command while the user is busy in an app: what they
 /// do there is not shown.
 fn busy_look(on: &[&str]) -> Look {
-    let works = if on.contains(&crate::tools::NAME) { format!(" `{}` works now.", crate::tools::NAME) } else { String::new() };
-    let desktop = if on.contains(&"computer") { " Desktop actions must wait until they pause, and earlier ids no longer hold." } else { "" };
+    let view_hint = on.contains(&"computer");
+    let status = if view_hint { " The user is busy. Wait for a fresh view before acting on screen. Earlier IDs expired." } else { "" };
     Look {
-        text: format!("Now {}. The user is busy in the front app: no screenshot.{desktop}{works} Go on from the result above.", clock()),
+        view_hint,
+        text: format!("Now {}.{status}", clock()),
         id: agent::look_id(),
         ..Look::default()
     }
@@ -5655,7 +5669,7 @@ fn suggestion(written: &str) -> Option<String> {
     let line = written.lines().map(str::trim).find(|l| !l.is_empty())?;
     let quoted = [('"', '"'), ('“', '”'), ('\'', '\''), ('`', '`')].iter().find_map(|&(a, b)| line.strip_prefix(a)?.strip_suffix(b));
     let text: String = quoted.unwrap_or(line).trim().chars().filter(|c| !c.is_control()).collect();
-    (!text.is_empty() && !text.starts_with('/') && text.chars().count() <= LONGEST).then_some(text)
+    (!text.is_empty() && text != "NONE" && !text.starts_with('/') && text.chars().count() <= LONGEST).then_some(text)
 }
 
 /// `n` as you read it: 340, 12k.
@@ -5777,7 +5791,7 @@ mod tests {
     /// The model reads what was said, and calls `name`; nothing runs yet.
     fn reads(e: &mut Engine, name: &str) {
         let said = e.unread();
-        let mut look = chat_look(&said, None, TERMINAL_IN_FRONT, &["computer", crate::tools::NAME], None);
+        let mut look = chat_look(&said, None, Some(TERMINAL_IN_FRONT), &["computer", crate::tools::NAME], false);
         let attached = e.bring(&mut look, &said);
         e.log_attached(attached);
         e.inbox.clear();
@@ -5913,7 +5927,7 @@ mod tests {
         assert!(!e.unread_result && texts(&h).last().unwrap() == "On it.");
         let asked = fake.asked();
         let mine = asked.iter().rfind(|r| !asker(r).0).map(fake::told).unwrap();
-        assert!(mine.contains("Agents at work: look-up (thinking, turn 1)."), "{mine}");
+        assert!(mine.contains("Agents at work: look-up (thinking)."), "{mine}");
         e.unread_result = false;
         ready.store(true, Ordering::SeqCst);
         fake::until("the result", || !link.agents.unread().is_empty());
@@ -5921,7 +5935,7 @@ mod tests {
         assert!(e.unread_result && link.agents.unread().is_empty() && link.agents.unfinished().is_none());
         e.chat(TERMINAL_IN_FRONT).unwrap();
         let told = fake::told(fake.asked().last().unwrap());
-        assert!(told.contains("AGENT look-up finished (") && told.contains("found 42") && told.contains("Agents that ended: look-up (finished)."), "{told}");
+        assert!(told.contains("AGENT look-up finished (") && told.contains("found 42") && !told.contains("Agents that ended:"), "{told}");
         assert_eq!(texts(&h).last().unwrap(), "It is 42.");
         assert_eq!(told.matches("FROM THE USER (new):").count(), 1, "only what you wrote is yours");
         e.stop_agents("over", LEAVING);
@@ -6762,7 +6776,7 @@ mod tests {
         let (first, last) = (look_of_text(&h, "watch the log"), look_of_text(&h, "and the mail"));
         let id = h.session().0;
         // Summarized before the engine got to it.
-        let done = e.transcript.compact_now(&e.client, "sys", None, &mut |_| Ok("The log is quiet.".into())).unwrap();
+        let done = e.transcript.compact_now(&e.client, None, &mut |_| Ok("The log is quiet.".into())).unwrap();
         e.retired(&done.looks);
         let before = whole(&mut e);
         h.rewind(first).unwrap();
@@ -6820,7 +6834,7 @@ mod tests {
     fn a_compacted_conversation_keeps_what_you_said() {
         cube!(root, h, link, e, "compacted", Last);
         talked(&h, &mut e);
-        let done = e.transcript.compact_now(&e.client, "sys", None, &mut |_| Ok("The log is quiet.".into())).unwrap();
+        let done = e.transcript.compact_now(&e.client, None, &mut |_| Ok("The log is quiet.".into())).unwrap();
         e.retired(&done.looks);
         assert_eq!((e.earlier.len(), e.heard.len(), h.shared.lock().said.len()), (2, 1, 3));
         reopen!(root, h, link, e);
@@ -7142,20 +7156,132 @@ mod tests {
 
     #[test]
     fn a_chat_has_no_screenshot() {
-        let look = chat_look(&[("12:00:00".into(), "hi".into())], None, TERMINAL_IN_FRONT, &["computer"], None);
+        let look = chat_look(&[("12:00:00".into(), "hi".into())], None, Some(TERMINAL_IN_FRONT), &["computer"], false);
         assert!(look.preface.ends_with("[12:00:00] hi"));
         assert!(look.jpeg.is_none() && look.detail.is_empty() && look.caption.is_empty());
     }
 
     #[test]
     fn the_model_takes_the_screen_itself() {
-        let text = |why, on: &[&str], windows| chat_look(&[], None, why, on, windows).text;
-        for windows in [None, Some("w2 Sheets")] {
-            assert!(text(NO_SCREEN, &["computer"], windows).contains("Only if the task needs the screen, call computer"));
+        let text = |why, on: &[&str], windows| chat_look(&[], None, Some(why), on, windows).text;
+        for windows in [false, true] {
+            assert!(text(NO_SCREEN, &["computer"], windows).contains("call computer with steps []"));
         }
-        assert!(!text(AWAY, &["computer"], None).contains("call computer"));
+        assert!(!text(AWAY, &["computer"], false).contains("call computer"));
         let idle = |on: &[&str]| schemas(on, Scope::Window).to_string().contains("\"watch\"");
         assert!(idle(&["computer", "idle"]) && !idle(&["idle", crate::tools::NAME]), "with computer off there is nothing to watch");
+    }
+
+    #[test]
+    fn guidance_follows_the_available_tools() {
+        let who = Character { name: "Pet".into(), persona: "Concise".into(), expressions: vec!["happy".into()] };
+        for mask in 0..32 {
+            let on: Vec<_> = crate::config::TOOLS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, t)| t.0).collect();
+            let prompt = system_prompt(&on, Scope::Window, Some(&who));
+            let tools = schemas(&on, Scope::Window);
+            let has = |name: &str| tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
+            assert_eq!(has(subagent::START), on.contains(&subagent::TOOL) && on.contains(&crate::tools::NAME));
+            assert_eq!(prompt.contains("idle"), has("idle"));
+            assert_eq!(prompt.contains("expression field"), has("ask"));
+            assert_eq!(prompt.contains("wake"), has("idle") || has("computer"));
+            assert_eq!(prompt.contains("screenshot"), has("computer"));
+            assert_eq!(prompt.contains("shell"), has("shell"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn tell_can_report_and_keep_watching() {
+        let fake = Fake::new(|_| Answer::Calls(vec![(TELL, json!({"message":"Still waiting."})), ("idle", json!({"watch":true,"note":"waiting"}))]));
+        let (root, cfg) = (Temp::new("ambient-watch-tell"), fake.config("m"));
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg, &link);
+        e.client.options.tool_choice = cube_llm::options::ToolChoice::Forced;
+        e.hear("watch it".into(), 1, vec![]);
+        e.chat(NO_SCREEN).unwrap();
+        assert_eq!(e.sight, Sight::Watching);
+        assert_eq!(texts(&h).iter().filter(|s| *s == "Still waiting.").count(), 1);
+        assert!(fake::told(&fake.asked()[0]).contains("put tell before idle"));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_view_request_needs_no_action_and_old_views_stay_out_when_disabled() {
+        let fake = Fake::new(|r| if fake::turn(r) == 0 {
+            Answer::Call("computer", json!({"note":"see the task", "steps":[]}))
+        } else { Answer::Words("ok") });
+        let (root, mut cfg) = (Temp::new("ambient-toggle-view"), fake.config("m"));
+        cfg.scope = Scope::Displays;
+        let (_h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg.clone(), &link);
+        e.hear("first request".into(), 1, vec![]);
+        e.chat(NO_SCREEN).unwrap();
+        let first = &fake.asked()[0];
+        assert_eq!(first["tools"][0]["function"]["parameters"]["properties"]["steps"]["minItems"], 0);
+        assert_eq!(e.run, Some(Run::Look));
+        let look = look_of(&[], None, "private-title", "private-detail", "private-caption", &plain(4, 4, 255), vec![1]);
+        e.call(look, vec![], None, Instant::now()).unwrap();
+        cfg.set_tool("computer", false);
+        e.apply(cfg);
+        e.hear("new request".into(), 2, vec![]);
+        e.chat(NO_SCREEN).unwrap();
+        let sent = fake.asked().last().unwrap().to_string();
+        for s in ["private-title", "private-detail", "private-caption", "image_url", "see the task", "call computer", "screenshot"] {
+            assert!(!sent.contains(s), "exposed {s}");
+        }
+        assert!(sent.contains("first request") && sent.contains("new request"));
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn suggestions_use_only_the_latest_exchange() {
+        let fake = Fake::new(|_| Answer::Words("Follow up"));
+        let (root, mut cfg) = (Temp::new("ambient-suggest"), fake.with_agents());
+        cfg.suggest = true;
+        let (_h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg, &link);
+        link.shared.lock().suggests = true;
+        e.heard = vec![(1, String::new(), "old request".into()), (2, String::new(), "latest request".into())];
+        e.transcript.head = "private project".into();
+        e.replied = Some("visible reply".into());
+        e.suggest();
+        fake::until("draft", || link.shared.lock().suggestion.is_some());
+        let req = &fake.asked()[0];
+        assert_eq!(req["messages"].as_array().unwrap().len(), 2);
+        let body = req.to_string();
+        assert!(body.contains("latest request") && body.contains("visible reply"));
+        for excluded in ["old request", "private project", "computer", "shell", "image_url"] {
+            assert!(!body.contains(excluded), "{excluded}");
+        }
+        assert!(suggestion("NONE").is_none());
+    }
+
+    /// With `computer` off, nothing the model is sent speaks of the screen.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn with_computer_off_the_model_hears_nothing_of_the_screen() {
+        let fake = Fake::new(|_| Answer::Words("hi"));
+        for tools in [&["ask", "idle"][..], &["ask", "idle", subagent::TOOL], &["ask", "idle", crate::tools::NAME, subagent::TOOL]] {
+            for scope in Scope::ALL {
+                let (root, mut cfg) = (Temp::new("ambient-computer-off"), fake.config("m"));
+                cfg.scope = scope;
+                for (name, _) in crate::config::TOOLS {
+                    cfg.set_tool(name, tools.contains(&name));
+                }
+                let (_h, link) = started_with(&cfg, &root, Session::New, false);
+                let mut e = engine_with(cfg, &link);
+                e.closed = Some(1);
+                e.hear("hello".into(), 1, vec![]);
+                e.chat(NO_SCREEN).unwrap();
+                e.woke = Some(Wake { due: 1, check: "the build".into(), late: false });
+                e.chat(TERMINAL_IN_FRONT).unwrap();
+                let sent = fake.asked().last().unwrap().to_string().to_lowercase();
+                assert!(sent.contains("the build") && sent.contains("resumed on"));
+                for word in ["screen", "front app", "in front", "has focus", "`computer`", "call computer", "open windows", "osascript", "applescript"] {
+                    assert!(!sent.contains(word), "{word} with {tools:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -7234,7 +7360,7 @@ mod tests {
         // A summary gets a second try too: without one, only a line per turn is left.
         let fake = Fake::new(|r| if fake::told(r).contains("over and over") { Answer::Words("The user said hi.") } else { Answer::Rambling });
         let client = link.client(&fake.config("m"));
-        let summary = client.prose(cube_llm::Piece::Summary, &[json!({"role": "user", "content": "Sum it up."})], &json!([]));
+        let summary = client.prose(cube_llm::Piece::Summary, &[json!({"role": "user", "content": "Sum it up."})]);
         assert_eq!(summary.unwrap().text, "The user said hi.");
     }
 
@@ -7329,7 +7455,7 @@ mod tests {
         e.hear("hello".into(), 1, vec![]);
         e.chat(TERMINAL_IN_FRONT).unwrap();
         assert!(e.shows_next(), "a chat shows it no window");
-        assert!(fake.asked().last().unwrap().to_string().contains("The next window the user goes to is shown to you"));
+        assert!(fake.asked().last().unwrap().to_string().contains("The next window the user visits may appear once"));
     }
 
     fn said(name: &str, args: Value, text: &str) -> cube_llm::ToolCall {

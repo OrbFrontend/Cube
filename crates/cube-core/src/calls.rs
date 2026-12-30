@@ -39,7 +39,8 @@ pub(crate) enum Not {
 ///   word to the user, after them it would speak of results nobody read.
 pub(crate) fn plan(call: &ToolCall) -> Vec<Option<Not>> {
     let ends = |name: &str| matches!(name, "idle" | "done");
-    let works = call.calls().any(|(name, _)| !ends(name));
+    // A leading tell can report progress while idle keeps watching.
+    let works = call.calls().enumerate().any(|(i, (name, _))| !(ends(name) || i == 0 && name == "tell"));
     let (mut ran, mut told, mut screen) = (false, false, None);
     let broken = [None].into_iter().chain(call.more.iter().map(|m| m.broken.as_ref()));
     let one = |((name, _), broken): ((&str, _), Option<&Broken>)| {
@@ -47,7 +48,7 @@ pub(crate) fn plan(call: &ToolCall) -> Vec<Option<Not>> {
             Some(Broken::CutOff) => return Some(Not::Broken(agent::cut_off(call, name))),
             Some(Broken::Unreadable(why)) => return Some(Not::Broken(format!("Not run: its arguments are not JSON ({why})."))),
             None if screen.is_some() => screen,
-            None if ends(name) && (works || ran) => Some(ALONE),
+            None if ends(name) && (works || ran || (name == "done" && told)) => Some(ALONE),
             None if name == "tell" && (ran || told) => Some(UNREAD),
             None if name == "computer" && ran => {
                 screen = Some(AFTER);
@@ -68,14 +69,23 @@ pub(crate) fn plan(call: &ToolCall) -> Vec<Option<Not>> {
 
 /// The rule, for the system prompt of a model that has the tools `on`.
 pub(crate) fn rule(on: &[&str]) -> String {
-    let alone: Vec<_> = ["computer", "idle", "tell", "done"].into_iter().filter(|t| on.contains(t)).collect();
-    let alone = match &alone[..] {
-        [] => String::new(),
-        [one] => format!(" Call {one} on its own."),
-        [most @ .., last] => format!(" Call {} or {last} on its own.", most.join(", ")),
-    };
-    let command = if on.contains(&crate::tools::NAME) { format!(" What must stop at a failure goes in one {} command.", crate::tools::NAME) } else { String::new() };
-    format!("Calls that don't need each other's results can go in one reply: they run in order, even if one fails.{command}{alone}")
+    let mut lines = vec![];
+    if on.contains(&crate::tools::NAME) || on.contains(&crate::subagent::TOOL) {
+        lines.push("Group independent calls. They run in order even on failure.");
+    }
+    if on.contains(&crate::tools::NAME) {
+        lines.push("Use one shell command for steps that must stop on failure.");
+    }
+    if on.contains(&"computer") {
+        lines.push("Keep all computer steps in one call, separate from other actions.");
+    }
+    if on.contains(&"idle") {
+        lines.push("Don't combine idle with actions.");
+    }
+    if on.contains(&"done") {
+        lines.push("Call done alone.");
+    }
+    lines.join(" ")
 }
 
 /// What the next look says of calls past `cube_llm::MOST_CALLS`.
@@ -115,7 +125,9 @@ mod tests {
             (&["tell", "computer"], vec![None, None]),
             (&["shell", "tell"], vec![None, no(UNREAD)]),
             (&["idle", "tell"], vec![no(ALONE), None]),
-            (&["tell", "idle"], vec![None, no(ALONE)]),
+            (&["tell", "idle"], vec![None, None]),
+            (&["tell", "idle", "shell"], vec![None, no(ALONE), None]),
+            (&["tell", "done"], vec![None, no(ALONE)]),
             (&["tell", "tell"], vec![None, no(UNREAD)]),
         ] {
             assert_eq!(plan(&reply(names)), expected, "{names:?}");

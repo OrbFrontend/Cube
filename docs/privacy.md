@@ -25,7 +25,7 @@ When Cube looks, your chosen model receives a screenshot, text read from it, ava
 | Scope | What the model can see |
 | --- | --- |
 | **Active window** (default) | One app window at a time, including the first one you go to after each message. Background agents have no screen access. |
-| **Auto window** | One window at a time and the titles of all open windows while using the screen. Cube can switch windows. Switching windows yourself stops automatic switching until you write again. |
+| **Auto window** | One window at a time and the titles of other open windows while using the screen. Before looking, Cube or a background agent can request a list of app names and window IDs to choose a window. Switching windows yourself stops automatic switching until you write again. |
 | **Displays** | A full display at a time, starting with the active window’s display. Other apps and notifications on that display can appear too. Cube looks even while its own terminal is in front. On Linux and Windows the terminal is in the picture too, with whatever it shows. |
 
 On some Linux Wayland desktops, sharing a window supplies the whole display. Check the sharing prompt. On GNOME, Auto window behaves like Active window for switching apps.
@@ -39,6 +39,10 @@ This happens once for each message or answer you send, **even if the message has
 Before you switch to a private window, pause Cube with **Esc**, and leave that window before you resume: the look comes then. To prevent these looks, choose another scope or turn off **computer** in **Tools**. On GNOME, **Auto window** makes them too. If the text on screen matches a **Hold** rule, Cube skips this look and tells the model why.
 
 For chat without desktop control, press **Tab**, open **Tools** and turn off **computer**. Leave **shell** off too if you don't want commands accessing files or apps. For file work, see [Work with files only](shell-access.md#work-with-files-only).
+
+While **computer** is off, Cube omits earlier automatic screenshots, window listings and computer calls from new model requests. Switching it back on can make retained views available again. Messages, attachments, summaries and other tool results can still contain information from earlier work. Start a new conversation to leave that history behind.
+
+With **Suggest messages** enabled, Cube sends the latest chat message and the visible reply in a separate request to draft a follow-up. It leaves out the rest of the conversation, attached files, images and tool definitions for desktop and shell actions. You decide whether to send the draft.
 
 **Borrow cursor** is off by default. Enable it if an app ignores clicks or Cube needs to drag something. Cube may move your real pointer when you’re idle. On macOS and Windows, a separate pointer also shows where Cube is aiming.
 

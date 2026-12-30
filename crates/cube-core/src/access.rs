@@ -1420,7 +1420,7 @@ impl Access {
     }
 
     /// `needs` for the tool's schema: only what can be asked for now.
-    pub fn needs_help(&self) -> Option<String> {
+    pub fn needs_help(&self, computer: bool) -> Option<String> {
         let ask = |p| limited(p).is_ok() && self.levels.get(p) == Level::Ask;
         // Where changing them is open, it still takes their names.
         let names = WINDOWS && self.levels.get(Privilege::Write) == Level::Allow && self.levels.get(Privilege::Read) != Level::Allow;
@@ -1429,7 +1429,10 @@ impl Access {
             "everything" => !self.levels.any(Level::Block) && self.levels.any(Level::Ask),
             one => Privilege::ALL.into_iter().any(|p| name(p) == one && ask(p)),
         });
-        let list: Vec<String> = offered.map(|(_, form, what)| format!("{form} ({what})")).collect();
+        let list: Vec<String> = offered.map(|(kind, form, what)| {
+            let what = if *kind == "desktop" && !computer { "local apps and services" } else { what };
+            format!("{form} ({what})")
+        }).collect();
         (!list.is_empty()).then(|| format!("List any extra permissions the command needs. Cube asks the user to approve them together. Use one string per permission, choosing from {}.", list.join(", ")))
     }
 }

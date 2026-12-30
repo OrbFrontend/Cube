@@ -176,7 +176,7 @@ impl Piece {
     /// call a tool, as every other does.
     pub(crate) fn how(self, must_call: bool) -> String {
         if must_call {
-            format!("Call any one tool, and in one of its text arguments write {} followed by the whole {}. The call isn't run, only read.", self.mark(), self.name())
+            format!("Call write with text containing {} followed by the whole {}.", self.mark(), self.name())
         } else {
             "Answer in words. No tool calls: none is run now.".into()
         }
@@ -729,8 +729,8 @@ impl Client {
     /// the cache markers. But for those two only status codes decide; the provider's words go into the error as
     /// they are.
     /// Ok: the answer, its protocol and the bytes sent for it, retries included.
-    /// `prose`: an answer in words, whose time says nothing about a tool call's. It
-    /// changes nothing that is sent.
+    /// Helper requests don't perform actions. A named tool choice from
+    /// settings must not require an action that isn't on their tool list.
     fn request(&self, messages: &[Value], tools: &Value, prose: bool) -> Result<(Value, Protocol, usize), String> {
         let model = self.model.clone();
         if model.is_empty() {
@@ -752,7 +752,19 @@ impl Client {
             let (mut auth, mut auth_retried, mut transient) = (r.auth, false, 0);
             loop {
                 let max_tokens = self.max_tokens(r);
-                let fields = self.fields(r, tools, max_tokens, &refused);
+                let mut fields = self.fields(r, tools, max_tokens, &refused);
+                if prose {
+                    fields.remove("parallel_tool_calls");
+                    if self.options.must_call() {
+                        let choice = match r.protocol {
+                            Protocol::Anthropic => json!({"type":"any"}),
+                            Protocol::OpenAi => json!("required"),
+                        };
+                        fields.insert("tool_choice".into(), choice);
+                    } else {
+                        fields.remove("tool_choice");
+                    }
+                }
                 let body = self.body(r, messages, tools, markers, fields.clone(), &refused)?;
                 let (mut status, text) = self.post(r, auth, body, &mut sent, prose)?;
                 if status < 400 {
@@ -946,14 +958,15 @@ impl Client {
         Ok(ToolCall { sent_bytes: sent, stopped, ..reply })
     }
 
-    /// A summary, or another `piece`, answered in words. It is sent like any look, down to the
-    /// tool choice: some providers drop the prompt cache over a difference,
-    /// and some refuse `none`. So the model can call a tool all the same,
-    /// which isn't run, and is asked once more. Where it has to call one, the
-    /// piece is in the call. An answer cut off at the token limit is
-    /// refused: its end is missing.
-    pub fn prose(&self, piece: Piece, messages: &[Value], tools: &Value) -> Result<Prose, String> {
+    /// Helper requests never expose the operational schemas. When a tool is
+    /// mandatory, the only one collects prose and has no executor.
+    pub fn prose(&self, piece: Piece, messages: &[Value]) -> Result<Prose, String> {
         let must_call = self.options.must_call();
+        let tools = if must_call {
+            json!([{"type":"function","function":{"name":"write","parameters":{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}}}])
+        } else {
+            json!([])
+        };
         let words = |(called, r): &(bool, ToolCall)| match called {
             false => Some(r.text.clone()),
             true if must_call => piece.find(&r.args).map(Into::into),
@@ -961,11 +974,11 @@ impl Client {
         };
         let name = piece.name();
         let circled = |v: &Value| stream::went_in_circles(v).then(|| format!("{} repeated the same passage over and over in the {name}, so it was stopped", self.model));
-        let (mut v, mut protocol, _) = self.request(messages, tools, true)?;
+        let (mut v, mut protocol, _) = self.request(messages, &tools, true)?;
         if circled(&v).is_some() {
             let mut again = messages.to_vec();
             again.push(json!({"role":"user","content":format!("{STRAIGHT_ON} Write the {name} now. {}", piece.how(must_call))}));
-            (v, protocol, _) = self.request(&again, tools, true)?;
+            (v, protocol, _) = self.request(&again, &tools, true)?;
             if let Some(why) = circled(&v) {
                 return Err(why);
             }
@@ -975,7 +988,7 @@ impl Client {
             eprintln!("{} called a tool instead of writing the {name}; asking again.", self.model);
             let mut again = messages.to_vec();
             again.push(json!({"role":"user","content":piece.again(must_call)}));
-            let (v, protocol, _) = self.request(&again, tools, true)?;
+            let (v, protocol, _) = self.request(&again, &tools, true)?;
             if let Some(why) = circled(&v) {
                 return Err(why);
             }
@@ -1663,11 +1676,10 @@ mod tests {
         assert!(!parse(&messages("tool_use"), Protocol::Anthropic).unwrap().1.cut_off);
     }
 
-    /// Whatever a look sends, its summary sends: anything else can cost the
-    /// prompt cache, or be refused.
+    /// A helper request and its retry expose only the prose channel.
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
-    fn a_summary_is_sent_like_a_look() {
+    fn helpers_have_no_action_tools() {
         let said = json!({"choices":[{"message":{"content":"Opened Notes."}}],"content":[{"type":"text","text":"Opened Notes."}]}).to_string();
         let called = |args: Value| {
             let chat = json!([{"message":{"tool_calls":[{"id":"a","function":{"name":"tell","arguments":args.to_string()}}]}}]);
@@ -1688,15 +1700,18 @@ mod tests {
                 c.options = options;
                 c.update("test", |f| f.context = Some(None));
                 c.one_tool_call(&turn(), &tools).unwrap();
-                let p = c.prose(Piece::Summary, &turn(), &tools).unwrap();
+                let p = c.prose(Piece::Summary, &turn()).unwrap();
                 assert_eq!(p.text, "Opened Notes.");
                 let mut seen: Vec<Value> = server.join().unwrap().into_iter().map(|s| s.2).collect();
-                assert_eq!(seen[1], seen[0], "{path}");
+                let schemas = &seen[1]["tools"];
+                assert!(!schemas.to_string().contains("tell"));
+                assert_eq!(schemas.to_string().contains("write"), must_call);
+                assert_eq!(seen[2]["tools"], *schemas);
                 // The second time too, after what is already there.
                 let asked = seen[2]["messages"].as_array_mut().unwrap().pop().unwrap();
                 let first = seen[0]["messages"].as_array().unwrap().last().unwrap().clone();
                 if path.ends_with("completions") {
-                    assert_eq!(seen[2], seen[0]);
+                    assert_eq!(seen[2], seen[1]);
                     assert_eq!(asked["content"], Piece::Summary.again(must_call));
                 } else {
                     // Messages has one user turn there, with both.
@@ -1708,12 +1723,12 @@ mod tests {
         let (mut c, server) = serve("/v1", vec![(200, called(json!({"message":"MESSAGE: Any gaps left?"})))]);
         c.options.tool_choice = options::ToolChoice::Forced;
         let beside = c.beside(|| false);
-        assert_eq!(beside.prose(Piece::Message, &turn(), &tools).unwrap().text, "Any gaps left?");
+        assert_eq!(beside.prose(Piece::Message, &turn()).unwrap().text, "Any gaps left?");
         assert_eq!(server.join().unwrap()[0].2["tool_choice"], "required");
         assert!(c.beside(|| true).is_stopped() && !c.is_stopped());
         // It won't stop calling tools: no summary, rather than a wrong one.
         let (c, server) = serve("/v1", vec![(200, called(json!({}))), (200, called(json!({})))]);
-        let e = c.prose(Piece::Summary, &turn(), &tools).unwrap_err();
+        let e = c.prose(Piece::Summary, &turn()).unwrap_err();
         assert!(e.contains("called a tool instead"), "{e}");
         server.join().unwrap();
     }
