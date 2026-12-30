@@ -153,6 +153,16 @@ pub fn to_global(bounds: Rect, nx: f64, ny: f64) -> (f64, f64) {
     (x, y)
 }
 
+/// The pixel a global point is in, where points are pixels (Windows, X11).
+/// Rounded, the last half pixel of a button would be its neighbour's (opensky
+/// 0d15b3c); cut off, a point left of or above the main display would. The tiny
+/// amount makes up for how numbers are stored: a pixel's own place on the grid
+/// leads back to it.
+pub fn pixel(x: f64, y: f64) -> (i32, i32) {
+    let at = |v: f64| (v + 1e-6).floor() as i32;
+    (at(x), at(y))
+}
+
 /// The inverse of `to_global` for a box: a global-points rect as (x, y, w, h)
 /// on the 0–1000 grid over the window at `bounds`.
 pub fn to_grid(bounds: Rect, r: Rect) -> (f64, f64, f64, f64) {
@@ -546,6 +556,64 @@ fn changed_in(a: &Frame, b: &Frame, (x0, x1): (usize, usize), (y0, y1): (usize, 
     count
 }
 
+/// Whether another row of a list is at a 0–1000 grid point now. With the same
+/// button in every row, one that came or went further up puts the next row's
+/// button there, and right around it nothing looks different (opensky 12c447d).
+/// The sign: the row changed, and it is further up or down now, or what is here
+/// was, with the same thing at the point. A row that was there all along and
+/// only looks the same is no sign, nor is what moves by itself.
+pub fn row_moved(before: &Frame, now: &Frame, (nx, ny): (f64, f64), moving: Option<&Moving>) -> bool {
+    let (w, h) = (before.width, before.height);
+    if (w, h) != (now.width, now.height) {
+        return false;
+    }
+    let at = |n: f64, size: usize| ((n / 1000.0 * size as f64) as usize).min(size - 1);
+    let (cx, cy) = (at(nx, w), at(ny, h));
+    // About a line of text: the middle of a row, however tall it is. More would
+    // take in the rows beside it where they are 24 px apart.
+    let r = (near_reach(before) as usize / 10).max(8);
+    let (top, bottom) = (cy.saturating_sub(r), (cy + r).min(h));
+    let pixel = |f: &Frame, x: usize, y: usize| f.rgba().as_chunks::<4>().0[y * w + x];
+    let (mut changed_here, mut left, mut right) = (0, w, 0);
+    for y in top..bottom {
+        for x in 0..w {
+            if distance(&pixel(before, x, y), &pixel(now, x, y)) > 48 && !moving.is_some_and(|m| m.holds(x, y)) {
+                changed_here += 1;
+                (left, right) = (left.min(x), right.max(x + 1));
+            }
+        }
+    }
+    // Less than a few letters, such as a clock.
+    if changed_here < 8 * r {
+        return false;
+    }
+    let point = (cx.saturating_sub(r), (cx + r).min(w));
+    let area = (point.1 - point.0) * (bottom - top);
+    // How much is written where the row changed. An empty one fits every gap:
+    // text that appeared in it is no move.
+    let content = |f: &Frame| -> usize {
+        let edges = |y| (left + 1..right).filter(|&x| distance(&pixel(f, x - 1, y), &pixel(f, x, y)) > 48).count();
+        Some((top..bottom).map(edges).sum()).filter(|n| n * 4 >= changed_here).unwrap_or(0)
+    };
+    let (then, here) = (content(before), content(now));
+    // How much the row that starts at `y` in `a` differs from the one at `z` in `b`.
+    let differ = |(a, y): (&Frame, usize), (b, z): (&Frame, usize), (x0, x1): (usize, usize)| -> usize {
+        let row = |y: usize| (y * w + x0) * 4..(y * w + x1) * 4;
+        (0..bottom - top).map(|i| changed(&a.rgba()[row(y + i)], &b.rgba()[row(z + i)])).sum()
+    };
+    // This row in `a`, with so much `written`, is the one at `start` in `b` but
+    // for a little, not just more alike than what a highlight made of it.
+    let fits = |a: &Frame, written: usize, b: &Frame, start: usize| {
+        let most = changed_here.min(written) / 4;
+        written > 0
+            && differ((a, top), (b, start), point) * 50 <= area
+            && differ((a, top), (b, start), (left, right)) <= most
+            && differ((before, start), (now, start), (left, right)) > most
+    };
+    let starts = 0..=h - (bottom - top);
+    starts.filter(|s| s.abs_diff(top) >= r).any(|s| fits(before, then, now, s) || fits(now, here, before, s))
+}
+
 /// Where a view moves by itself, such as a game or a video: 16 px blocks
 /// that changed in both of two samples taken with no input, each sample's
 /// blocks grown by one first (lab 55). A change that happened once, such as
@@ -781,6 +849,16 @@ mod tests {
         assert!((x - 250.0).abs() < 1e-9 && (y - 500.0).abs() < 1e-9 && (w - 100.0).abs() < 1e-9 && (h - 100.0).abs() < 1e-9);
         // Clamped to the window.
         assert_eq!(to_global(b, 2000.0, -5.0), (100.0 + 1511.0, 1080.0));
+        // Every pixel's own place leads back to it, and so does its far end,
+        // on a display left of and above the main one too.
+        for b in [Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }, Rect { x: -2560.0, y: -1440.0, w: 2560.0, h: 1440.0 }] {
+            for i in 0..b.h as i32 {
+                for part in [0.0, 0.5, 0.99] {
+                    let (x, y) = to_global(b, (i as f64 + part) / b.w * 1000.0, (i as f64 + part).min(b.h - 1.0) / b.h * 1000.0);
+                    assert_eq!(pixel(x, y), (b.x as i32 + i, b.y as i32 + i), "{part}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -835,5 +913,51 @@ mod tests {
         let resized = a.scaled(50);
         assert_eq!(diff(&a, &resized, Some((0.0, 0.0))).near, Some(1.0));
         assert!(changed_more_than(&a, &resized, 0.25));
+    }
+
+    /// The wrong mail would be deleted.
+    #[test]
+    fn another_row_under_the_same_button_is_noticed() {
+        const ROW: usize = 40;
+        // A list from y 100 on, each row with its own text and the same button
+        // far to the right, beside folders that stay where they are.
+        let list = |rows: &[u32], over: Option<[usize; 4]>| {
+            frame(1200, 800, |x, y| {
+                let ink = |of: u32, y: usize| {
+                    let n = [of, y as u32 / 3, x as u32 / 3].into_iter().fold(7u32, |n, v| (n ^ v).wrapping_mul(0x9e37_79b1).rotate_left(13) ^ n >> 7);
+                    of != 0 && n.wrapping_mul(0x85eb_ca6b) >> 30 == 0
+                };
+                if over.is_some_and(|[ox, oy, w, h]| (ox..ox + w).contains(&x) && (oy..oy + h).contains(&y)) {
+                    return 90;
+                }
+                let line = (12..28).contains(&(y % ROW));
+                let row = y.checked_sub(100).and_then(|y| rows.get(y / ROW)).filter(|_| (12..28).contains(&(y.saturating_sub(100) % ROW)));
+                match x {
+                    20..160 if line && ink(500 + (y / ROW) as u32, y % ROW) => 0,
+                    220..700 if row.is_some_and(|&of| ink(of, (y - 100) % ROW)) => 0,
+                    1100..1130 if row.is_some() => 60,
+                    _ => 255,
+                }
+            })
+        };
+        let seen = list(&[1, 2, 3, 4, 5, 6], None);
+        // The third row's button.
+        let at = (1115.0 / 1200.0 * 1000.0, 200.0 / 800.0 * 1000.0);
+        let moved = |now: &Frame| row_moved(&seen, now, at, None);
+        let new = list(&[9, 1, 2, 3, 4, 5], None);
+        assert!(diff_near(&seen, &new, at) <= 0.02, "right around the button nothing changed");
+        assert!(moved(&new), "one came in above");
+        assert!(moved(&list(&[1, 2, 4, 5, 6], None)), "this one went, the next took its place");
+        assert!(moved(&list(&[2, 3, 4, 5, 6], None)), "one above went");
+        assert!(!moved(&seen));
+        assert!(!moved(&list(&[1, 2, 3, 4, 9, 5], None)), "one came in below");
+        assert!(!moved(&list(&[1, 2, 8, 4, 5, 6], None)), "only what it says changed");
+        let empty = list(&[1, 2, 0, 0, 5, 6], None);
+        assert!(!row_moved(&empty, &list(&[1, 2, 3, 0, 5, 6], None), at, None), "an empty row was filled in");
+        assert!(!moved(&list(&[1, 2, 3, 4, 5, 6], Some([300, 60, 400, 300]))), "a dialog beside it");
+        // A list that never stops: what moves by itself is no sign.
+        let later = list(&[8, 9, 1, 2, 3, 4], None);
+        let m = Moving::between((&seen, &new), (&new, &later)).unwrap();
+        assert!(!row_moved(&seen, &later, at, Some(&m)));
     }
 }

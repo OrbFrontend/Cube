@@ -267,8 +267,8 @@ pub(crate) fn available() -> bool {
 pub(crate) fn motion(x: f64, y: f64) -> Result<(), String> {
     with(|d| {
         let all = d.layout().ok_or("no outputs known")?;
-        let px = (x - all.x).clamp(0.0, all.w - 1.0) as u32;
-        let py = (y - all.y).clamp(0.0, all.h - 1.0) as u32;
+        let (px, py) = cube_frame::pixel((x - all.x).clamp(0.0, all.w - 1.0), (y - all.y).clamp(0.0, all.h - 1.0));
+        let (px, py) = (px as u32, py as u32);
         let t = d.time();
         d.pointer.motion_absolute(t, px, py, all.w as u32, all.h as u32);
         d.pointer.frame();

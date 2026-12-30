@@ -233,7 +233,8 @@ fn fake(kind: u8, detail: u8, x_: i16, y_: i16) -> Result<(), String> {
 }
 
 pub(crate) fn motion(px: f64, py: f64) -> Result<(), String> {
-    fake(xproto::MOTION_NOTIFY_EVENT, 0, px.round() as i16, py.round() as i16)
+    let (x, y) = cube_frame::pixel(px, py);
+    fake(xproto::MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)
 }
 
 /// X button: 1 left, 2 middle, 3 right, 4/5 wheel up/down.

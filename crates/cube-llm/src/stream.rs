@@ -101,7 +101,7 @@ fn join<P: Parts>(body: impl Read, mut parts: P, begun: impl Fn(), thought: impl
         }
         let event: Value = serde_json::from_slice(data).map_err(|e| invalid(format!("unreadable event in the reply: {e}")))?;
         // As the whole answer: it takes the place of what came before.
-        if let Some(e) = event.get("error").filter(|e| !e.is_null()) {
+        if let Some(e) = crate::errors::in_reply(&event) {
             return Ok(json!({"error":e}).to_string());
         }
         if event["type"] != "ping" {
@@ -497,5 +497,11 @@ mod tests {
         assert_eq!(whole(&sse(&events), Protocol::Anthropic), json!({"error":{"type":"overloaded_error","message":"Overloaded"}}));
         let chat = sse(&[json!({"error":{"code":429,"message":"Slow down"},"choices":[{"delta":{"content":""},"finish_reason":"error"}]})]);
         assert_eq!(whole(&chat, Protocol::OpenAi)["error"]["code"], 429);
+        let begun = json!({"choices":[{"delta":{"content":"So"},"finish_reason":null,"error":null}]});
+        let chat = sse(&[begun, json!({"choices":[{"delta":{"content":""},"finish_reason":"error","error":{"code":429,"message":"Slow down"}}]})]);
+        assert_eq!(whole(&chat, Protocol::OpenAi), json!({"error":{"code":429,"message":"Slow down"}}));
+        // Out of credits, not down: a summary waits for them.
+        let status = |e: Value| crate::errors::status(&e);
+        assert_eq!((status(json!({"code":"insufficient_quota"})), status(json!({"code":"402"})), status(json!({"type":"overloaded_error"}))), (429, 402, 502));
     }
 }

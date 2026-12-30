@@ -1409,8 +1409,9 @@ fn control_label(name: &str, key: &str, parent: Option<&str>, duplicate: bool) -
 /// After the screen changed, find the same mark again: same text (or
 /// control name), centre within ~4% of the window of where it was; the
 /// nearest wins. A nameless control (an empty text field) must be in the
-/// same spot. None means it moved or went away.
-fn relocate<'a>(old: &Mark, fresh: &'a [Mark]) -> Option<&'a Mark> {
+/// same spot. In a list that `shifted`, it is further up or down, and only a
+/// name nothing else has will do. None means it moved or went away.
+fn relocate<'a>(old: &Mark, fresh: &'a [Mark], shifted: bool) -> Option<&'a Mark> {
     let want = norm(&old.text);
     let reach = if want.is_empty() { 8.0 } else { 40.0 };
     if want.is_empty() && !old.id.starts_with('a') {
@@ -1421,10 +1422,17 @@ fn relocate<'a>(old: &Mark, fresh: &'a [Mark]) -> Option<&'a Mark> {
         let (x, y) = m.center();
         ((x - ox).powi(2) + (y - oy).powi(2)).sqrt()
     };
+    let within = |m: &Mark| if shifted { (m.center().0 - ox).abs() <= 8.0 && only_one(m, fresh) } else { dist(m) <= reach };
     fresh
         .iter()
-        .filter(|m| m.id.as_bytes()[0] == old.id.as_bytes()[0] && dist(m) <= reach && norm(&m.text) == want)
+        .filter(|m| m.id.as_bytes()[0] == old.id.as_bytes()[0] && norm(&m.text) == want && within(m))
         .min_by(|a, b| dist(a).total_cmp(&dist(b)))
+}
+
+/// Whether nothing else of its kind in `marks` has this mark's name.
+fn only_one(m: &Mark, marks: &[Mark]) -> bool {
+    let name = norm(&m.text);
+    !name.is_empty() && marks.iter().filter(|o| o.id.as_bytes()[0] == m.id.as_bytes()[0] && norm(&o.text) == name).count() == 1
 }
 
 /// Find a mark by id ("t7", "a3"; a bare number means a text id).
@@ -1477,7 +1485,7 @@ const SMALL_CHANGE: &str = "a small change on screen, as a letter or two make";
 const SMALL_ELSEWHERE: &str = "a small change on screen, away from the point";
 const KEEPS_CHANGING: &str = "Can't tell whether it worked: something small on screen keeps changing with no input";
 const CANT_TELL: &str = "Can't tell whether it worked: Cube gets no new picture of this full-screen app";
-const CAME_UP: &str = "ERROR the screen changed at the target while the pointer was on its way, so nothing was done there. Look again";
+const CAME_UP: &str = "ERROR the screen changed at the target before the pointer got there, so nothing was done there. Look again";
 const CURSOR_WAIT_EXPIRED: &str = "Timed out waiting for idle input to borrow the cursor";
 
 /// When to ask a toggle again that doesn't show a click yet.
@@ -2118,11 +2126,13 @@ impl Ctx {
 
     /// Before borrowing the cursor at (gx, gy): wait for the user to be idle,
     /// show the ghost, and make sure the target window is on top there.
-    /// Err is the reason it can't go ahead.
-    fn prepare_borrow(&mut self, points: &[(f64, f64)]) -> Result<(), String> {
+    /// Ok: whether that took a while. Err is the reason it can't go ahead.
+    fn prepare_borrow(&mut self, points: &[(f64, f64)]) -> Result<bool, String> {
+        let start = Instant::now();
         if !input::wait_for_user_idle(1.0, 8.0) {
             return Err(CURSOR_WAIT_EXPIRED.into());
         }
+        let waited = self.human() || start.elapsed() > MOVING_GAP;
         if self.display.is_some() {
             // The model saw the display: whatever is at the point is
             // what it means, unless it is a window Cube must not touch.
@@ -2148,7 +2158,7 @@ impl Ctx {
             }
         }
         if self.display.is_some() {
-            return Ok(());
+            return Ok(waited);
         }
         let id = self.win.id;
         let ours = |&(x, y): &(f64, f64)| screen::topmost_at(x, y).is_some_and(|w| w.id == id);
@@ -2159,7 +2169,7 @@ impl Ctx {
                 return Err("Another window covers the target point".into());
             }
         }
-        Ok(())
+        Ok(waited)
     }
 
     /// Whether the pointer moves as a hand would take it (Borrow cursor: Human-like).
@@ -2179,11 +2189,12 @@ impl Ctx {
         result.map_err(|e| format!("ERROR {e}"))
     }
 
-    /// After a human-like way to the first of `points` (grid), which took most
-    /// of a second: the view as it is now, and whether to leave the action,
-    /// as something came up there. None: there was no such way.
-    fn arrived(&mut self, before: &Frame, points: &[(f64, f64)]) -> Result<Option<(Frame, bool)>, String> {
-        if !self.human() {
+    /// Before acting at `points` (grid), if the pointer `waited` for you to
+    /// stop using it, up to 8 s, or took a human-like way there, most of a
+    /// second: the view as it is now, and whether to leave the action, as
+    /// something came up there or the list moved. None: it did neither.
+    fn arrived(&mut self, before: &Frame, points: &[(f64, f64)], waited: bool) -> Result<Option<(Frame, bool)>, String> {
+        if !waited {
             return Ok(None);
         }
         let switched = self.switched;
@@ -2391,12 +2402,15 @@ impl Ctx {
         } else {
             (Route::Pid(pid), "app-directed pointer event", 1)
         };
-        if route == Route::Global
-            && let Err(why) = self.prepare_borrow(&[(gx, gy)]) {
-                return refused(before, why);
-            }
+        let waited = match route {
+            Route::Global => match self.prepare_borrow(&[(gx, gy)]) {
+                Ok(waited) => waited,
+                Err(why) => return refused(before, why),
+            },
+            _ => false,
+        };
         // A scroll moves whatever is there, and does no harm.
-        let arrived = if route == Route::Global && kind != "scroll" { self.arrived(before, &[(x, y)])? } else { None };
+        let arrived = self.arrived(before, &[(x, y)], waited && kind != "scroll")?;
         if let Some((now, true)) = &arrived {
             return refused(now, CAME_UP);
         }
@@ -2507,10 +2521,11 @@ impl Ctx {
         }
         let ga = screen::to_global(before.bounds, a.0, a.1);
         let gb = screen::to_global(before.bounds, b.0, b.1);
-        if let Err(why) = self.prepare_borrow(&[ga, gb]) {
-            return refused(before, why);
-        }
-        let arrived = self.arrived(before, &[a, b])?;
+        let waited = match self.prepare_borrow(&[ga, gb]) {
+            Ok(waited) => waited,
+            Err(why) => return refused(before, why),
+        };
+        let arrived = self.arrived(before, &[a, b], waited)?;
         if let Some((now, true)) = &arrived {
             return refused(now, CAME_UP);
         }
@@ -3486,7 +3501,12 @@ impl Plan {
             dropped = steps.len() - i - 1;
             steps.truncate(i + 1);
         }
-        let invalid = check_steps(&steps, steps.len() + dropped, ctx).err();
+        // Small models do that. Told it has no steps, they send the same again.
+        let invalid = if args["steps"].is_string() {
+            Some("ERROR steps came as text: nothing done. Send a JSON array of 1 to 6 step objects.".into())
+        } else {
+            check_steps(&steps, steps.len() + dropped, ctx).err()
+        };
         let summary = steps.iter().map(|st| ctx.window_summary(st).unwrap_or_else(|| step_summary(st, marks))).collect();
         Self { steps, dropped, summary, invalid }
     }
@@ -3649,9 +3669,23 @@ impl Aim {
         self.mark.is_none() && redrawn(self.at()) || action == "drag" && self.to_mark.is_none() && redrawn(self.to())
     }
 
-    /// After the screen changed, find the marks again on `frame`. False:
-    /// one moved or went away.
-    fn relocate(&mut self, ctx: &Ctx, frame: &Frame) -> Result<bool, String> {
+    /// Whether the list under a click, or under either end of a drag, moved
+    /// between the look and `now`: another row's button is there.
+    fn row_moved(&self, action: &str, seen: &Frame, now: &Frame, moving: Option<&screen::Moving>) -> bool {
+        let moved = |p| screen::row_moved(seen, now, p, moving);
+        matches!(action, "click" | "double_click" | "right_click" | "drag") && (moved(self.at()) || action == "drag" && moved(self.to()))
+    }
+
+    /// Whether each end has an id with a name of its own among `marks`: then
+    /// it can be found again in another row.
+    fn unmistakable(&self, marks: &[Mark], drag: bool) -> bool {
+        let only = |m: &Option<Mark>| m.as_ref().is_some_and(|m| only_one(m, marks));
+        only(&self.mark) && (!drag || only(&self.to_mark))
+    }
+
+    /// After the screen changed, find the marks again on `frame`; if the list
+    /// `shifted`, only by a name nothing else has. False: one moved or went away.
+    fn relocate(&mut self, ctx: &Ctx, frame: &Frame, shifted: bool) -> Result<bool, String> {
         let ends = [&self.mark, &self.to_mark];
         if ends.iter().all(|m| m.is_none()) {
             return Ok(true);
@@ -3662,7 +3696,7 @@ impl Aim {
         let mut found = true;
         for m in [&mut self.mark, &mut self.to_mark] {
             if let Some(old) = m.as_ref() {
-                match relocate(old, &fresh) {
+                match relocate(old, &fresh, shifted) {
                     Some(n) => *m = Some(Mark { id: old.id.clone(), ..n.clone() }),
                     None => found = false,
                 }
@@ -3829,10 +3863,10 @@ fn redrawn_at(a: &Frame, b: &Frame, p: (f64, f64), moving: Option<&screen::Movin
 }
 
 /// Whether something came up at one of the `points` between `before` and
-/// `now`, and the newest capture. What changed then and again by `later`
+/// `now`, or another row of a list is there, and the newest capture. What changed then and again by `later`
 /// moves by itself (a game, a video) and doesn't count: a dialog comes once.
 fn came_up(before: &Frame, now: Frame, points: &[(f64, f64)], later: impl FnOnce() -> Result<Frame, String>) -> Result<(Frame, bool), String> {
-    let redrawn = |f: &Frame, moving: Option<&screen::Moving>| points.iter().any(|p| redrawn_at(before, f, *p, moving));
+    let redrawn = |f: &Frame, moving: Option<&screen::Moving>| points.iter().any(|p| redrawn_at(before, f, *p, moving) || screen::row_moved(before, f, *p, moving));
     if !redrawn(&now, None) {
         return Ok((now, false));
     }
@@ -3938,6 +3972,18 @@ pub(crate) fn run_batch(
                 break;
             }
         }
+        // In a list, a change further up is enough: it moves the rows. So does
+        // an earlier step, such as deleting one of them.
+        let shifted = aim.row_moved(action, &seen.frame, frame, None)
+            && moving_now(ctx, seen, frame)?.is_none_or(|m| aim.row_moved(action, &seen.frame, frame, Some(&m)));
+        if shifted && !aim.unmistakable(marks, action == "drag") {
+            dead.clear();
+            let desc = aim.describe(st, frame);
+            log.push(format!("{n}. {desc} → SKIPPED: the list moved since you looked, and another row is at this point now; look again"));
+            say!(ctx.console, "turn {turn}.{n}: {desc} → skipped (the list moved)");
+            skip_rest(log);
+            break;
+        }
         // Later steps were aimed at what the model saw, before the earlier
         // ones ran (or waited: a dialog may have come up meanwhile).
         if i > 0
@@ -3952,7 +3998,7 @@ pub(crate) fn run_batch(
             break;
         }
         // Ids refer to the screenshot the model saw. Re-find both ends of a drag.
-        let stale = pointer && moved && !aim.relocate(ctx, frame)?;
+        let stale = pointer && (moved || shifted) && !aim.relocate(ctx, frame, shifted)?;
         let desc = aim.describe(st, frame);
         if stale {
             log.push(format!("{n}. {desc} → SKIPPED: the screen changed and this id is no longer where it was; look again"));
@@ -4427,6 +4473,7 @@ pub(crate) mod tests {
         ctx.ambient = true;
         assert!(check_steps(&[open], 1, &ctx).unwrap_err().contains("unknown action"), "always-on has no open_app");
         assert!(Plan::new(&json!({"steps":[ok, {"action":"key"}]}), &[], &ctx).invalid.is_some());
+        assert!(Plan::new(&json!({"steps":"[{\"action\":\"wait\"}]"}), &[], &ctx).invalid.unwrap().contains("came as text"));
     }
 
     #[test]
@@ -4509,11 +4556,17 @@ pub(crate) mod tests {
         let m = |id: &str, text: &str, x: f64| Mark { id: id.into(), text: text.into(), x, y: 100.0, w: 20.0, h: 10.0 };
         let old = m("a2", "bold", 10.0);
         let fresh = vec![m("a1", "italic", 12.0), m("a5", "bold", 14.0), m("t3", "bold", 11.0), m("a9", "bold", 300.0)];
-        assert_eq!(relocate(&old, &fresh).unwrap().id, "a5", "same kind, same name, nearest");
-        assert!(relocate(&old, &[m("a1", "bold", 200.0)]).is_none(), "moved too far");
-        assert!(relocate(&m("t1", "", 10.0), &fresh).is_none(), "nameless text can't be found again");
+        assert_eq!(relocate(&old, &fresh, false).unwrap().id, "a5", "same kind, same name, nearest");
+        assert!(relocate(&old, &[m("a1", "bold", 200.0)], false).is_none(), "moved too far");
+        assert!(relocate(&m("t1", "", 10.0), &fresh, false).is_none(), "nameless text can't be found again");
         let field = m("a1", "", 10.0);
-        assert_eq!(relocate(&field, &[m("a4", "", 13.0)]).unwrap().id, "a4", "a nameless field in the same spot");
-        assert!(relocate(&field, &[m("a4", "", 30.0)]).is_none(), "but not one elsewhere");
+        assert_eq!(relocate(&field, &[m("a4", "", 13.0)], false).unwrap().id, "a4", "a nameless field in the same spot");
+        assert!(relocate(&field, &[m("a4", "", 30.0)], false).is_none(), "but not one elsewhere");
+        // A list that moved by three rows: the one with this name, never the nearest of two.
+        let row = |id: &str, text: &str, y: f64| Mark { y, ..m(id, text, 900.0) };
+        let (alice, delete) = (row("a2", "Alice > Delete", 200.0), row("a3", "Delete", 200.0));
+        let fresh = [row("a1", "Bob > Delete", 200.0), row("a4", "Alice > Delete", 350.0), row("a5", "Delete", 200.0), row("a6", "Delete", 350.0)];
+        assert_eq!(relocate(&alice, &fresh, true).unwrap().id, "a4");
+        assert!(relocate(&delete, &fresh, true).is_none());
     }
 }

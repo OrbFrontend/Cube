@@ -19,7 +19,7 @@ use std::os::fd::AsFd;
 use std::sync::Mutex;
 
 use crate::ax::Rect;
-pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, Moving, caret_blinked_at, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, only_caret_differs_beside, scroll_shift, to_global, to_grid};
+pub use cube_frame::{Change, WindowInfo, Display, Frame, Zoom, Moving, caret_blinked_at, changed_around, changed_more_than, changed_share, diff, diff_along, diff_near, diff_near_except, differing, display_for, only_caret_differs, only_caret_differs_beside, row_moved, scroll_shift, to_global, to_grid};
 use crate::bus;
 use crate::desk::{Route, Win, route};
 

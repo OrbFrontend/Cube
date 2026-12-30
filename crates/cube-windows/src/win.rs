@@ -163,15 +163,22 @@ pub(crate) fn foreground() -> Option<HWND> {
     (!h.is_invalid()).then_some(h)
 }
 
+/// The taskbar's windows, with those that open for the icons that don't fit on
+/// it, on Windows 10 and 11 (opensky eb57636).
+const TASKBAR: [&str; 4] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"];
+
 pub(crate) fn app_foreground() -> Option<HWND> {
-    foreground().filter(|&h| !matches!(class_of(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"))
+    foreground().filter(|&h| !TASKBAR.contains(&class_of(h).as_str()))
 }
 
 /// Whether the shell itself is in front: the desktop, the taskbar or the
 /// Alt+Tab switcher. They are `explorer.exe`, as File Explorer's windows are.
 pub(crate) fn shell_in_front(pid: i32) -> bool {
-    const SHELL: [&str; 7] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"];
-    foreground().is_some_and(|h| window_pid(h) == pid && SHELL.contains(&class_of(h).as_str()))
+    const SHELL: [&str; 5] = ["Progman", "WorkerW", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"];
+    foreground().is_some_and(|h| {
+        let class = class_of(h);
+        window_pid(h) == pid && (SHELL.contains(&class.as_str()) || TASKBAR.contains(&class.as_str()))
+    })
 }
 
 /// During activation the old window, the taskbar or no window may briefly
@@ -196,7 +203,8 @@ pub(crate) fn wait_foreground(previous: Option<HWND>, target: impl Fn(HWND) -> b
 
 /// The top-level window at a screen point (whatever is on top, any process).
 pub(crate) fn root_at(x: f64, y: f64) -> Option<HWND> {
-    let h = unsafe { WindowFromPoint(POINT { x: x as i32, y: y as i32 }) };
+    let (x, y) = cube_frame::pixel(x, y);
+    let h = unsafe { WindowFromPoint(POINT { x, y }) };
     if h.is_invalid() {
         return None;
     }

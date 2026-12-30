@@ -191,6 +191,9 @@ fn releases(accepted: &[INPUT]) -> Vec<INPUT> {
     held
 }
 
+/// Windows says how much it took, not why it stopped (opensky 284346b).
+const WHO_BLOCKS: &str = "A security program or an app that runs as administrator can cause this";
+
 fn send_keys(inputs: &[INPUT]) -> Result<(), String> {
     let n = send(inputs);
     if n == inputs.len() {
@@ -199,7 +202,7 @@ fn send_keys(inputs: &[INPUT]) -> Result<(), String> {
     for event in releases(&inputs[..n]) {
         send(&[event]);
     }
-    Err(format!("input was blocked: Windows accepted {n} of {} keyboard events", inputs.len()))
+    Err(format!("input was blocked: Windows accepted {n} of {} keyboard events. {WHO_BLOCKS}", inputs.len()))
 }
 
 /// Tap Alt, with a key that means nothing inside it: Alt on its own opens the
@@ -345,7 +348,7 @@ fn release(ups: &[INPUT]) -> Result<(), String> {
     let n = send(ups);
     let refused = ups[n..].iter().filter(|e| send(std::slice::from_ref(*e)) != 1).count();
     if refused > 0 {
-        return Err(format!("input was blocked: Windows refused {refused} of {} key releases, so a key may still read as held", ups.len()));
+        return Err(format!("input was blocked: Windows refused {refused} of {} key releases, so a key may still read as held. {WHO_BLOCKS}", ups.len()));
     }
     Ok(())
 }
@@ -458,10 +461,13 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     wait_modifiers_up()?;
     ensure_front(pid)?;
     let layout = typed_on();
-    let _plain = ImeOff::new(layout);
+    let plain = ImeOff::new(layout);
     for (i, batch) in text_batches(text, layout).iter().enumerate() {
-        if i > 0 && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
-            return Err("another window came to the front; stopped typing partway".into());
+        // Switching it off waits for the app, long enough for another one to
+        // come to the front (opensky 9511dd6).
+        if (i > 0 || plain.is_some()) && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
+            let typed = if i > 0 { "stopped typing partway" } else { "nothing was typed" };
+            return Err(format!("another window came to the front; {typed}"));
         }
         send_keys(batch)?;
         sleep(Duration::from_millis(10));
@@ -492,15 +498,16 @@ fn virtual_desktop() -> (i32, i32, i32, i32) {
 
 /// A pixel as an absolute mouse coordinate. Windows divides the desktop into
 /// 65,536 steps and rounds down, so round up to land on the same pixel (lab 59).
-fn absolute(v: f64, origin: i32, size: i32) -> i32 {
+fn absolute(v: i32, origin: i32, size: i32) -> i32 {
     let size = size.max(1) as i64;
-    let pixel = (v.round() as i64 - origin as i64).clamp(0, size - 1);
+    let pixel = (v as i64 - origin as i64).clamp(0, size - 1);
     ((pixel * 65536 + size - 1) / size) as i32
 }
 
 /// Absolute coordinates over the whole virtual desktop.
 fn normalized(x: f64, y: f64) -> (i32, i32) {
     let (vx, vy, vw, vh) = virtual_desktop();
+    let (x, y) = cube_frame::pixel(x, y);
     (absolute(x, vx, vw), absolute(y, vy, vh))
 }
 
@@ -522,7 +529,7 @@ fn check_point(x: f64, y: f64) -> Result<(), String> {
 
 fn send_mouse(event: INPUT) -> Result<(), String> {
     if send(&[event]) != 1 {
-        return Err("input was blocked: Windows didn't accept the mouse event".into());
+        return Err(format!("input was blocked: Windows didn't accept the mouse event. {WHO_BLOCKS}"));
     }
     Ok(())
 }
@@ -631,7 +638,8 @@ fn target_at(pid: i32, x: f64, y: f64) -> Result<(HWND, POINT, POINT), String> {
         .ok_or("the target app has no window at that point")?;
     let mut h = root;
     loop {
-        let mut screen = POINT { x: x as i32, y: y as i32 };
+        let (px, py) = cube_frame::pixel(x, y);
+        let mut screen = POINT { x: px, y: py };
         let context = unsafe { GetWindowDpiAwarenessContext(h) };
         let _restore;
         if unsafe { GetAwarenessFromDpiAwarenessContext(context) } != DPI_AWARENESS_PER_MONITOR_AWARE {
@@ -771,7 +779,8 @@ pub fn warp(x: f64, y: f64) {
 fn set_position(x: f64, y: f64) -> Result<(), String> {
     // SetCursorPos takes no dwExtraInfo. Keep an outer borrow intact.
     let borrowing = crate::watch::begin_warp();
-    let result = unsafe { SetCursorPos(x.round() as i32, y.round() as i32) };
+    let (x, y) = cube_frame::pixel(x, y);
+    let result = unsafe { SetCursorPos(x, y) };
     crate::watch::set_borrowing(borrowing);
     result.map_err(|e| format!("Windows couldn't position the pointer: {e}"))?;
     mark_our_input();
@@ -952,14 +961,14 @@ mod tests {
         for size in [1, 1280, 1366, 1920, 2560, 3440, 3840, 4480, 7680] {
             for origin in [0, -2560] {
                 for v in 0..size {
-                    let a = absolute((v + origin) as f64, origin, size) as i64;
+                    let a = absolute(v + origin, origin, size) as i64;
                     assert!((0..65536).contains(&a));
                     assert_eq!(a * size as i64 / 65536, v as i64, "{v} of {size}");
                 }
             }
         }
         // Outside the desktop: its edge (`move_to` then sees the miss).
-        assert_eq!(absolute(-5.0, 0, 1920), 0);
-        assert_eq!(absolute(5000.0, 0, 1920), absolute(1919.0, 0, 1920));
+        assert_eq!(absolute(-5, 0, 1920), 0);
+        assert_eq!(absolute(5000, 0, 1920), absolute(1919, 0, 1920));
     }
 }

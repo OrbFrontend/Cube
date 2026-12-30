@@ -1,5 +1,5 @@
 //! A provider's rejection as one sentence for you to read. Only `refused.rs`
-//! decides anything from a provider's words. Ported from Orb's `inference/errors.py`.
+//! decides anything from a provider's words, and `status` from its codes. Ported from Orb's `inference/errors.py`.
 
 use serde_json::Value;
 
@@ -11,6 +11,23 @@ const SENTENCE_LIMIT: usize = 300;
 /// first, then `error.message`, then any short string in it.
 pub fn sentence(text: &str) -> String {
     sentence_at(text, 0)
+}
+
+/// The error a reply holds in place of an answer, or in the middle of one.
+/// Some gateways put it on the choice (opensky 0081803).
+pub(crate) fn in_reply(v: &Value) -> Option<&Value> {
+    [&v["error"], &v["choices"][0]["error"]].into_iter().find(|e| !e.is_null())
+}
+
+/// The HTTP status an error in a reply stands for. Its code can be the number,
+/// also as text, or a word for a limit or used up credits, which are 429 at
+/// OpenAI (opensky b41cae3). 502: it doesn't say.
+pub(crate) fn status(e: &Value) -> u16 {
+    const LIMITS: [&str; 7] = ["rate_limit", "quota", "credit", "billing", "spend_limit", "usage_limit", "slow_down"];
+    let code = &e["code"];
+    let number = code.as_u64().or_else(|| code.as_str()?.trim().parse().ok()).filter(|n| (400..600).contains(n));
+    let limit = |v: &Value| v.as_str().is_some_and(|s| LIMITS.iter().any(|w| s.contains(w)));
+    number.map_or(if limit(code) || limit(&e["type"]) { 429 } else { 502 }, |n| n as u16)
 }
 
 fn sentence_at(text: &str, depth: u8) -> String {

@@ -1053,7 +1053,7 @@ fn element_at(pid: i32, x: f64, y: f64) -> Option<(Element, (f64, f64))> {
 }
 
 fn hit_test(mut el: Element, x: f64, y: f64) -> Element {
-    let (lx, ly) = (x as i32, y as i32);
+    let (lx, ly) = cube_frame::pixel(x, y);
     for _ in 0..40 {
         let hit: Option<Element> = el
             .call::<_, (String, OwnedObjectPath)>(COMPONENT, "GetAccessibleAtPoint", &(lx, ly, COORD_WINDOW))

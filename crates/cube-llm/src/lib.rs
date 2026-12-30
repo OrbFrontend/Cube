@@ -766,14 +766,14 @@ impl Client {
                     }
                 }
                 let body = self.body(r, messages, tools, markers, fields.clone(), &refused)?;
-                let (mut status, text) = self.post(r, auth, body, &mut sent, prose)?;
+                let (mut status, mut text) = self.post(r, auth, body, &mut sent, prose)?;
                 if status < 400 {
                     let Ok(v) = serde_json::from_str::<Value>(&text) else {
                         return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
                     };
                     // OpenRouter can answer 200 with an error object, and any
                     // stream can end in one.
-                    let Some(e) = v.get("error").filter(|e| !e.is_null()) else {
+                    let Some(e) = errors::in_reply(&v) else {
                         self.compare_effort(&fields);
                         self.update(&model, |f| {
                             f.cache_markers_refused |= withdrawn;
@@ -782,7 +782,9 @@ impl Client {
                         });
                         return Ok((v, r.protocol, sent));
                     };
-                    status = e["code"].as_u64().filter(|c| (400..600).contains(c)).unwrap_or(502) as u16;
+                    status = errors::status(e);
+                    // What follows reads it as the body of a refusal.
+                    text = json!({"error":e}).to_string();
                 }
                 if (status == 429 || status >= 500) && transient < 2 {
                     transient += 1;

@@ -623,7 +623,8 @@ fn element_at(u: &Uia, pid: i32, x: f64, y: f64) -> Option<UIElement> {
     if screen::is_protected(pid) {
         return None;
     }
-    let el = u.auto.element_from_point_build_cache(Point::new(x as i32, y as i32), &u.one).ok()?;
+    let (px, py) = cube_frame::pixel(x, y);
+    let el = u.auto.element_from_point_build_cache(Point::new(px, py), &u.one).ok()?;
     (el.get_cached_process_id().ok()? == pid || win::root_at(x, y).is_some_and(|h| win::window_pid(h) == pid)).then_some(el)
 }
 
