@@ -4526,7 +4526,7 @@ impl Engine<'_> {
             }
             // Words alone have no result: that they were read goes without saying.
             if !call.is_words() {
-                self.transcript.note("Your text was shown to the user.");
+                self.transcript.note_shown();
             }
         }
         let took = || format!("({} ms, {})", t0.elapsed().as_millis(), call.usage_note());
@@ -4915,7 +4915,7 @@ impl Engine<'_> {
             }
             return;
         }
-        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, args, &edited);
+        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
         if !edited.declined {
             self.read_result(shot, view);
         }
@@ -6042,11 +6042,11 @@ mod tests {
         takes(&mut e, h.say("go"));
         let file = e.work.join("a");
         std::fs::create_dir_all(&e.work).unwrap();
-        std::fs::write(&file, "1\n").unwrap();
+        std::fs::write(&file, "one two three four five six\n").unwrap();
         let (n, at) = (std::sync::atomic::AtomicUsize::new(0), file.clone());
         let fake = Fake::new(move |_| match n.fetch_add(1, Ordering::SeqCst) {
-            0 => Answer::Writing(EDIT, format!(r#"{{"path":{},"replace":[{{"old":"none","with":""#, json!(at))),
-            1 => Answer::Calls(vec![changes(at.clone(), "1")]),
+            0 => Answer::Writing(EDIT, format!(r#"{{"path":{},"replace":[{{"old":"one two three four five 6","with":""#, json!(at))),
+            1 => Answer::Calls(vec![changes(at.clone(), "one two three four five six")]),
             _ => Answer::Words("ok"),
         });
         e.apply(fake.with_agents());

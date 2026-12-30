@@ -14,7 +14,7 @@
 //! A call that can't work is stopped while the model writes it
 //! (`Tools::doomed`), not once it is whole.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -117,15 +117,20 @@ impl Met {
 /// reading it and writing it nobody else's is lost.
 static WRITING: Mutex<()> = Mutex::new(());
 
-fn read_args(args: &Value) -> Result<(&str, Change), String> {
-    let named = args["path"].as_str().filter(|p| !p.trim().is_empty()).ok_or_else(|| format!("`path` is missing. `{EDIT}` takes `path`, and `replace` or `text`"))?;
+/// What a call has in `replace`, as it is there.
+fn replacements(args: &Value) -> Vec<Value> {
     // Some models write the list as a text.
     let parsed = args["replace"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let edits = match parsed.as_ref().unwrap_or(&args["replace"]) {
+    match parsed.unwrap_or_else(|| args["replace"].clone()) {
         Value::Null => vec![],
-        Value::Array(all) => all.iter().collect(),
+        Value::Array(all) => all,
         one => vec![one],
-    };
+    }
+}
+
+fn read_args(args: &Value) -> Result<(&str, Change), String> {
+    let named = args["path"].as_str().filter(|p| !p.trim().is_empty()).ok_or_else(|| format!("`path` is missing. `{EDIT}` takes `path`, and `replace` or `text`"))?;
+    let edits = replacements(args);
     // Then it would be no text, and an approval couldn't show it.
     if args["text"].as_str().is_some_and(|t| t.contains('\0')) || edits.iter().any(|e| e["with"].as_str().is_some_and(|t| t.contains('\0'))) {
         return Err("a text can't have a zero byte in it".into());
@@ -134,7 +139,7 @@ fn read_args(args: &Value) -> Result<(&str, Change), String> {
         (Value::String(text), true) => Ok((named, Change::Create(text.clone()))),
         (Value::Null, false) => {
             let one = |e: &Value| Some((e["old"].as_str().filter(|o| !o.is_empty())?.to_string(), e["with"].as_str()?.to_string()));
-            let all = edits.into_iter().map(one).collect::<Option<Vec<_>>>().ok_or("each of `replace` takes `old`, the text to replace, and `with`")?;
+            let all = edits.iter().map(one).collect::<Option<Vec<_>>>().ok_or("each of `replace` takes `old`, the text to replace, and `with`")?;
             Ok((named, Change::Replace(all, args["all"].as_bool().unwrap_or(false))))
         }
         (Value::Null, true) => Err("it takes `replace`, or `text` for a new file".into()),
@@ -143,19 +148,48 @@ fn read_args(args: &Value) -> Result<(&str, Change), String> {
     }
 }
 
-/// Whether a call that worked did what one that `failed` was to do: it names
-/// the same file, and replaces no less in it. Fewer replacements may be only
-/// the ones that fit, with the rest still to come.
-pub(crate) fn makes_up_for(args: &Value, failed: &Value) -> bool {
-    let path = |a: &Value| a["path"].as_str().map(|p| p.trim().to_string());
-    // Some models write the list as a text.
-    let count = |a: &Value| match &a["replace"] {
-        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).map_or(1, |all| all.len()),
-        Value::Array(all) => all.len(),
-        Value::Null => 0,
-        _ => 1,
+/// Whether calls that worked `made` what one that `failed` was to: each of its
+/// replacements, as far as it was written, is alike one of theirs in the same
+/// file, or in the text they made that file with. Another change of the file
+/// doesn't count, nor do only some of its replacements: the model is to know
+/// what is still to come.
+pub(crate) fn make_up_for(made: &[Value], failed: &Value) -> bool {
+    let path = |a: &Value| a["path"].as_str().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    let Some(named) = path(failed) else { return false };
+    let made: Vec<_> = made.iter().filter(|a| path(a).as_ref() == Some(&named)).collect();
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let parts = |a: &Value| {
+        let replaced = replacements(a).into_iter().map(|e| (text(&e["old"]), text(&e["with"])));
+        replaced.chain(text(&a["text"]).map(|t| (None, Some(t)))).collect::<Vec<_>>()
     };
-    path(args).is_some_and(|p| Some(p) == path(failed)) && (args["text"].is_string() || count(args) >= count(failed))
+    let mut left: Vec<_> = made.iter().flat_map(|a| parts(a)).collect();
+    // What isn't there can't differ: a call may have ended before its `with`.
+    let fits = |a: &Option<String>, b: &Option<String>| a.as_ref().zip(b.as_ref()).is_none_or(|(a, b)| alike(a, b));
+    !made.is_empty()
+        && parts(failed).iter().all(|(old, with)| {
+            if made.iter().any(|a| a["text"].is_string() && fits(with, &text(&a["text"]))) {
+                return true;
+            }
+            // Each stands for one.
+            let found = left.iter().position(|(o, w)| fits(old, o) && fits(with, w));
+            found.map(|i| left.swap_remove(i)).is_some()
+        })
+}
+
+/// Whether `text` has nearly all words of `part`, which may be misquoted. Of
+/// 438 pairs of different replacements in one file, 5 were alike by this in
+/// both texts; of 45 `old`s with a word wrong, 41 were.
+fn alike(part: &str, text: &str) -> bool {
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let mut there: HashMap<String, usize> = HashMap::new();
+    words(text).into_iter().for_each(|w| *there.entry(w).or_default() += 1);
+    let wanted = words(part);
+    if wanted.is_empty() {
+        let bare = |s: &str| s.split_whitespace().collect::<String>();
+        return bare(text).contains(&bare(part));
+    }
+    let found = wanted.iter().filter(|w| there.get_mut(*w).filter(|n| **n > 0).map(|n| *n -= 1).is_some()).count();
+    found * 5 >= wanted.len() * 4
 }
 
 impl Tools {
@@ -583,15 +617,32 @@ mod tests {
 
     #[test]
     fn a_retry_makes_up_for_no_more_than_it_does() {
-        let call = |path: &str, n: usize| json!({"path": path, "replace": vec![json!({"old": "a", "with": "b"}); n]});
-        let text = |path: &str| json!({"path": path, "text": "a"});
-        assert!(makes_up_for(&call("a", 2), &call("a", 2)) && makes_up_for(&call("a", 3), &json!({"path": "a ", "replace": [{"old": "x"}]})));
-        assert!(!makes_up_for(&call("a", 1), &call("a", 2)) && !makes_up_for(&call("a", 1), &call("b", 1)));
-        assert!(makes_up_for(&call("a", 1), &text("a")), "it was there already");
-        assert!(makes_up_for(&text("a"), &call("a", 2)), "it wasn't there");
-        let written = json!({"path": "a", "replace": call("a", 2)["replace"].to_string()});
-        assert!(!makes_up_for(&call("a", 1), &written) && makes_up_for(&written, &call("a", 2)));
-        assert!(!makes_up_for(&call("a", 1), &json!({})) && !makes_up_for(&json!({}), &json!({})));
+        const START: (&str, &str) = ("fn start(port: u16) {\n    listen(port);", "fn start(port: u16) {\n    listen(port, BACKLOG);");
+        const STOP: (&str, &str) = ("fn stop(&self) {\n    self.server.close();", "fn stop(&self) {\n    self.server.close();\n    self.log.flush();");
+        let call = |path: &str, all: &[(&str, &str)]| json!({"path": path, "replace": all.iter().map(|(old, with)| json!({"old": old, "with": with})).collect::<Vec<_>>()});
+        let both = call("a", &[START, STOP]);
+        let made = |made: &[&Value], failed: &Value| make_up_for(&made.iter().map(|m| (*m).clone()).collect::<Vec<_>>(), failed);
+        assert!(made(&[&both], &both) && made(&[&both], &call("a ", &[STOP])));
+        // One at a time, in any order.
+        let (start, stop) = (call("a", &[START]), call("a", &[STOP]));
+        assert!(made(&[&stop, &start], &both));
+        assert!(!made(&[&start], &both) && !made(&[&start, &start], &both), "the rest is still to come");
+        assert!(!made(&[&stop], &start), "another change of the file");
+        assert!(!made(&[&start], &call("b", &[START])) && !made(&[], &start));
+        // Misquoted, without the lines around it, or stopped before its `with`.
+        assert!(made(&[&start], &call("a", &[("fn start(port: u32) { listen(port);", START.1)])));
+        assert!(made(&[&start], &call("a", &[("listen(port);", "listen(port, BACKLOG);")])));
+        let half = |old: &str| json!({"path": "a", "replace": [{"old": old}]});
+        assert!(made(&[&start], &half("fn start(port: u16)\n{\n  listen(port)")) && !made(&[&start], &half(STOP.0)));
+        // Without a word in it.
+        assert!(made(&[&call("a", &[("})\n}", "}")])], &call("a", &[("}) }", "}")])) && !made(&[&start], &half("])")));
+        // It was there already, or wasn't.
+        let text = |text: Value| json!({"path": "a", "text": text});
+        assert!(made(&[&start], &text(Value::Null)) && !made(&[&start], &text("a file of its own".into())));
+        assert!(made(&[&text(format!("{}\n{}", START.1, STOP.1).into())], &both) && !made(&[&text(START.1.into())], &both));
+        let written = json!({"path": "a", "replace": both["replace"].to_string()});
+        assert!(!made(&[&start], &written) && made(&[&written], &both));
+        assert!(!made(&[&start], &json!({})) && !made(&[&json!({})], &json!({})));
     }
 
     /// What was found before isn't looked for again, and nothing is stopped

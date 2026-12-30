@@ -2831,7 +2831,7 @@ impl Worker {
             self.unapproved(&format!("the change of {}", edited.path));
             return Ok(());
         }
-        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, args, &edited);
+        agent::note_edit(&mut self.transcript, &self.ctx.opts.guard, &edited);
         self.circles(EDIT, args, edited.summary, Duration::ZERO)
     }
 

@@ -9,8 +9,8 @@
 //! few keep them), and past a token limit the oldest turns are retired into a
 //! rolling summary the model writes itself, as Orb's rolling compression does
 //! (`compact`). A third changes only its end: a call that did nothing goes once
-//! the next turn made up for it (`redone`). Reasoning goes back only to the endpoint and model that wrote
-//! it, and not at all when the request options say not to keep it.
+//! others made up for it (`redone`). Reasoning goes back only to the endpoint and
+//! model that wrote it, and not at all when the request options say not to keep it.
 //!
 //! Size is counted in tokens. The provider's count of the last request is
 //! the truth; what changed since (a reply, results, a look, turns retired,
@@ -169,6 +169,9 @@ pub struct Image {
     pub jpeg: Arc<[u8]>,
 }
 
+/// The first result of a reply with words beside its calls (`note_shown`).
+const SHOWN: &str = "Your text was shown to the user.";
+
 /// What the model is shown at one look.
 #[derive(Clone, Debug, Default)]
 pub struct Look {
@@ -293,6 +296,41 @@ impl Call {
         self.begun.checked_sub(1).and_then(|i| self.more.get(i)).map_or(&self.id, |a| &a.id)
     }
 
+    /// The calls with these ids, and which of its calls each is.
+    fn asked(&self, ids: &[String]) -> impl Iterator<Item = (usize, &Value)> {
+        self.reply["tool_calls"].as_array().into_iter().flatten().enumerate().filter(move |(_, c)| ids.iter().any(|id| c["id"] == **id))
+    }
+
+    fn tokens(&self) -> u64 {
+        tokens(self.reply_chars + self.lines().map(|l| l.text.len()).sum::<usize>())
+    }
+
+    /// Whether the user was shown the words beside its calls.
+    fn shown(&self) -> bool {
+        self.result.first().is_some_and(|l| l.text == SHOWN)
+    }
+
+    fn put_shown(&mut self) {
+        self.result.insert(0, Line { text: SHOWN.into(), user: false, turns: 1 });
+    }
+
+    /// Say `words`, which the user was shown, ahead of its own. False, with
+    /// nothing changed: its own aren't plain text.
+    fn say_first(&mut self, words: &str) -> bool {
+        let own = match &self.reply["content"] {
+            Value::Null => "",
+            Value::String(own) => own,
+            _ => return false,
+        };
+        let all = if own.is_empty() { words.to_string() } else { format!("{words}\n\n{own}") };
+        self.reply_chars += all.len() - own.len();
+        self.reply["content"] = all.into();
+        if !self.shown() {
+            self.put_shown();
+        }
+        true
+    }
+
     /// Take out one of several calls, all of them over, and its result. False:
     /// it stays, as the provider put something on it, or on the reasoning for
     /// it, that it may want back.
@@ -307,7 +345,11 @@ impl Call {
         self.reply_chars = self.reply_chars.saturating_sub(gone.to_string().len() + 1);
         let also = self.more.remove(i.saturating_sub(1));
         if i == 0 {
+            let shown = self.shown();
             (self.id, self.result) = (also.id, also.result);
+            if shown {
+                self.put_shown();
+            }
         }
         self.begun = self.more.len();
         let left = self.reply["tool_calls"].as_array().into_iter().flatten().map(|c| (c["function"]["name"].as_str().unwrap_or_default(), arguments(c)));
@@ -341,6 +383,8 @@ struct Turn {
     /// The ids of its calls that did nothing (`note_undone`). Not saved: in a
     /// conversation from disk they stay.
     undone: Vec<String>,
+    /// The ids of those that may make up for one before (`redone`).
+    made: Vec<String>,
 }
 
 /// A turn as saved: without its screenshot and listing.
@@ -387,7 +431,7 @@ impl SavedTurn {
         let images: Vec<_> = self.images.into_iter().map(|number| Image { number, jpeg: Arc::default() }).collect();
         let pasted = SHOT_TOKENS * images.len() as u64;
         let look = Look { preface: self.preface, text: self.text, view_hint: self.view_hint, zoomed: self.zoomed, number: self.number, detail, images, id: self.id.into(), ..Look::default() };
-        Turn { look, shot: 0, pasted, call: self.call, undone: vec![] }
+        Turn { look, shot: 0, pasted, call: self.call, undone: vec![], made: vec![] }
     }
 }
 
@@ -424,7 +468,7 @@ impl Turn {
     }
 
     fn tokens(&self) -> u64 {
-        self.look_tokens() + tokens(self.call.reply_chars + self.call.lines().map(|l| l.text.len()).sum::<usize>())
+        self.look_tokens() + self.call.tokens()
     }
 
     /// The same history policy applies to model summaries and fallback notes.
@@ -747,7 +791,7 @@ impl Transcript {
         let pasted = look.images.iter().map(|i| size(&i.jpeg)).sum();
         let by = (client.endpoint.clone(), client.model.clone());
         let made = Call { reply, reply_chars, by, id, line: one_line(&line, LINE_CHARS), result: vec![], done: false, more, begun: 0 };
-        self.turns.push(Turn { look, shot, pasted, call: made, undone: vec![] });
+        self.turns.push(Turn { look, shot, pasted, call: made, undone: vec![], made: vec![] });
         self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
             self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
@@ -766,8 +810,14 @@ impl Transcript {
         self.result(line.into(), true);
     }
 
-    /// Why the last call did nothing at all. Once another makes up for it, both
-    /// can go (`redone`).
+    /// The user was shown the words beside the calls of the last reply. Said
+    /// before anything that comes of them.
+    pub fn note_shown(&mut self) {
+        self.note(SHOWN);
+    }
+
+    /// Why the last call did nothing at all. Once others make up for it, it can
+    /// go (`redone`).
     pub fn note_undone(&mut self, line: impl Into<String>) {
         self.note(line);
         if let Some(t) = self.turns.last_mut().filter(|t| !t.call.is_words()) {
@@ -775,41 +825,66 @@ impl Transcript {
         }
     }
 
-    /// The last call did what a call that did nothing was meant to: `was` knows
-    /// that one by its name and arguments. If it is in the turn before, it goes,
-    /// with its result, and so do those before it that it was itself to make up
-    /// for. The other calls of its reply stay. Without any, the whole reply
-    /// goes, and the last one takes its place after the look it answered: up to
-    /// there the next request is as the cache has it.
+    /// The last call did something, maybe what calls that did nothing were
+    /// meant to. `makes_up` knows by a tool's name, the arguments of its call
+    /// that did nothing, and those of its calls that worked since. Such a call
+    /// goes, with its result. The other calls of its reply stay. Without any,
+    /// the whole reply goes, and the next one takes its place after the look it
+    /// answered: up to there the next request is as the cache has it.
     ///
     /// It stays where something else would be lost: more was said in its result,
-    /// the look in between has more than the time, or it isn't clear which of
-    /// several it was.
-    pub fn redone(&mut self, was: impl Fn(&str, &Value) -> bool) {
-        while self.drop_undone(&was) {
-            self.replaced = true;
+    /// the look after it has more than the time, or it isn't clear which of
+    /// several it was. Also where the turns since, which are to be sent again
+    /// without the cache, are larger than what goes, or you had an answer.
+    pub fn redone(&mut self, makes_up: impl Fn(&str, &Value, &[Value]) -> bool) {
+        let Some(last) = self.turns.last_mut().filter(|t| !t.call.is_words()) else { return };
+        last.made.push(last.call.open_id().to_string());
+        for i in (0..self.turns.len() - 1).rev() {
+            if self.turns[i].call.is_words() {
+                break;
+            }
+            while self.drop_undone(i, &makes_up) {
+                self.replaced = true;
+            }
         }
     }
 
-    fn drop_undone(&mut self, was: &impl Fn(&str, &Value) -> bool) -> bool {
-        let [.., before, last] = &mut self.turns[..] else { return false };
-        let calls = before.call.reply["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let undone = |c: &Value| before.undone.iter().any(|id| c["id"] == **id) && was(c["function"]["name"].as_str().unwrap_or_default(), &arguments(c));
-        let mut found = calls.iter().enumerate().filter(|(_, c)| undone(c)).map(|(i, _)| i);
-        let (Some(i), None) = (found.next(), found.next()) else { return false };
-        if before.call.results().nth(i).is_none_or(|(_, lines)| lines.len() != 1) {
+    /// Take out the call of turn `i` that did nothing and is made up for.
+    fn drop_undone(&mut self, i: usize, makes_up: &impl Fn(&str, &Value, &[Value]) -> bool) -> bool {
+        let (before, [next, ..]) = (&self.turns[i], &self.turns[i + 1..]) else { return false };
+        if before.undone.is_empty() {
             return false;
         }
-        if calls.len() > 1 {
-            return before.call.remove(i);
+        let made: Vec<&Value> = self.turns[i + 1..].iter().flat_map(|t| t.call.asked(&t.made)).map(|(_, c)| c).collect();
+        let found = before.call.asked(&before.undone).filter(|(_, c)| {
+            let name = &c["function"]["name"];
+            let since: Vec<_> = made.iter().filter(|m| m["function"]["name"] == *name).map(|m| arguments(m)).collect();
+            makes_up(name.as_str().unwrap_or_default(), &arguments(c), &since)
+        });
+        let [(n, call)] = found.collect::<Vec<_>>()[..] else { return false };
+        let shown = before.call.shown();
+        let Some((_, lines)) = before.call.results().nth(n).filter(|(_, lines)| lines.len() == 1 + usize::from(n == 0 && shown)) else { return false };
+        let several = !before.call.more.is_empty();
+        let goes = if several { tokens(call.to_string().len() + lines.iter().map(|l| l.text.len()).sum::<usize>()) } else { before.call.tokens() };
+        if self.turns[i + 1..self.turns.len() - 1].iter().map(Turn::tokens).sum::<u64>() > goes {
+            return false;
         }
-        let look = &last.look;
+        if several {
+            return self.turns[i].call.remove(n);
+        }
+        let look = &next.look;
         if look.news || look.zoomed || look.jpeg.is_some() || !look.preface.is_empty() || !look.images.is_empty() {
             return false;
         }
-        let last = self.turns.pop().expect("there are two");
-        let before = self.turns.last_mut().expect("there were two");
-        (before.call, before.undone) = (last.call, last.undone);
+        if shown {
+            let words = before.call.reply["content"].as_str().unwrap_or_default().to_string();
+            if words.is_empty() || !self.turns[i + 1].call.say_first(&words) {
+                return false;
+            }
+        }
+        let next = self.turns.remove(i + 1);
+        let before = &mut self.turns[i];
+        (before.call, before.undone, before.made) = (next.call, next.undone, next.made);
         true
     }
 
@@ -1502,12 +1577,12 @@ mod tests {
 
     fn edited_after(t: &mut Transcript, c: &Client, l: Look, calls: &[(&str, &str, bool)]) {
         t.push(c, l, &edits(&calls.iter().map(|(id, path, _)| (*id, *path)).collect::<Vec<_>>()));
-        for (i, (_, path, works)) in calls.iter().enumerate() {
+        for (i, (_, _, works)) in calls.iter().enumerate() {
             if i > 0 {
                 t.next_call();
             }
             if *works {
-                t.redone(|name, args| name == "edit_file" && args["path"] == *path);
+                t.redone(|name, args, made| name == "edit_file" && made.iter().any(|m| m["path"] == args["path"]));
                 t.note("changed");
             } else {
                 t.note_undone("not done");
@@ -1613,6 +1688,79 @@ mod tests {
             edited(&mut t, 2, &[("c", "f", true)]);
             assert_eq!(ids(&t), ["a", "b", "c"], "{signed}");
         }
+    }
+
+    /// What you were shown stays said, once, ahead of the calls that are left.
+    #[test]
+    fn words_beside_a_failed_call_stay() {
+        let c = client("m");
+        for (first, left) in [(&[("a", "f")][..], &["b"][..]), (&[("a", "f"), ("z", "g")], &["z", "b"])] {
+            for own in [json!("Again."), json!(""), Value::Null] {
+                let mut t = Transcript::new("", Ttl::Short);
+                let mut call = edits(first);
+                call.message["content"] = "I change f.".into();
+                t.push(&c, Look::default(), &call);
+                t.note_shown();
+                t.note_undone("not done");
+                if t.next_call() {
+                    t.note("changed");
+                }
+                t.finish();
+                let mut call = edits(&[("b", "f")]);
+                call.message["content"] = own.clone();
+                t.push(&c, Look::default(), &call);
+                if own == "Again." {
+                    t.note_shown();
+                }
+                t.redone(|_, args, made| made[0]["path"] == args["path"]);
+                t.note("changed");
+                t.finish();
+                assert_eq!(ids(&t), left);
+                let m = json!(t.messages(&c, "sys", &Look::default())).to_string();
+                assert!(m.matches("I change f.").count() == 1 && !m.contains("not done"), "{m}");
+                assert_eq!(m.contains("Again."), own == "Again.");
+                assert!(answers(&t.messages(&c, "sys", &Look::default()))[0].1.contains(SHOWN), "{m}");
+                assert!(t.turns.iter().all(|t| t.call.lines().filter(|l| l.text == SHOWN).count() <= 1));
+            }
+        }
+        // Words that aren't plain text can't be put together.
+        let mut t = Transcript::new("", Ttl::Short);
+        let mut call = edits(&[("a", "f")]);
+        call.message["content"] = json!([{"type":"text","text":"I change f."}]);
+        t.push(&c, Look::default(), &call);
+        t.note_shown();
+        t.note_undone("not done");
+        t.finish();
+        edited(&mut t, 2, &[("b", "f", true)]);
+        assert_eq!(ids(&t), ["a", "b"]);
+    }
+
+    /// Several calls can do what one was to. What came in between is sent
+    /// again, so what goes has to be worth that.
+    #[test]
+    fn a_failed_call_goes_after_the_turns_that_made_up_for_it() {
+        let c = client("m");
+        let run = |much: usize, between: usize, words: bool| {
+            let mut t = Transcript::new("", Ttl::Short);
+            let mut call = edits(&[("a", "f")]);
+            call.message["reasoning_content"] = "x".repeat(much).into();
+            t.push(&c, Look::default(), &call);
+            t.note_undone("not done");
+            t.finish();
+            if words {
+                t.push(&c, Look::default(), &ToolCall { message: json!({"role":"assistant","content":"It failed."}), text: "It failed.".into(), ..ToolCall::default() });
+            }
+            for id in ["b", "c"] {
+                t.push(&c, Look::default(), &edits(&[(id, "f")]));
+                t.redone(|_, _, made| made.len() == 2);
+                t.note("y".repeat(between));
+                t.finish();
+            }
+            ids(&t)
+        };
+        assert_eq!(run(4_000, 10, false), ["b", "c"]);
+        assert_eq!(run(10, 4_000, false), ["a", "b", "c"], "not worth it");
+        assert_eq!(run(4_000, 10, true), ["a", "b", "c"], "you read that it failed");
     }
 
     #[test]
