@@ -129,6 +129,7 @@ use crate::mentions::Attached;
 use crate::images::{self, Pasted};
 use crate::mcp::{self, Going};
 use crate::secrets;
+use crate::skills;
 use crate::repeats::{Circles, Repeats};
 use crate::subagent::{self, AgentLog, Hub, Where};
 use crate::worktree::{self, Made};
@@ -1019,11 +1020,11 @@ impl Handle {
 
     /// `say`, with the images whose markers are in the text.
     pub fn say_with(&self, text: &str, images: &[Pasted]) -> Result<bool, String> {
-        let text = text.trim();
+        let text = as_sent(text);
         if text.is_empty() {
             return Ok(false);
         }
-        let (text, images) = self.keep(text, images);
+        let (text, images) = self.keep(&text, images);
         let at = self.show_sent(&text);
         self.send(Cmd::Say(text, clock::ms_at(at), images))?;
         Ok(true)
@@ -1040,7 +1041,7 @@ impl Handle {
 
     /// `run`, with the images whose markers are in the text.
     pub fn run_with(&self, text: &str, images: &[Pasted]) -> Result<bool, String> {
-        let text = text.trim();
+        let text = as_sent(text);
         if text.is_empty() {
             let s = self.shared.lock();
             if s.said.is_empty() && s.sent.is_empty() {
@@ -1051,7 +1052,7 @@ impl Handle {
             self.send(Cmd::Run(None, Instant::now(), vec![]))?;
             return Ok(true);
         }
-        let (text, images) = self.keep(text, images);
+        let (text, images) = self.keep(&text, images);
         let at = self.show_sent(&text);
         self.send(Cmd::Run(Some(text), at, images))?;
         Ok(true)
@@ -1073,6 +1074,11 @@ impl Handle {
         s.push_log(e);
         s.suggestion = None;
         at
+    }
+
+    /// The skills there are, as Cube last read them.
+    pub fn skills(&self) -> Arc<Vec<skills::Skill>> {
+        self.agents.skills()
     }
 
     /// Whether a connected app says Cube's replies aloud.
@@ -1761,6 +1767,13 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
     link.close();
 }
 
+/// What you wrote, without the space around it. Before a slash one stays: it
+/// says that no skill is meant (`skills::named`).
+fn as_sent(text: &str) -> String {
+    let only = text.trim();
+    if only.starts_with('/') && !text.starts_with('/') { format!(" {only}") } else { only.into() }
+}
+
 /// Local wall-clock time, HH:MM:SS.
 pub fn clock() -> String {
     clock_at(Instant::now())
@@ -1774,9 +1787,10 @@ pub fn clock_at(at: Instant) -> String {
 /// Always-on decisions use the current view and message history. The tool
 /// schemas supply the action names, arguments and limits; the prompt names
 /// only the tools that are on (`on`, as `tools` takes it), and with `computer`
-/// off says nothing of the screen. A character comes
+/// off says nothing of the screen. What the user wants there comes after that
+/// (`always`, from `skills::always`). A character comes
 /// last: how to write to the user, after all that says what to do.
-fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> String {
+fn system_prompt(on: &[&str], scope: Scope, always: &[String], character: Option<&Character>) -> String {
     let has = |t: &str| on.contains(&t);
     let mut lines = vec![format!("You are Cube on the user's {}.", crate::os::COMPUTER)];
     if has("computer") {
@@ -1814,6 +1828,7 @@ fn system_prompt(on: &[&str], scope: Scope, character: Option<&Character>) -> St
     if !waking.is_empty() {
         lines.push(format!("Set wake on {} for one reminder. It replaces any previous wake. Cancel with minutes 0 when no longer needed.", waking.join(" or ")));
     }
+    lines.extend(always.iter().map(|text| format!("\n{text}")));
     if let Some(Character { name, persona, expressions }) = character {
         lines.push(format!("\nSpeak to the user as {name}. This character affects only your wording. The rules above still determine what to do and when to speak.\n\n{name}:\n{persona}"));
         if !expressions.is_empty() {
@@ -1838,7 +1853,7 @@ fn acts(name: &str) -> bool {
 
 /// Those of them whose results aren't on screen.
 fn unseen(name: &str) -> bool {
-    name == mcp::NAME || crate::tools::with_shell(name) || subagent::ours(name)
+    matches!(name, mcp::NAME | skills::NAME) || crate::tools::with_shell(name) || subagent::ours(name)
 }
 
 /// What a reply says to the user, as one message: its words, alone or beside
@@ -2211,6 +2226,8 @@ struct Engine<'a> {
     earlier: Vec<(String, String)>,
     /// What the user said in looks still in the conversation, by look id.
     heard: Vec<(u128, String, String)>,
+    /// The skills the model has read (`sessions::State::skills`).
+    skills: Vec<(String, u64)>,
     /// What the user said since the last look, and when (ms since 1970).
     inbox: Vec<(u64, String)>,
     /// Images in answers to questions, and those the model opened, for the
@@ -2506,7 +2523,7 @@ pub(crate) fn options(cfg: &Config, work: &std::path::Path, hub: &Arc<Hub>, agen
         let access = Access { session: access::session_of(work), ask_host: Some(hub.asks_hosts(agent)), ..cfg.access(hub.granted()) };
         crate::tools::Tools::later(work.into(), false).with(access).starting_in(crate::tools::launched())
     });
-    agent::Options { allow_cursor: cfg.allow_cursor, human_cursor: cfg.human_cursor, code, mcp: None, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+    agent::Options { allow_cursor: cfg.allow_cursor, human_cursor: cfg.human_cursor, code, mcp: None, always: vec![], scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 /// The folder for shell commands' temporary files: the session's, or one of
@@ -2535,6 +2552,7 @@ impl<'a> Engine<'a> {
             transcript: Transcript::new("", cube_llm::Ttl::Hour),
             project: None,
             earlier: vec![],
+            skills: vec![],
             heard: vec![],
             inbox: vec![],
             answered: vec![],
@@ -2794,6 +2812,8 @@ impl Engine<'_> {
         if !cfg.tool_on(mcp::NAME) {
             self.stop_calls();
         }
+        // A skill at its head may be off now, or another text. `cfg` counts from the end of this on.
+        let skills = cfg.skills != self.cfg.skills || self.skills.iter().any(|(_, look)| *look == 0);
         // The project's instructions come and go with the shell.
         if cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || !cfg.same_access(&self.cfg) || cfg.rules() != self.cfg.rules() {
             self.project = None;
@@ -2827,6 +2847,9 @@ impl Engine<'_> {
         if news {
             self.report_access();
         }
+        if skills {
+            self.set_head();
+        }
         self.link.log(Kind::Info, "settings applied");
     }
 
@@ -2848,13 +2871,38 @@ impl Engine<'_> {
 
     /// What the conversation starts with, and keeps through a summary.
     fn set_head(&mut self) {
-        let parts = [self.project.clone().unwrap_or_default(), head(&self.earlier)];
+        let skills = skills::at_head(&self.skills).into_iter().filter_map(|name| self.skill(name)).collect::<Vec<_>>().join("\n\n");
+        let parts = [self.project.clone().unwrap_or_default(), skills, head(&self.earlier)];
         self.transcript.head = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    }
+
+    /// The instructions of a skill for the model, if it can have it.
+    fn skill(&self, name: &str) -> Option<String> {
+        // Without a shell it could do nothing with its files.
+        let work = self.ctx.opts.code.as_ref().map(|_| &*self.work);
+        skills::instructions(&self.link.agents.skills(), &self.cfg, &self.tools_on(), name, work, &self.ctx.opts.guard)
+    }
+
+    /// The same where the model or the user asks for it: not again if it is at
+    /// the head.
+    fn skill_asked(&self, name: &str) -> Option<String> {
+        let text = self.skill(name)?;
+        Some(if skills::at_head(&self.skills).contains(&name) { skills::has_already(name) } else { text })
+    }
+
+    /// The model has the skill `name`, since the look `look` if not before.
+    fn has_skill(&mut self, name: &str, look: u64) {
+        self.link.log(Kind::Info, format!("Following the skill {name}"));
+        skills::was_read(&mut self.skills, name, look);
     }
 
     /// Queue a message for the next look, and make that look due now.
     /// `say` logged it when it was sent, at `at`.
     fn hear(&mut self, text: String, at: u64, images: Vec<Pasted>) {
+        // Those written or changed by hand count from here on.
+        if self.link.agents.read_skills() {
+            self.set_head();
+        }
         let text = self.link.store(|s| s.add_images(&text, images));
         let text = self.mark_images(&text);
         // A message to answer: a run before it doesn't hold the chat back.
@@ -3187,6 +3235,7 @@ impl Engine<'_> {
         let state = sessions::State {
             heard: now.heard.into_iter().filter(|(id, ..)| kept(*id)).collect(),
             earlier: now.earlier,
+            skills: now.skills.into_iter().filter(|(_, look)| *look == 0 || kept(*look)).collect(),
             folder: now.folder,
             ended: Some(REWOUND.into()),
             changes: now.changes,
@@ -3230,7 +3279,8 @@ impl Engine<'_> {
         // Read again: the files may have changed since.
         self.project = None;
         self.earlier = state.earlier;
-        self.set_head();
+        self.skills = state.skills;
+        self.link.agents.read_skills();
         self.heard = state.heard.into_iter().map(|(id, at, m)| (id.into(), at, m)).collect();
         self.inbox = state.unread;
         self.show_next = !self.inbox.is_empty();
@@ -3250,6 +3300,8 @@ impl Engine<'_> {
         {
             t.go_to(folder);
         }
+        // Now that files of its skills go to its own folder.
+        self.set_head();
         self.client.session = self.link.store(|s| {
             s.set_model(&self.client.model);
             s.route().to_string()
@@ -3273,6 +3325,7 @@ impl Engine<'_> {
         };
         sessions::State {
             earlier: self.earlier.clone(),
+            skills: self.skills.clone(),
             heard: self.heard.iter().map(|(id, at, m)| (*id as u64, at.clone(), m.clone())).collect(),
             unread: self.inbox.clone(),
             sent: vec![],
@@ -3447,14 +3500,21 @@ impl Engine<'_> {
         let (scope, who) = (self.scope(), self.character.as_ref());
         let access = self.ctx.opts.code.as_ref().map(|t| t.access.clone()).unwrap_or_default();
         let servers = self.link.agents.mcp.names(&self.cfg);
-        (system_prompt(on, scope, who), tools(on, scope, who, &self.work, &access, &servers))
+        let skills = self.link.agents.skills();
+        let always = skills::always(&skills, &self.cfg, on, &self.ctx.opts.guard);
+        let mut tools = tools(on, scope, who, &self.work, &access, &servers);
+        tools.as_array_mut().expect("a list of tools").extend(skills::schema(&skills::offered(&skills, &self.cfg, on), &self.ctx.opts.guard));
+        (system_prompt(on, scope, &always, who), tools)
     }
 
     /// The turns of these looks are in the summary now: keep what the user
     /// said in them, and save the shorter conversation.
     fn retired(&mut self, looks: &[Look]) {
-        if keep_earlier(&mut self.earlier, &mut self.heard, looks) {
+        let said = keep_earlier(&mut self.earlier, &mut self.heard, looks);
+        if skills::keep(&mut self.skills, |look| looks.iter().any(|l| l.id == u128::from(look))) || said {
             self.set_head();
+        }
+        if said {
             self.publish_said();
         }
         let (whole, state) = (self.transcript.checkpoint(), self.state());
@@ -3874,6 +3934,7 @@ impl Engine<'_> {
                     "Waiting for your message or a higher Max output tokens in Settings › Model.".into(),
                     format!("The model’s reply was cut off at its output limit {n} times in a row. Raise Max output tokens in Settings › Model or write to go on."),
                 ),
+                skills::NAME => ("Waiting for your message.".into(), format!("The model asked for a skill there isn’t {n} times in a row. Write to go on.")),
                 name => (
                     format!("Waiting for your message or {name} turned on in Settings › Tools."),
                     format!("The model called the {name} tool, which is off, {n} times in a row. Turn it on in Settings › Tools or write to go on."),
@@ -4522,6 +4583,9 @@ impl Engine<'_> {
         if !text.is_empty() {
             look.preface += &format!("\n\n{text}");
         }
+        for text in self.skills_in(said).iter().filter_map(|name| self.skill_asked(name)) {
+            look.preface += &format!("\n\n{text}");
+        }
         notes
     }
 
@@ -4647,6 +4711,9 @@ impl Engine<'_> {
         // Read: from now on it's in the conversation, with the look it came in.
         self.inbox.clear();
         self.answered.clear();
+        for name in self.skills_in(&said) {
+            self.has_skill(&name, look.id as u64);
+        }
         self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
         let looked = look.jpeg.is_some();
         self.show_next &= !looked;
@@ -4800,7 +4867,7 @@ impl Engine<'_> {
             name if subagent::ours(name) => subagent::TOOL,
             other => other,
         };
-        if !self.tools_on().contains(&setting) {
+        if name != skills::NAME && !self.tools_on().contains(&setting) {
             let why = if self.no_desktop && setting == "computer" {
                 "Not run: there is no desktop to work on from where the user runs Cube now.".into()
             } else if crate::config::TOOLS.iter().any(|t| t.0 == setting) {
@@ -4825,8 +4892,13 @@ impl Engine<'_> {
             self.refuse(BAD_WAKE, &format!("Not run. {why}"), view);
             return Ok(());
         }
-        // Malformed or repeated steps count until others run (`act`).
-        if name != "computer" || self.refused.as_ref().is_none_or(|(n, _)| n != MALFORMED && n != LOOPING) {
+        // Malformed or repeated steps count until others run (`act`), and skills
+        // there aren't until it reads one there is (`use_skill`).
+        let counts = match name {
+            "computer" => self.refused.as_ref().is_some_and(|(n, _)| n == MALFORMED || n == LOOPING),
+            _ => name == skills::NAME,
+        };
+        if !counts {
             self.refused = None;
         }
         if matches!(name, "idle" | "computer") {
@@ -4939,6 +5011,7 @@ impl Engine<'_> {
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(args, shot, view),
             EDIT if self.ctx.opts.code.is_some() => self.edit_file(args, shot, view),
             mcp::NAME => self.use_server(args, shot, view),
+            skills::NAME => self.use_skill(args, shot, view),
             name if subagent::ours(name) => {
                 // Unless you say no to the folder or the worktree.
                 self.went(true);
@@ -5114,6 +5187,35 @@ impl Engine<'_> {
             self.read_result(shot, view);
         }
         self.circles(EDIT, args, edited.summary, Duration::ZERO);
+    }
+
+    /// Give the model the skill it asks for, to read at once.
+    fn use_skill(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
+        let name = args["name"].as_str().unwrap_or("").trim();
+        let Some(text) = self.skill_asked(name) else {
+            let why = format!("There is no skill {name:?} now. Go on without it.");
+            self.link.log(Kind::Error, format!("model called {}: {why}", skills::NAME));
+            return self.refuse(skills::NAME, &why, view);
+        };
+        self.refused = None;
+        self.went(true);
+        self.has_skill(name, last_look(&self.transcript));
+        audit(json!({"tool": skills::NAME, "args": args}));
+        self.transcript.note(&*text);
+        self.read_result(shot, view);
+        self.circles(skills::NAME, args, text, Duration::ZERO);
+    }
+
+    /// The skills that messages start with, by name, once each.
+    fn skills_in(&self, said: &[(String, String)]) -> Vec<String> {
+        let (all, on) = (self.link.agents.skills(), self.tools_on());
+        let mut names: Vec<String> = vec![];
+        for s in said.iter().filter_map(|(_, m)| skills::by_hand(&all, &self.cfg, &on, m)) {
+            if !names.contains(&s.name) {
+                names.push(s.name.clone());
+            }
+        }
+        names
     }
 
     /// Use an MCP server for the model, which reads what came of it at once.
@@ -7680,7 +7782,7 @@ mod tests {
         let who = Character { name: "Pet".into(), persona: "Concise".into(), expressions: vec!["happy".into()] };
         for mask in 0..1 << crate::config::TOOLS.len() {
             let on: Vec<_> = crate::config::TOOLS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, t)| t.0).collect();
-            let prompt = system_prompt(&on, Scope::Window, Some(&who));
+            let prompt = system_prompt(&on, Scope::Window, &[], Some(&who));
             let tools = schemas(&on, Scope::Window);
             let has = |name: &str| tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
             assert_eq!(has(subagent::START), on.contains(&subagent::TOOL) && on.contains(&crate::tools::NAME));
@@ -7690,6 +7792,153 @@ mod tests {
             assert_eq!(prompt.contains("screenshot"), has("computer"));
             assert_eq!(prompt.contains("shell"), has("shell"));
         }
+    }
+
+    /// What is always on is in the prompt with no word of where it is from. The
+    /// rest is read when the model or the user asks for it, and outlasts a
+    /// summary, but not a rewind, nor being turned off.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn skills_reach_the_model_as_the_user_set_them() {
+        use crate::skills::{Mode, tests::skill};
+        let fake = Fake::new(|r| match fake::turn(r) {
+            1 => Answer::Call(skills::NAME, json!({"name": "review"})),
+            3 => Answer::Call(skills::NAME, json!({"name": "lead"})),
+            _ => Answer::Words("ok"),
+        });
+        let (root, mut cfg) = (Temp::new("ambient-skills"), fake.config("m"));
+        cfg.set_tool("computer", false);
+        for (name, mode) in [("brief", Mode::Always), ("review", Mode::Needed), ("lead", Mode::Needed)] {
+            cfg.set_skill(name, mode);
+        }
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        link.agents.have_skills(vec![skill("brief", &[], "Write little."), skill("lead", &["agents"], "Lead them."), skill("review", &[], "Look twice."), skill("unused", &[], "Never.")]);
+        let mut e = engine_with(cfg.clone(), &link);
+        let say = |e: &mut Engine, text: &str| {
+            takes(e, h.say(text));
+            // A look's id is its time in ms.
+            std::thread::sleep(Duration::from_millis(2));
+            e.chat(NO_SCREEN).unwrap();
+        };
+        say(&mut e, "hello");
+        say(&mut e, "check it");
+        let first = &fake.asked()[0];
+        let system = first["messages"][0].to_string();
+        assert!(system.contains("Write little.") && !["skill", "brief", "review", "Never"].iter().any(|w| system.contains(w)), "{system}");
+        let tool = first["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == skills::NAME).unwrap();
+        assert_eq!(tool["function"]["parameters"]["properties"]["name"]["enum"], json!(["review"]), "agents are off");
+        assert!(e.unread_result && !fake::told(&fake.asked()[1]).contains("Look twice."));
+        e.chat(NO_SCREEN).unwrap();
+        assert!(fake::told(&fake.asked()[2]).contains("Look twice."));
+        assert!(texts(&h).iter().any(|t| t == "Following the skill review"));
+        // One it can't have.
+        say(&mut e, "go on");
+        assert!(request(&e).contains("There is no skill") && !request(&e).contains("Lead them."));
+        e.chat(NO_SCREEN).unwrap();
+        // Started by hand, it goes with the message, which stays as it was typed.
+        say(&mut e, "/brief from here on");
+        let last = fake::told(fake.asked().last().unwrap());
+        assert!(last.contains("/brief from here on") && last.contains("instructions for brief") && last.matches("Write little.").count() == 2, "{last}");
+        assert_eq!(said_texts(&e).last().unwrap(), "/brief from here on");
+        assert_eq!(e.skills.iter().map(|s| &*s.0).collect::<Vec<_>>(), ["review", "brief"]);
+        // Before the message that brought it, it isn't there.
+        let id = h.session().0;
+        takes(&mut e, h.rewind(look_of_text(&h, "/brief from here on")));
+        assert_eq!(e.skills.iter().map(|s| &*s.0).collect::<Vec<_>>(), ["review"]);
+        takes(&mut e, h.open_session(&id));
+        assert_eq!(e.skills.len(), 2, "kept with the session");
+        let done = e.transcript.compact_now(&e.client, None, &mut |_| Ok("They talked.".into())).unwrap();
+        e.retired(&done.looks);
+        let r = request(&e);
+        assert!(r.contains("They talked.") && r.matches("Look twice.").count() == 1 && e.transcript.head.contains("Look twice."), "{r}");
+        // Asked for again, it isn't there twice, and going back doesn't lose it.
+        link.pause.set(false, "test");
+        say(&mut e, "/review once more");
+        assert_eq!(request(&e).matches("Look twice.").count(), 1);
+        takes(&mut e, h.rewind(look_of_text(&h, "/review once more")));
+        assert_eq!(request(&e).matches("Look twice.").count(), 1);
+        cfg.set_skill("review", Mode::Off);
+        e.apply(cfg);
+        assert!(!request(&e).contains("Look twice."));
+    }
+
+    /// Reading a skill isn't the end of a reply, asking for one there isn't
+    /// comes to an end, and a space before the slash means the text itself.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_skill_is_a_call_like_others() {
+        use crate::skills::{Mode, tests::skill};
+        let fake = Fake::new(|r| match fake::turn(r) {
+            0 => Answer::Calls(vec![(TELL, json!({"message": "On it."})), (skills::NAME, json!({"name": "review"}))]),
+            1 => Answer::Words("ok"),
+            _ => Answer::Call(skills::NAME, json!({"name": "nope"})),
+        });
+        let (root, mut cfg) = (Temp::new("ambient-skill-calls"), fake.config("m"));
+        cfg.set_tool("computer", false);
+        cfg.set_skill("review", Mode::Needed);
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        link.agents.have_skills(vec![skill("review", &[], "Look twice.")]);
+        let mut e = engine_with(cfg, &link);
+        e.client.options.tool_choice = cube_llm::options::ToolChoice::Forced;
+        takes(&mut e, h.say("  /review is what I typed "));
+        assert_eq!(said_texts(&e), [" /review is what I typed"]);
+        e.chat(NO_SCREEN).unwrap();
+        assert!(!fake::told(&fake.asked()[0]).contains("Look twice."));
+        assert!(e.replied.is_none() && e.unread_result && texts(&h).contains(&"On it.".to_string()));
+        e.client.options.tool_choice = Default::default();
+        e.chat(NO_SCREEN).unwrap();
+        assert!(e.replied.is_some());
+        takes(&mut e, h.say("go on"));
+        for n in 1..=REFUSALS {
+            e.chat(NO_SCREEN).unwrap();
+            assert_eq!(e.refused, Some((skills::NAME.into(), n)));
+        }
+        assert!(request(&e).contains("Cube now waits for the user."));
+    }
+
+    /// The files of a skill at the head are in the folder of the session that
+    /// goes on, not of the one before.
+    #[test]
+    fn a_kept_skill_brings_its_files_along() {
+        cube!(root, h, link, e, "skill-files", Last);
+        let library = skills::Library::at(root.join("skills"));
+        library.save(None, "brief", "d", "Read more.md.").unwrap();
+        std::fs::write(root.join("skills/brief/more.md"), "more").unwrap();
+        link.agents.have_library(library);
+        e.cfg.set_skill("brief", skills::Mode::Needed);
+        e.cfg.set_tool(crate::tools::NAME, true);
+        e.skills = vec![("brief".into(), 0)];
+        talked(&h, &mut e);
+        let before = e.work.clone();
+        takes(&mut e, h.rewind(look_of_text(&h, "and the mail")));
+        assert_ne!(e.work, before);
+        assert!(e.work.join("skill-brief/more.md").is_file() && !before.join("skill-brief").exists());
+        assert!(e.transcript.head.contains(&e.work.join("skill-brief").display().to_string()), "{}", e.transcript.head);
+    }
+
+    /// What the user changes in a skill's file counts from their next message,
+    /// for agents at work too.
+    #[test]
+    fn a_skill_changed_by_hand_counts() {
+        cube!(root, h, link, e, "skill-by-hand", Last);
+        let library = skills::Library::at(root.join("skills"));
+        library.save(None, "brief", "d", "Write little.").unwrap();
+        link.agents.have_library(library);
+        e.cfg.set_skill("brief", skills::Mode::Always);
+        let prompt = |e: &Engine| e.wording(&e.tools_on()).0;
+        assert!(prompt(&e).contains("Write little."));
+        e.skills = vec![("brief".into(), 0)];
+        e.set_head();
+        let file = root.join("skills/brief/SKILL.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("little", "nothing")).unwrap();
+        let was = link.agents.cfg();
+        takes(&mut e, h.say("hello"));
+        assert!(prompt(&e).contains("Write nothing.") && e.transcript.head.contains("Write nothing."));
+        let now = link.agents.cfg();
+        assert!(!Arc::ptr_eq(&was, &now), "agents look again");
+        takes(&mut e, h.say("and now?"));
+        assert!(Arc::ptr_eq(&now, &link.agents.cfg()), "nothing changed");
     }
 
     #[test]
@@ -8122,7 +8371,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("CUBE_LOOK").expect("CUBE_LOOK"));
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let dir = path.parent().unwrap();
-        let mut messages = vec![cube_llm::system_message(&system_prompt(&["computer", "ask", "idle"], Scope::Displays, None), cube_llm::Ttl::Hour)];
+        let mut messages = vec![cube_llm::system_message(&system_prompt(&["computer", "ask", "idle"], Scope::Displays, &[], None), cube_llm::Ttl::Hour)];
         for m in saved["conversation"].as_array().unwrap() {
             let mut m = m.clone();
             if let Some(parts) = m["content"].as_array_mut() {

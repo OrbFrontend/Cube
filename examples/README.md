@@ -238,6 +238,8 @@ Use a [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396) for updates. Ob
   "models": {"https://api.example.com/v1": "some-model"}}}
 ```
 
+`skills` maps a skill’s name to `when_needed` or `always`. Names that aren’t there are off. Cube refuses a name it has no skill for, and `always` for one over 8 kB. `shipped_skills` is Cube’s own record: leave it as it is.
+
 Cube logs the names of changed settings. Only change permissions such as `yolo`, `shell_access` or `security` at the user’s request.
 
 #### Session and permission responses

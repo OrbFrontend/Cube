@@ -14,6 +14,7 @@
 | Run one desktop task and exit | [Use `cube agent`](command-line.md#run-one-task) |
 | Edit files without sharing your screen | [Set up a shell-only session](shell-access.md#work-with-files-only) |
 | Use an app or service through its own tools | [Use apps through MCP servers](using-cube.md#use-apps-through-mcp-servers) |
+| Give Cube instructions for a kind of task | [Give Cube skills](using-cube.md#give-cube-skills) |
 | Split work across agents | [Use background agents](using-cube.md#use-background-agents) |
 | Review changes or retry an instruction | [Inspect file changes](using-cube.md#review-file-changes) or [rewind a session](using-cube.md#manage-sessions) |
 | Use your own interface | [Connect an app](../examples/README.md) or [run the desktop pet](../examples/pet/README.md) |

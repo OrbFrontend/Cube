@@ -18,7 +18,7 @@ mod voice;
 
 use cube_core::config::Role;
 use cube_core::access::{self, Privilege};
-use cube_core::{agent, ambient, clock, config, sessions, tools};
+use cube_core::{agent, ambient, clock, config, sessions, skills, tools};
 #[cfg(not(target_os = "macos"))]
 use cube_core::os;
 use platform::ax::{self, Node, WalkOptions};
@@ -416,7 +416,8 @@ fn ambient_cmd(mut a: Args) -> Result<(), String> {
     let new = a.flag("--new");
     let session = session(new, &mut a)?;
     a.no_options()?;
-    let cfg = config::Config::load();
+    let mut cfg = config::Config::load();
+    skills::start(&mut cfg);
     if app {
         return for_an_app(cfg, &a.rest.join(" "), ambient::Start { paused, session, app: platform::session::parent_pid(), ..Default::default() });
     }
@@ -574,6 +575,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     }
     // Tasks use what Settings shows, not the environment.
     let mut cfg = config::Config { settings_only: true, ..config::Config::load() };
+    skills::start(&mut cfg);
     if let Some(m) = model {
         cfg.set_model(Role::Cube, &m);
     }
@@ -614,7 +616,9 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
         eprintln!("Security rule not in use · {e}");
     }
     let mcp = mcp.then(|| cube_core::mcp::ForTask::new(cfg.clone()));
-    let opts = agent::Options { allow_cursor, human_cursor, code, mcp, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
+    let on: Vec<&str> = [("computer", true), (tools::NAME, code.is_some()), (cube_core::mcp::NAME, mcp.is_some())].iter().filter(|t| t.1).map(|t| t.0).collect();
+    let always = skills::always(&skills::Library::own().read().0, &cfg, &on, &guard);
+    let opts = agent::Options { allow_cursor, human_cursor, code, mcp, always, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {

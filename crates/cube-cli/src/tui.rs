@@ -44,6 +44,7 @@ use cube_core::reach::Reach;
 use cube_core::agent::{Scope, over_ssh};
 use cube_core::config::{Config, KeySource, Role, TOOLS};
 use cube_core::mcp::{self, Server};
+use cube_core::skills::{self, Library, Mode, Skill};
 use cube_core::folders::{self, Finder, Folder, Why};
 use cube_core::images::{self, Pasted};
 use cube_core::mentions;
@@ -67,7 +68,8 @@ use cube_host::{Settings, Voice};
 
 /// Open the TUI in `session`; with `choose`, on the list of sessions.
 pub fn run(session: ambient::Session, choose: bool) -> Result<(), String> {
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    skills::start(&mut cfg);
     // Now, while it is in front (macOS): an update may end behind another app.
     // On a thread: the first call to the window server takes ~0.1 s, which the
     // first frame would wait for.
@@ -215,7 +217,7 @@ pub fn redirect_stderr() -> String {
     path.display().to_string()
 }
 
-/// A one-line text editor with the keys people bring from shells and text
+/// A text editor of one line, or several (`lines`), with the keys people bring from shells and text
 /// fields: readline's (^A ^E ^B ^F, ^H ^D, ^W ^U ^K, ^Y, Alt+B/F/D,
 /// Alt+Backspace) and the PC ones (Home/End, Ctrl or Alt with the arrows,
 /// Backspace and Delete), and undo on ^Z or ^_. Most terminals send
@@ -229,6 +231,8 @@ struct Editor {
     /// Earlier states, for undo. A run of typing is one step.
     undo: Vec<(Vec<char>, usize)>,
     typing: bool,
+    /// Enter starts a new line, and what is pasted keeps its own.
+    lines: bool,
 }
 
 impl Editor {
@@ -254,8 +258,9 @@ impl Editor {
                 }
                 return;
             }
-            KeyCode::Char('a') if ctrl && !alt => self.at = 0,
-            KeyCode::Char('e') if ctrl && !alt => self.at = end,
+            KeyCode::Char('a') if ctrl && !alt => self.at = self.line().start,
+            KeyCode::Char('e') if ctrl && !alt => self.at = self.line().end,
+            KeyCode::Enter if self.lines => self.put(&['\n']),
             KeyCode::Char('b') if ctrl && !alt => self.at = self.at.saturating_sub(1),
             KeyCode::Char('f') if ctrl && !alt => self.at = (self.at + 1).min(end),
             KeyCode::Char('b') if alt && !ctrl => self.at = self.word_back(char::is_alphanumeric),
@@ -264,8 +269,8 @@ impl Editor {
             KeyCode::Char('d') if alt && !ctrl => self.cut(self.at, self.word_forward()),
             KeyCode::Char('h') if ctrl => self.cut(self.word_back(char::is_alphanumeric), self.at),
             KeyCode::Char('w') if ctrl && !alt => self.cut(self.word_back(|c| !c.is_whitespace()), self.at),
-            KeyCode::Char('u') if ctrl && !alt => self.cut(0, self.at),
-            KeyCode::Char('k') if ctrl && !alt => self.cut(self.at, end),
+            KeyCode::Char('u') if ctrl && !alt => self.cut(self.line().start, self.at),
+            KeyCode::Char('k') if ctrl && !alt => self.cut(self.at, self.line().end),
             KeyCode::Char('y') if ctrl && !alt => {
                 let killed = self.killed.clone();
                 self.put(&killed);
@@ -284,13 +289,28 @@ impl Editor {
             KeyCode::Right if word => self.at = self.word_forward(),
             KeyCode::Left => self.at = self.at.saturating_sub(1),
             KeyCode::Right => self.at = (self.at + 1).min(end),
-            KeyCode::Home => self.at = 0,
-            KeyCode::End => self.at = end,
+            KeyCode::Home => self.at = self.line().start,
+            KeyCode::End => self.at = self.line().end,
             _ => {}
         }
         if self.text != before.0 && !(typing && self.typing) {
             self.remember(before);
         }
+    }
+    /// The line the cursor is on, without its break.
+    fn line(&self) -> Range<usize> {
+        let start = self.text[..self.at].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+        start..self.text[self.at..].iter().position(|&c| c == '\n').map_or(self.text.len(), |i| self.at + i)
+    }
+    /// Go `by` rows of `width` columns down, or up, to about the same place in
+    /// that row.
+    fn move_rows(&mut self, width: usize, by: isize) {
+        let starts = self.starts(width);
+        let row = starts.iter().rposition(|&s| s <= self.at).unwrap_or(0);
+        let to = row.saturating_add_signed(by).min(starts.len() - 1);
+        let end = starts.get(to + 1).map_or(self.text.len(), |next| next - 1);
+        self.at = (starts[to] + self.at - starts[row]).min(end);
+        self.typing = false;
     }
     /// `s` in place of the characters in `range`, with the cursor after it.
     fn replace(&mut self, range: Range<usize>, s: &str) {
@@ -321,9 +341,9 @@ impl Editor {
     fn undoes(k: &KeyEvent) -> bool {
         k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT) && matches!(k.code, KeyCode::Char('z' | '7' | '_' | '/'))
     }
-    /// Pasted text, on one line.
+    /// Pasted text, on one line unless this has several.
     fn paste(&mut self, s: &str) {
-        let flat = on_one_line(s);
+        let flat = if self.lines { plain_lines(s) } else { on_one_line(s) };
         if !flat.is_empty() {
             self.remember((self.text.clone(), self.at));
             self.put(&flat);
@@ -381,7 +401,7 @@ impl Editor {
     /// The text with a block cursor.
     fn spans(&self) -> Line<'static> {
         let before: String = self.text[..self.at].iter().collect();
-        let under: String = self.text.get(self.at).map(|c| c.to_string()).unwrap_or(" ".into());
+        let under: String = self.text.get(self.at).filter(|c| **c != '\n').map(|c| c.to_string()).unwrap_or(" ".into());
         let after: String = self.text.get(self.at + 1..).map(|r| r.iter().collect()).unwrap_or_default();
         Line::from(vec![Span::raw(before), Span::styled(under, Style::new().add_modifier(Modifier::REVERSED)), Span::raw(after)])
     }
@@ -419,10 +439,27 @@ impl Editor {
     /// of them. Only a space takes the last column: after a word there is
     /// always room for the cursor.
     fn wrapped(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+        let starts = self.starts(width);
+        let row = starts.iter().rposition(|&s| s <= self.at).unwrap_or(0);
+        let ends = starts.iter().skip(1).copied().chain([self.text.len()]);
+        let lines = starts.iter().zip(ends).enumerate().map(|(n, (&from, to))| {
+            let mut text = self.text[from..to].to_vec();
+            text.pop_if(|c| *c == '\n');
+            if n == row { Editor { text, at: self.at - from, ..Self::default() }.spans() } else { Line::from(text.into_iter().collect::<String>()) }
+        });
+        (lines.collect(), row)
+    }
+    /// Where each of those rows starts.
+    fn starts(&self, width: usize) -> Vec<usize> {
         let mut starts = vec![0];
         let (mut start, mut word, mut used) = (0, 0, 0);
         // The space at the end stands for the cursor there.
         for (i, &c) in self.text.iter().chain(&[' ']).enumerate() {
+            if c == '\n' {
+                (start, word, used) = (i + 1, i + 1, 0);
+                starts.push(start);
+                continue;
+            }
             let w = c.width().unwrap_or(0);
             let room = if c == ' ' { width } else { width.saturating_sub(1) };
             while used + w > room && i > start {
@@ -436,14 +473,13 @@ impl Editor {
                 word = i + 1;
             }
         }
-        let row = starts.iter().rposition(|&s| s <= self.at).unwrap_or(0);
-        let ends = starts.iter().skip(1).copied().chain([self.text.len()]);
-        let lines = starts.iter().zip(ends).enumerate().map(|(n, (&from, to))| {
-            let text = self.text[from..to].to_vec();
-            if n == row { Editor { text, at: self.at - from, ..Self::default() }.spans() } else { Line::from(text.into_iter().collect::<String>()) }
-        });
-        (lines.collect(), row)
+        starts
     }
+}
+
+/// Text as pasted, with its lines.
+fn plain_lines(s: &str) -> Vec<char> {
+    s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ").chars().filter(|c| *c == '\n' || !c.is_control()).collect()
 }
 
 fn on_one_line(s: &str) -> Vec<char> {
@@ -457,6 +493,8 @@ enum Field {
     Screen,
     Cursor,
     Tools,
+    /// Opens the panel with the skills there are.
+    Skills,
     /// Opens the panel with what shell commands may do.
     Access,
     Yolo,
@@ -474,12 +512,13 @@ enum Field {
 
 /// Each setting, with its label and help (empty where each choice has its
 /// own: `Field::help`).
-const FIELDS: [(Field, &str, &str); 17] = [
+const FIELDS: [(Field, &str, &str); 18] = [
     (Field::Model(Role::Cube), "Model", "Choose where Cube’s requests go: the endpoint, API key, model and request options."),
     (Field::Model(Role::Agents), "Subagent model", "Background agents use this once the agents tool is on. It is the same as Cube’s until you give them an endpoint, model or request options of their own. Del goes back to Cube’s."),
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
+    (Field::Skills, "Skills", "Give Cube instructions for a kind of task, such as code review, or for everything it does."),
     (Field::Access, "Shell access", "Choose when shell commands need permission to access files, the network, apps and environment variables. Enable the shell in Tools."),
     (Field::Yolo, "YOLO mode", cube_core::os::YOLO_HELP),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
@@ -496,10 +535,10 @@ const FIELDS: [(Field, &str, &str); 17] = [
 
 /// The settings in two columns, for a window with the width: each group's
 /// heading and how many of `FIELDS` it takes, in order.
-const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 4)], [("Looks and actions", 5), ("App", 4)]];
+const COLUMNS: [[(&str, usize); 2]; 2] = [[("Models and cost", 4), ("Safety", 5)], [("Looks and actions", 5), ("App", 4)]];
 /// Rows in the taller column, with a blank one between groups. The second
 /// ones start side by side.
-const COLUMN_ROWS: u16 = 12;
+const COLUMN_ROWS: u16 = 13;
 /// The right column's width, and the least the left one is worth having.
 const RIGHT: u16 = 56;
 const LEFT: u16 = 60;
@@ -513,7 +552,7 @@ const SAME_MODEL: &str = "Same as Cube’s";
 impl Field {
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self, c: &Config) -> bool {
-        !matches!(self, Field::Model(_) | Field::Tools | Field::Security | Field::Access) && !self.no_use(c)
+        !matches!(self, Field::Model(_) | Field::Tools | Field::Skills | Field::Security | Field::Access) && !self.no_use(c)
     }
     /// It is about shell commands and MCP servers, and there are neither: no key changes it.
     fn no_use(self, c: &Config) -> bool {
@@ -540,6 +579,8 @@ impl Field {
             Field::Cursor => onoff(c.allow_cursor),
             Field::Tools if c.tools_on().is_empty() => "None".into(),
             Field::Tools => c.tools_on().join(", "),
+            Field::Skills if c.skills.is_empty() => "None".into(),
+            Field::Skills => c.skills.keys().map(String::as_str).collect::<Vec<_>>().join(", "),
             Field::Access if c.yolo => "Not used in YOLO mode".into(),
             Field::Access => access_line(c),
             Field::Yolo if self.no_use(c) => "Enable shell or mcp in Tools".into(),
@@ -592,7 +633,7 @@ impl Field {
                 };
             }
             Field::Budget => c.budget_per_hour = ((c.budget_per_hour + 0.05 * d) * 100.0).round().clamp(0.0, 1000.0) / 100.0,
-            Field::Model(_) | Field::Tools | Field::Security | Field::Access => {}
+            Field::Model(_) | Field::Tools | Field::Skills | Field::Security | Field::Access => {}
         }
     }
 }
@@ -824,6 +865,7 @@ enum Doubt {
     DeleteEndpoint(Role),
     /// An MCP server of Cube's own list.
     RemoveServer(String),
+    DeleteSkill(String),
     DeleteSession(sessions::Listed),
     /// Open this session: what another Cube runs in it stops, and the
     /// conversation here is lost if `loses`.
@@ -1043,6 +1085,8 @@ struct App {
     /// The endpoint's model list, fetched in the background.
     models: Arc<Mutex<ModelList>>,
     panel: Option<Panel>,
+    /// Where the skills are.
+    library: Library,
     /// A newer release (`update::check`), and the screen that offers it.
     offer: Option<Offer>,
     update_view: RefCell<Pane>,
@@ -1068,6 +1112,8 @@ struct Select {
 /// What the list over the activity log offers.
 enum Choice {
     Command(&'static commands::Entry),
+    /// A skill to use for the message, and what it is for.
+    Skill(String, String),
     Folder(Folder),
     /// A file or folder, as `mentions::Finder` lists it.
     File(String),
@@ -1382,6 +1428,60 @@ struct Panel {
     field: RuleField,
     /// The MCP servers there were when the panel opened or `mcp` was turned on.
     servers: Vec<Server>,
+    /// The skills there are, why others can't be used, and the one being written.
+    skills: Vec<Skill>,
+    unusable: Vec<String>,
+    form: Option<SkillForm>,
+}
+
+/// A skill as it is written: its name, description and instructions.
+struct SkillForm {
+    /// The one it changes. None: a new one.
+    old: Option<Skill>,
+    fields: [Editor; 3],
+    /// The field that takes the keys.
+    on: usize,
+    /// The key that was pressed once to leave it, with something to lose.
+    leaves: Option<KeyCode>,
+    /// The columns the instructions had when last drawn.
+    width: Cell<usize>,
+}
+
+/// Its fields, with their help.
+const SKILL_FIELDS: [(&str, &str); 3] = [
+    ("Name", "Use letters, digits and hyphens. A message that starts with / and this name uses the skill."),
+    ("Description", "Say what the skill does and when to use it. Cube goes by this when it decides whether a task needs it."),
+    ("Instructions", "Tell Cube what to do, in plain words. Enter starts a new line."),
+];
+const TEXT: usize = 2;
+
+impl SkillForm {
+    fn new(old: Option<Skill>) -> Self {
+        let has = |of: fn(&Skill) -> &str| Editor::new(old.as_ref().map_or("", of));
+        let mut fields = [has(|s| &s.name), has(|s| &s.description), has(|s| &s.text)];
+        fields[TEXT].lines = true;
+        // Reading starts at the top.
+        fields[TEXT].at = 0;
+        Self { on: if old.is_some() { TEXT } else { 0 }, old, fields, leaves: None, width: Cell::new(80) }
+    }
+
+    /// Move in the instructions, as last drawn. What is around the cursor shows.
+    fn scroll(&mut self, by: isize) {
+        self.on = TEXT;
+        self.fields[TEXT].move_rows(self.width.get(), by);
+    }
+
+    fn values(&self) -> [String; 3] {
+        self.fields.each_ref().map(Editor::value)
+    }
+
+    fn changed(&self) -> bool {
+        let [name, description, text] = self.values();
+        match &self.old {
+            Some(o) => (&o.name, &o.description, &o.text) != (&name, &description, &text),
+            None => [name, description, text].iter().any(|v| !v.trim().is_empty()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1390,6 +1490,8 @@ enum PanelOf {
     Model(Role),
     /// `config::TOOLS`, then the MCP servers while that tool is on.
     Tools,
+    /// The skills, then the row for adding one.
+    Skills,
     /// What shell commands may do: `access_rows`.
     Access,
     /// Cube's rules, yours, then the row for adding one.
@@ -1399,7 +1501,7 @@ enum PanelOf {
 impl Panel {
     fn new(of: PanelOf) -> Self {
         let servers = if of == PanelOf::Tools { cube_core::mcp::find().0 } else { vec![] };
-        Self { of, sel: 0, edit: None, rule: Rule::default(), field: RuleField::Name, servers }
+        Self { of, sel: 0, edit: None, rule: Rule::default(), field: RuleField::Name, servers, skills: vec![], unusable: vec![], form: None }
     }
 
     /// Those of them that have a row.
@@ -1429,6 +1531,7 @@ impl Panel {
         match self.of {
             PanelOf::Model(_) => Part::all().len(),
             PanelOf::Tools => TOOLS.len() + self.servers(c).len() + usize::from(c.tool_on(cube_core::mcp::NAME)),
+            PanelOf::Skills => self.skills.len() + 1,
             PanelOf::Access => access_rows().len(),
             PanelOf::Security => BUILTIN.len() + c.security_rules.len() + 1,
         }
@@ -2197,7 +2300,7 @@ impl App {
     fn new(cube: Handle, voice: Voice, settings: Settings, log_path: String) -> Self {
         let (cfg, settings_seen) = settings.now();
         let perms = Perms { key: cfg.api_key().1, reach: None, checking: None };
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], tried: HashMap::new(), reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), tall_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], tried: HashMap::new(), reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), tall_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default(), library: Library::own() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2365,6 +2468,22 @@ impl App {
                     return self.flash = yellow("Keep at least one tool on. With none, Cube can’t answer a look.");
                 }
             }
+            PanelOf::Skills => {
+                let skill = p.skills.get(sel);
+                if enter {
+                    return p.form = Some(SkillForm::new(skill.cloned()));
+                }
+                let Some(s) = skill else { return };
+                if way == 0 {
+                    let name = s.name.clone();
+                    return self.ask(Doubt::DeleteSkill(name));
+                }
+                let mode = step(&Mode::ALL, &cfg.skill_mode(&s.name), way);
+                if mode == Mode::Always && !s.may_be_always() {
+                    return self.flash = yellow(format!("{} is too long for Always: every request would repeat it. The limit is {} kB.", s.name, skills::MOST_ALWAYS / 1024));
+                }
+                cfg.set_skill(&s.name, mode);
+            }
             PanelOf::Access => match access_rows()[sel] {
                 AccessRow::Each => cfg.ask_commands = way == 0 || !cfg.ask_commands,
                 AccessRow::Level(p) if access::limited(p).is_err() => return,
@@ -2446,6 +2565,8 @@ impl App {
                     None => cfg.security_rules.push(rule),
                 }
             }
+            // It has a form (`save_skill`).
+            PanelOf::Skills => {}
             PanelOf::Tools => match cube_core::mcp::add(&text) {
                 Err(e) => return self.flash = red(e),
                 Ok(names) => {
@@ -2470,6 +2591,84 @@ impl App {
             p.sel = p.sel.min(p.rows(&self.cfg) - 1);
         }
         let _ = self.settings.send();
+    }
+
+    /// A key while a skill is written.
+    fn form_key(&mut self, k: KeyEvent) {
+        let Some(p) = &mut self.panel else { return };
+        let Some(f) = &mut p.form else { return };
+        let sure = f.leaves.take() == Some(k.code);
+        let page = self.opt_list.get_mut().rows.saturating_sub(1).max(1) as isize;
+        match k.code {
+            KeyCode::Esc if f.changed() && !sure => {
+                f.leaves = Some(k.code);
+                self.flash = yellow("Press Ctrl+S to save, or Esc again to discard your changes.");
+            }
+            KeyCode::Esc => p.form = None,
+            KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.save_skill(),
+            KeyCode::Tab => f.on = (f.on + 1) % f.fields.len(),
+            KeyCode::BackTab => f.on = (f.on + f.fields.len() - 1) % f.fields.len(),
+            KeyCode::Enter | KeyCode::Down if f.on != TEXT => f.on += 1,
+            KeyCode::Up if f.on != TEXT => f.on = f.on.saturating_sub(1),
+            KeyCode::Up => f.scroll(-1),
+            KeyCode::Down => f.scroll(1),
+            KeyCode::PageUp => f.scroll(-page),
+            KeyCode::PageDown => f.scroll(page),
+            _ => f.fields[f.on].key(k),
+        }
+    }
+
+    /// Save the skill being written. If it is refused, it stays.
+    fn save_skill(&mut self) {
+        let Some(f) = self.panel.as_ref().and_then(|p| p.form.as_ref()) else { return };
+        let ([name, description, text], old) = (f.values(), f.old.as_ref());
+        let same = old.is_some_and(|o| o.name == name.trim());
+        if let Some(c) = COMMANDS.iter().find(|c| !same && skills::plain_name(&name).as_deref() == Some(c.name)) {
+            return self.flash = red(format!("/{} is a command already. Choose another name.", c.name));
+        }
+        let name = match self.library.save(old, &name, &description, &text) {
+            Ok(name) => name,
+            Err(e) => return self.flash = red(e),
+        };
+        let mut cfg = self.cfg.clone();
+        // You wrote it to be used.
+        let mut mode = old.map_or(Mode::Needed, |o| cfg.skill_mode(&o.name));
+        let mut done = format!("{} {name}", if old.is_some() { "Saved" } else { "Added" });
+        if mode == Mode::Always && text.trim().len() > skills::MOST_ALWAYS {
+            mode = Mode::Needed;
+            done += &format!(". Over {} kB, it can’t be on Always: it is on When needed now.", skills::MOST_ALWAYS / 1024);
+        }
+        if let Some(o) = old {
+            cfg.set_skill(&o.name, Mode::Off);
+        }
+        cfg.set_skill(&name, mode);
+        if let Some(p) = &mut self.panel {
+            p.form = None;
+        }
+        self.skills_changed(cfg, Some(&name), done);
+    }
+
+    /// The skills on disk changed, and maybe `cfg`: have the engine read them,
+    /// and say what was `done`.
+    fn skills_changed(&mut self, cfg: Config, on: Option<&str>, done: String) {
+        if cfg == self.cfg {
+            let _ = self.settings.send();
+            self.flash = green(done);
+        } else {
+            self.commit(cfg);
+            self.saved_as(done);
+        }
+        self.reread_skills(on);
+    }
+
+    /// Show the skills there are, with the one named `on` selected.
+    fn reread_skills(&mut self, on: Option<&str>) {
+        let Some(p) = self.panel.as_mut().filter(|p| p.of == PanelOf::Skills) else { return };
+        (p.skills, p.unusable) = self.library.read();
+        if let Some(i) = p.skills.iter().position(|s| Some(&*s.name) == on) {
+            p.sel = i;
+        }
+        p.sel = p.sel.min(p.skills.len());
     }
 
     /// Connect to a server to see whether it works, on a thread: the first
@@ -2642,6 +2841,18 @@ impl App {
         updated
     }
 
+    /// Whether quitting has to wait, as it would lose a skill you are writing.
+    /// Asked again, it doesn't.
+    fn warns_of_skill(&mut self) -> bool {
+        const QUITS: Option<KeyCode> = Some(KeyCode::Char('c'));
+        let Some(Panel { form: Some(f), .. }) = &mut self.panel else { return false };
+        if !f.changed() || std::mem::replace(&mut f.leaves, QUITS) == QUITS {
+            return false;
+        }
+        self.flash = yellow("Press Ctrl+S to save this skill, or Ctrl+C again to quit without it.");
+        true
+    }
+
     /// Whether to quit now, as you asked. What commands left running is asked
     /// about first. Asked again, it quits: they stop, as when Cube ends any other way.
     fn may_quit(&mut self) -> bool {
@@ -2662,7 +2873,7 @@ impl App {
         self.flash = None;
         self.select = None;
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            return !self.may_quit();
+            return self.warns_of_skill() || !self.may_quit();
         }
         if self.confirming() {
             return self.confirm_key(k);
@@ -2736,6 +2947,7 @@ impl App {
                 code => _ = pane.get_mut().key(code),
             },
             Screen::Settings { .. } if self.picker.is_some() => self.picker_key(k),
+            Screen::Settings { .. } if matches!(&self.panel, Some(Panel { form: Some(_), .. })) => self.form_key(k),
             Screen::Settings { .. } if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) => self.page_texts(k.code),
             Screen::Settings { .. } if self.panel.is_some() => self.panel_key(k),
             Screen::Settings { .. } => self.settings_key(k),
@@ -2808,6 +3020,9 @@ impl App {
             }
             Doubt::RemoveServer(name) => {
                 (vec![format!("Remove the MCP server {name}?"), "It is taken out of Cube’s list, with any key or sign-in saved for it.".into()], vec![('y', "Remove")])
+            }
+            Doubt::DeleteSkill(name) => {
+                (vec![format!("Delete the skill {name}?"), "Its folder is deleted, with all files in it.".into()], vec![('y', "Delete")])
             }
             Doubt::DeleteEndpoint(_) => {
                 (vec!["Delete this endpoint?".into(), "The API key, model and request options saved for it are deleted too.".into()], vec![('y', "Delete")])
@@ -2907,6 +3122,14 @@ impl App {
                 Ok(()) => {
                     self.reread_servers(None);
                     self.flash = green(format!("Removed {name}"));
+                }
+            },
+            (Doubt::DeleteSkill(name), _) => match self.library.delete(&name) {
+                Err(e) => self.flash = red(e),
+                Ok(()) => {
+                    let mut cfg = self.cfg.clone();
+                    cfg.set_skill(&name, Mode::Off);
+                    self.skills_changed(cfg, None, format!("Deleted {name}"));
                 }
             },
             (Doubt::DeleteRule(i), _) => {
@@ -3034,6 +3257,10 @@ impl App {
             Screen::Settings { .. } if let Some(p) = &mut self.picker => {
                 p.filter.paste(text);
                 p.sel = Some(0);
+            }
+            Screen::Settings { .. } if let Some(Panel { form: Some(f), .. }) = &mut self.panel => {
+                f.leaves = None;
+                f.fields[f.on].paste(text);
             }
             Screen::Settings { .. } if let Some(Panel { edit: Some(ed), .. }) = &mut self.panel => ed.paste(text),
             Screen::Home => self.paste_message(text, false),
@@ -3199,7 +3426,13 @@ impl App {
                     Some((_, typed)) => self.files_for(&typed).into_iter().map(Choice::File).collect(),
                     None => vec![],
                 },
-                None => commands::matching(&input).into_iter().filter(|c| new || c.command != Command::Cd).map(Choice::Command).collect(),
+                None => {
+                    let found = commands::matching(&input).into_iter().filter(|c| new || c.command != Command::Cd).map(Choice::Command);
+                    let (all, typed) = (self.cube.skills(), input.strip_prefix('/').unwrap_or_default());
+                    let named = |s: &&Skill| s.name.starts_with(typed) && COMMANDS.iter().all(|c| c.name != s.name);
+                    let skills = skills::ready(&all, &self.cfg, &self.cfg.tools_on()).into_iter().filter(named);
+                    found.chain(skills.map(|s| Choice::Skill(s.name.clone(), s.description.clone()))).collect()
+                }
             },
         };
         let sel = if same { self.slash.sel.min(found.len().saturating_sub(1)) } else { 0 };
@@ -3231,6 +3464,8 @@ impl App {
             }
             // Typed in full, it is sent with the message.
             KeyCode::Enter if let Choice::File(f) = &found[sel] && self.typed_whole(f) => return false,
+            // Typed in full, it is sent.
+            KeyCode::Enter if matches!(&found[sel], Choice::Skill(name, _) if input[1..] == *name) => return false,
             // Typed in full, it runs.
             KeyCode::Enter if matches!(commands::parse(&input), Parsed::Command(..)) => return false,
             KeyCode::Tab | KeyCode::Enter => self.fill_in(sel),
@@ -3266,6 +3501,7 @@ impl App {
         let (found, _) = self.slash_list(&self.shared.lock());
         let text = match found.get(i) {
             Some(Choice::Command(c)) => c.filled(),
+            Some(Choice::Skill(name, _)) => format!("/{name} "),
             Some(Choice::Folder(f)) => {
                 let folder = files::shown(&f.path);
                 let end = if folder.ends_with(std::path::is_separator) { "" } else { std::path::MAIN_SEPARATOR_STR };
@@ -3291,10 +3527,12 @@ impl App {
         // Sending does it; here to say so.
         let (_, hidden) = secrets::hide(&text);
         let sent = match commands::parse(&text) {
-            Parsed::Message if now => self.cube.run_with(&text, &self.pasted),
-            Parsed::Message => self.cube.say_with(&text, &self.pasted),
             Parsed::Command(command, text) => return self.command(command, text.as_deref()),
-            Parsed::Wrong(why) => return self.flash = yellow(why),
+            _ if let Some(why) = self.unused_skill(&text) => return self.flash = yellow(why),
+            // The engine finds the skill in it.
+            Parsed::Wrong(why) if !self.names_skill(&text) => return self.flash = yellow(why),
+            _ if now => self.cube.run_with(&text, &self.pasted),
+            _ => self.cube.say_with(&text, &self.pasted),
         };
         match sent {
             Ok(true) => {
@@ -3306,6 +3544,23 @@ impl App {
             Ok(false) => {}
             Err(e) => self.flash = red(format!("Couldn’t send it: {e}")),
         }
+    }
+
+    /// Whether a message starts with the name of a skill, and no command's.
+    fn names_skill(&self, text: &str) -> bool {
+        let of = skills::named(text).filter(|n| COMMANDS.iter().all(|c| c.name != *n));
+        of.is_some_and(|name| self.cube.skills().iter().any(|s| s.name == name))
+    }
+
+    /// Why the skill a message starts with can't be used now.
+    fn unused_skill(&self, text: &str) -> Option<String> {
+        let name = skills::named(text).filter(|_| self.names_skill(text))?;
+        let all = self.cube.skills();
+        let s = all.iter().find(|s| s.name == name)?;
+        if self.cfg.skill_mode(name) == Mode::Off {
+            return Some(format!("The skill {name} is off. Turn it on in Settings › Skills, or start with a space to send this as it is."));
+        }
+        s.missing(&self.cfg.tools_on()).map(|tools| format!("The skill {name} needs {tools}. Turn that on in Settings › Tools, or start with a space to send this as it is."))
     }
 
     /// What you wrote is where it belongs: start on the next message.
@@ -3452,7 +3707,8 @@ impl App {
         }
         // To change and send again. Its images are in the new session too.
         self.input = Editor::default();
-        self.input.paste(&commands::literal(&point.texts.join("\n")));
+        let text = point.texts.join("\n");
+        self.input.paste(&if self.names_skill(&text) { text } else { commands::literal(&text) });
         self.log_view.get_mut().hold = None;
         self.screen = Screen::Home;
         self.flash = green("Going back. Change the message and send it, or write another.");
@@ -3655,6 +3911,10 @@ impl App {
             (KeyCode::Char('r'), _) => return self.perms.check(&self.cfg),
             (KeyCode::Enter, Field::Model(role)) => return self.panel = Some(Panel::new(PanelOf::Model(role))),
             (KeyCode::Enter, Field::Tools) => return self.panel = Some(Panel::new(PanelOf::Tools)),
+            (KeyCode::Enter, Field::Skills) => {
+                self.panel = Some(Panel::new(PanelOf::Skills));
+                return self.reread_skills(None);
+            }
             (KeyCode::Enter, Field::Security) => return self.panel = Some(Panel::new(PanelOf::Security)),
             (KeyCode::Enter, Field::Access) => return self.panel = Some(Panel::new(PanelOf::Access)),
             (KeyCode::Delete, Field::Model(Role::Agents)) => {
@@ -3798,6 +4058,9 @@ impl App {
                 if let Some(pane) = [self.about.get_mut(), self.setup.get_mut()].into_iter().find(|p| p.area.contains(at)) {
                     return pane.wheel(down);
                 }
+                if let Some(Panel { form: Some(f), .. }) = &mut self.panel {
+                    return f.scroll(wheel_step(down, self.opt_list.get_mut().rows));
+                }
                 let (sel, all, list) = match &self.panel {
                     Some(p) => (p.sel, p.rows(&self.cfg), self.opt_list.get_mut()),
                     None => (*sel, FIELDS.len(), self.list.get_mut()),
@@ -3857,6 +4120,7 @@ impl App {
                 self.flash = None;
                 self.fill_in(i);
             }
+            Hit::Row(i) if let Some(Panel { form: Some(f), .. }) = &mut self.panel => f.on = i,
             // What it warned of stays until a key is pressed.
             Hit::Row(i) if let Some(p @ Panel { of: PanelOf::Tools, .. }) = &mut self.panel => {
                 if p.edit.is_some() {
@@ -3990,7 +4254,8 @@ impl App {
                     Choice::Folder(_) => ("work there", "look inside"),
                     Choice::Effort(_) => ("set", "fill in"),
                     Choice::Command(_) if matches!(commands::parse(&self.input.value()), Parsed::Command(..)) => ("run", "fill in"),
-                    Choice::Command(_) => ("fill in", "fill in"),
+                    Choice::Skill(name, _) if self.input.value()[1..] == *name => ("send", "fill in"),
+                    Choice::Command(_) | Choice::Skill(..) => ("fill in", "fill in"),
                 };
                 &[enter(go), CHOOSE, tab(fill), esc("close"), QUIT]
             }
@@ -4011,6 +4276,9 @@ impl App {
             Screen::Sessions(_) => &[enter("open"), CHOOSE, SEARCH, ctrl("Ctrl+R", 'r', "rename"), del("delete"), esc("back")],
             Screen::Settings { .. } if self.picker.is_some() => &[enter("use it"), CHOOSE, SEARCH, esc("cancel")],
             Screen::Settings { .. } if let Some(p) = &self.panel => match p.of {
+                PanelOf::Skills if p.form.is_some() => &[ctrl("Ctrl+S", 's', "save"), tab("next field"), ("PgUp PgDn", "scroll", None), esc("cancel")],
+                PanelOf::Skills if p.sel < p.skills.len() => &[enter("edit"), STEP, CHOOSE, del("delete"), esc("back")],
+                PanelOf::Skills => &[enter("add"), CHOOSE, esc("back")],
                 PanelOf::Model(_) if p.edit.is_some() && matches!(Part::all()[p.sel], Part::Opt(_)) => &[enter("save"), ("Blank", "use default", None), esc("cancel")],
                 PanelOf::Security if p.edit.is_some() && p.field != RuleField::Until => &[enter("next"), esc("cancel")],
                 _ if p.edit.is_some() => &[enter("save"), esc("cancel")],
@@ -4391,6 +4659,7 @@ impl App {
         let lines = self.list_lines(area, found, sel, Hit::Slash, |c, width| {
             match c {
                 Choice::Command(c) => ellipsize(&format!("{:<usage$}  {}", c.usage(), c.about), width),
+                Choice::Skill(name, about) => ellipsize(&format!("{:<usage$}  {}", format!("/{name}"), one_line(about)), width),
                 Choice::Folder(f) => {
                     let why = match f.why {
                         Why::Recent => "  recent",
@@ -4416,6 +4685,7 @@ impl App {
             Some(Choice::Folder(_)) => "Folders (type part of a name)",
             Some(Choice::File(_)) => "Files (type part of a name, or a path)",
             Some(Choice::Effort(_)) => "Reasoning effort (type part of a level)",
+            Some(Choice::Skill(..)) => "Skills",
             _ => "Commands",
         };
         self.boxed(f, area, title, lines.into_iter().map(Row::from).collect());
@@ -4545,6 +4815,11 @@ impl App {
             PanelOf::Tools => {
                 about.show(&self.tools_help(p));
                 (self.tools_text(p, width), "Tools")
+            }
+            PanelOf::Skills => {
+                let (text, about_it) = self.skills_text(p, width);
+                about.show(&about_it);
+                (text, "Skills")
             }
             PanelOf::Access => {
                 about.show(&access_help(&self.cfg, access_rows()[p.sel]));
@@ -4785,6 +5060,57 @@ impl App {
         let helps = servers.iter().map(server_help).collect::<Vec<_>>();
         let most = tallest(TOOLS.iter().map(|t| tool_help(t.0)).chain(helps.iter().map(|h| &**h)), width);
         OptsText::one_line_each(rows, sel, dim_rows(&self.tools_help(p), width), most)
+    }
+
+    /// The skills, or the one being written, and the text about the row it is on.
+    fn skills_text(&self, p: &Panel, width: usize) -> (OptsText, String) {
+        if let Some(f) = &p.form {
+            const LABEL: usize = 17;
+            let room = width.saturating_sub(LABEL).max(1);
+            f.width.set(room);
+            let (mut rows, mut at) = (vec![], 0..0);
+            for (i, (ed, (label, _))) in f.fields.iter().zip(SKILL_FIELDS).enumerate() {
+                let (lines, cursor) = ed.wrapped(room);
+                if i == f.on {
+                    at = rows.len() + cursor..rows.len() + cursor + 1;
+                }
+                for (n, line) in lines.into_iter().enumerate() {
+                    let label = if n == 0 { row_label(i == f.on, label, LABEL - 3) } else { " ".repeat(LABEL) };
+                    // The cursor shows in one of them only.
+                    let line = if i == f.on { line } else { Line::from(line.to_string()) };
+                    rows.push((i, Line::from_iter(std::iter::once(Span::raw(label)).chain(cyan(line)))));
+                }
+            }
+            let help = SKILL_FIELDS[f.on].1;
+            let most = tallest(SKILL_FIELDS.iter().map(|f| f.1), width);
+            return (OptsText { rows, at, about: dim_rows(help, width), most }, help.into());
+        }
+        let on = self.cfg.tools_on();
+        let lacks = |s: &Skill| s.missing(&on);
+        let (pad, modes) = (p.skills.iter().map(|s| s.name.width()).max().unwrap_or(0) + 2, Mode::ALL.iter().map(|m| m.label().len()).max().unwrap_or(0) + 4);
+        let mut rows: Vec<Line> = p.skills.iter().enumerate().map(|(i, s)| {
+            let value = arrows(i == p.sel, self.cfg.skill_mode(&s.name).label().into());
+            let mut facts = format!("about {} tokens", s.tokens());
+            facts += &s.is_cut(self.cfg.skill_mode(&s.name)).map(|cut| format!(" · {cut}")).unwrap_or_default();
+            if COMMANDS.iter().any(|c| c.name == s.name) {
+                facts += &format!(" · /{} is a command", s.name);
+            }
+            if let Some(tools) = lacks(s) {
+                facts += &format!(" · needs {tools}");
+            }
+            Line::from(vec![Span::raw(row_label(i == p.sel, &s.name, pad)), Span::styled(format!("{value:<modes$}  "), CYAN), Span::styled(facts, DIM)])
+        }).collect();
+        rows.push(Line::from(row_label(p.sel == p.skills.len(), "+ Add a skill", 0)));
+        let help = |s: &Skill| {
+            let lacks = lacks(s).map(|tools| format!(" Not in use now: it needs {tools}. Turn that on in Tools.")).unwrap_or_default();
+            format!("{}\n{}{lacks}", s.description, self.cfg.skill_mode(&s.name).describe())
+        };
+        let mut helps: Vec<String> = p.skills.iter().map(help).collect();
+        let add = format!("Write one here, or put a skill made for another app in {}. Those start as Off. Cube reads the SKILL.md format of agentskills.io.", files::shown(self.library.folder()));
+        helps.push(p.unusable.iter().map(|why| format!("{why}.\n")).collect::<String>() + &add);
+        let most = tallest(helps.iter().map(String::as_str), width);
+        let help = helps.swap_remove(p.sel.min(p.skills.len()));
+        (OptsText::one_line_each(rows, p.sel, dim_rows(&help, width), most), help)
     }
 
     /// The help for the row a panel of the tools is on, and why there is no
@@ -5099,6 +5425,8 @@ impl App {
         ];
         let after = [
             "Type / in the message box to choose one. A message that starts with a command’s name needs a space before it.",
+            "# Skills",
+            "A skill is a text with instructions for a kind of task. In Settings › Skills, write, change or delete them, and choose for each whether Cube always follows it or reads it when a task calls for it. Start a message with / and a skill’s name to use it for that, as in /code-review the last commit.",
             "# What the model sees",
             "Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). With Active window, it also looks once at the first window you go to after each message, so you can write “sort these files” and switch to them. Each look sends the model a screenshot, screen text, available controls and recent context.",
             "# Desktop actions",
@@ -5661,6 +5989,8 @@ mod tests {
         cfg.set_model(Role::Cube, "anthropic/claude-haiku-5.5");
         let settings = Settings::in_memory(cube.clone(), voice.clone(), &cfg);
         let mut a = App { screen, ..App::new(cube, voice, settings, String::new()) };
+        // Never the skills you have.
+        a.library = Library::at(std::env::temp_dir().join(format!("cube-no-skills-{}", std::process::id())));
         // The same setup list whatever this machine allows.
         a.perms.reach = Some(Reach { ax: false, screen: true, input: true, capture_fix: None });
         (a, rx)
@@ -6007,6 +6337,7 @@ mod tests {
             let (mut a, rx) = app_with(screen);
             a.cfg.save_sessions = false;
             a.cfg.security_rules.push(Rule { name: "Notes".into(), pattern: "notes".into(), ..Rule::default() });
+            a.cfg.set_skill("mine", Mode::Always);
             a.cfg.added_endpoints = vec!["http://gpu-box:9000/v1".into()];
             a.cfg.endpoint = "http://gpu-box:9000/v1".into();
             with_points(&mut a);
@@ -6018,6 +6349,7 @@ mod tests {
         let point = RewindPoint { look: 1, clock: "14:01:50".into(), texts: vec!["tidy up".into()] };
         add(settings(Field::Security), Doubt::DeleteRule(0), "Delete this security rule?", "yn");
         add(settings(Field::Model(Role::Cube)), Doubt::DeleteEndpoint(Role::Cube), "Delete this endpoint?", "yn");
+        add(settings(Field::Skills), Doubt::DeleteSkill("mine".into()), "Delete the skill mine?", "yn");
         add(sessions(), Doubt::DeleteSession(tidy(0)), "Delete the session?", "yn");
         add(sessions(), Doubt::DeleteSession(tidy(3)), "Its scratch files are deleted too", "ykn");
         add(sessions(), Doubt::OpenSession { session: tidy(0), runs: Some("make -j8 all".into()), loses: true }, "stops: make -j8 all", "yn");
@@ -6085,6 +6417,7 @@ mod tests {
                 Doubt::DeleteEndpoint(_) => a.cfg.added_endpoints.is_empty(),
                 // It would change your own list.
                 Doubt::RemoveServer(_) => unreachable!("not among them"),
+                Doubt::DeleteSkill(_) => a.cfg.skills.is_empty() && a.flash.as_ref().unwrap().0 == "Deleted mine",
                 // There is none by that name on disk here.
                 Doubt::DeleteSession(_) => a.flash.is_some(),
                 Doubt::OpenSession { .. } => matches!(sent, Ok(Cmd::Open(id, _)) if id == "a"),
@@ -6274,6 +6607,144 @@ mod tests {
             let small = sized(&a, 70, 18);
             assert!(small.contains(says), "{small}");
         }
+    }
+
+    #[test]
+    fn text_with_lines_is_edited_as_one() {
+        let mut ed = Editor { lines: true, ..Editor::default() };
+        ed.paste("one two\r\n\tthree\u{7}\n\nend\n");
+        assert_eq!(ed.value(), "one two\n    three\n\nend\n");
+        let shown = |ed: &Editor| ed.wrapped(8).0.iter().map(Line::to_string).collect::<Vec<_>>();
+        // The space stands for the cursor.
+        assert_eq!(shown(&ed), ["one two", "    ", "three", "", "end", " "]);
+        let key = |ed: &mut Editor, code| ed.key(KeyEvent::from(code));
+        for (up, at) in [(1, "end"), (2, ""), (3, "three")] {
+            ed.at = ed.text.len();
+            ed.move_rows(8, -up);
+            assert_eq!(ed.text[ed.line()].iter().collect::<String>().trim(), at);
+        }
+        key(&mut ed, KeyCode::End);
+        ed.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        key(&mut ed, KeyCode::Enter);
+        assert_eq!(ed.value(), "one two\n\n\n\nend\n", "only that line was cut");
+        ed.move_rows(8, -9);
+        assert_eq!((ed.at, shown(&ed)[0].as_str()), (0, "one two"));
+        ed.move_rows(8, 9);
+        assert_eq!(ed.at, ed.text.len());
+        // Pasted elsewhere it stays on one line.
+        let mut one = Editor::default();
+        one.paste("a\nb");
+        assert_eq!(one.value(), "a b");
+    }
+
+    /// Skills are written, changed, turned on and deleted in Settings, and the
+    /// ones put there by hand show up.
+    #[test]
+    fn skills_are_managed_in_settings() {
+        let (mut a, rx) = app_with(settings(Field::Skills));
+        let folder = std::env::temp_dir().join(format!("cube-tui-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        a.library = Library::at(folder.clone());
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let modes = |rx: &mpsc::Receiver<Cmd>| match rx.try_iter().last() {
+            Some(Cmd::Config(c)) => c.skills,
+            _ => panic!("no settings were sent"),
+        };
+        shows(&render(&a), &["▸ Skills", "None", "Enter open"], &[]);
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Enter]);
+        shows(&render(&a), &["▸ Name", "Description", "Instructions", "Ctrl+S save"], &["+ Add a skill"]);
+        a.paste("Release Notes");
+        press(&mut a, KeyCode::Enter);
+        a.paste("Write release notes. Use when asked for them.");
+        // Not without instructions.
+        a.key(ctrl_s);
+        shows(&render(&a), &["Write the instructions", "▸ Description"], &[]);
+        // Nor with a name that does something else.
+        let form = |a: &mut App, name: &str| a.panel.as_mut().unwrap().form.as_mut().unwrap().fields[0].set(name);
+        form(&mut a, "Diff");
+        a.key(ctrl_s);
+        shows(&render(&a), &["/diff is a command already"], &[]);
+        form(&mut a, "Release Notes");
+        press(&mut a, KeyCode::Tab);
+        a.paste("Read the log.\nGroup by kind.");
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Char('x')]);
+        shows(&render(&a), &["▸ Instructions  Read the log.", "Group by kind."], &[]);
+        a.key(ctrl_s);
+        assert_eq!(modes(&rx), [("release-notes".to_string(), Mode::Needed)].into());
+        shows(&render(&a), &["▸ release-notes  ‹ When needed ›", "about 8 tokens", "Write release notes.", "Added release-notes", "Del delete"], &[]);
+        press(&mut a, KeyCode::Right);
+        assert_eq!(modes(&rx)["release-notes"], Mode::Always);
+        // Changed, it stays as it was set, under its new name.
+        press(&mut a, KeyCode::Enter);
+        press_keys(&mut a, [KeyCode::BackTab, KeyCode::BackTab, KeyCode::Char('2')]);
+        press(&mut a, KeyCode::Esc);
+        shows(&render(&a), &["release-notes2", "Esc again to discard"], &[]);
+        a.key(ctrl_s);
+        assert_eq!(modes(&rx), [("release-notes2".to_string(), Mode::Always)].into());
+        assert!(std::fs::read_to_string(folder.join("release-notes2/SKILL.md")).unwrap().ends_with("\n\nRead the log.\nGroup by kind.\nx\n"));
+        // Nothing to lose: Esc closes it at once.
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Esc]);
+        shows(&render(&a), &["+ Add a skill"], &[]);
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Esc, KeyCode::Esc]);
+        assert!(a.panel.as_ref().unwrap().form.is_none());
+        // By hand: off, whatever it says. One too long can't be on Always.
+        for (name, text) in [("by-hand", "---\nname: by-hand\ndescription: d\nmetadata:\n  cube-needs: agents\n---\n".to_string() + &"long ".repeat(2_000)), ("broken", "no head".into())] {
+            std::fs::create_dir(folder.join(name)).unwrap();
+            std::fs::write(folder.join(name).join("SKILL.md"), text).unwrap();
+        }
+        press_keys(&mut a, [KeyCode::Esc, KeyCode::Enter]);
+        shows(&render(&a), &["▸ by-hand", "‹ Off ›", "needs agents", "Not in use now: it needs agents."], &["broken"]);
+        press(&mut a, KeyCode::Left);
+        shows(&render(&a), &["by-hand is too long for Always"], &[]);
+        assert!(rx.try_recv().is_err());
+        press(&mut a, KeyCode::Up);
+        shows(&render(&a), &["▸ + Add a skill", "broken can’t be used: its SKILL.md doesn’t start", "agentskills.io"], &[]);
+        press_keys(&mut a, [KeyCode::Up, KeyCode::Delete]);
+        shows(&render(&a), &["Delete the skill release-notes2?"], &[]);
+        press(&mut a, KeyCode::Char('y'));
+        assert!(modes(&rx).is_empty() && !folder.join("release-notes2").exists());
+        shows(&render(&a), &["Deleted release-notes2"], &["Write release notes"]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Long instructions scroll by the page and the wheel, and no key that
+    /// leaves them loses them at once.
+    #[test]
+    fn a_long_skill_is_scrolled_and_not_lost() {
+        let (mut a, _rx) = app_with(settings(Field::Skills));
+        let folder = std::env::temp_dir().join(format!("cube-tui-long-skill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        a.library = Library::at(folder.clone());
+        let lines: Vec<String> = (0..200).map(|i| format!("line {i}.")).collect();
+        a.library.save(None, "long", "d", &lines.join("\n")).unwrap();
+        press_keys(&mut a, [KeyCode::Enter, KeyCode::Enter]);
+        shows(&render(&a), &["line 0."], &["line 40."]);
+        let mut seen = 0;
+        while !render(&a).contains("line 199.") {
+            press(&mut a, KeyCode::PageDown);
+            seen += 1;
+            assert!(seen < 100, "it gets to the end");
+        }
+        assert!(seen > 3, "a page at a time");
+        (0..seen + 1).for_each(|_| press(&mut a, KeyCode::PageUp));
+        shows(&render(&a), &["line 0."], &["line 199."]);
+        let at = Position { x: 40, y: a.opt_list.borrow().area.y };
+        for down in [true, false] {
+            (0..20).for_each(|_| a.wheel(at, down));
+            assert_eq!(render(&a).contains("line 0."), !down);
+        }
+        // Nothing to lose yet.
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!a.key(ctrl_c));
+        press(&mut a, KeyCode::Char('x'));
+        assert!(a.key(ctrl_c));
+        shows(&render(&a), &["Ctrl+C again to quit without it", "xline 0."], &[]);
+        // Another key takes that back, and the one for Esc is its own.
+        press(&mut a, KeyCode::Char('y'));
+        assert!(a.key(ctrl_c));
+        press(&mut a, KeyCode::Esc);
+        assert!(a.panel.as_ref().unwrap().form.is_some() && a.key(ctrl_c) && !a.key(ctrl_c));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// All four answers to a server's call can be read in a small window, and

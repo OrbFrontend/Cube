@@ -22,6 +22,7 @@ use cube_core::diff::{self, FileDiff};
 use cube_core::folders;
 use cube_core::reach::Reach as Permissions;
 use cube_core::sessions;
+use cube_core::skills;
 use cube_core::subagent::{Doing, Status};
 use cube_core::tools;
 use serde_json::{Value, json};
@@ -522,7 +523,12 @@ fn handle(line: &str, peer: &mut Peer, reach: &Reach) -> Result<Option<Value>, S
         }
         "settings" => {
             let was = reach.settings.version();
-            let c = reach.settings.change(|now| now.changed_by(&v["settings"]))?;
+            let c = reach.settings.change(|now| {
+                let to = now.changed_by(&v["settings"])?;
+                // On disk: an app may have put one there just now.
+                let refused = if to.skills == now.skills { None } else { skills::refused(now, &to, &skills::Library::own().read().0) };
+                refused.map_or(Ok(to), Err)
+            })?;
             if c.version != was {
                 let what: Vec<&str> = v["settings"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
                 cube.shared.lock().push_log(Entry::status(ambient::clock(), Kind::Info, format!("Settings changed ({}): {}", peer.name, what.join(", "))));
@@ -891,6 +897,12 @@ mod tests {
         let bad = r#"{"type":"settings","settings":{"api_keys":"sk-secret"}}"#;
         let no = refusal(bad, handle(bad, &mut peer, &r).unwrap_err());
         assert!(!no.to_string().contains("secret"), "{no}");
+        // A skill there isn't, and one that is off anyway.
+        let was = r.settings.version();
+        let no = handle(r#"{"type":"settings","settings":{"skills":{"no-such-skill":"always"}}}"#, &mut peer, &r).unwrap_err();
+        assert_eq!(no, "skills: there is no skill \"no-such-skill\"");
+        let now = handle(r#"{"type":"settings","settings":{"skills":{"no-such-skill":"off"}}}"#, &mut peer, &r).unwrap().unwrap();
+        assert!(now["settings"]["skills"] == json!({}) && r.settings.version() == was);
         assert_eq!(refusal("{\"type\":\"dance\"}", "unknown".into())["line"], "{\"type\":\"dance\"}");
     }
 

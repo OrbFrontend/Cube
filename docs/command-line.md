@@ -44,6 +44,8 @@ Cube starts with the top app window outside its terminal. Stay nearby. To cancel
 | `--mcp` | Let the task use your [MCP servers](using-cube.md#use-apps-through-mcp-servers), whether or not **mcp** is on in Settings. Cube asks as it does there. |
 | `--allow LIST` | With `--code`, override the listed shell permissions to **Allow** for this task. |
 
+The task follows the [skills](using-cube.md#give-cube-skills) that are on **Always**, but doesn’t read others.
+
 For example, to give Cube a folder for a report and use your saved shell permissions, run the following command.
 
 ```sh

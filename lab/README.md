@@ -114,6 +114,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [91-opensky-eighth-pass.md](91-opensky-eighth-pass.md): opensky since lab 86. Built: a click is skipped when a list moved another row's button under the point, errors that gateways put on the choice, the exact pixel on Windows and X11, a second look at the app in front after the input method goes off. Not tried on a desktop
 - [93-stalled-agents.md](93-stalled-agents.md): an agent that waits for another's file with `sleep`, and what would notice it: a replay over saved sessions (3 minutes finds it, 5 don't), and CPU time to tell waiting from work. Built: whoever an agent works for hears of it, nothing is stopped
 - [95-mcp.md](95-mcp.md): apps and services through their MCP servers: one `mcp` tool with a schema that stays the same, servers found in other apps' settings, both forms of the protocol, what each kind of result becomes. Sign-in, long calls that go on while you write, and how a local model used it
+- [96-skills.md](96-skills.md): instructions the user turns on, always or when a task calls for them, in the Agent Skills format. Why the mode isn't in the file, how shipped ones become the user's, and what summaries and rewinds do with one that was read
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.

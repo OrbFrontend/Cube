@@ -241,6 +241,9 @@ pub struct Options {
     pub code: Option<crate::tools::Tools>,
     /// The MCP servers, if enabled with --mcp. Always-on mode has its own.
     pub mcp: Option<crate::mcp::ForTask>,
+    /// What the user always wants in the instructions (`skills::always`).
+    /// Always-on mode has its own.
+    pub always: Vec<String>,
     /// What to look at.
     pub scope: Scope,
     /// The security rules that are on, checked on every look.
@@ -2809,7 +2812,8 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
     }
     let (display, shell) = (ctx.opts.scope == Scope::Displays, ctx.opts.code.is_some());
     let mcp = ctx.opts.mcp.as_ref().map(|m| m.schema());
-    let (system, mut tools) = (system(display, shell, mcp.is_some()), tools(display, shell || mcp.is_some()));
+    let system: String = std::iter::once(system(display, shell, mcp.is_some())).chain(ctx.opts.always.iter().map(|text| format!("\n\n{text}"))).collect();
+    let mut tools = tools(display, shell || mcp.is_some());
     tools.as_array_mut().expect("a list of tools").extend(mcp);
     if let Some(t) = &ctx.opts.code {
         tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir, &t.access, true));
@@ -4392,7 +4396,7 @@ pub(crate) mod tests {
     fn zoom_fixture() -> (Ctx, Frame) {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
-        let opts = Options { allow_cursor: false, human_cursor: false, code: None, mcp: None, scope: Scope::Window, guard: Default::default() };
+        let opts = Options { allow_cursor: false, human_cursor: false, code: None, mcp: None, always: vec![], scope: Scope::Window, guard: Default::default() };
         let mut ctx = Ctx::bare(None, opts, false, Arc::new(Terminal { home: None }));
         (ctx.pid, ctx.win, ctx.hidden) = (1, WindowInfo { bounds, ..no_window(1) }, vec![]);
         (ctx, frame)

@@ -137,6 +137,9 @@ pub(crate) struct State {
     /// What was changed, for a rewind.
     #[serde(default = "Changes::unknown")]
     pub changes: Changes,
+    /// The skills the model has read, each with its look. 0: that look is in a
+    /// summary, and the skill at the conversation's head.
+    pub skills: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1211,6 +1214,8 @@ pub(crate) struct AgentState {
     /// What it changed that the main agent has yet to hear of.
     #[serde(deserialize_with = "Effect::read")]
     pub effect: Effect,
+    /// The skills it has read, as in `State::skills`.
+    pub skills: Vec<(String, u64)>,
 }
 
 /// A message to an agent.

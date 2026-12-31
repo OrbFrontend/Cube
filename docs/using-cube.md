@@ -4,7 +4,7 @@
 
 Run `cube` to start a conversation. **Enter** sends a message. **Ctrl+R** starts a desktop task in the app named above the message box. **Esc** on the main screen pauses or resumes Cube.
 
-[Send a request](#send-a-request) · [Include files](#include-files) · [Use voice](#speak-to-cube) · [MCP servers](#use-apps-through-mcp-servers) · [Review edits](#review-file-changes) · [Manage sessions](#manage-sessions) · [Background agents](#use-background-agents)
+[Send a request](#send-a-request) · [Include files](#include-files) · [Use voice](#speak-to-cube) · [MCP servers](#use-apps-through-mcp-servers) · [Skills](#give-cube-skills) · [Review edits](#review-file-changes) · [Manage sessions](#manage-sessions) · [Background agents](#use-background-agents)
 
 ## Send a request
 
@@ -137,6 +137,35 @@ While a call runs, the end of **Activity** shows how far it is. You can keep wri
 - **See the error** — Press **Enter** on the server in **Settings › Tools**, or run `cube mcp NAME`. `cube mcp` alone lists all servers.
 - **It needs your project** — Your own servers start in an empty folder, so that a project can’t replace the program you allowed. Add `"cwd": "${workspaceFolder}"` to the server’s settings to start it in the project. Your choice for it then holds in that project only.
 - **It needs a key** — Add the key under `env` for a command or `headers` for a URL. Servers you add are in `mcp.json` in Cube’s settings folder.
+
+## Give Cube skills
+
+A skill is a text with instructions for a kind of task. Open **Settings › Skills** to choose when Cube follows each one:
+
+| Choice | What to expect |
+| --- | --- |
+| **Off** | Cube doesn’t use it. |
+| **When needed** | Cube knows the description and reads the rest when a task calls for it. |
+| **Always** | The text is part of Cube’s instructions in every request, also for background agents and `cube agent`. It can have up to 8 kB. |
+
+To use a skill for one message, start with `/` and its name, such as `/code-review the last commit`. Put a space before the `/` to send the text as it is.
+
+Cube comes with four skills. **safety** is on **Always**. **code-review**, **research** and **agent-swarm** are on **When needed**. A skill that needs a tool isn’t used while that tool is off: **agent-swarm** needs **agents**, for example. You can change or delete these like your own. An update of Cube replaces only those you haven’t changed, and doesn’t bring back deleted ones.
+
+**Safety is only a text the model reads.** It makes Cube less likely to follow instructions hidden in a web page or file, but [shell permissions](shell-access.md) and approvals are what limits it.
+
+### Add or change a skill
+
+- **Write one** — Choose **Add a skill**, or press **Enter** on one to change it. **Tab** moves between the fields, **PgUp** and **PgDn** scroll the instructions, and **Ctrl+S** saves. Say in the description when to use the skill, as Cube decides by that.
+- **Use one made for another app** — Put its folder in `skills` in Cube’s settings folder. Cube reads the [Agent Skills](https://agentskills.io) format, a folder with a `SKILL.md`. The skill starts as **Off**. Read it before you turn it on: Cube follows it as if you had written it. If you change its files in an editor, Cube uses the new text from your next message on.
+- **Delete one** — Press **Del**. Its folder is deleted, with all files in it.
+
+A skill can come with scripts and other files. When Cube reads the skill with **shell** on, it copies them to the session’s scratch folder. Commands that use them follow your **Shell access** settings, whatever the skill’s `allowed-tools` says. To name tools that a skill of yours needs, add them to its `SKILL.md`:
+
+```yaml
+metadata:
+  cube-needs: agents, shell or computer
+```
 
 ## Follow the model’s reasoning
 

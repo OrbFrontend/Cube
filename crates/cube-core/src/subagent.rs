@@ -63,6 +63,7 @@ use crate::holds::Holds;
 use crate::mcp;
 use crate::repeats::{Circles, Repeats};
 use crate::sessions::{self, AgentMeta, AgentState, AgentStore, LoadedAgent, Message};
+use crate::skills::{self, Skill};
 use crate::stalls::{STALLED, Waits};
 use crate::tools::{self, Job, NotShown, Ran};
 
@@ -393,6 +394,9 @@ pub(crate) struct Hub {
     pub(crate) stalled_after: Mutex<Duration>,
     /// The MCP servers, for the main agent too.
     pub(crate) mcp: mcp::Servers,
+    skills: Mutex<Arc<Vec<Skill>>>,
+    /// Where they are read from. Tests don't depend on what this computer has.
+    library: Mutex<Option<skills::Library>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -433,17 +437,51 @@ impl Hub {
             reply_within: Mutex::new(REPLY_WITHIN),
             stalled_after: Mutex::new(STALLED),
             mcp: Default::default(),
+            skills: Default::default(),
+            library: Mutex::new((!cfg!(test)).then(skills::Library::own)),
         })
     }
 
     /// The settings from now on, and the terminal Cube runs in.
     pub(crate) fn configure(&self, cfg: &Config, home: Option<i32>) {
+        // First: agents take in what there is once `cfg` is another.
+        self.read_skills();
         *lock(&self.cfg) = Arc::new(cfg.clone());
         *lock(&self.home) = home;
         self.mcp.configure(cfg);
     }
 
-    fn cfg(&self) -> Arc<Config> {
+    /// The skills there are, as last read.
+    pub(crate) fn skills(&self) -> Arc<Vec<Skill>> {
+        lock(&self.skills).clone()
+    }
+
+    /// Read them again. True if they changed.
+    pub(crate) fn read_skills(&self) -> bool {
+        let Some(library) = lock(&self.library).clone() else { return false };
+        let all = library.read().0;
+        if *self.skills() == all {
+            return false;
+        }
+        *lock(&self.skills) = Arc::new(all);
+        // For the agents at work (`Worker::refresh`).
+        let mut cfg = lock(&self.cfg);
+        *cfg = Arc::new((**cfg).clone());
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn have_skills(&self, all: Vec<Skill>) {
+        *lock(&self.skills) = Arc::new(all);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn have_library(&self, library: skills::Library) {
+        *lock(&self.library) = Some(library);
+        self.read_skills();
+    }
+
+    pub(crate) fn cfg(&self) -> Arc<Config> {
         lock(&self.cfg).clone()
     }
 
@@ -1624,17 +1662,29 @@ struct Shot {
 }
 
 /// Use the same view policy, instructions and schemas on startup and refresh.
-fn worker_prompt(transcript: &mut Transcript, agent: &Agent, opts: &agent::Options, on: &[&str], start: &Path, work: &Path, servers: &[String]) -> (String, Value) {
+fn worker_prompt(transcript: &mut Transcript, agent: &Agent, opts: &agent::Options, cfg: &Config, start: &Path, work: &Path, hub: &Hub) -> (String, Value) {
+    let (on, servers, skills) = (&*abilities(cfg), hub.mcp.names(cfg), hub.skills());
     transcript.hide_views(if on.contains(&COMPUTER) { &[] } else { &[COMPUTER, TAKE, GIVE] });
     let system = agent_system(&agent.name, agent.by.as_ref().map(|b| b.name.as_str()), on, opts.scope);
+    let always = skills::always(&skills, cfg, on, &opts.guard).into_iter().map(|text| format!("\n\n{text}"));
     let access = opts.code.as_ref().map(|t| t.access.clone()).unwrap_or_default();
-    (system, agent_tools(on, opts.scope, start, work, &access, servers))
+    let mut tools = agent_tools(on, opts.scope, start, work, &access, &servers);
+    tools.as_array_mut().expect("a list of tools").extend(skills::schema(&skills::offered(&skills, cfg, on), &opts.guard));
+    (std::iter::once(system).chain(always).collect(), tools)
 }
 
-/// Rebuild the head on resume or when project access changes.
-fn worker_head(meta: &AgentMeta, opts: &agent::Options, start: &Path, work: &Path) -> String {
+/// The skills an agent read in looks that are only in a summary now, for its head.
+fn kept_skills(hub: &Hub, cfg: &Config, read: &[(String, u64)], opts: &agent::Options, work: &Path) -> String {
+    let (all, on, work) = (hub.skills(), abilities(cfg), opts.code.as_ref().map(|_| work));
+    let text = |name: &str| skills::instructions(&all, cfg, &on, name, work, &opts.guard).map(|t| format!("{t}\n\n"));
+    skills::at_head(read).into_iter().filter_map(text).collect()
+}
+
+/// Rebuild the head on resume, when project access changes or a skill moves
+/// there (`kept_skills`).
+fn worker_head(meta: &AgentMeta, opts: &agent::Options, start: &Path, work: &Path, skills: &str) -> String {
     let (from, task) = if meta.by.is_empty() { ("the main agent".into(), meta.task.clone()) } else { (format!("agent {}", meta.by), format!("  {}", quoted(&meta.task))) };
-    let task = format!("Your task, from {from}:\n{task}");
+    let task = format!("{skills}Your task, from {from}:\n{task}");
     let Some(shell) = &opts.code else { return task };
     let project = crate::project::read(start, &opts.guard, &|p| shell.access.may_read(p, work)).text;
     let tree = about_worktree(meta).unwrap_or_default();
@@ -1653,6 +1703,8 @@ struct Worker {
     ctx: Ctx,
     /// For its temporary files.
     files: PathBuf,
+    /// Where its commands start.
+    start: PathBuf,
     transcript: Transcript,
     /// Stable until the user changes settings.
     tools: Value,
@@ -1724,8 +1776,9 @@ impl Worker {
         if let (Some(t), Some(f)) = (&mut opts.code, folder) {
             t.go_to(f.into());
         }
-        transcript.head = worker_head(&meta, &opts, &start, &work);
-        let (system, tools) = worker_prompt(&mut transcript, &agent, &opts, &on, &start, &work, &hub.mcp.names(&cfg));
+        let skills = kept_skills(&hub, &cfg, &agent.book().state.skills, &opts, &work);
+        transcript.head = worker_head(&meta, &opts, &start, &work, &skills);
+        let (system, tools) = worker_prompt(&mut transcript, &agent, &opts, &cfg, &start, &work, &hub);
         if start != wanted && !wanted.is_dir() {
             transcript.note_next(format!("{} is gone. Your commands start in {}.", wanted.display(), start.display()));
         } else if start != wanted {
@@ -1744,7 +1797,7 @@ impl Worker {
         let client = client(&hub, &agent, &cfg, &meta.route);
         Self {
             tools, system,
-            hub, agent, run, cfg, client, ctx, files: work, transcript,
+            hub, agent, run, cfg, client, ctx, files: work, start, transcript,
             left: TURNS,
             failures: 0,
             warned_cost: false,
@@ -1920,12 +1973,13 @@ impl Worker {
         } else if let (Some(new), Some(old)) = (&mut opts.code, code) {
             new.go_to(old.folder().to_path_buf());
         }
-        if self.cfg.tool_on(tools::NAME) != was.tool_on(tools::NAME) || !self.cfg.same_access(&was) || self.cfg.rules() != was.rules() {
-            self.transcript.head = worker_head(&meta, &opts, &start, &self.files);
+        let read = self.agent.book().state.skills.clone();
+        if self.cfg.tool_on(tools::NAME) != was.tool_on(tools::NAME) || !self.cfg.same_access(&was) || self.cfg.rules() != was.rules() || read.iter().any(|(_, look)| *look == 0) {
+            let skills = kept_skills(&self.hub, &self.cfg, &read, &opts, &self.files);
+            self.transcript.head = worker_head(&meta, &opts, &start, &self.files, &skills);
         }
-        let on = abilities(&self.cfg);
-        (self.system, self.tools) = worker_prompt(&mut self.transcript, &self.agent, &opts, &on, &start, &self.files, &self.hub.mcp.names(&self.cfg));
-        self.ctx.opts = opts;
+        (self.system, self.tools) = worker_prompt(&mut self.transcript, &self.agent, &opts, &self.cfg, &start, &self.files, &self.hub);
+        (self.ctx.opts, self.start) = (opts, start);
         if !self.may_act() && (self.screen.wants || self.screen.turn.is_some()) {
             self.give_back(false);
             self.transcript.note_next("Your tools changed. Continue with the available tools or report with `done`.");
@@ -1943,6 +1997,16 @@ impl Worker {
             Ok(p.text)
         });
         self.agent.book().state.cost += cost;
+        let gone = |look: u64| done.looks.iter().any(|l| l.number == Some(look as usize));
+        let (meta, read) = {
+            let mut b = self.agent.book();
+            let moved = skills::keep(&mut b.state.skills, gone);
+            (b.meta.clone(), moved.then(|| b.state.skills.clone()))
+        };
+        if let Some(read) = read {
+            let skills = kept_skills(&self.hub, &self.cfg, &read, &self.ctx.opts, &self.files);
+            self.transcript.head = worker_head(&meta, &self.ctx.opts, &self.start, &self.files, &skills);
+        }
         if let Some(note) = done.note {
             self.note(Kind::Info, note);
             self.save(true);
@@ -2389,6 +2453,9 @@ impl Worker {
         self.refresh();
         #[cfg(test)]
         assert_ne!(name, "panic", "expected in this test");
+        if name == skills::NAME {
+            return self.use_skill(args);
+        }
         if name == mcp::NAME && !self.cfg.tool_on(name) {
             return self.refuse("The user turned the mcp tool off in settings: not run. Use only the tools you have, or report with `done`.".into());
         }
@@ -2894,6 +2961,34 @@ impl Worker {
         if skipped { Ok(()) } else { self.circles(tools::NAME, args, digest, took) }
     }
 
+    /// As `Engine::use_skill`.
+    fn use_skill(&mut self, args: &Value) -> Result<(), End> {
+        let name = args["name"].as_str().unwrap_or("").trim();
+        let Some(mut text) = self.skill(name) else {
+            return self.refuse(format!("There is no skill {name:?} now. Go on without it."));
+        };
+        self.went(true);
+        self.failures = 0;
+        agent::audit(audit(&self.agent, json!({"tool": skills::NAME, "args": args})));
+        self.note(Kind::Info, format!("Following the skill {name}"));
+        {
+            let mut b = self.agent.book();
+            let look = b.state.turns as u64;
+            if skills::at_head(&b.state.skills).contains(&name) {
+                text = skills::has_already(name);
+            }
+            skills::was_read(&mut b.state.skills, name, look);
+        }
+        self.transcript.note(&*text);
+        self.circles(skills::NAME, args, text, Duration::ZERO)
+    }
+
+    /// The instructions of a skill, if it can have it.
+    fn skill(&self, name: &str) -> Option<String> {
+        let work = self.ctx.opts.code.as_ref().map(|_| &*self.files);
+        skills::instructions(&self.hub.skills(), &self.cfg, &abilities(&self.cfg), name, work, &self.ctx.opts.guard)
+    }
+
     /// As `Engine::use_server`.
     fn use_server(&mut self, args: &Value) -> Result<(), End> {
         // Before you are asked, and it may take long: others may need it.
@@ -3351,6 +3446,33 @@ mod tests {
             let last = fake.asked().into_iter().rfind(|r| who(r) == name).unwrap();
             assert!(told(&last).contains(says), "{name}: {}", told(&last));
         }
+    }
+
+    /// Agents have what is always on, and read what they need, but not what
+    /// only the main agent can use.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn agents_have_the_users_skills() {
+        use crate::skills::{Mode, tests::skill};
+        let fake = Fake::new(|r| match turn(r) {
+            0 => Answer::Call(skills::NAME, json!({"name": "review"})),
+            1 => Answer::Call(skills::NAME, json!({"name": "lead"})),
+            _ => done("over"),
+        });
+        let mut c = fake.with_agents();
+        for (name, mode) in [("brief", Mode::Always), ("review", Mode::Needed), ("lead", Mode::Needed)] {
+            c.set_skill(name, mode);
+        }
+        let (_root, _h, link, _over) = cube("skills", &c);
+        link.agents.have_skills(vec![skill("brief", &[], "Write little."), skill("lead", &["agents"], "Lead them."), skill("review", &["shell"], "Look twice.")]);
+        start(&link, "a");
+        result(&link, "a", Status::Finished);
+        let asked = fake.asked();
+        assert!(asked[0]["messages"][0].to_string().contains("Write little."));
+        assert!(asked[0]["tools"].to_string().contains("\"enum\":[\"review\"]"));
+        let last = told(asked.last().unwrap());
+        assert!(last.contains("Look twice.") && last.contains("There is no skill") && !last.contains("Lead them."), "{last}");
+        assert_eq!(link.agents.find("a").unwrap().book().state.skills, [("review".to_string(), 1)]);
     }
 
     /// On its last turn nothing sends it back to work: what it found is heard.

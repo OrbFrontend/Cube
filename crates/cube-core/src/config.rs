@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::access::Level;
 use crate::mcp::Server;
+use crate::skills::Mode;
 use cube_llm::options::Options;
 use cube_llm::route;
 
@@ -76,6 +77,11 @@ pub struct Config {
     /// What each MCP server may do without asking, by what it runs
     /// (`cube_mcp::Server::id`): only those that aren't on Ask.
     pub mcp_servers: BTreeMap<String, Level>,
+    /// When the model gets each skill, by name: only those that aren't off.
+    pub skills: BTreeMap<String, Mode>,
+    /// The skills Cube put in place, by name, with a hash of what it wrote
+    /// (`skills::Library::ship`).
+    pub shipped_skills: BTreeMap<String, String>,
     /// Ask before each shell command where not all they do can be limited
     /// (Windows). Elsewhere `shell_access` alone says what is asked about.
     pub ask_commands: bool,
@@ -139,6 +145,8 @@ impl Default for Config {
             scope: Default::default(),
             tools: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
+            skills: BTreeMap::new(),
+            shipped_skills: BTreeMap::new(),
             ask_commands: true,
             shell_access: Default::default(),
             shell_also: Default::default(),
@@ -523,6 +531,12 @@ fn path() -> PathBuf {
     dir().join("config.json")
 }
 
+/// Whether there are settings that can't be read. `Config::load` takes the
+/// defaults then.
+pub(crate) fn damaged() -> bool {
+    std::fs::read(path()).is_ok_and(|b| Config::parse(&b).is_none())
+}
+
 impl Config {
     pub fn load() -> Self {
         std::fs::read(path()).ok().and_then(|b| Self::parse(&b)).unwrap_or_default()
@@ -607,6 +621,8 @@ impl Config {
         if c.tools_on().is_empty() {
             return Err("tools: keep at least one on. With none, Cube can't answer a look".into());
         }
+        // Which there are is `skills::refused`'s to say.
+        c.skills.retain(|_, mode| *mode != Mode::Off);
         for (id, action) in c.security.clone() {
             if !crate::security::BUILTIN.iter().any(|b| b.id == id) {
                 return Err(format!("security: there is no rule {id:?}"));
@@ -688,6 +704,19 @@ impl Config {
             Level::Ask => None,
             Level::Allow => self.mcp_servers.insert(server.id(), level),
             Level::Block => self.mcp_servers.insert(base, level),
+        };
+    }
+
+    /// When the model gets the skill `name`.
+    pub fn skill_mode(&self, name: &str) -> Mode {
+        self.skills.get(name).copied().unwrap_or_default()
+    }
+
+    /// Only one that isn't off is kept.
+    pub fn set_skill(&mut self, name: &str, mode: Mode) {
+        match mode {
+            Mode::Off => self.skills.remove(name),
+            _ => self.skills.insert(name.into(), mode),
         };
     }
 
