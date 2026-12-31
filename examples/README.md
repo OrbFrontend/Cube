@@ -82,7 +82,7 @@ On connection you receive one `status` followed by eligible entries from the las
 | `said`, `unread`, `wake` | User messages, number still unread and next scheduled check, if any |
 | `spent_hour`, `spent_total` | Reported spend. Check `cost_unknown` for missing costs. With `spent_partial`, the hourly figure is a lower bound. |
 | `background` | A shell command still running while Cube handles another message, or null |
-| `calls` | Calls to MCP servers still running in the same way: server, tool and progress |
+| `calls` | Server, tool and progress for each MCP call running in the background |
 | `voice` | `hearing` is `off`, `preparing`, `listening` or `transcribing`. `speaking` indicates audible replies. |
 | `character` | Active character name or null |
 
@@ -122,7 +122,7 @@ Render the full `question` and every button in `choices` with the supplied label
 | `access` | Grant extra access or a work folder for an agent |
 | `network` | Let a running command connect to a host |
 | `secret` | Let one command use a hidden secret. No session-wide choice is available. |
-| `mcp` | Start or connect to an MCP server, or let it run one of its tools. For a tool, `t` allows it for the session and `s` allows all of that server’s tools. For a start, `s` covers only the start. It also asks before the browser opens to sign in. |
+| `mcp` | Approve an MCP connection, tool call or browser sign-in. For connections, `s` permits connections only. For calls, `t` permits this tool and `s` permits all tools on this server. Both grants last for the session. |
 
 **Allow all this session** (`s`) grants every shell permission set to **Ask** to Cube and all its agents. Blocked permissions stay blocked. [Review the full effects](../docs/shell-access.md#answer-a-request).
 
@@ -238,7 +238,7 @@ Use a [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396) for updates. Ob
   "models": {"https://api.example.com/v1": "some-model"}}}
 ```
 
-`skills` maps a skill’s name to `when_needed` or `always`. Names that aren’t there are off. Cube refuses a name it has no skill for, and `always` for one over 8 kB. `shipped_skills` is Cube’s own record: leave it as it is.
+`skills` maps skill names to `when_needed` or `always`. Omitted skills are off. Cube rejects unknown names and limits `always` instructions to 8 kB. Leave `shipped_skills` unchanged so Cube can track bundled versions.
 
 Cube logs the names of changed settings. Only change permissions such as `yolo`, `shell_access` or `security` at the user’s request.
 

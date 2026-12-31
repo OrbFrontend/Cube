@@ -900,7 +900,7 @@ mod tests {
         // A skill there isn't, and one that is off anyway.
         let was = r.settings.version();
         let no = handle(r#"{"type":"settings","settings":{"skills":{"no-such-skill":"always"}}}"#, &mut peer, &r).unwrap_err();
-        assert_eq!(no, "skills: there is no skill \"no-such-skill\"");
+        assert_eq!(no, "skills: unknown skill \"no-such-skill\"");
         let now = handle(r#"{"type":"settings","settings":{"skills":{"no-such-skill":"off"}}}"#, &mut peer, &r).unwrap().unwrap();
         assert!(now["settings"]["skills"] == json!({}) && r.settings.version() == was);
         assert_eq!(refusal("{\"type\":\"dance\"}", "unknown".into())["line"], "{\"type\":\"dance\"}");

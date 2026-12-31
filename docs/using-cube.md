@@ -106,61 +106,60 @@ Cube temporarily switches off supported input methods while typing. These includ
 
 ## Use apps through MCP servers
 
-An app or online service can offer its own tools through a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server. Using them is often faster and more exact than clicking.
+[Model Context Protocol](https://modelcontextprotocol.io) (MCP) lets Cube call tools provided by apps and services.
 
-1. Open **Settings › Tools** and turn on **mcp**. It’s off by default.
-2. Check the servers listed below it. Cube finds the ones you set up for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI and LM Studio, and those in the project you work in. To add another, choose **Add a server** and paste its URL, its command or the JSON from its documentation.
-3. Highlight a server and press **Enter** to check that it works. If it needs an account, your browser opens so you can sign in.
-4. Ask for what you want done. Approve the server when Cube asks.
+1. Turn on **mcp** in **Settings › Tools**. It’s off by default.
+2. Select a server or choose **Add a server** and paste its URL, launch command or JSON configuration. Cube also detects servers in your project and in Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI and LM Studio.
+3. Press **Enter** to test the connection. Testing a local server runs its command. For services that require sign-in, Cube opens your browser.
+4. Describe your task in a message. Review any requests to connect or run a tool.
 
-With **mcp** on, you can also point Cube to a server in a message, without setting it up first. Give its URL or the command that starts it:
+You can also give Cube a server for the current session in a message, such as “Start my MCP server with `python3 server.py` and list its tools.” Ask Cube to save it for future sessions. Signing in also saves the server.
 
-- “Use https://mcp.deepwiki.com/mcp to explain how ratatui draws a frame.”
-- “I’m writing an MCP server. Start it with `python3 server.py` and try its tools.”
+**Local servers run outside the sandbox with your permissions.** Check the command and its source before approving it, especially for project servers. Remote servers receive the arguments Cube sends.
 
-Cube shows you the address or command before it uses the server. The server is available until the session ends. To keep it, ask Cube to add it to your servers. Servers you sign in to are always added, so you can sign out later by removing them.
-
-**A server on your computer runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In [YOLO mode](shell-access.md#run-without-limits-yolo-mode), Cube doesn’t ask, even for a server that comes with a project or a sign-in. Blocked servers stay blocked.
-
-| Choice for a server | What to expect |
+| Server setting | What Cube can do |
 | --- | --- |
-| **Ask** (default) | Cube asks before it starts the server and before each call. For a call, you can allow that tool or all of the server’s tools for the session. |
-| **Allow** | Cube uses the server without asking. It asks again if the command, the address or a script named in the command changes. It can’t notice changes in other files that a script loads. |
-| **Block** | The model isn’t told about the server. |
+| **Ask** (default) | Ask before connecting and before each tool call. Approving a connection alone grants no tool access. |
+| **Allow** | Connect and run tools without asking. Browser sign-in still requires approval. |
+| **Block** | Hide the server from the model and reject its calls. |
 
-Your choice for a project’s server holds in that project only.
+When approving a tool call, press **y** for one call, **t** for this tool for the session, or **s** for all tools on this server for the session. Press **n** to decline. Cube and its background agents share these permissions.
 
-While a call runs, the end of **Activity** shows how far it is. You can keep writing while a server works on something long. Cube answers you and reports the result when it arrives. Pause Cube to stop the call. Open an entry in **Activity** to see what a tool was called with and where the images it returned are saved.
+Project permissions apply only to that project. If the command, URL or a script named in the command changes, Cube asks again. Cube can’t detect changes to other files the script loads. [YOLO mode](shell-access.md#run-without-limits-yolo-mode) skips MCP approvals, including sign-in. Blocked servers stay blocked.
+
+Track progress in **Activity**. Open a call to inspect its arguments and any saved image paths. You can keep writing while a call runs. Pause Cube to stop it.
 
 ### Fix a server that doesn’t work
 
-- **See the error** — Press **Enter** on the server in **Settings › Tools**, or run `cube mcp NAME`. `cube mcp` alone lists all servers.
-- **It needs your project** — Your own servers start in an empty folder, so that a project can’t replace the program you allowed. Add `"cwd": "${workspaceFolder}"` to the server’s settings to start it in the project. Your choice for it then holds in that project only.
-- **It needs a key** — Add the key under `env` for a command or `headers` for a URL. Servers you add are in `mcp.json` in Cube’s settings folder.
+- **Check the error.** Press **Enter** on the server in **Settings › Tools** or [test it from the terminal](command-line.md#inspect-or-run-mcp-tools).
+- **Set the working folder.** By default, servers you add start outside the project. If a server needs project files, add `"cwd": "${workspaceFolder}"` to its configuration.
+- **Supply an API key.** In `mcp.json` in Cube’s settings folder, use `env` for commands or `headers` for URLs.
 
 ## Give Cube skills
 
-A skill is a text with instructions for a kind of task. Open **Settings › Skills** to choose when Cube follows each one:
+Skills are reusable instructions. Type `/` to pick a skill or start a message with its name, as in `/code-review the last commit`. Add a space before `/` to send plain text.
 
-| Choice | What to expect |
+Choose when each skill applies in **Settings › Skills**.
+
+| Mode | What the model receives |
 | --- | --- |
-| **Off** | Cube doesn’t use it. |
-| **When needed** | Cube knows the description and reads the rest when a task calls for it. |
-| **Always** | The text is part of Cube’s instructions in every request, also for background agents and `cube agent`. It can have up to 8 kB. |
+| **Off** | Nothing from this skill. |
+| **When needed** | The name and description. Cube loads the instructions when the task matches or you use `/name`. |
+| **Always** | Up to 8 kB of instructions in every request, including background agents and `cube agent`. |
 
-To use a skill for one message, start with `/` and its name, such as `/code-review the last commit`. Put a space before the `/` to send the text as it is.
+**safety** defaults to **Always**. **code-review**, **research** and **agent-swarm** default to **When needed**. Skills require their tools to be enabled. For example, **code-review** requires **shell** and **agent-swarm** requires **agents**.
 
-Cube comes with four skills. **safety** is on **Always**. **code-review**, **research** and **agent-swarm** are on **When needed**. A skill that needs a tool isn’t used while that tool is off: **agent-swarm** needs **agents**, for example. You can change or delete these like your own. An update of Cube replaces only those you haven’t changed, and doesn’t bring back deleted ones.
-
-**Safety is only a text the model reads.** It makes Cube less likely to follow instructions hidden in a web page or file, but [shell permissions](shell-access.md) and approvals are what limits it.
+The **safety** skill guides the model. [Shell permissions](shell-access.md) and approvals enforce access limits.
 
 ### Add or change a skill
 
-- **Write one** — Choose **Add a skill**, or press **Enter** on one to change it. **Tab** moves between the fields, **PgUp** and **PgDn** scroll the instructions, and **Ctrl+S** saves. Say in the description when to use the skill, as Cube decides by that.
-- **Use one made for another app** — Put its folder in `skills` in Cube’s settings folder. Cube reads the [Agent Skills](https://agentskills.io) format, a folder with a `SKILL.md`. The skill starts as **Off**. Read it before you turn it on: Cube follows it as if you had written it. If you change its files in an editor, Cube uses the new text from your next message on.
-- **Delete one** — Press **Del**. Its folder is deleted, with all files in it.
+- **Create or edit.** Choose **Add a skill** or press **Enter** on an existing skill. Describe when to use it, then write the steps. **Tab** moves between fields, **PgUp** and **PgDn** scroll, and **Ctrl+S** saves. New skills default to **When needed**.
+- **Import.** Copy an [Agent Skills](https://agentskills.io) folder containing `SKILL.md` into `skills` in Cube’s settings folder. Imported skills start disabled. Read the instructions before enabling them. Cube picks up file edits on your next message.
+- **Delete.** Press **Del** to remove the skill folder and all its files. Cube updates preserve edits, renames and deletions of bundled skills.
 
-A skill can come with scripts and other files. When Cube reads the skill with **shell** on, it copies them to the session’s scratch folder. Commands that use them follow your **Shell access** settings, whatever the skill’s `allowed-tools` says. To name tools that a skill of yours needs, add them to its `SKILL.md`:
+With **shell** enabled, loading a skill copies its supporting files to the session’s scratch folder. **Shell access** still applies, regardless of the skill’s `allowed-tools` field.
+
+In the YAML header of `SKILL.md`, separate required tools with commas and alternatives with `or`. This example requires **agents** plus either **shell** or **computer**.
 
 ```yaml
 metadata:

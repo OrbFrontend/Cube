@@ -155,7 +155,7 @@ impl Server {
         match &self.place {
             Place::App(app) => (*app).into(),
             Place::Project(file) => file.display().to_string(),
-            Place::Chat => "the model, in this conversation".into(),
+            Place::Chat => "model in this chat".into(),
         }
     }
 
@@ -296,7 +296,7 @@ fn look(own: &Path, home: Option<&Path>, data: &Path, project: Option<&Path>) ->
         match read(&file) {
             Ok(Some(v)) => listed(&v, project, &place, &mut all),
             Ok(None) => {}
-            Err(why) => notes.push(format!("MCP servers in {} weren’t read: {why}", file.display())),
+            Err(why) => notes.push(format!("Couldn’t load MCP servers from {}: {why}", file.display())),
         }
     }
     (all, notes)
@@ -315,15 +315,15 @@ const HERE: &str = "${workspaceFolder}";
 /// the model wrote it. It starts in `project` if it names something there.
 pub fn given(text: &str, project: Option<&Path>) -> Result<Server, String> {
     let (mut all, _) = pasted(text)?;
-    let (name, entry) = all.pop().ok_or("There is no server in it")?;
+    let (name, entry) = all.pop().ok_or("No servers found in this configuration.")?;
     if !all.is_empty() {
-        return Err("Give one server at a time".into());
+        return Err("Specify one server at a time.".into());
     }
-    let mut run = one(&entry).ok_or("It has neither a command nor a URL")?;
+    let mut run = one(&entry).ok_or("Specify a command or URL.")?;
     // They would be Cube's, and some of those are keys: not for the model to
     // send anywhere.
     if run.texts().iter().any(|t| t.contains("${")) {
-        return Err("Variables such as ${NAME} only work for servers in the user’s settings: the user can add it in Settings › Tools".into());
+        return Err("Variables such as ${NAME} require a saved server. Add it in Settings › Tools.".into());
     }
     if let (Run::Command { command, args, folder: folder @ None, .. }, Some(p)) = (&mut run, project) {
         let there = |w: &String| !w.is_empty() && Path::new(w).is_relative() && p.join(w).exists();
@@ -385,12 +385,12 @@ fn change<T>(file: &Path, how: impl FnOnce(&mut serde_json::Map<String, Value>) 
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{shown} can’t be read: {e}")),
+        Err(e) => return Err(format!("Couldn’t read {shown}: {e}")),
     };
-    let mut v: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(&text).map_err(|e| format!("Change {shown} by hand: it has comments or an error in line {}", e.line()))? };
+    let mut v: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(&text).map_err(|e| format!("Edit {shown} directly. Check for comments or invalid JSON on line {}.", e.line()))? };
     let key = if v["servers"].is_object() && !v["mcpServers"].is_object() { "servers" } else { "mcpServers" };
     let all = v.as_object_mut().map(|o| o.entry(key).or_insert_with(|| json!({}))).and_then(Value::as_object_mut);
-    let done = how(all.ok_or_else(|| format!("{shown} doesn’t list servers in a form Cube knows"))?)?;
+    let done = how(all.ok_or_else(|| format!("Expected a server list under mcpServers or servers in {shown}."))?)?;
     let write = || -> std::io::Result<()> {
         use std::io::Write;
         if let Some(dir) = file.parent() {
@@ -404,7 +404,7 @@ fn change<T>(file: &Path, how: impl FnOnce(&mut serde_json::Map<String, Value>) 
         o.open(&new)?.write_all(format!("{v:#}\n").as_bytes())?;
         std::fs::rename(new, &file)
     };
-    write().map_err(|e| format!("{shown} can’t be written: {e}"))?;
+    write().map_err(|e| format!("Couldn’t save {shown}: {e}"))?;
     Ok(done)
 }
 
@@ -413,11 +413,11 @@ fn pasted(text: &str) -> Result<(Vec<(String, Value)>, bool), String> {
     let text = text.trim();
     let text = text.strip_prefix("$ ").unwrap_or(text);
     if text.is_empty() {
-        return Err("Paste a server’s URL, its command, or the JSON from its documentation".into());
+        return Err("Paste a server URL, launch command or JSON configuration.".into());
     }
     if text.starts_with("http://") || text.starts_with("https://") {
         if text.contains(char::is_whitespace) {
-            return Err("A URL has no spaces".into());
+            return Err("Remove spaces from the URL.".into());
         }
         return Ok((vec![(host_name(text), json!({"type": "http", "url": text}))], false));
     }
@@ -431,29 +431,30 @@ fn pasted(text: &str) -> Result<(Vec<(String, Value)>, bool), String> {
         let list = ["mcpServers", "servers", "mcp_servers"].iter().map(|k| &v[k]).find(|l| l.is_object()).unwrap_or(&v);
         let all: Vec<(String, Value)> = list.as_object().into_iter().flatten().map(|(n, s)| (n.clone(), s.clone())).collect();
         return match all.iter().find(|(n, s)| one(s).is_none() || plain_name(n).is_none()) {
-            Some((n, _)) => Err(format!("“{n}” has neither a command nor a URL")),
-            None if all.is_empty() => Err("There is no server in it".into()),
+            Some((n, _)) if plain_name(n).is_none() => Err("Include a letter (a–z) or digit in the server name.".into()),
+            Some((n, _)) => Err(format!("Add a command or URL for “{n}”.")),
+            None if all.is_empty() => Err("No servers found in this configuration.".into()),
             None => Ok((all, true)),
         };
     }
     if text.starts_with('{') {
-        return Err("The JSON isn’t complete, or has an error".into());
+        return Err("Invalid JSON. Check the syntax and closing braces.".into());
     }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
     let mut words: Vec<String> = words(text)?.into_iter().map(|w| w.strip_prefix("~/").map(|rest| home.join(rest).to_string_lossy().into_owned()).unwrap_or(w)).collect();
     let set = words.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))).count();
     let env: serde_json::Map<String, Value> = words.drain(..set).filter_map(|w| w.split_once('=').map(|(k, v)| (k.to_string(), v.into()))).collect();
     if words.iter().any(|w| ["|", "||", "&", "&&", ";", ">", "<"].contains(&&**w)) {
-        return Err("Only one command, without | or &&: nothing reads it as a shell would".into());
+        return Err("Enter a single command without shell operators like | or &&.".into());
     }
     if words.is_empty() {
-        return Err("There is no command in it".into());
+        return Err("Enter a command.".into());
     }
     let mut entry = json!({"command": words.remove(0), "args": words});
     if !env.is_empty() {
         entry["env"] = env.into();
     }
-    let name = one(&entry).ok_or("There is no command in it")?.name();
+    let name = one(&entry).ok_or("Enter a command.")?.name();
     Ok((vec![(name, entry)], false))
 }
 
@@ -475,7 +476,7 @@ fn words(text: &str) -> Result<Vec<String>, String> {
         }
     }
     if quote.is_some() {
-        return Err("A quotation mark isn’t closed".into());
+        return Err("Close the unmatched quotation mark.".into());
     }
     all.extend(word);
     Ok(all)
@@ -515,10 +516,10 @@ fn read(file: &Path) -> Result<Option<Value>, String> {
     }
     if file.extension().is_some_and(|e| e == "toml") {
         // Not the parser's own words: they quote the line, which can hold a key.
-        return toml::from_str(&text).map(Some).map_err(|_| "it isn’t valid TOML".into());
+        return toml::from_str(&text).map(Some).map_err(|_| "invalid TOML".into());
     }
     let text = text.trim_start_matches('\u{feff}');
-    serde_json::from_str(text).or_else(|_| serde_json::from_str(&plain_json(text))).map(Some).map_err(|e| format!("it isn’t valid JSON (line {})", e.line()))
+    serde_json::from_str(text).or_else(|_| serde_json::from_str(&plain_json(text))).map(Some).map_err(|e| format!("invalid JSON on line {}", e.line()))
 }
 
 /// JSON without the comments and trailing commas that VS Code takes.
@@ -623,8 +624,8 @@ pub(crate) fn filled(text: &str, project: Option<&Path>, var: &dyn Fn(&str) -> O
         };
         match value.or(otherwise.map(String::from)) {
             Some(v) => out.push_str(&v),
-            None if name.starts_with("input:") => return Err(format!("it asks for {} each time, which only VS Code does: put the value in {}", &name[6..], own_file().display())),
-            None => return Err(format!("the variable {name} isn’t set where Cube runs")),
+            None if name.starts_with("input:") => return Err(format!("Cube can’t prompt for the VS Code input “{}”. Configure it in {}.", &name[6..], own_file().display())),
+            None => return Err(format!("Variable {name} isn’t set in Cube’s environment.")),
         }
     }
     Ok(out + rest)
@@ -756,7 +757,7 @@ mod tests {
             ok(&form.replace('E', entry), &format!("a: {entry}"));
         }
         ok(entry, &format!("y: {entry}"));
-        for (bad, why) in [("", "Paste"), ("{\"a\": {", "isn’t complete"), ("{\"a\": {\"type\": \"x\"}}", "neither"), ("{}", "no server"), ("cat x | y", "Only one"), ("npx 'a", "quotation"), ("https://a b", "spaces")] {
+        for (bad, why) in [("", "Paste"), ("{\"a\": {", "Invalid JSON"), ("{\"a\": {\"type\": \"x\"}}", "command or URL"), (r#"{"-": {"command":"x"}}"#, "server name"), ("{}", "No servers"), ("cat x | y", "single command"), ("npx 'a", "quotation"), ("https://a b", "spaces")] {
             assert!(one(bad).is_err_and(|e| e.contains(why)), "{bad}");
         }
         for (url, name) in [("https://learn.microsoft.com/api/mcp", "microsoft"), ("https://api.githubcopilot.com/mcp/", "githubcopilot"), ("https://shop.example.co.uk", "example"), ("http://localhost:8080", "local-8080"), ("http://nas/mcp", "nas")] {
@@ -826,7 +827,7 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert!(v["x"] == 1 && v["servers"]["a"]["command"] == "b" && v["servers"]["c"].is_object() && v["mcpServers"].is_null());
         std::fs::write(&file, "{ // mine\n}").unwrap();
-        assert!(add_to(&file, "uvx c").unwrap_err().contains("by hand") && std::fs::read_to_string(&file).unwrap().contains("mine"));
+        assert!(add_to(&file, "uvx c").unwrap_err().contains("directly") && std::fs::read_to_string(&file).unwrap().contains("mine"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

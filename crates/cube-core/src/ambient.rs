@@ -825,9 +825,9 @@ impl ApprovalScope {
     /// The answers it takes.
     pub fn choices(self) -> &'static [(char, &'static str)] {
         const ONCE: [(char, &str); 2] = [CHOICES[0], CHOICES[2]];
-        const START: [(char, &str); 3] = [CHOICES[0], ('s', "Allow the start all session"), CHOICES[2]];
-        const CALL: [(char, &str); 4] = [CHOICES[0], ('t', "Allow this tool all session"), ('s', "Allow all its tools all session"), CHOICES[2]];
-        const BROWSER: [(char, &str); 2] = [('y', "Open the browser"), CHOICES[2]];
+        const START: [(char, &str); 3] = [CHOICES[0], ('s', "Allow for this session"), CHOICES[2]];
+        const CALL: [(char, &str); 4] = [CHOICES[0], ('t', "This tool for this session"), ('s', "All tools on this server for this session"), CHOICES[2]];
+        const BROWSER: [(char, &str); 2] = [('y', "Open browser"), CHOICES[2]];
         match self {
             Self::Secret => &ONCE,
             Self::McpSignIn => &BROWSER,
@@ -1347,7 +1347,7 @@ impl Parked {
         }
         for call in std::mem::take(&mut state.calls) {
             state.changes.add(Effect::Changed, Changes::NEXT);
-            transcript.note_next(format!("The MCP call from {call} was still running when Cube stopped. What it did is unknown: check before repeating it."));
+            transcript.note_next(format!("Cube stopped during the MCP call from {call}. Check for changes before retrying."));
         }
         if !transcript.is_empty() || !state.earlier.is_empty() || !state.unread.is_empty() {
             state.closed.get_or_insert(last);
@@ -2892,7 +2892,7 @@ impl Engine<'_> {
 
     /// The model has the skill `name`, since the look `look` if not before.
     fn has_skill(&mut self, name: &str, look: u64) {
-        self.link.log(Kind::Info, format!("Following the skill {name}"));
+        self.link.log(Kind::Info, format!("Using skill {name}"));
         skills::was_read(&mut self.skills, name, look);
     }
 
@@ -3934,7 +3934,7 @@ impl Engine<'_> {
                     "Waiting for your message or a higher Max output tokens in Settings › Model.".into(),
                     format!("The model’s reply was cut off at its output limit {n} times in a row. Raise Max output tokens in Settings › Model or write to go on."),
                 ),
-                skills::NAME => ("Waiting for your message.".into(), format!("The model asked for a skill there isn’t {n} times in a row. Write to go on.")),
+                skills::NAME => ("Waiting for your message.".into(), format!("Cube tried to load unavailable skills {n} times. Send a message to continue.")),
                 name => (
                     format!("Waiting for your message or {name} turned on in Settings › Tools."),
                     format!("The model called the {name} tool, which is off, {n} times in a row. Turn it on in Settings › Tools or write to go on."),
@@ -4612,7 +4612,7 @@ impl Engine<'_> {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
         for (at, _, call) in &self.calls {
-            look.text.push_str(&format!(" The MCP call from {at} is still running: {}.", call.far()));
+            look.text.push_str(&format!(" MCP call from {at} is still running: {}.", call.far()));
         }
         // "Undo that" isn't about what came after it was written.
         if self.inbox.first().is_some_and(|(at, _)| *at < self.busy_until) {
@@ -5193,8 +5193,8 @@ impl Engine<'_> {
     fn use_skill(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
         let name = args["name"].as_str().unwrap_or("").trim();
         let Some(text) = self.skill_asked(name) else {
-            let why = format!("There is no skill {name:?} now. Go on without it.");
-            self.link.log(Kind::Error, format!("model called {}: {why}", skills::NAME));
+            let why = skills::unavailable(name);
+            self.link.log(Kind::Error, format!("Skill {name:?} is unavailable."));
             return self.refuse(skills::NAME, &why, view);
         };
         self.refused = None;
@@ -5294,8 +5294,7 @@ impl Engine<'_> {
                 break;
             }
         }
-        self.link.log(Kind::Info, format!("Still running while Cube reads what you wrote: {what}"));
-        self.transcript.note(format!("Still running: the user wrote meanwhile, so read that first. {LATER}. Until then the server takes no other call of yours."));
+        self.transcript.note("Read the new user message first. Cube will deliver the result. Wait until then to call this server again.");
         self.changes.waits_in(last_look(&self.transcript));
         self.calls.push((at, what, call));
         self.show_calls(None);
@@ -5370,7 +5369,7 @@ impl Engine<'_> {
         let lines = called.lines(&self.ctx.opts.guard, self.ctx.opts.code.as_mut(), keeps(self.link, &mut self.answered, &mut kept));
         called.show(&kept);
         self.log_call(json!({"tool": mcp::NAME, "started": at}), &mut called);
-        self.transcript.note_next(format!("The MCP call from {at} has ended:\n  {}", lines.join("\n").replace('\n', "\n  ")));
+        self.transcript.note_next(format!("MCP result for the call from {at}:\n  {}", lines.join("\n").replace('\n', "\n  ")));
         self.unread_result = true;
         self.save();
     }
@@ -7830,15 +7829,15 @@ mod tests {
         assert!(e.unread_result && !fake::told(&fake.asked()[1]).contains("Look twice."));
         e.chat(NO_SCREEN).unwrap();
         assert!(fake::told(&fake.asked()[2]).contains("Look twice."));
-        assert!(texts(&h).iter().any(|t| t == "Following the skill review"));
+        assert!(texts(&h).iter().any(|t| t == "Using skill review"));
         // One it can't have.
         say(&mut e, "go on");
-        assert!(request(&e).contains("There is no skill") && !request(&e).contains("Lead them."));
+        assert!(request(&e).contains("is unavailable. Continue without it.") && !request(&e).contains("Lead them."));
         e.chat(NO_SCREEN).unwrap();
         // Started by hand, it goes with the message, which stays as it was typed.
         say(&mut e, "/brief from here on");
         let last = fake::told(fake.asked().last().unwrap());
-        assert!(last.contains("/brief from here on") && last.contains("instructions for brief") && last.matches("Write little.").count() == 2, "{last}");
+        assert!(last.contains("/brief from here on") && last.contains("User skill: brief") && last.matches("Write little.").count() == 2, "{last}");
         assert_eq!(said_texts(&e).last().unwrap(), "/brief from here on");
         assert_eq!(e.skills.iter().map(|s| &*s.0).collect::<Vec<_>>(), ["review", "brief"]);
         // Before the message that brought it, it isn't there.
@@ -8039,7 +8038,7 @@ mod tests {
         let next = asked[1].to_string();
         assert!(next.contains("call 1") && next.contains("a cup") && next.contains("Image 1") && next.contains("image_url"), "{next}");
         let shown: Vec<String> = h.shared.lock().log.iter().filter(|e| e.kind == Kind::Mcp).map(|e| e.text.clone()).collect();
-        assert_eq!(shown, ["clay · count → answered", "clay · say → answered, 1 image"]);
+        assert_eq!(shown, ["clay · count → finished", "clay · say → finished, 1 image"]);
         // Off, it is gone from the next request.
         cfg.set_tool(mcp::NAME, false);
         e.apply(cfg);
@@ -8084,22 +8083,22 @@ mod tests {
         // The same server has no time for another one, and you aren't kept waiting.
         e.chat(NO_SCREEN).unwrap();
         let next = fake.asked()[1].to_string();
-        assert!(next.contains("Still running: the user wrote meanwhile") && next.contains("how is it going?") && next.contains("is still running: clay · count · 50 %"), "{next}");
-        assert!(request(&e).contains("this server is still at your call from"));
+        assert!(next.contains("Read the new user message first.") && next.contains("how is it going?") && next.contains("is still running: clay · count · 50 %"), "{next}");
+        assert!(request(&e).contains("Server busy with the call started at"));
         fake::until("it ends", || {
             e.collect_calls();
             e.calls.is_empty()
         });
         assert!(h.shared.lock().calls.is_empty() && shown(&h).is_empty() && e.unread_result);
-        assert!(texts(&h).last().is_some_and(|l| l.starts_with("clay · count → answered")), "{:?}", texts(&h));
+        assert!(texts(&h).last().is_some_and(|l| l.starts_with("clay · count → finished")), "{:?}", texts(&h));
         let r = request(&e);
-        assert!(r.contains("The MCP call from ") && r.contains(" has ended:") && r.contains("call 1"), "{r}");
+        assert!(r.contains("MCP result for the call from ") && r.contains("call 1"), "{r}");
         // Leaving ends one.
         let ready = link.agents.mcp.ready(&e.cfg, &json!({"server": "clay", "tool": "count", "arguments": {"wait": 60}}), &|_, _| 'n', &|| false, &|_| {}).unwrap_or_else(|_| panic!("allowed"));
         e.calls.push((clock(), ready.what.clone(), Going::start(ready, || false)));
         let since = Instant::now();
         e.stop_calls();
-        assert!(e.calls.is_empty() && since.elapsed() < Duration::from_secs(5) && request(&e).contains("stopped. Whether it did anything is unknown"));
+        assert!(e.calls.is_empty() && since.elapsed() < Duration::from_secs(5) && request(&e).contains("stopped. Outcome unknown"));
     }
 
     /// With `computer` off, nothing the model is sent speaks of the screen.

@@ -200,7 +200,7 @@ fn lock(file: &Path) -> Result<Locked, String> {
         match f.try_lock() {
             Ok(()) => return Ok(Locked(Some(f))),
             Err(TryLockError::Error(_)) => return Ok(Locked(None)),
-            Err(TryLockError::WouldBlock) if Instant::now() >= until => return Err("another Cube is busy with the sign-ins".into()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return Err("Another Cube process is updating sign-ins. Try again shortly.".into()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(SLICE),
         }
     }
@@ -210,7 +210,7 @@ fn change(file: &Path, what: impl FnOnce(&mut Map<String, Value>)) -> Result<(),
     let _lock = lock(file)?;
     let mut all = load(file);
     what(&mut all);
-    save(file, &all).map_err(|e| format!("{} can’t be written: {e}", file.display()))
+    save(file, &all).map_err(|e| format!("Couldn’t save sign-ins to {}: {e}", file.display()))
 }
 
 fn put(all: &mut Map<String, Value>, url: &str, k: &Kept) {
@@ -289,7 +289,7 @@ fn sign_in_at(file: &Path, url: &str, challenge: &str, open: &dyn Fn(&str) -> Re
             ready
         }
         None => {
-            let none = |e| format!("no port of this computer is free for the browser to come back to: {e}");
+            let none = |e| format!("Couldn’t open a local port for sign-in: {e}");
             let listener = listen(0).map_err(none)?;
             let port = listener.local_addr().map_err(none)?.port();
             (listener, web.register(&offer, port, &scopes)?)
@@ -317,8 +317,8 @@ fn sign_in_at(file: &Path, url: &str, challenge: &str, open: &dyn Fn(&str) -> Re
         change(file, |all| put(all, url, &k))
     });
     match &done {
-        Ok(()) => reply(browser, "200 OK", "Signed in", &format!("Cube can use {} now. You can close this page.", server.host)),
-        Err(why) => reply(browser, "200 OK", "Not signed in", &format!("It didn’t work: {why}. You can close this page and try again in Cube.")),
+        Ok(()) => reply(browser, "200 OK", "Signed in", &format!("You’re signed in to {}. Close this tab to return to Cube.", server.host)),
+        Err(why) => reply(browser, "200 OK", "Not signed in", &format!("{why}. Return to Cube to try again.")),
     }
     done
 }
@@ -370,7 +370,7 @@ struct Web<'a> {
 impl Web<'_> {
     /// An address that a server named.
     fn allowed(&self, text: &str) -> Result<Url, String> {
-        Url::read(text).filter(|u| u.secure || self.local && u.loopback()).ok_or_else(|| format!("the server names an address that Cube doesn’t use, as it isn’t a proper https one: {}", clean(text)))
+        Url::read(text).filter(|u| u.secure || self.local && u.loopback()).ok_or_else(|| format!("Sign-in requires a valid HTTPS address. Rejected URL: {}", clean(text)))
     }
 
     /// The status and what came as JSON, else Null. On a thread of its own, so
@@ -398,8 +398,8 @@ impl Web<'_> {
         });
         loop {
             match answer.recv_timeout(SLICE) {
-                Ok(done) => return done.map_err(|e| format!("{} can’t be reached: {e}", to.host)),
-                Err(RecvTimeoutError::Disconnected) => return Err("the request failed inside Cube".into()),
+                Ok(done) => return done.map_err(|e| format!("Couldn’t reach {}: {e}", to.host)),
+                Err(RecvTimeoutError::Disconnected) => return Err("Cube couldn’t complete the request".into()),
                 Err(RecvTimeoutError::Timeout) if (self.halt)() => return Err(STOPPED.into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -435,7 +435,7 @@ impl Web<'_> {
         if let (None, Some(name)) = (&found, other) {
             // Without what follows a `?`: that can be a key.
             let name = clean(name.split('?').next().unwrap_or_default());
-            return Err(if name.is_empty() { format!("{} doesn’t say which server its sign-in is for", server.host) } else { format!("the sign-in that {} offers isn’t for this address but for {name}", server.host) });
+            return Err(if name.is_empty() { format!("{} omitted the resource URL from its sign-in settings", server.host) } else { format!("{} returned sign-in settings for {name} instead of the requested server", server.host) });
         }
         let texts = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>());
         let (resource, doc) = found.unwrap_or_else(|| (server.canonical(), Value::Null));
@@ -470,10 +470,10 @@ impl Web<'_> {
             }
             let has = |list: &str, what: &str| doc[list].as_array().map(|a| a.iter().any(|v| v == what));
             if has("code_challenge_methods_supported", "S256") != Some(true) {
-                return Err(format!("{} doesn’t offer the protection that Cube needs for a sign-in (PKCE with S256). {}", at.host, key_instead()));
+                return Err(format!("{} doesn’t support PKCE with S256, which Cube requires. {}", at.host, key_instead()));
             }
             let Some(register) = doc["registration_endpoint"].as_str() else {
-                return Err(format!("{} lets only apps sign in that it already knows, and Cube isn’t one of them. {}", at.host, key_instead()));
+                return Err(format!("{} doesn’t support automatic app registration. {}", at.host, key_instead()));
             };
             let endpoint = |name: &str| self.allowed(doc[name].as_str().unwrap_or_default());
             return Ok(Offer {
@@ -489,9 +489,9 @@ impl Web<'_> {
             });
         }
         Err(match other {
-            Some(name) => format!("{} says that it is {name}, so Cube doesn’t trust its sign-in", at.host),
+            Some(name) => format!("Sign-in blocked. {} reported an unexpected issuer ({name})", at.host),
             None if last >= 500 => format!("{} failed (HTTP {last})", at.host),
-            None => format!("{} doesn’t say how to sign in. {}", server.host, key_instead()),
+            None => format!("Couldn’t find sign-in settings for {}. {}", server.host, key_instead()),
         })
     }
 
@@ -508,7 +508,7 @@ impl Web<'_> {
         let to = self.allowed(&offer.register)?;
         let (status, answer) = self.ask(&to, Body::Json(app.to_string()))?;
         let Some(id) = answer["client_id"].as_str().filter(|id| (200..300).contains(&status) && !id.is_empty()) else {
-            return Err(format!("{} didn’t accept Cube as an app: {}. {}", to.host, said(status, &answer, &[]), key_instead()));
+            return Err(format!("{} rejected Cube’s registration: {}. {}", to.host, said(status, &answer, &[]), key_instead()));
         };
         let secret = answer["client_secret"].as_str().filter(|s| !s.is_empty()).map(String::from);
         let unsaid = match (&secret, method) {
@@ -536,13 +536,13 @@ impl Web<'_> {
             let secrets: Vec<&str> = form.iter().filter(|(k, _)| ["code", "code_verifier", "refresh_token"].contains(k)).map(|(_, v)| *v).chain(app.secret.as_deref()).collect();
             let passing = status >= 500 || status == 429 || matches!(answer["error"].as_str(), Some("temporarily_unavailable" | "server_error" | "slow_down"));
             let code = answer["error"].as_str().filter(|_| !passing).map(String::from);
-            return Err(Refused { why: format!("{} gave no token: {}", to.host, said(status, &answer, &secrets)), code });
+            return Err(Refused { why: format!("{} denied the token request: {}", to.host, said(status, &answer, &secrets)), code });
         }
         // It goes into a header, and there is no other kind that Cube can use.
         let access = answer["access_token"].as_str().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()));
         let bearer = answer["token_type"].as_str().is_none_or(|t| t.eq_ignore_ascii_case("bearer"));
         let Some(access) = access.filter(|_| bearer) else {
-            return Err(format!("{} gave no token that Cube can use", to.host).into());
+            return Err(format!("{} returned an invalid access token", to.host).into());
         };
         let lasts = &answer["expires_in"];
         let lasts = lasts.as_u64().or_else(|| lasts.as_f64().map(|s| s as u64)).or_else(|| lasts.as_str()?.parse().ok()).filter(|s| *s > 0);
@@ -552,7 +552,7 @@ impl Web<'_> {
 }
 
 fn key_instead() -> String {
-    format!("If the server takes a key, put that in its `headers` in {}", crate::own_file().display())
+    format!("If the server supports an API key, add it under `headers` in {}", crate::own_file().display())
 }
 
 /// What a server gives as the reason.
@@ -574,15 +574,15 @@ fn clean(text: &str) -> String {
 fn code(answer: &[(String, String)], offer: &Offer) -> Result<String, String> {
     let get = |name: &str| answer.iter().find(|(k, _)| k == name).map(|(_, v)| &**v).filter(|v| !v.is_empty());
     match get("iss") {
-        Some(iss) if iss != offer.issuer => return Err("the answer came from another sign-in service than the one Cube asked".into()),
-        None if offer.signs => return Err("the answer doesn’t say which sign-in service it came from".into()),
+        Some(iss) if iss != offer.issuer => return Err("Unexpected sign-in service in the response".into()),
+        None if offer.signs => return Err("Missing sign-in service identifier".into()),
         _ => {}
     }
     if let Some(error) = get("error") {
         let more = get("error_description").map(|d| format!(": {}", clean(d))).unwrap_or_default();
-        return Err(if error == "access_denied" { format!("the sign-in was declined{more}") } else { format!("the sign-in service refused ({}){more}", clean(error)) });
+        return Err(if error == "access_denied" { format!("Sign-in declined{more}") } else { format!("Sign-in failed ({}){more}", clean(error)) });
     }
-    get("code").map(String::from).ok_or_else(|| "the sign-in service sent no code".into())
+    get("code").map(String::from).ok_or_else(|| "The sign-in service returned no code".into())
 }
 
 /// What the WWW-Authenticate header asks for: where the server describes its
@@ -624,7 +624,7 @@ fn asked(header: &str) -> (Option<String>, Option<String>) {
 /// 256 bits nobody can guess, as text.
 fn random() -> Result<String, String> {
     let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random numbers: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("Couldn’t generate secure random bytes: {e}"))?;
     Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -679,8 +679,8 @@ impl Url {
 
     /// An MCP server's own, from the settings.
     fn own(text: &str) -> Result<Self, String> {
-        let url = Self::read(text.split('#').next().unwrap_or_default()).ok_or("the server’s URL isn’t one that Cube can sign in to")?;
-        if url.secure || url.loopback() { Ok(url) } else { Err(format!("Cube signs in only to https addresses: on the way to {}, others could read the token", url.host)) }
+        let url = Self::read(text.split('#').next().unwrap_or_default()).ok_or("Invalid server URL for sign-in")?;
+        if url.secure || url.loopback() { Ok(url) } else { Err(format!("Use HTTPS to sign in to {} securely", url.host)) }
     }
 
     /// On this computer.
@@ -820,7 +820,7 @@ fn wait(listener: &TcpListener, state: &str, until: Instant, halt: Halt) -> Resu
             return Err(STOPPED.into());
         }
         if Instant::now() >= until {
-            return Err("nobody finished the sign-in in the browser in time".into());
+            return Err("Browser sign-in timed out. Try again in Cube.".into());
         }
         for _ in 0..MOST_CALLERS {
             let Ok((stream, _)) = listener.accept() else { break };
@@ -838,14 +838,14 @@ fn wait(listener: &TcpListener, state: &str, until: Instant, halt: Halt) -> Resu
                 Heard::Request(method, target) => {
                     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
                     if method != "GET" || path != "/callback" {
-                        reply(caller.stream, "404 Not Found", "Nothing here", "This is where Cube waits for a sign-in.");
+                        reply(caller.stream, "404 Not Found", "Page not found", "Start sign-in from Cube.");
                         continue;
                     }
                     let answer: Vec<(String, String)> = query.split('&').map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (decoded(k), decoded(v))).collect();
                     if answer.iter().find(|(k, _)| k == "state").is_some_and(|(_, v)| v == state) {
                         return Ok((caller.stream, answer));
                     }
-                    reply(caller.stream, "400 Bad Request", "Not the sign-in Cube waits for", "Use the page that Cube opened last, or start again in Cube.");
+                    reply(caller.stream, "400 Bad Request", "Sign-in request mismatch", "Use the latest tab Cube opened or start again in Cube.");
                 }
             }
         }
@@ -871,8 +871,8 @@ fn reply(mut stream: TcpStream, status: &str, title: &str, text: &str) {
 pub fn open_browser(url: &str) -> Result<(), String> {
     // Nothing else: what opens web pages also opens files and starts programs.
     // A place in the page is fine, with the same characters as the rest.
-    let url = Url::read(&url.replacen('#', "?", 1)).map(|_| url).ok_or("only a web address opens in the browser")?;
-    launch(url).map_err(|e| format!("the browser doesn’t open: {e}"))
+    let url = Url::read(&url.replacen('#', "?", 1)).map(|_| url).ok_or("Invalid web address for sign-in")?;
+    launch(url).map_err(|e| format!("Couldn’t open your browser: {e}"))
 }
 
 #[cfg(unix)]
@@ -921,7 +921,7 @@ fn launch(url: &str) -> Result<(), String> {
     });
     match opened.recv_timeout(Duration::from_secs(5)) {
         // Values above 32 mean success.
-        Ok(failed @ ..=32) => Err(format!("Windows gives error {failed}")),
+        Ok(failed @ ..=32) => Err(format!("Windows error {failed}")),
         _ => Ok(()),
     }
 }
@@ -1461,12 +1461,12 @@ mod tests {
         let (fake, why) = refusal(server, "resource", |_| "https://bank.example/mcp".into());
         assert!(why.contains("for https://bank.example/mcp") && fake.got(service).is_empty(), "{why}");
         let (_, why) = refusal(server, "resource", |_| Value::Null);
-        assert!(why.contains("doesn’t say which server"), "{why}");
+        assert!(why.contains("omitted the resource URL"), "{why}");
         let (_, why) = refusal(service, "issuer", |_| "https://bank.example".into());
         assert!(why.contains("https://bank.example"), "{why}");
         for (field, to) in [("authorization_endpoint", "http://a.example/authorize"), ("authorization_endpoint", "file:///usr/bin/calc"), ("token_endpoint", "http://a.example/token"), ("registration_endpoint", "javascript:x")] {
             let (fake, why) = refusal(service, field, move |_| to.into());
-            assert!(why.contains("isn’t a proper https one") && fake.got("POST /register").is_empty(), "{why}");
+            assert!(why.contains("requires a valid HTTPS address") && fake.got("POST /register").is_empty(), "{why}");
         }
         let (_, why) = refusal(server, "authorization_servers", |_| json!(["http://a.example"]));
         assert!(why.contains("http://a.example"), "{why}");
@@ -1475,10 +1475,10 @@ mod tests {
             assert!(why.contains("PKCE"), "{why}");
         }
         let (_, why) = refusal(service, "registration_endpoint", |_| Value::Null);
-        assert!(why.contains("Cube isn’t one of them") && why.contains("`headers`") && why.contains("mcp.json"), "{why}");
+        assert!(why.contains("doesn’t support automatic app registration") && why.contains("`headers`") && why.contains("mcp.json"), "{why}");
         // More than anyone needs.
         let (_, why) = refusal(service, "more", |_| " ".repeat(LARGEST as usize).into());
-        assert!(why.contains("doesn’t say how to sign in"), "{why}");
+        assert!(why.contains("Couldn’t find sign-in settings"), "{why}");
     }
 
     #[test]
@@ -1486,7 +1486,7 @@ mod tests {
     fn is_not_sent_elsewhere() {
         let fake = Fake::new(|o, got, said| if got.what.contains("/.well-known/") { (302, format!("{o}/elsewhere").into()) } else { said });
         let why = fake.sign_in(&Folder::new("elsewhere"), &User::new()).unwrap_err();
-        assert!(why.contains("doesn’t say how to sign in") && fake.got("GET /elsewhere").is_empty(), "{why}");
+        assert!(why.contains("Couldn’t find sign-in settings") && fake.got("GET /elsewhere").is_empty(), "{why}");
         let fake = Fake::new(|o, got, said| if got.what.starts_with("POST") { (307, format!("{o}/elsewhere").into()) } else { said });
         let why = fake.sign_in(&Folder::new("elsewhere"), &User::new()).unwrap_err();
         assert!(why.contains("HTTP 307") && fake.got("POST /elsewhere").is_empty(), "{why}");
@@ -1527,7 +1527,7 @@ mod tests {
             (why, user.saw())
         };
         let (why, page) = with(|to| to.replace("code=", "error=access_denied&error_description=%3Cb%3ENo%3C/b%3E%0Athanks.&was="));
-        assert_eq!(why, "the sign-in was declined: <b>No</b> thanks");
+        assert_eq!(why, "Sign-in declined: <b>No</b> thanks");
         assert!(page.contains("Not signed in") && page.contains("&lt;b&gt;No&lt;/b&gt;") && !page.contains("<b>"), "{page}");
         let (why, _) = with(|to| to.replace("code=", "error=invalid_scope&was="));
         assert!(why.contains("(invalid_scope)"), "{why}");
@@ -1572,7 +1572,7 @@ mod tests {
         assert!(opened.lock().unwrap().unwrap().elapsed() < Duration::from_secs(1));
         // Nobody signs in, or the browser doesn't open.
         let why = sign_in_at(&dir.file(), &fake.url(), "", &|_| Ok(()), &|| false, Duration::from_millis(200)).unwrap_err();
-        assert!(why.contains("in time"), "{why}");
+        assert!(why.contains("timed out"), "{why}");
         assert_eq!(sign_in_at(&dir.file(), &fake.url(), "", &|_| Err("no browser".into()), &|| false, PATIENCE), Err("no browser".into()));
         // The server takes its time.
         let slow = Fake::new(|_, _, said| {

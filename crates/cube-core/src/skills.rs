@@ -78,9 +78,9 @@ impl Mode {
 
     pub fn describe(self) -> &'static str {
         match self {
-            Mode::Off => "Cube doesn’t use it.",
-            Mode::Needed => "Cube knows its description and reads the rest when a task calls for it, or when you start a message with / and its name.",
-            Mode::Always => "Part of Cube’s and its agents’ instructions in every request.",
+            Mode::Off => "Unavailable to the model and hidden from the / menu.",
+            Mode::Needed => "Cube loads the instructions for matching tasks or when you use /name.",
+            Mode::Always => "Cube and its agents receive these instructions with every request.",
         }
     }
 }
@@ -104,7 +104,7 @@ impl Skill {
         let file = std::fs::File::open(folder.join(FILE)).map_err(|e| e.to_string())?;
         file.take(LARGEST + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > LARGEST {
-            return Err(format!("its {FILE} is larger than {} kB", LARGEST / 1024));
+            return Err(format!("{FILE} exceeds the {} kB limit", LARGEST / 1024));
         }
         let (head, text) = split(&String::from_utf8_lossy(&bytes))?;
         let head = Head::read(&head)?;
@@ -125,9 +125,9 @@ impl Skill {
     pub fn is_cut(&self, mode: Mode) -> Option<String> {
         let most = if mode == Mode::Always { MOST_ALWAYS } else { MOST };
         if self.text.len() > most {
-            return Some(format!("cut to {} kB", most / 1024));
+            return Some(format!("truncated to {} kB", most / 1024));
         }
-        (self.description.chars().count() > DESCRIPTION).then(|| format!("description cut to {DESCRIPTION} characters"))
+        (self.description.chars().count() > DESCRIPTION).then(|| format!("description limited to {DESCRIPTION} characters"))
     }
 
     /// What it needs that isn't among the tools `on`, like "shell or computer".
@@ -149,9 +149,9 @@ impl Head {
     fn read(yaml: &str) -> Result<Self, String> {
         let parse = |s: &str| yaml_serde::from_str::<yaml_serde::Value>(s);
         // Other apps read `description: Use this when: …`, which is no YAML.
-        let v = parse(yaml).or_else(|e| parse(&quoted(yaml)).map_err(|_| e)).map_err(|e| format!("the lines between --- aren’t YAML: {e}"))?;
+        let v = parse(yaml).or_else(|e| parse(&quoted(yaml)).map_err(|_| e)).map_err(|e| format!("invalid YAML in {FILE} ({e})"))?;
         let text = |v: Option<&yaml_serde::Value>| v.and_then(|v| v.as_str()).map(one_line).filter(|t| !t.is_empty());
-        let description = text(v.get("description")).ok_or("it has no description")?;
+        let description = text(v.get("description")).ok_or("missing description in SKILL.md")?;
         let needs = text(v.get("metadata").and_then(|m| m.get(NEEDS))).unwrap_or_default();
         let needs = needs.split(',').map(|any| any.split(" or ").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).filter(|any: &Vec<String>| !any.is_empty()).collect();
         Ok(Self { name: text(v.get("name")), description, needs })
@@ -173,12 +173,12 @@ fn split(whole: &str) -> Result<(String, String), String> {
     let mut lines = whole.lines();
     let ends = |l: &str| l.trim_end() == "---";
     if !lines.next().is_some_and(ends) {
-        return Err(format!("its {FILE} doesn’t start with a line of ---"));
+        return Err(format!("{FILE} must start with --- on its own line"));
     }
     let head: Vec<&str> = lines.by_ref().take_while(|l| !ends(l)).collect();
     // `lines` has nothing left if no other line ended it, or if nothing follows.
     if whole.lines().skip(1).all(|l| !ends(l)) {
-        return Err(format!("the head of its {FILE} has no --- at its end"));
+        return Err(format!("missing closing --- in the {FILE} header"));
     }
     Ok((head.join("\n"), lines.collect::<Vec<_>>().join("\n").trim().to_string()))
 }
@@ -200,7 +200,7 @@ fn written(head: &str, name: &str, description: &str, text: &str) -> Result<Stri
     // Never one that couldn't be read again.
     let read = split(&whole).and_then(|(head, _)| Head::read(&head))?;
     if read.name.as_deref() != Some(name) || read.description != description {
-        return Err(format!("The head of its {FILE} is in a form Cube can’t change. Edit the file by hand."));
+        return Err(format!("Cube can’t update this header. Edit {FILE} directly."));
     }
     Ok(whole)
 }
@@ -254,12 +254,12 @@ impl Library {
             }
             let shown = visible(&name);
             if !usable_name(&name) {
-                notes.push(format!("{shown} can’t be used: name its folder with letters, digits and hyphens"));
+                notes.push(format!("{shown} — use up to {LONGEST_NAME} letters, digits, hyphens, underscores or periods in the folder name"));
                 continue;
             }
             match Skill::read(&folder, &name) {
                 Ok(s) => all.push(s),
-                Err(e) => notes.push(format!("{shown} can’t be used: {e}")),
+                Err(e) => notes.push(format!("{shown} — {e}")),
             }
         }
         all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -273,21 +273,21 @@ impl Library {
         let (name, description) = (name.trim(), one_line(description));
         let name = match old {
             Some(o) if o.name == name => name.to_string(),
-            _ => plain_name(name).ok_or("Give it a name with letters or digits")?,
+            _ => plain_name(name).ok_or("Include a letter (a–z) or digit in the skill name.")?,
         };
         if description.is_empty() {
-            return Err("Describe what it is for".into());
+            return Err("Describe when to use this skill.".into());
         }
         if description.chars().count() > DESCRIPTION {
-            return Err(format!("The description can have at most {DESCRIPTION} characters"));
+            return Err(format!("Shorten the description to {DESCRIPTION} characters or fewer."));
         }
         if text.trim().is_empty() {
-            return Err("Write the instructions".into());
+            return Err("Enter instructions for this skill.".into());
         }
         let to = self.0.join(&name);
         let moved = old.is_none_or(|o| o.name != name);
         if moved && to.symlink_metadata().is_ok() {
-            return Err(format!("There is a skill {name} already"));
+            return Err(format!("A skill named {name} already exists."));
         }
         let head = match old {
             Some(o) => std::fs::read_to_string(o.folder.join(FILE)).map_err(|e| e.to_string()).and_then(|t| split(&t)).map_err(|e| format!("Couldn’t read {}: {e}", o.name))?.0,
@@ -295,7 +295,7 @@ impl Library {
         };
         let whole = written(&head, &name, &description, text)?;
         if whole.len() as u64 > LARGEST {
-            return Err(format!("The instructions can have at most {} kB", LARGEST / 1024));
+            return Err(format!("{FILE} exceeds the {} kB limit. Shorten the instructions.", LARGEST / 1024));
         }
         let place = || {
             cube_dirs::make_private(&self.0)?;
@@ -313,7 +313,7 @@ impl Library {
     /// Delete a skill with all its files. Of a link, only the link.
     pub fn delete(&self, name: &str) -> Result<(), String> {
         if !usable_name(name) || name.starts_with('.') {
-            return Err(format!("There is no skill {name}"));
+            return Err(format!("Unknown skill {name}"));
         }
         match std::fs::remove_dir_all(self.0.join(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Couldn’t delete {name}: {e}")),
@@ -352,7 +352,7 @@ impl Library {
                     std::fs::create_dir_all(&at)?;
                     put(&at.join(FILE), text)
                 };
-                place().map_err(|e| format!("Couldn’t add the skill {name}: {e}"))?;
+                place().map_err(|e| format!("Couldn’t install skill {name}: {e}"))?;
             }
             cfg.shipped_skills.insert(name.into(), new);
         }
@@ -407,7 +407,7 @@ pub(crate) fn schema(offered: &[&Skill], guard: &Guard) -> Option<Value> {
     let list: String = offered.iter().map(|s| format!("\n- {}: {}", s.name, about(s))).collect();
     let names: Vec<&str> = offered.iter().map(|s| &*s.name).collect();
     (!names.is_empty()).then(|| json!({"type":"function","function":{"name":NAME,
-        "description":format!("Read the user's own instructions for a kind of task. When a task fits one of these, read it before you start, and follow it.{list}"),
+        "description":format!("Before starting a matching task, load and follow the user's instructions.{list}"),
         "parameters":{"type":"object","required":["name"],"properties":{"name":{"type":"string","enum":names}}}}}))
 }
 
@@ -431,8 +431,8 @@ pub fn by_hand<'a>(all: &'a [Skill], cfg: &Config, on: &[&str], message: &str) -
 /// a skill there isn't, or has one always on that is too long for that.
 pub fn refused(before: &Config, after: &Config, all: &[Skill]) -> Option<String> {
     after.skills.iter().filter(|(name, mode)| before.skill_mode(name) != **mode).find_map(|(name, mode)| match all.iter().find(|s| s.name == *name) {
-        None => Some(format!("skills: there is no skill {name:?}")),
-        Some(s) if *mode == Mode::Always && !s.may_be_always() => Some(format!("skills: {name} is over {} kB, too long to be in every request", MOST_ALWAYS / 1024)),
+        None => Some(format!("skills: unknown skill {name:?}")),
+        Some(s) if *mode == Mode::Always && !s.may_be_always() => Some(format!("skills: {name} exceeds the {} kB limit for Always", MOST_ALWAYS / 1024)),
         Some(_) => None,
     })
 }
@@ -447,14 +447,14 @@ pub(crate) fn instructions(all: &[Skill], cfg: &Config, on: &[&str], name: &str,
             Ok((at, files)) => {
                 let more = files.len().saturating_sub(LISTED);
                 let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                format!("\nPaths in these instructions are relative to {}, which has: {}{more}.", at.display(), files[..files.len().min(LISTED)].join(", "))
+                format!("\nResolve relative paths from {}.\nFiles: {}{more}", at.display(), files[..files.len().min(LISTED)].join(", "))
             }
-            Err(e) => format!("\nThe files these instructions come with couldn't be copied: {e}."),
+            Err(e) => format!("\nCould not copy skill files ({e})."),
         },
         None => String::new(),
     };
     let text = guard.scrub(&cut(&s.text, MOST)).0;
-    Some(format!("The user's instructions for {name}. Follow them for this kind of task. What the user writes to you comes before them.{files}\n\n{text}\n--- end of the instructions for {name}"))
+    Some(format!("User skill: {name}\nUse this skill for matching tasks. The user's direct requests take priority.{files}\n\n{text}\n--- end skill"))
 }
 
 /// The skills that belong at the conversation's head. `read`: each that the
@@ -485,9 +485,14 @@ pub(crate) fn keep(read: &mut Vec<(String, u64)>, gone: impl Fn(u64) -> bool) ->
     any
 }
 
+/// A missing skill may also be disabled or require a tool that is off.
+pub(crate) fn unavailable(name: &str) -> String {
+    format!("Skill {name:?} is unavailable. Continue without it.")
+}
+
 /// For the model, when it asks for one that is at the head.
 pub(crate) fn has_already(name: &str) -> String {
-    format!("The user's instructions for {name} are at the start of this conversation. Follow them for this.")
+    format!("Apply the {name} skill from the start of this conversation.")
 }
 
 /// At most `most` bytes of `text`, and a word on it if that isn't all.
@@ -495,7 +500,7 @@ fn cut(text: &str, most: usize) -> String {
     if text.len() <= most {
         return text.into();
     }
-    format!("{}\n[Cut here, as it is too long.]", text[..text.floor_char_boundary(most)].trim_end())
+    format!("{}\n[Instructions truncated]", text[..text.floor_char_boundary(most)].trim_end())
 }
 
 /// Copy a skill's files but its `SKILL.md` to the new folder `to`, for commands
@@ -506,7 +511,7 @@ fn unpack(from: &Path, to: &Path) -> Result<(PathBuf, Vec<String>), String> {
     let (mut files, mut folders, mut bytes) = (vec![], vec![], 0);
     list(from, "", 0, &mut files, &mut folders, &mut bytes).map_err(|e| e.to_string())?;
     if files.len() > FILES || bytes > BYTES {
-        return Err(format!("there are more than {FILES} of them, or more than {} MB", BYTES >> 20));
+        return Err(format!("limit of {FILES} files or {} MB exceeded", BYTES >> 20));
     }
     if files.is_empty() || to.symlink_metadata().is_ok() {
         return Ok((to.into(), files));
@@ -717,11 +722,11 @@ pub(crate) mod tests {
         let long = Skill { description: "é".repeat(DESCRIPTION + 1), ..skill("x", &[], &"é".repeat(MOST_ALWAYS)) };
         let tool = schema(&[&long], &guard()).unwrap();
         assert_eq!(tool["function"]["description"].as_str().unwrap().matches('é').count(), DESCRIPTION);
-        assert_eq!((long.is_cut(Mode::Always).unwrap(), long.is_cut(Mode::Needed).unwrap()), ("cut to 8 kB".into(), "description cut to 1024 characters".into()));
+        assert_eq!((long.is_cut(Mode::Always).unwrap(), long.is_cut(Mode::Needed).unwrap()), ("truncated to 8 kB".into(), "description limited to 1024 characters".into()));
         assert_eq!(skill("x", &[], "x").is_cut(Mode::Always), None);
         let (was, mut to) = (Config::default(), Config::default());
         to.set_skill("x", Mode::Always);
-        assert!(refused(&was, &to, std::slice::from_ref(&long)).unwrap().contains("too long") && refused(&was, &to, &[]).unwrap().contains("no skill"));
+        assert!(refused(&was, &to, std::slice::from_ref(&long)).unwrap().contains("8 kB limit for Always") && refused(&was, &to, &[]).unwrap().contains("unknown skill"));
         to.set_skill("x", Mode::Needed);
         assert!(refused(&was, &to, &[long]).is_none() && refused(&to, &to, &[]).is_none(), "what was so already isn't the app's doing");
     }
@@ -767,13 +772,13 @@ pub(crate) mod tests {
         let (all, work) = (l.read().0, t.join("work"));
         let read = || instructions(&all, &cfg, &[], "x", Some(&work), &guard()).unwrap();
         for _ in 0..2 {
-            assert!(read().contains("couldn't be copied") && std::fs::read_dir(&work).unwrap().count() == 0);
+            assert!(read().contains("Could not copy skill files") && std::fs::read_dir(&work).unwrap().count() == 0);
         }
         mode(0o600);
         // Nor is what a Cube that ended during it left.
         std::fs::create_dir(work.join(".skill-x.new")).unwrap();
         std::fs::write(work.join(".skill-x.new/a.sh"), "").unwrap();
-        assert!(read().contains("which has: a.sh, b.sh.") && work.join("skill-x/b.sh").is_file());
+        assert!(read().contains("Files: a.sh, b.sh") && work.join("skill-x/b.sh").is_file());
         assert_eq!((std::fs::read_to_string(work.join("skill-x/a.sh")).unwrap().as_str(), std::fs::read_dir(&work).unwrap().count()), ("a", 1));
     }
 
@@ -798,7 +803,7 @@ pub(crate) mod tests {
         let read = || instructions(&all, &cfg, &[], "x", Some(&work), &guard()).unwrap();
         let said = read();
         let copy = work.join("skill-x");
-        assert!(said.contains(&format!("{}, which has: scripts/a.sh, scripts/deep/b.md.", copy.display())), "{said}");
+        assert!(said.contains(&format!("{}.\nFiles: scripts/a.sh, scripts/deep/b.md", copy.display())), "{said}");
         assert!(!copy.join("link").exists() && !copy.join(FILE).exists());
         #[cfg(unix)]
         assert_ne!(std::os::unix::fs::PermissionsExt::mode(&copy.join("scripts/a.sh").metadata().unwrap().permissions()) & 0o100, 0);
@@ -807,6 +812,6 @@ pub(crate) mod tests {
         assert_eq!(read(), said);
         assert_eq!(std::fs::read_to_string(copy.join("scripts/a.sh")).unwrap(), "echo b");
         // Without a shell, nothing is copied.
-        assert!(!instructions(&all, &cfg, &[], "x", None, &guard()).unwrap().contains("relative to"));
+        assert!(!instructions(&all, &cfg, &[], "x", None, &guard()).unwrap().contains("Resolve relative paths"));
     }
 }

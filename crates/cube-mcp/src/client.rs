@@ -60,10 +60,10 @@ impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fail::Halted => write!(f, "stopped"),
-            Fail::Late(t) => write!(f, "no answer in {} s", t.as_secs()),
+            Fail::Late(t) => write!(f, "Timed out after {} s", t.as_secs()),
             Fail::Refused(_, why) | Fail::Gone(why) => write!(f, "{why}"),
-            Fail::Expired => write!(f, "the server closed the session"),
-            Fail::SignIn(_) => write!(f, "the server wants the user to sign in"),
+            Fail::Expired => write!(f, "Server closed the session"),
+            Fail::SignIn(_) => write!(f, "Sign-in required"),
         }
     }
 }
@@ -119,7 +119,7 @@ fn beside<T: Send + 'static>(halt: Halt, what: impl FnOnce() -> T + Send + 'stat
     loop {
         match rx.recv_timeout(SLICE) {
             Ok(v) => return Ok(v),
-            Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone("the sign-in failed inside Cube".into())),
+            Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone("Cube couldn’t complete sign-in".into())),
             Err(RecvTimeoutError::Timeout) if halt() => return Err(Fail::Halted),
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -143,7 +143,7 @@ impl Server {
 
     /// Have the user sign in, in the browser. `challenge`: of `Fail::SignIn`.
     pub fn sign_in(&self, challenge: &str, halt: Halt) -> Result<(), String> {
-        let url = self.account().ok_or("it has no URL to sign in to")?;
+        let url = self.account().ok_or("Missing sign-in URL")?;
         oauth::sign_in(&url, challenge, &oauth::open_browser, halt)
     }
 }
@@ -268,8 +268,8 @@ impl Client {
             if Instant::now() >= until {
                 let Wire::Pipe(pipe) = &self.wire else { unreachable!("only for programs") };
                 let log = pipe.log();
-                let log = if log.is_empty() { String::new() } else { format!(". Its last words:\n{log}") };
-                return Err(Fail::Gone(format!("the server didn’t get ready in {} s{log}", OPENS.as_secs())));
+                let log = if log.is_empty() { String::new() } else { format!("\nServer output:\n{log}") };
+                return Err(Fail::Gone(format!("Server startup timed out after {} s{log}", OPENS.as_secs())));
             }
         }
     }
@@ -349,8 +349,8 @@ impl Client {
         let params = json!({"name": tool, "arguments": args, "_meta": {"progressToken": id}});
         let (result, _) = self.exchange(id, "tools/call", params, within, halt, Some(far))?;
         if result["resultType"] == "input_required" {
-            let asks = result["inputRequests"].as_object().into_iter().flatten().find_map(|(_, r)| r["params"]["message"].as_str()).unwrap_or("it doesn’t say what");
-            return Err(Fail::Refused(0, format!("the server wants more from the user, which Cube can’t pass on: {asks}")));
+            let asks = result["inputRequests"].as_object().into_iter().flatten().find_map(|(_, r)| r["params"]["message"].as_str()).unwrap_or("no details provided");
+            return Err(Fail::Refused(0, format!("Cube can’t forward this server’s request for user input: {asks}")));
         }
         Ok(result)
     }
@@ -397,7 +397,7 @@ impl Client {
             let url = a.url.clone();
             let Some(new) = beside(halt, move || oauth::renew(&url, &old))? else {
                 // Signing in again would need the same service.
-                return if oauth::signed_in(&a.url) { Err(Fail::Gone("the user’s access has ended, and the sign-in service doesn’t answer to renew it".into())) } else { first };
+                return if oauth::signed_in(&a.url) { Err(Fail::Gone("Access expired. The sign-in service didn’t respond to the renewal request.".into())) } else { first };
             };
             a.token = Some(new);
             return self.once(id, method, params, within, halt, far);
@@ -419,8 +419,8 @@ impl Client {
                 match asked.got.recv_timeout(SLICE) {
                     Ok(Got::Notice(v)) => until = heard(&v).unwrap_or(until),
                     Ok(Got::Reply(Ok(reply))) => break reply,
-                    Ok(Got::Reply(Err(why))) => return Err(if Instant::now() >= until { Fail::Late(within) } else { Fail::Gone(format!("the server can’t be reached: {why}")) }),
-                    Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone("the request failed inside Cube".into())),
+                    Ok(Got::Reply(Err(why))) => return Err(if Instant::now() >= until { Fail::Late(within) } else { Fail::Gone(format!("Couldn’t reach server: {why}")) }),
+                    Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone("Cube couldn’t complete the request".into())),
                     Err(RecvTimeoutError::Timeout) if halt() => return Err(Fail::Halted),
                     Err(RecvTimeoutError::Timeout) if Instant::now() >= until => return Err(Fail::Late(within)),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -431,12 +431,12 @@ impl Client {
                 (404, _) if matches!(self.era, Era::Legacy(_, Some(_))) => Err(Fail::Expired),
                 (401, _) if self.account.is_some() => Err(Fail::SignIn(reply.hint)),
                 (403, _) if self.account.is_some() && reply.hint.contains(SCOPE) => Err(Fail::SignIn(reply.hint)),
-                (401, _) => Err(Fail::Gone("the server refused the key in its settings (HTTP 401)".into())),
-                (403, _) => Err(Fail::Gone(format!("the server refused this account or key (HTTP {})", reply.status))),
-                (300..=399, _) => Err(Fail::Gone(format!("the server sends Cube on to {}: use that URL", reply.hint))),
+                (401, _) => Err(Fail::Gone("Server rejected the configured key (HTTP 401)".into())),
+                (403, _) => Err(Fail::Gone(format!("Server denied access for this account or key (HTTP {})", reply.status))),
+                (300..=399, _) => Err(Fail::Gone(format!("Server redirected to {}. Verify the address before using it.", reply.hint))),
                 (_, body) if body["error"].is_object() => Err(refused(&body["error"])),
-                (500.., _) => Err(Fail::Gone(format!("the server failed (HTTP {})", reply.status))),
-                (status, _) => Err(Fail::Refused(0, format!("the server gave no MCP answer (HTTP {status})"))),
+                (500.., _) => Err(Fail::Gone(format!("Server error (HTTP {})", reply.status))),
+                (status, _) => Err(Fail::Refused(0, format!("Invalid MCP response (HTTP {status})"))),
             };
         }
         self.send(Some(id), method, params);
@@ -518,7 +518,7 @@ fn hello_params() -> Value {
 }
 
 fn refused(error: &Value) -> Fail {
-    let said = error["message"].as_str().unwrap_or("the server refused without saying why");
+    let said = error["message"].as_str().unwrap_or("Server rejected the request without an explanation");
     let more = match &error["data"] {
         Value::Null => String::new(),
         Value::String(s) => format!(": {s}"),
@@ -532,7 +532,7 @@ fn takes_legacy(versions: &Value) -> bool {
 }
 
 fn other_versions(versions: &Value) -> String {
-    format!("the server speaks only versions of MCP that this Cube doesn’t know: {versions}")
+    format!("Unsupported MCP versions: {versions}")
 }
 
 /// As a header takes it.
@@ -708,7 +708,7 @@ for line in sys.stdin:
         let Err(Fail::Gone(why)) = Client::open(&python("sys.exit('no module named clay')"), &env(), None, &std::env::temp_dir(), &|| false) else { panic!("it ended") };
         assert!(why.contains("no module named clay"), "{why}");
         let missing = Server::new("test".into(), Run::Command { command: "uvx-not-there".into(), args: vec![], env: Default::default(), folder: None }, Place::App("Cube"), None);
-        assert!(matches!(Client::open(&missing, &env(), None, &std::env::temp_dir(), &|| false), Err(Fail::Gone(why)) if why.contains("isn’t installed")));
+        assert!(matches!(Client::open(&missing, &env(), None, &std::env::temp_dir(), &|| false), Err(Fail::Gone(why)) if why.contains("Can’t find")));
     }
 
     /// One that doesn't end with its input is ended, with what it started.
@@ -802,7 +802,7 @@ for line in sys.stdin:
             Err(why) => why.to_string(),
             Ok(_) => panic!("no server"),
         };
-        assert!(why(401, "www-authenticate: Bearer\r\n").contains("to sign in") && why(403, "").contains("refused this account"));
+        assert!(why(401, "www-authenticate: Bearer\r\n").contains("Sign-in required") && why(403, "").contains("denied access"));
         assert!(why(307, "location: https://elsewhere.example/\r\n").contains("https://elsewhere.example/"), "the key in the headers isn't sent there");
         assert!(why(500, "").contains("HTTP 500") && why(405, "").contains("HTTP 405"));
     }

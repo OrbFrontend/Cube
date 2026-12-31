@@ -1,19 +1,14 @@
 ---
 name: agent-swarm
-description: Split a large task among many background agents. Use when the user asks for a swarm or many agents, or when a task has many independent parts that each take real work. Not for small tasks, as every agent costs more.
+description: Coordinate multiple agents when requested or when a large task has independent parts worth doing in parallel.
 metadata:
   cube-needs: agents
 ---
 
-Lead the agents: split the work, check it and put it together. Leave the parts to them.
+1. Inspect the scope and dependencies. Group small tasks together and handle minor work yourself. Each agent costs extra.
+2. Give each agent a self-contained assignment with a goal, context, constraints, verification steps and a common reporting format. Assign separate files. Use separate worktrees for concurrent edits to one repository.
+3. If the plan is uncertain, try one assignment first. Run independent tasks in parallel and work on a separate part while they run.
+4. Verify results directly. Ask another agent to challenge uncertain findings. If an agent gets stuck, clarify the assignment or finish that part yourself.
+5. Integrate the work, test the combined result and clean up temporary worktrees once their changes are safe.
 
-1. Look at the task yourself first, enough to split it well: list the files, pages or cases there are.
-2. Split it into parts that don't wait for each other. Each should be worth an agent's while. Join small ones, and do what is left over yourself.
-3. Give each agent files of its own. If several must change the same repository, give each a worktree.
-4. If you aren't sure of the instructions, try them on one or two parts before you start the rest.
-5. Write each task so that it stands alone: the goal, the facts it needs, what it must not touch, the user's limits, how to check the result and what to report in which form. Ask for the same form from all of them.
-6. Start all that can run at the same time. Meanwhile, do work that doesn't overlap with theirs.
-7. Don't take a report for proof. Check the results that matter, and for findings that are easy to get wrong, have another agent try to disprove them.
-8. If an agent fails or drifts, write to it with what is missing, or do that part yourself. Don't start the same task again unchanged.
-
-At the end, merge the work, check that the whole holds together and remove worktrees nobody needs. Give the user one result: what was done, what was checked and what is left, not a list of reports.
+Give the user one summary of the result, checks and remaining issues.

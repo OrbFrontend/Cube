@@ -36,10 +36,12 @@ Usage
   cube                       Open the terminal UI in a new session (also cube --new)
   cube --resume [ID]         Continue the session ID, or choose one
   cube sessions              List the saved sessions
-  cube mcp                   List the MCP servers Cube can use
-  cube mcp SERVER [TOOL [JSON]]   (SERVER: a name, a URL or a command in quotes)
-                             Connect to one and list its tools, read about a tool,
-                             or call it with these arguments. Asks nothing first.
+  cube mcp                   List servers and access settings
+  cube mcp SERVER            Connect and list tools
+  cube mcp SERVER TOOL       Show the tool's input schema
+  cube mcp SERVER TOOL JSON  Run the tool. Pass '{}' for no arguments.
+                             SERVER accepts a name, URL or quoted command.
+                             Direct MCP commands skip approval prompts.
   cube --version             Print Cube's version
   cube update [--check]      Update Cube, or only check for an update
   cube ambient [--app] [--paused] [--new | --resume ID] [MESSAGE...]
@@ -60,7 +62,7 @@ Task options
   --human-cursor             The same, moving it the way a hand would
   --model ID                 Set the model ID
   --code                     Enable shell commands
-  --mcp                      Let it use your MCP servers
+  --mcp                      Enable MCP tools for this task
   --allow LIST               Grant shell permissions for this task, e.g. --allow read,network
                              Choose from write, read, network, desktop and env.
   --workdir DIR              Start shell commands in DIR, not the current directory
@@ -392,9 +394,12 @@ fn mcp_cmd(a: Args) -> Result<(), String> {
                 let from = if let mcp::Place::Project(_) = s.place { "This project".into() } else { s.from() };
                 println!("{:<18} {:<6} {from:<15} {}", s.name, cfg.mcp_level(s).label(), s.shown().0);
             }
-            println!("\nAdd one to {}, in the form other apps take: {{\"mcpServers\": {{…}}}}", mcp::own_file().display());
+            if all.is_empty() {
+                println!("No MCP servers found.");
+            }
+            println!("\nServer settings: {}", mcp::own_file().display());
             if !cfg.tool_on(mcp::NAME) {
-                println!("The model can’t use them yet: turn on mcp in Settings › Tools (Tab in cube).");
+                println!("To let Cube use MCP, turn on mcp in Settings › Tools.");
             }
             notes.iter().for_each(|n| eprintln!("{n}"));
             return Ok(());
@@ -402,7 +407,7 @@ fn mcp_cmd(a: Args) -> Result<(), String> {
         [server] => (server, None, None),
         [server, tool] => (server, Some(tool), None),
         [server, tool, args] => (server, Some(tool), Some(args)),
-        _ => return Err("cube mcp takes a server, a tool and its arguments as one JSON object, in quotes".into()),
+        _ => return Err("Usage: cube mcp [SERVER [TOOL [JSON]]]. Quote the JSON object as one argument.".into()),
     };
     println!("{}", mcp::by_hand(&cfg, server, tool, args)?);
     Ok(())

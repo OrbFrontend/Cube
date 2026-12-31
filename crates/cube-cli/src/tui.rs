@@ -518,7 +518,7 @@ const FIELDS: [(Field, &str, &str); 18] = [
     (Field::Budget, "Hourly model budget", "Cube waits when reported costs reach this limit over the past 60 minutes. Unreported costs don’t count."),
     (Field::Suggest, "Suggest messages", "After a reply, suggest your next message in the empty message box. Press → to use it. Each one is another short request to Cube’s model."),
     (Field::Tools, "Tools", "Choose what Cube can do in always-on mode."),
-    (Field::Skills, "Skills", "Give Cube instructions for a kind of task, such as code review, or for everything it does."),
+    (Field::Skills, "Skills", "Choose which instructions Cube uses and when."),
     (Field::Access, "Shell access", "Choose when shell commands need permission to access files, the network, apps and environment variables. Enable the shell in Tools."),
     (Field::Yolo, "YOLO mode", cube_core::os::YOLO_HELP),
     (Field::Security, "Security", "Choose how Cube handles sensitive text before sharing your screen with the model. Cube may miss small or stylized text."),
@@ -1449,9 +1449,9 @@ struct SkillForm {
 
 /// Its fields, with their help.
 const SKILL_FIELDS: [(&str, &str); 3] = [
-    ("Name", "Use letters, digits and hyphens. A message that starts with / and this name uses the skill."),
-    ("Description", "Say what the skill does and when to use it. Cube goes by this when it decides whether a task needs it."),
-    ("Instructions", "Tell Cube what to do, in plain words. Enter starts a new line."),
+    ("Name", "Use letters, digits and hyphens. “Code Review” becomes /code-review."),
+    ("Description", "Describe when Cube should use this skill. Be specific about the task."),
+    ("Instructions", "Write the steps Cube should follow. Press Enter for a new line."),
 ];
 const TEXT: usize = 2;
 
@@ -1514,7 +1514,7 @@ impl Panel {
         match (TOOLS.get(self.sel), self.server(c)) {
             (Some(&(cube_core::mcp::NAME, _)), _) if !c.tool_on(cube_core::mcp::NAME) && !self.servers.is_empty() => {
                 let names: Vec<&str> = self.servers.iter().map(|s| &*s.name).collect();
-                format!("{} Found on this computer: {}.", tool_help(cube_core::mcp::NAME), names.join(", "))
+                format!("{} Detected servers: {}.", tool_help(cube_core::mcp::NAME), names.join(", "))
             }
             (Some(t), _) => tool_help(t.0).into(),
             (None, Some(s)) => server_help(s),
@@ -1577,12 +1577,12 @@ fn tool_help(name: &str) -> &'static str {
         "idle" => "Wait, keep watching the screen, and set or cancel a timer.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
         cube_core::subagent::TOOL => "Start background agents that work on tasks of their own while Cube goes on. Each makes its own model calls, so this costs more. They have a shell if it is on, and take turns on screen unless Capture scope is Active window. They use at most 80 % of the hourly budget.",
-        cube_core::mcp::NAME => "Use apps and services through MCP servers. Cube finds the ones you set up for other apps. Each asks before it starts and before each call. They run outside the sandbox.",
+        cube_core::mcp::NAME => "Use tools from apps and services. Local servers run outside the sandbox. By default, Cube asks before connecting and running tools.",
         _ => "",
     }
 }
 
-const ADD_SERVER: &str = "Paste a server’s URL, its command, or the JSON from its documentation. Nothing runs until you connect to it or Cube uses it.";
+const ADD_SERVER: &str = "Paste a server URL, launch command or JSON configuration. Saving won’t start the server.";
 
 /// A try to connect to an MCP server from the settings.
 enum Tried {
@@ -1592,11 +1592,17 @@ enum Tried {
     Done(Result<usize, String>),
 }
 
-/// What an MCP server runs, and where Cube found it.
+/// What testing this server will do. The row already names the source app.
 fn server_help(s: &Server) -> String {
     let (runs, with) = s.shown();
-    let with = if with.is_empty() { String::new() } else { format!(" with {with}") };
-    format!("{}: {runs}{with}", s.from())
+    let (label, test) = if s.starts() {
+        ("Environment", "Testing runs this command outside the sandbox.")
+    } else {
+        ("Headers", "Testing connects to this URL and may open your browser to sign in.")
+    };
+    let with = if with.is_empty() { String::new() } else { format!(" · {label}: {with}") };
+    let source = if matches!(s.place, mcp::Place::Project(_)) { format!(" · From: {}", s.from()) } else { String::new() };
+    format!("{test} {runs}{with}{source}")
 }
 
 const TEMPERATURES: [Option<f64>; 5] = [None, Some(0.0), Some(0.5), Some(0.7), Some(1.0)];
@@ -2456,7 +2462,7 @@ impl App {
                     if server.signed_in() {
                         return self.flash = server.sign_out().map_or_else(red, |()| green(format!("Signed out of {name}")));
                     }
-                    return self.flash = yellow(format!("{name} is set up in {}. Remove it there, or set it to Block here.", server.from()));
+                    return self.flash = yellow(format!("Remove {name} in {} or select Block here.", server.from()));
                 }
                 let now = cfg.mcp_set(server);
                 cfg.set_mcp_level(server, step(&Level::ALL, &now, way));
@@ -2480,7 +2486,7 @@ impl App {
                 }
                 let mode = step(&Mode::ALL, &cfg.skill_mode(&s.name), way);
                 if mode == Mode::Always && !s.may_be_always() {
-                    return self.flash = yellow(format!("{} is too long for Always: every request would repeat it. The limit is {} kB.", s.name, skills::MOST_ALWAYS / 1024));
+                    return self.flash = yellow(format!("{} exceeds the {} kB limit for Always. Choose When needed.", s.name, skills::MOST_ALWAYS / 1024));
                 }
                 cfg.set_skill(&s.name, mode);
             }
@@ -2572,7 +2578,7 @@ impl App {
                 Ok(names) => {
                     p.edit = None;
                     self.reread_servers(names.first().map(String::as_str));
-                    return self.flash = green(format!("Added {}. Press Enter to connect.", names.join(", ")));
+                    return self.flash = green(format!("Added {}. Press Enter to test the connection.", names.join(", ")));
                 }
             },
         }
@@ -2624,7 +2630,7 @@ impl App {
         let ([name, description, text], old) = (f.values(), f.old.as_ref());
         let same = old.is_some_and(|o| o.name == name.trim());
         if let Some(c) = COMMANDS.iter().find(|c| !same && skills::plain_name(&name).as_deref() == Some(c.name)) {
-            return self.flash = red(format!("/{} is a command already. Choose another name.", c.name));
+            return self.flash = red(format!("/{} is already a command. Choose another name.", c.name));
         }
         let name = match self.library.save(old, &name, &description, &text) {
             Ok(name) => name,
@@ -2636,7 +2642,7 @@ impl App {
         let mut done = format!("{} {name}", if old.is_some() { "Saved" } else { "Added" });
         if mode == Mode::Always && text.trim().len() > skills::MOST_ALWAYS {
             mode = Mode::Needed;
-            done += &format!(". Over {} kB, it can’t be on Always: it is on When needed now.", skills::MOST_ALWAYS / 1024);
+            done += &format!(". Switched to When needed because the instructions exceed {} kB.", skills::MOST_ALWAYS / 1024);
         }
         if let Some(o) = old {
             cfg.set_skill(&o.name, Mode::Off);
@@ -2694,7 +2700,7 @@ impl App {
                 let done = match rx.try_recv() {
                     Ok(done) => done,
                     Err(mpsc::TryRecvError::Empty) => continue,
-                    Err(mpsc::TryRecvError::Disconnected) => Err("the check failed inside Cube".into()),
+                    Err(mpsc::TryRecvError::Disconnected) => Err("Cube couldn’t finish the connection test.".into()),
                 };
                 (*t, new) = (Tried::Done(done), true);
             }
@@ -2849,7 +2855,7 @@ impl App {
         if !f.changed() || std::mem::replace(&mut f.leaves, QUITS) == QUITS {
             return false;
         }
-        self.flash = yellow("Press Ctrl+S to save this skill, or Ctrl+C again to quit without it.");
+        self.flash = yellow("Ctrl+S to save, or Ctrl+C again to quit without saving.");
         true
     }
 
@@ -3019,10 +3025,10 @@ impl App {
                 (vec!["Delete this security rule?".into(), "Cube no longer looks for the text it covers.".into()], vec![('y', "Delete")])
             }
             Doubt::RemoveServer(name) => {
-                (vec![format!("Remove the MCP server {name}?"), "It is taken out of Cube’s list, with any key or sign-in saved for it.".into()], vec![('y', "Remove")])
+                (vec![format!("Remove {name} from Cube?"), "This also deletes the server’s saved credentials.".into()], vec![('y', "Remove")])
             }
             Doubt::DeleteSkill(name) => {
-                (vec![format!("Delete the skill {name}?"), "Its folder is deleted, with all files in it.".into()], vec![('y', "Delete")])
+                (vec![format!("Delete skill {name}?"), "This deletes the skill folder and all its files.".into()], vec![('y', "Delete")])
             }
             Doubt::DeleteEndpoint(_) => {
                 (vec!["Delete this endpoint?".into(), "The API key, model and request options saved for it are deleted too.".into()], vec![('y', "Delete")])
@@ -3558,9 +3564,9 @@ impl App {
         let all = self.cube.skills();
         let s = all.iter().find(|s| s.name == name)?;
         if self.cfg.skill_mode(name) == Mode::Off {
-            return Some(format!("The skill {name} is off. Turn it on in Settings › Skills, or start with a space to send this as it is."));
+            return Some(format!("/{name} is off. Enable it in Settings › Skills or add a leading space to send plain text."));
         }
-        s.missing(&self.cfg.tools_on()).map(|tools| format!("The skill {name} needs {tools}. Turn that on in Settings › Tools, or start with a space to send this as it is."))
+        s.missing(&self.cfg.tools_on()).map(|tools| format!("Enable {tools} in Settings › Tools for /{name}, or add a leading space to send plain text."))
     }
 
     /// What you wrote is where it belongs: start on the next message.
@@ -4289,7 +4295,7 @@ impl App {
                     Part::Opt(o) => &[if o.steps() { CHANGE } else { enter("edit") }, CHOOSE, del("reset"), esc("back")],
                 },
                 PanelOf::Tools if let Some(s) = p.server(&self.cfg) => {
-                    let connect = if matches!(self.tried.get(&s.id()), Some(Tried::Going(..))) { enter("stop") } else { enter("connect") };
+                    let connect = if matches!(self.tried.get(&s.id()), Some(Tried::Going(..))) { enter("stop") } else { enter("test") };
                     match s.place == cube_core::mcp::OWN {
                         true => &[connect, STEP, CHOOSE, del("remove"), esc("back")],
                         false if s.signed_in() => &[connect, STEP, CHOOSE, del("sign out"), esc("back")],
@@ -5038,13 +5044,13 @@ impl App {
             let value = arrows(on, level.label().into());
             let from = if let cube_core::mcp::Place::Project(_) = s.place { "this project".into() } else { s.from() };
             // What it is set to isn't what holds.
-            let from = if self.cfg.mcp_level(s) == level { from } else { format!("{from} · YOLO mode allows it") };
+            let from = if self.cfg.mcp_level(s) == level { from } else { format!("{from} · allowed by YOLO mode") };
             let from = match self.tried.get(&s.id()) {
                 None => from,
-                Some(Tried::Going(..)) => format!("{from} · connecting…"),
-                Some(Tried::Done(Ok(1))) => format!("{from} · works, 1 tool"),
-                Some(Tried::Done(Ok(n))) => format!("{from} · works, {n} tools"),
-                Some(Tried::Done(Err(_))) => format!("{from} · no connection"),
+                Some(Tried::Going(..)) => format!("{from} · testing…"),
+                Some(Tried::Done(Ok(1))) => format!("{from} · test passed, 1 tool"),
+                Some(Tried::Done(Ok(n))) => format!("{from} · test passed, {n} tools"),
+                Some(Tried::Done(Err(_))) => format!("{from} · test failed"),
             };
             Line::from(vec![Span::raw(row_label(on, &format!("  {}", s.name), pad + 2)), Span::styled(format!("{value:<9} "), CYAN), Span::styled(from, DIM)])
         }));
@@ -5102,11 +5108,14 @@ impl App {
         }).collect();
         rows.push(Line::from(row_label(p.sel == p.skills.len(), "+ Add a skill", 0)));
         let help = |s: &Skill| {
-            let lacks = lacks(s).map(|tools| format!(" Not in use now: it needs {tools}. Turn that on in Tools.")).unwrap_or_default();
-            format!("{}\n{}{lacks}", s.description, self.cfg.skill_mode(&s.name).describe())
+            let usage = match lacks(s) {
+                Some(tools) => format!("Enable {tools} in Settings › Tools to use this skill."),
+                None => self.cfg.skill_mode(&s.name).describe().into(),
+            };
+            format!("{}\n{usage}", s.description)
         };
         let mut helps: Vec<String> = p.skills.iter().map(help).collect();
-        let add = format!("Write one here, or put a skill made for another app in {}. Those start as Off. Cube reads the SKILL.md format of agentskills.io.", files::shown(self.library.folder()));
+        let add = format!("Imported skills are off by default. Copy a folder containing SKILL.md into {} to import it.", files::shown(self.library.folder()));
         helps.push(p.unusable.iter().map(|why| format!("{why}.\n")).collect::<String>() + &add);
         let most = tallest(helps.iter().map(String::as_str), width);
         let help = helps.swap_remove(p.sel.min(p.skills.len()));
@@ -5318,7 +5327,7 @@ impl App {
             says.push("The shell command still running will be stopped.");
         }
         if !s.calls.is_empty() || matches!(s.state, State::Calling(_)) {
-            says.push("The MCP call still running will be stopped.");
+            says.push("This stops all running MCP calls.");
         }
         let says = says.into_iter().flat_map(|t| dim_rows(t, width)).collect();
         let text = p.selected().map(|p| p.texts.join("\n")).unwrap_or_default();
@@ -5426,7 +5435,7 @@ impl App {
         let after = [
             "Type / in the message box to choose one. A message that starts with a command’s name needs a space before it.",
             "# Skills",
-            "A skill is a text with instructions for a kind of task. In Settings › Skills, write, change or delete them, and choose for each whether Cube always follows it or reads it when a task calls for it. Start a message with / and a skill’s name to use it for that, as in /code-review the last commit.",
+            "Manage reusable instructions in Settings › Skills. Type / to pick a skill, or enter a request like /code-review the last commit.",
             "# What the model sees",
             "Cube sees the screen only while a request needs it, and not the other windows you go to (except with Displays). With Active window, it also looks once at the first window you go to after each message, so you can write “sort these files” and switch to them. Each look sends the model a screenshot, screen text, available controls and recent context.",
             "# Desktop actions",
@@ -6067,13 +6076,13 @@ mod tests {
         let at = ["Running: kiln", "Running: \"test\"", "Running: clay", "Hm."].map(|t| out.find(t).unwrap_or_else(|| panic!("no {t:?} in\n{out}")));
         assert!(at.is_sorted(), "{out}");
         // What waits for you is in both.
-        let waits = format!("{}clay in the browser", mcp::SIGN_IN);
+        let waits = format!("{}clay", mcp::SIGN_IN);
         {
             let mut s = a.shared.lock();
             s.calling = vec![ambient::Entry::new("14:02:13", Kind::Mcp, waits.as_str())];
             s.state = State::Calling(waits);
         }
-        shows(&render(a), &["WAITING FOR SIGN-IN", "State         Waiting for you to sign in to clay in the browser.", "14:02:13 mcp     waiting for you to sign in to clay in the browser"], &["Using an MCP server."]);
+        shows(&render(a), &["WAITING FOR SIGN-IN", "State         Waiting for browser sign-in to clay.", "14:02:13 mcp     waiting for browser sign-in to clay"], &["Using an MCP server."]);
     }
 
     /// A diff shows under its entry as it comes. A long one is cut until its
@@ -6349,7 +6358,7 @@ mod tests {
         let point = RewindPoint { look: 1, clock: "14:01:50".into(), texts: vec!["tidy up".into()] };
         add(settings(Field::Security), Doubt::DeleteRule(0), "Delete this security rule?", "yn");
         add(settings(Field::Model(Role::Cube)), Doubt::DeleteEndpoint(Role::Cube), "Delete this endpoint?", "yn");
-        add(settings(Field::Skills), Doubt::DeleteSkill("mine".into()), "Delete the skill mine?", "yn");
+        add(settings(Field::Skills), Doubt::DeleteSkill("mine".into()), "Delete skill mine?", "yn");
         add(sessions(), Doubt::DeleteSession(tidy(0)), "Delete the session?", "yn");
         add(sessions(), Doubt::DeleteSession(tidy(3)), "Its scratch files are deleted too", "ykn");
         add(sessions(), Doubt::OpenSession { session: tidy(0), runs: Some("make -j8 all".into()), loses: true }, "stops: make -j8 all", "yn");
@@ -6565,42 +6574,42 @@ mod tests {
         shows(&render(&a), &["mcp"], &["▸   clay", "Add a server"]);
         // Past the first tool, the last one is one up from it.
         press(&mut a, KeyCode::Up);
-        shows(&render(&a), &["▸ mcp", "‹ Off ›", "They run outside the sandbox.", "Found on this computer: clay, glaze."], &[]);
+        shows(&render(&a), &["▸ mcp", "‹ Off ›", "Local servers run outside the sandbox.", "Detected servers: clay, glaze."], &[]);
         press(&mut a, KeyCode::Right);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::mcp::NAME)));
         press(&mut a, KeyCode::Down);
         let clay = list[0].id();
-        shows(&render(&a), &["▸   clay", "‹ Ask ›", "Cube: clay serve with TOKEN", "Enter connect", "Del remove"], &["YOLO mode allows it", "secret"]);
+        shows(&render(&a), &["▸   clay", "‹ Ask ›", "Testing runs this command outside the sandbox.", "clay serve · Environment: TOKEN", "Enter test", "Del remove"], &["allowed by YOLO mode", "secret"]);
         press(&mut a, KeyCode::Right);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.get(&clay) == Some(&Level::Allow)));
         press(&mut a, KeyCode::Left);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.is_empty()));
         // Only Cube's own can be removed here.
         press(&mut a, KeyCode::Delete);
-        shows(&render(&a), &["Remove the MCP server clay?"], &[]);
+        shows(&render(&a), &["Remove clay from Cube?"], &[]);
         press(&mut a, KeyCode::Char('n'));
         press_keys(&mut a, [KeyCode::Down, KeyCode::Delete]);
         assert!(a.confirm.is_none());
-        shows(&render(&a), &["glaze is set up in Cursor."], &["Del remove"]);
+        shows(&render(&a), &["Remove glaze in Cursor"], &["Del remove"]);
         // What came of connecting, and why it didn't.
         press(&mut a, KeyCode::Enter);
         let wait = Instant::now();
         while !a.tend_tried() && wait.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        shows(&render(&a), &["Cursor · no connection", "glaze isn’t installed"], &[]);
+        shows(&render(&a), &["Cursor · test failed", "Can’t find glaze"], &[]);
         a.tried.insert(clay, Tried::Done(Ok(14)));
-        shows(&render(&a), &["Cube · works, 14 tools"], &[]);
+        shows(&render(&a), &["Cube · test passed, 14 tools"], &[]);
         // What can't be a server stays to be corrected.
         press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
-        shows(&render(&a), &["Paste a server’s URL"], &["+ Add a server"]);
+        shows(&render(&a), &["Paste a server URL"], &["+ Add a server"]);
         a.paste("{\n \"a\": {}\n}");
         press(&mut a, KeyCode::Enter);
-        shows(&render(&a), &["“a” has neither a command nor a URL", "\"a\": {} }"], &[]);
+        shows(&render(&a), &["Add a command or URL for “a”", "\"a\": {} }"], &[]);
         press(&mut a, KeyCode::Esc);
         shows(&render(&a), &["+ Add a server"], &[]);
         given(&mut a, |c| c.yolo = true);
-        shows(&render(&a), &["YOLO mode allows it"], &[]);
+        shows(&render(&a), &["allowed by YOLO mode"], &[]);
         // Every row can be reached in a small window.
         for (i, says) in ["▸   clay", "▸   glaze", "▸   + Add"].iter().enumerate() {
             a.panel.as_mut().unwrap().sel = TOOLS.len() + i;
@@ -6658,12 +6667,12 @@ mod tests {
         a.paste("Write release notes. Use when asked for them.");
         // Not without instructions.
         a.key(ctrl_s);
-        shows(&render(&a), &["Write the instructions", "▸ Description"], &[]);
+        shows(&render(&a), &["Enter instructions for this skill.", "▸ Description"], &[]);
         // Nor with a name that does something else.
         let form = |a: &mut App, name: &str| a.panel.as_mut().unwrap().form.as_mut().unwrap().fields[0].set(name);
         form(&mut a, "Diff");
         a.key(ctrl_s);
-        shows(&render(&a), &["/diff is a command already"], &[]);
+        shows(&render(&a), &["/diff is already a command"], &[]);
         form(&mut a, "Release Notes");
         press(&mut a, KeyCode::Tab);
         a.paste("Read the log.\nGroup by kind.");
@@ -6693,14 +6702,14 @@ mod tests {
             std::fs::write(folder.join(name).join("SKILL.md"), text).unwrap();
         }
         press_keys(&mut a, [KeyCode::Esc, KeyCode::Enter]);
-        shows(&render(&a), &["▸ by-hand", "‹ Off ›", "needs agents", "Not in use now: it needs agents."], &["broken"]);
+        shows(&render(&a), &["▸ by-hand", "‹ Off ›", "needs agents", "Enable agents in Settings › Tools"], &["broken"]);
         press(&mut a, KeyCode::Left);
-        shows(&render(&a), &["by-hand is too long for Always"], &[]);
+        shows(&render(&a), &["by-hand exceeds the 8 kB limit for Always"], &[]);
         assert!(rx.try_recv().is_err());
         press(&mut a, KeyCode::Up);
-        shows(&render(&a), &["▸ + Add a skill", "broken can’t be used: its SKILL.md doesn’t start", "agentskills.io"], &[]);
+        shows(&render(&a), &["▸ + Add a skill", "broken — SKILL.md must start", "Imported skills are off by default."], &[]);
         press_keys(&mut a, [KeyCode::Up, KeyCode::Delete]);
-        shows(&render(&a), &["Delete the skill release-notes2?"], &[]);
+        shows(&render(&a), &["Delete skill release-notes2?"], &[]);
         press(&mut a, KeyCode::Char('y'));
         assert!(modes(&rx).is_empty() && !folder.join("release-notes2").exists());
         shows(&render(&a), &["Deleted release-notes2"], &["Write release notes"]);
@@ -6738,7 +6747,7 @@ mod tests {
         assert!(!a.key(ctrl_c));
         press(&mut a, KeyCode::Char('x'));
         assert!(a.key(ctrl_c));
-        shows(&render(&a), &["Ctrl+C again to quit without it", "xline 0."], &[]);
+        shows(&render(&a), &["Ctrl+C again to quit without saving", "xline 0."], &[]);
         // Another key takes that back, and the one for Esc is its own.
         press(&mut a, KeyCode::Char('y'));
         assert!(a.key(ctrl_c));
@@ -6754,7 +6763,7 @@ mod tests {
         let (mut a, rx) = app_with(Screen::Home);
         a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::McpCall, question: "Let clay run look?\nmax_size: 512".into(), agent: None });
         for (width, height) in [(110, 30), (60, 16)] {
-            shows(&sized(&a, width, height), &["Let clay run look?", "Allow once", "Allow this tool all session", "Allow all its tools all session", "Decline"], &[]);
+            shows(&sized(&a, width, height), &["Let clay run look?", "Allow once", "This tool for this session", "All tools on this server for this session", "Decline"], &[]);
         }
         settle(&a);
         press(&mut a, KeyCode::Char('t'));
@@ -6772,7 +6781,7 @@ mod tests {
             let was = a.cfg.clone();
             let out = render(a);
             shows(&out, &[], &[" YOLO  ", "‹", "←→ Enter"]);
-            // The row itself: the help below says it, too.
+            // The row itself says what to enable.
             shows(out.lines().find(|l| l.contains("▸ YOLO mode")).unwrap(), &["Enable shell or mcp in Tools"], &[]);
             press_keys(a, [KeyCode::Left, KeyCode::Right, KeyCode::Enter]);
             assert!(a.cfg == was && rx.try_recv().is_err());

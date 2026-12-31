@@ -57,7 +57,7 @@ impl Pipe {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = c.spawn().map_err(|e| format!("{} didn’t start: {e}", program.display()))?;
+        let mut child = c.spawn().map_err(|e| format!("Couldn’t start {}: {e}", program.display()))?;
         let (mut stdin, stdout, mut stderr) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
         let (input, lines) = channel::<Vec<u8>>();
         std::thread::spawn(move || {
@@ -118,13 +118,13 @@ impl Pipe {
             std::thread::sleep(Duration::from_millis(10));
         }
         let how = match self.child.try_wait() {
-            Ok(Some(status)) => format!("the server ended ({status})"),
-            _ => "the server closed its output".into(),
+            Ok(Some(status)) => format!("Server exited ({status})"),
+            _ => "Server closed its output stream".into(),
         };
         // The thread that reads it may be behind.
         std::thread::sleep(Duration::from_millis(20));
         let log = self.log();
-        if log.is_empty() { how } else { format!("{how}. Its last words:\n{log}") }
+        if log.is_empty() { how } else { format!("{how}\nServer output:\n{log}") }
     }
 
     /// The last lines it logged.
@@ -208,10 +208,10 @@ fn runs(p: &Path) -> bool {
 
 fn missing(command: &str) -> String {
     let get = match command {
-        "uvx" | "uv" => ". It comes with uv: https://docs.astral.sh/uv/",
-        "npx" | "node" | "npm" => ". It comes with Node.js: https://nodejs.org",
-        "docker" => ". It comes with Docker: https://docs.docker.com/get-docker/",
+        "uvx" | "uv" => " Install uv (https://docs.astral.sh/uv/).",
+        "npx" | "node" | "npm" => " Install Node.js (https://nodejs.org).",
+        "docker" => " Install Docker (https://docs.docker.com/get-docker/).",
         _ => "",
     };
-    format!("{command} isn’t installed, or not where Cube looks{get}")
+    format!("Can’t find {command}. Check the command path.{get}")
 }

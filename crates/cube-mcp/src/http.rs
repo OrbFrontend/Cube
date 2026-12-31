@@ -90,7 +90,7 @@ fn answer(mut lines: impl BufRead, id: Option<u64>, over: &AtomicBool, notice: &
         line.clear();
         let n = lines.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
         if over.load(Ordering::Relaxed) {
-            return Err("given up".into());
+            return Err("Request canceled".into());
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches(['\r', '\n']);
@@ -109,7 +109,7 @@ fn answer(mut lines: impl BufRead, id: Option<u64>, over: &AtomicBool, notice: &
             data.clear();
         }
         if n == 0 {
-            return Err("the server’s answer broke off".into());
+            return Err("Response stream ended early".into());
         }
     }
 }

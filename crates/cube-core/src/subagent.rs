@@ -2457,7 +2457,7 @@ impl Worker {
             return self.use_skill(args);
         }
         if name == mcp::NAME && !self.cfg.tool_on(name) {
-            return self.refuse("The user turned the mcp tool off in settings: not run. Use only the tools you have, or report with `done`.".into());
+            return self.refuse("MCP is off. Use the available tools or report the blocker with `done`.".into());
         }
         if tools::with_shell(name) && self.ctx.opts.code.is_none() {
             return self.refuse("The user turned the shell tool off in settings: not run. Use only the tools you have, or report with `done`.".into());
@@ -2965,12 +2965,12 @@ impl Worker {
     fn use_skill(&mut self, args: &Value) -> Result<(), End> {
         let name = args["name"].as_str().unwrap_or("").trim();
         let Some(mut text) = self.skill(name) else {
-            return self.refuse(format!("There is no skill {name:?} now. Go on without it."));
+            return self.refuse(skills::unavailable(name));
         };
         self.went(true);
         self.failures = 0;
         agent::audit(audit(&self.agent, json!({"tool": skills::NAME, "args": args})));
-        self.note(Kind::Info, format!("Following the skill {name}"));
+        self.note(Kind::Info, format!("Using skill {name}"));
         {
             let mut b = self.agent.book();
             let look = b.state.turns as u64;
@@ -3433,7 +3433,7 @@ mod tests {
         let (_root, h, link, _over) = cube("mcp", &c);
         link.agents.mcp.have(vec![mcp::clay(mcp::Place::App("Cube"))]);
         start(&link, "a");
-        for (scope, asks, key) in [(ApprovalScope::McpStart, "Agent a: Start the MCP server clay?\n", 'y'), (ApprovalScope::McpCall, "Agent a: Let clay run count?\n", 't')] {
+        for (scope, asks, key) in [(ApprovalScope::McpStart, "Agent a: Start MCP server clay?\n", 'y'), (ApprovalScope::McpCall, "Agent a: Let clay run count?\n", 't')] {
             until("it asks", || h.shared.lock().pending.as_ref().is_some_and(|a| a.question.starts_with(asks)));
             let a = h.shared.lock().pending.clone().unwrap();
             assert!(a.scope == scope);
@@ -3471,7 +3471,7 @@ mod tests {
         assert!(asked[0]["messages"][0].to_string().contains("Write little."));
         assert!(asked[0]["tools"].to_string().contains("\"enum\":[\"review\"]"));
         let last = told(asked.last().unwrap());
-        assert!(last.contains("Look twice.") && last.contains("There is no skill") && !last.contains("Lead them."), "{last}");
+        assert!(last.contains("Look twice.") && last.contains("Skill \"lead\" is unavailable") && !last.contains("Lead them."), "{last}");
         assert_eq!(link.agents.find("a").unwrap().book().state.skills, [("review".to_string(), 1)]);
     }
 

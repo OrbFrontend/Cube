@@ -62,7 +62,7 @@ pub(crate) fn system(screen: bool, shell: bool, mcp: bool) -> String {
     let mut on = vec!["computer", "done"];
     on.extend([(shell, crate::tools::NAME), (mcp, crate::mcp::NAME)].iter().filter(|t| t.0).map(|t| t.1));
     let proof = if shell || mcp {
-        "For file or command results, describe the verification in summary. If you used computer or have no file or command result, cite screenshot evidence."
+        "Explain in `summary` how tool results verify success. Cite screenshot evidence if you acted on screen or lack a tool result."
     } else {
         "For success, cite screenshot evidence."
     };
@@ -183,7 +183,7 @@ pub(crate) fn ask_tool() -> Value {
 }
 
 pub(crate) fn tools(screen: bool, shell: bool) -> Value {
-    let evidence = if shell { "Required for success after computer use or without file or command results." } else { "Required for success." };
+    let evidence = if shell { "Required for success after computer actions or without results from other tools." } else { "Required for success." };
     json!([
         computer_tool(Navigation::task(screen)),
         {"type":"function","function":{

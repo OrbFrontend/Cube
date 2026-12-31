@@ -41,10 +41,10 @@ Cube starts with the top app window outside its terminal. Stay nearby. To cancel
 | `--save DIR` | Save task screenshots in the specified folder. Keep it private. |
 | `--code` | Enable [shell commands, file edits and opening images](shell-access.md) alongside desktop access. |
 | `--workdir DIR` | With `--code`, start commands in this folder. Cube creates it if needed. |
-| `--mcp` | Let the task use your [MCP servers](using-cube.md#use-apps-through-mcp-servers), whether or not **mcp** is on in Settings. Cube asks as it does there. |
+| `--mcp` | Enable [MCP](using-cube.md#use-apps-through-mcp-servers) for this task even if **mcp** is off. Server permissions still apply. |
 | `--allow LIST` | With `--code`, override the listed shell permissions to **Allow** for this task. |
 
-The task follows the [skills](using-cube.md#give-cube-skills) that are on **Always**, but doesn’t read others.
+`cube agent` loads only [skills](using-cube.md#give-cube-skills) set to **Always**.
 
 For example, to give Cube a folder for a report and use your saved shell permissions, run the following command.
 
@@ -53,6 +53,18 @@ cube agent --code --workdir ./reports "Save a summary of the open document as su
 ```
 
 The starting folder can be part of a [larger writable Git repository](shell-access.md#choose-the-work-folder). Saved [YOLO mode](shell-access.md#run-without-limits-yolo-mode) also applies to `--code`. For `--allow`, use a comma-separated list of `write`, `read`, `network`, `desktop` and `env`. A grant like `--allow read,network` lets commands read personal files and send them over the network.
+
+## Inspect or run MCP tools
+
+`cube mcp` lists servers and their access settings. Replace `SERVER` with a name, URL or quoted launch command and `TOOL` with a tool name.
+
+| Command | Action |
+| --- | --- |
+| `cube mcp SERVER` | Connect and list tools. |
+| `cube mcp SERVER TOOL` | Show the tool’s description and input schema. |
+| `cube mcp SERVER TOOL '{}'` | Run the tool with no arguments. Replace `'{}'` with a quoted JSON object to pass inputs. |
+
+**Direct `cube mcp` commands bypass the model’s server permissions and approval prompts.** Check the server before connecting. Local servers run with your permissions.
 
 ## Run without the terminal interface
 
