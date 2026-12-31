@@ -187,7 +187,7 @@ fn an_agents_worktree_is_all_it_can_change() {
     write(&w.home.join(".gitconfig"), "[user]\n\tname = decoy\n\temail = a@b\n");
     let asks = |_: ApprovalScope, q: &str| -> char { panic!("asked: {q}") };
     let plan = worktree::plan("fix", &w.project()).unwrap();
-    let (Made::Yes(start), summary, _) = plan.make(w.tools(), &asks, &|| false) else { panic!("not made") };
+    let (Made::Yes(start), summary, _) = plan.make(w.tools(), &asks, &|_| (), &|| false) else { panic!("not made") };
     assert_eq!(start, plan.at, "{summary}");
     let mut access = w.access.clone();
     access.keep_to(&plan.at);
@@ -203,7 +203,7 @@ fn an_agents_worktree_is_all_it_can_change() {
     assert!(out.starts_with("exit 0") && w.project().join("made").exists() && !plan.at.exists(), "{out}");
     // A second one of that name: git says what is wrong.
     git(&w.project(), &["branch", "fix"]);
-    let (Made::No(why), ..) = worktree::plan("fix", &w.project()).unwrap().make(w.tools(), &asks, &|| false) else { panic!("made") };
+    let (Made::No(why), ..) = worktree::plan("fix", &w.project()).unwrap().make(w.tools(), &asks, &|_| (), &|| false) else { panic!("made") };
     assert!(why.contains("already exists"), "{why}");
 }
 
@@ -216,7 +216,7 @@ fn a_worktree_that_is_no_more_opens_nothing_else() {
     for what in ["no-git", "gone", "link", "elsewhere"] {
         let Some(w) = World::new(&format!("lost-worktree-{what}")) else { return };
         let plan = worktree::plan("fix", &w.project()).unwrap();
-        let (Made::Yes(_), ..) = plan.make(w.tools(), &|_, q| panic!("asked: {q}"), &|| false) else { panic!("not made") };
+        let (Made::Yes(_), ..) = plan.make(w.tools(), &|_, q| panic!("asked: {q}"), &|_| (), &|| false) else { panic!("not made") };
         let other = w.home.join("other");
         write(&other.join("a.txt"), "another project\n");
         let mut access = w.access.clone();

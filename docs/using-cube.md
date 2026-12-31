@@ -130,7 +130,7 @@ Cube shows you the address or command before it uses the server. The server is a
 
 Your choice for a project’s server holds in that project only.
 
-You can keep writing while a server works on something long. Cube answers you and reports the result when it arrives. Pause Cube to stop the call. Open an entry in **Activity** to see what a tool was called with and where the images it returned are saved.
+While a call runs, the end of **Activity** shows how far it is. You can keep writing while a server works on something long. Cube answers you and reports the result when it arrives. Pause Cube to stop the call. Open an entry in **Activity** to see what a tool was called with and where the images it returned are saved.
 
 ### Fix a server that doesn’t work
 

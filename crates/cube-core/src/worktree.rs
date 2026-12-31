@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use platform::sandbox::canonical;
 use serde_json::json;
 
-use crate::tools::{Ask, Ran, Tools};
+use crate::tools::{Ask, Ran, Ready, Tools};
 
 /// Where they are in a repository.
 const AT: &str = ".cube/worktrees";
@@ -75,11 +75,13 @@ pub(crate) enum Made {
 
 impl Planned {
     /// Make it with `tools`, which may do what the main agent's commands may.
-    /// Also its log summary, and what ran.
-    pub(crate) fn make(&self, tools: Tools, ask: &Ask, halt: &dyn Fn() -> bool) -> (Made, String, Option<Ran>) {
+    /// `runs` hears of the command once it may run. Also its log summary, and
+    /// what ran.
+    pub(crate) fn make(&self, tools: Tools, ask: &Ask, runs: &dyn Fn(&Ready), halt: &dyn Fn() -> bool) -> (Made, String, Option<Ran>) {
         let mut tools = tools.starting_in(Some(self.root.clone()));
         let (summary, ran) = match tools.approve(&json!({"command": script(&self.name), "timeout_s": WITHIN}), ask) {
             Ok(ready) => {
+                runs(&ready);
                 let (summary, ran) = ready.run(halt);
                 (summary, Some(ran))
             }
@@ -151,7 +153,7 @@ mod tests {
         let p = plan("fix", &root).unwrap();
         let tools = Tools::later(root.join("../cube-worktree-half-work"), true);
         let began = || root.join(".git/began").exists() || p.at.join(".git").exists();
-        let (Made::No(why), ..) = p.make(tools, &|_, _| 'y', &began) else { panic!("made") };
+        let (Made::No(why), ..) = p.make(tools, &|_, _| 'y', &|_| (), &began) else { panic!("made") };
         let _ = std::fs::remove_dir_all(root.join("../cube-worktree-half-work"));
         assert!(why.contains(&*p.at.to_string_lossy()) && plan("fix", &root).is_err(), "{why}");
         // As if stopped before git had written all its data: then only what

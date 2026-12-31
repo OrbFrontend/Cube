@@ -294,6 +294,8 @@ pub enum State {
     Acting,
     /// Running this shell command.
     Running(String),
+    /// Using an MCP server: the server, the tool and how far it is.
+    Calling(String),
 }
 
 /// What Cube does if the quiet moment it waits for doesn't come.
@@ -321,6 +323,12 @@ pub struct Shared {
     pub note: String,
     /// What the model thinks now, while Cube waits for its call.
     pub thinking: Thinking,
+    /// The shell command that runs now, since when, as the activity log shows
+    /// it until it has ended and is in there.
+    pub running: Option<Entry>,
+    /// The calls to MCP servers that run now, in the same way: those of
+    /// `calls`, and the one Cube waits for.
+    pub calling: Vec<Entry>,
     /// The activity log: only added to, through `push_log`.
     log: VecDeque<Entry>,
     /// How many entries fell off the front of `log`: `log[i]` is entry
@@ -473,7 +481,7 @@ impl Shared {
     /// or it goes on beside that (a command, an agent). Not a watch: Cube is
     /// free then, and the model reads you at once.
     fn at_work(&self) -> bool {
-        let busy = matches!(self.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Switching(_))
+        let busy = matches!(self.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Calling(_) | State::Switching(_))
             || matches!(self.state, State::WaitingForApp(_) | State::Yielding(IfBusy::DropsSteps) | State::Approval | State::Question(_));
         // On the way to another session, what you send is for that one.
         (busy || self.background.is_some() || !self.calls.is_empty() || self.agents.iter().any(|a| !a.doing.ended())) && !self.store().leaving()
@@ -1599,7 +1607,7 @@ impl Link {
     /// The work the state names has ended: back to watching.
     fn settle_state(&self) {
         let mut s = self.shared.lock();
-        if matches!(s.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Switching(_)) {
+        if matches!(s.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Calling(_) | State::Switching(_)) {
             s.state = State::Watching;
         }
     }
@@ -1608,6 +1616,15 @@ impl Link {
         let mut s = self.shared.lock();
         if s.state != st {
             s.state = st;
+        }
+    }
+
+    /// The activity log shows this command until `Engine::log_shell` has its
+    /// end. One that goes on in the background keeps its place.
+    fn shell_runs(&self, ready: &crate::tools::Ready) {
+        let mut s = self.shared.lock();
+        if s.background.is_none() {
+            s.running = Some(Entry { more: ready.whole(), ..Entry::new(clock(), Kind::Shell, format!("Running: {:?}", ready.name())) });
         }
     }
 
@@ -4946,7 +4963,7 @@ impl Engine<'_> {
             let ask = self.link.approval(self.notify(Notice::Approval), &unanswered);
             self.link.set_state(State::Running(format!("git worktree add {name}")));
             let (pause, abort) = (&self.link.pause, &self.link.abort);
-            plan.make(tools, &ask, &|| pause.is_on() || abort.load(Ordering::SeqCst))
+            plan.make(tools, &ask, &|ready| self.link.shell_runs(ready), &|| pause.is_on() || abort.load(Ordering::SeqCst))
         };
         self.log_shell(json!({"tool": crate::tools::NAME, "worktree": name}), &summary, ran.as_mut());
         self.did(ran.map(|r| r.effect));
@@ -5065,7 +5082,21 @@ impl Engine<'_> {
     fn use_server(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
         self.ctx.release_cursor();
         let (link, since, unanswered) = (self.link, Instant::now(), std::cell::Cell::new(false));
-        let ask = link.approval(self.notify(Notice::Approval), &unanswered);
+        // Connecting shows in the log too, but not while it waits for your answer.
+        let others = self.calling(None);
+        let connects = |what: Option<&str>| {
+            let now = what.map(|w| Entry::new(clock(), Kind::Mcp, w));
+            link.shared.lock().calling = others.iter().cloned().chain(now).collect();
+        };
+        let approval = link.approval(self.notify(Notice::Approval), &unanswered);
+        let ask = |scope: ApprovalScope, q: &str| {
+            connects(None);
+            approval(scope, q)
+        };
+        let doing = |what: String| {
+            connects(Some(&what));
+            link.set_state(State::Calling(what));
+        };
         // Pausing, quitting or leaving stops it, as it does a command.
         let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst) || link.leaving();
         // It takes one call at a time: waiting for this one would leave you waiting.
@@ -5073,7 +5104,7 @@ impl Engine<'_> {
         let busy = self.calls.iter().find(|(_, what, _)| what.split(" · ").next() == name.as_deref());
         let ready = match busy {
             Some((at, _, call)) => Err(Box::new(mcp::Called::busy(at, &call.far()))),
-            None => link.agents.mcp.ready(&self.cfg, args, &ask, &halt, &|what| link.set_state(State::Running(what))),
+            None => link.agents.mcp.ready(&self.cfg, args, &ask, &halt, &doing),
         };
         let mut called = match ready.map(|r| self.run_server(r)) {
             Ok(Some(called)) => called,
@@ -5085,7 +5116,7 @@ impl Engine<'_> {
         self.did(called.ran.then_some(Effect::Changed));
         self.went(!called.declined);
         if called.declined && unanswered.get() {
-            link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "args": args}), &mut called));
+            self.log_call(json!({"tool": mcp::NAME, "args": args}), &mut called);
             if self.sync_pause() {
                 // Pausing closed the approval: not a decline.
                 self.transcript.note(PAUSED_BEFORE);
@@ -5099,7 +5130,7 @@ impl Engine<'_> {
         let mut kept = vec![];
         called.note(&mut self.transcript, &self.ctx.opts.guard, self.ctx.opts.code.as_mut(), keeps(link, &mut self.answered, &mut kept));
         called.show(&kept);
-        link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "args": args}), &mut called));
+        self.log_call(json!({"tool": mcp::NAME, "args": args}), &mut called);
         if !called.declined {
             self.read_result(shot, view);
         }
@@ -5116,7 +5147,8 @@ impl Engine<'_> {
             if let Some(ended) = call.wait(Duration::from_millis(50)) {
                 return Some(ended);
             }
-            self.link.set_state(State::Running(call.far()));
+            self.link.set_state(State::Calling(call.far()));
+            self.show_calls(Some(&call));
             let goes_on = self.link.leaving() || !self.more && self.link.wrote();
             if goes_on && !self.link.pause.is_on() && !self.link.abort.load(Ordering::SeqCst) {
                 break;
@@ -5126,27 +5158,47 @@ impl Engine<'_> {
         self.transcript.note(format!("Still running: the user wrote meanwhile, so read that first. {LATER}. Until then the server takes no other call of yours."));
         self.changes.waits_in(last_look(&self.transcript));
         self.calls.push((at, what, call));
-        self.show_calls();
+        self.show_calls(None);
         self.follow_up = true;
         None
     }
 
-    /// The calls that go on and how far they are, for frontends.
-    fn show_calls(&self) {
-        let now: Vec<String> = self.calls.iter().map(|(_, _, c)| c.far()).collect();
+    /// The calls that run as the activity log shows them: those that go on, and
+    /// the one Cube waits for.
+    fn calling(&self, now: Option<&Going>) -> Vec<Entry> {
+        self.calls.iter().map(|(_, _, c)| c).chain(now).map(Going::entry).collect()
+    }
+
+    /// The calls that run and how far they are, for frontends.
+    fn show_calls(&self, now: Option<&Going>) {
+        let (far, calling): (Vec<String>, _) = (self.calls.iter().map(|(_, _, c)| c.far()).collect(), self.calling(now));
         let mut s = self.link.shared.lock();
-        if s.calls != now {
-            s.calls = now;
+        if s.calls != far {
+            s.calls = far;
         }
+        let same = |(a, b): (&Entry, &Entry)| (a.at, &a.text) == (b.at, &b.text);
+        if s.calling.len() != calling.len() || !s.calling.iter().zip(&calling).all(same) {
+            s.calling = calling;
+        }
+    }
+
+    /// The end of a call, which `calls` no longer has, in the audit log and the
+    /// activity log, at once in place of what showed it running.
+    fn log_call(&self, entry: Value, called: &mut mcp::Called) {
+        let (ended, calling) = (mcp_log(entry, called), self.calling(None));
+        let mut s = self.link.shared.lock();
+        s.calling = calling;
+        s.push_log(ended);
     }
 
     /// End the calls that go on: you leave, quit or turned the tool off.
     fn stop_calls(&mut self) {
-        for (at, _, call) in std::mem::take(&mut self.calls) {
+        while !self.calls.is_empty() {
+            let (at, _, call) = self.calls.remove(0);
             let called = call.stop();
             self.call_ended(&at, called);
         }
-        self.show_calls();
+        self.show_calls(None);
     }
 
     /// Take the results of those that ended.
@@ -5154,17 +5206,17 @@ impl Engine<'_> {
         if self.calls.is_empty() {
             return;
         }
-        let (mut on, mut ended) = (vec![], vec![]);
-        for (at, what, call) in std::mem::take(&mut self.calls) {
-            match call.wait(Duration::ZERO) {
-                Some(called) => ended.push((at, called)),
-                None => on.push((at, what, call)),
+        let (mut i, on) = (0, self.calls.len());
+        while let Some((_, _, call)) = self.calls.get(i) {
+            if let Some(called) = call.wait(Duration::ZERO) {
+                let (at, ..) = self.calls.remove(i);
+                self.call_ended(&at, called);
+            } else {
+                i += 1;
             }
         }
-        self.calls = on;
-        self.show_calls();
-        if !ended.is_empty() {
-            ended.into_iter().for_each(|(at, called)| self.call_ended(&at, called));
+        self.show_calls(None);
+        if self.calls.len() < on {
             self.look_now(self.here_key());
         }
     }
@@ -5177,7 +5229,7 @@ impl Engine<'_> {
         let mut kept = vec![];
         let lines = called.lines(&self.ctx.opts.guard, self.ctx.opts.code.as_mut(), keeps(self.link, &mut self.answered, &mut kept));
         called.show(&kept);
-        self.link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "started": at}), &mut called));
+        self.log_call(json!({"tool": mcp::NAME, "started": at}), &mut called);
         self.transcript.note_next(format!("The MCP call from {at} has ended:\n  {}", lines.join("\n").replace('\n', "\n  ")));
         self.unread_result = true;
         self.save();
@@ -5192,6 +5244,7 @@ impl Engine<'_> {
         self.link.set_state(State::Running(ready.shown()));
         self.link.shared.lock().commands += 1;
         self.stop_job("another shell call replaced it");
+        self.link.shell_runs(&ready);
         let (at, name, whole, shown) = (clock(), ready.name(), ready.whole(), ready.shown());
         self.link.store(|s| s.running(Some(&shown)));
         // Pausing or quitting stops a command that is running.
@@ -5225,7 +5278,14 @@ impl Engine<'_> {
     /// can tell.
     fn log_shell(&self, mut entry: Value, summary: &str, ran: Option<&mut crate::tools::Ran>) {
         entry["summary"] = summary.into();
-        shell_log(entry, summary, ran).into_iter().for_each(|e| self.link.shared.lock().push_log(e));
+        let ended = ran.is_some();
+        let log = shell_log(entry, summary, ran);
+        // At once: it shows as running or as ended, never as both or neither.
+        let mut s = self.link.shared.lock();
+        if ended && s.background.is_none() {
+            s.running = None;
+        }
+        log.into_iter().for_each(|e| s.push_log(e));
     }
 
     /// What the call now running changed.
@@ -6416,13 +6476,16 @@ mod tests {
         }
         calls!(root, h, link, e, fake, work, "several-job", |w: &PathBuf| Answer::Calls(vec![creates(w.join("b")), waits(w), ("ask", json!({"question": "Go on?"}))]));
         let (you, runs) = (h.clone(), work.join("runs"));
+        let shown = |h: &Handle| h.shared.lock().running.as_ref().is_some_and(|e| e.kind == Kind::Shell && e.text.starts_with("Running: "));
         let you = std::thread::spawn(move || {
             fake::until("it runs", || runs.exists());
+            assert!(shown(&you), "the log shows it");
             you.say("wait").unwrap();
         });
         e.chat(TERMINAL_IN_FRONT).unwrap();
         you.join().unwrap();
         assert!(e.job.is_some() && work.join("b").exists());
+        assert!(shown(&h), "it goes on");
         e.handle_cmds();
         let r = results(&mut e, &fake);
         assert!(r[1].contains("Still running") && r[2] == calls::AFTER, "{r:?}");
@@ -6432,6 +6495,9 @@ mod tests {
             e.collect_job();
             e.job.is_none()
         });
+        assert!(!shown(&h), "it has ended");
+        let log = texts(&h);
+        assert!(log.iter().any(|l| l.contains("exit 0")), "{log:?}");
         assert!(request(&e).contains("has ended"));
     }
 
@@ -7718,12 +7784,14 @@ mod tests {
         takes(&mut e, h.say("fire the cup"));
         let you = h.clone();
         let writes = std::thread::spawn(move || {
-            fake::until("it says how far it is", || matches!(&you.shared.lock().state, State::Running(what) if what == "clay · count · 50 % · firing"));
+            fake::until("it says how far it is", || matches!(&you.shared.lock().state, State::Calling(what) if what == "clay · count · 50 % · firing"));
             you.say("how is it going?").unwrap();
         });
         e.chat(NO_SCREEN).unwrap();
         writes.join().unwrap();
         assert!(e.calls.len() == 1 && h.shared.lock().calls == ["clay · count · 50 % · firing"]);
+        let shown = |h: &Handle| h.shared.lock().calling.iter().map(|e| (e.kind, e.text.clone())).collect::<Vec<_>>();
+        assert_eq!(shown(&h), [(Kind::Mcp, "Running: clay · count · 50 % · firing".into())], "the log shows it");
         assert!(e.state().calls[0].ends_with(" (clay · count)"), "a crash leaves word of it");
         e.handle_cmds();
         // The same server has no time for another one, and you aren't kept waiting.
@@ -7735,7 +7803,8 @@ mod tests {
             e.collect_calls();
             e.calls.is_empty()
         });
-        assert!(h.shared.lock().calls.is_empty() && e.unread_result);
+        assert!(h.shared.lock().calls.is_empty() && shown(&h).is_empty() && e.unread_result);
+        assert!(texts(&h).last().is_some_and(|l| l.starts_with("clay · count → answered")), "{:?}", texts(&h));
         let r = request(&e);
         assert!(r.contains("The MCP call from ") && r.contains(" has ended:") && r.contains("call 1"), "{r}");
         // Leaving ends one.

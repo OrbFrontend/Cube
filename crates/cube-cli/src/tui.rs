@@ -43,7 +43,7 @@ use cube_core::ambient::Cmd;
 use cube_core::reach::Reach;
 use cube_core::agent::{Scope, over_ssh};
 use cube_core::config::{Config, KeySource, Role, TOOLS};
-use cube_core::mcp::Server;
+use cube_core::mcp::{self, Server};
 use cube_core::folders::{self, Finder, Folder, Why};
 use cube_core::images::{self, Pasted};
 use cube_core::mentions;
@@ -1705,11 +1705,19 @@ fn entry_text(e: &ambient::Entry) -> Cow<'_, str> {
 
 /// The activity log's entries with their numbers (see `Shared::log_dropped`).
 /// What a background agent does along the way is only in its own log: here it
-/// starts, ends, writes or has an error. What the model thinks now comes last.
+/// starts, ends, writes or has an error. The command and the MCP calls that run
+/// now, the oldest first, and what the model thinks now come last.
 fn activity_entries(s: &Shared) -> Vec<(u64, &ambient::Entry)> {
     let shown = |e: &ambient::Entry| e.agent.is_none() || matches!(e.kind, Kind::Agent | Kind::Error);
-    (s.log_dropped()..).zip(s.log()).filter(|(_, e)| shown(e)).chain(s.thinking.entry().map(|e| (LIVE, e))).collect()
+    let logged = (s.log_dropped()..).zip(s.log()).filter(|(_, e)| shown(e));
+    let mut running: Vec<_> = s.running.iter().chain(&s.calling).map(|e| (RUNNING + e.at, e)).collect();
+    running.sort_by_key(|e| e.0);
+    logged.chain(running).chain(s.thinking.entry().map(|e| (LIVE, e))).collect()
 }
+
+/// From here on, the numbers of what isn't in the log yet. What runs now has
+/// its start added, so the next one isn't taken for it.
+const RUNNING: u64 = 1 << 63;
 
 /// The number of what the model thinks now: it has none in the log yet.
 const LIVE: u64 = u64::MAX;
@@ -1792,7 +1800,7 @@ fn ui_main(cube: Handle, voice: Voice, settings: Settings, log_path: String, off
         app.forget_stale_reply();
         input |= app.restore_draft();
         input |= app.tend_select();
-        input |= app.tend_thought();
+        input |= app.tend_live();
         if let Some(Ok((text, set))) = copying.as_ref().map(mpsc::Receiver::try_recv) {
             copying = None;
             app.flash = copied(&text, set);
@@ -1971,11 +1979,11 @@ fn redraw_tails(buf: &mut Buffer, wide: &mut Vec<Position>) {
     wide.extend(buf.area.positions().filter(|&p| is_wide(buf, p)));
 }
 
-/// Columns of a running command in the Now panel: a script can be pages long,
-/// and the panel takes its rows from the log.
+/// Columns of what runs in a panel: a script can be pages long, and the panel
+/// takes its rows from the rest.
 const COMMAND_SHOWN: usize = 240;
 
-/// A command for the Now panel, with a dot at each line break: run together,
+/// A command for a panel, with a dot at each line break: run together,
 /// its lines would read as one other command.
 fn command_line(cmd: &str) -> String {
     let lines: Vec<String> = cmd.lines().map(one_line).filter(|l| !l.is_empty()).collect();
@@ -2018,7 +2026,11 @@ fn state_shown(st: &State) -> (&'static str, Color, String) {
         State::Question(_) => ("WAITING FOR ANSWER", Color::LightYellow, "Waiting for your answer.".into()),
         State::Approval => ("WAITING FOR APPROVAL", Color::LightYellow, "Answer the request below.".into()),
         State::Acting => ("ACTING", Color::LightRed, "Taking desktop actions.".into()),
-        State::Running(cmd) => ("RUNNING", Color::LightRed, format!("Running: {}", command_line(cmd))),
+        // Which one, and how far it is, is in the activity log.
+        State::Running(_) => ("RUNNING", Color::LightRed, "Running a shell command.".into()),
+        // It goes on only once you have.
+        State::Calling(what) if what.starts_with(mcp::SIGN_IN) => ("WAITING FOR SIGN-IN", Color::LightYellow, format!("{}.", capitalized(what))),
+        State::Calling(_) => ("RUNNING", Color::LightRed, "Using an MCP server.".into()),
     }
 }
 
@@ -3546,12 +3558,9 @@ impl App {
             KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit(true),
             KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 let s = self.shared.lock();
-                let open = match self.expanded {
-                    Some(LIVE) => s.thinking.entry(),
-                    id => id.and_then(|id| id.checked_sub(s.log_dropped())).and_then(|i| s.log().get(i as usize)),
-                };
+                let open = self.expanded.and_then(|id| activity_entries(&s).into_iter().find(|e| e.0 == id));
                 match open {
-                    Some(e) => self.copy = Some(e.diff.as_ref().map(|d| diffs::text(d)).or(e.more.clone()).iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
+                    Some((_, e)) => self.copy = Some(e.diff.as_ref().map(|d| diffs::text(d)).or(e.more.clone()).iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
                     None => self.flash = yellow("No activity entry is selected. Press ↑ to select one, then Ctrl+O to copy it."),
                 }
             }
@@ -3673,26 +3682,33 @@ impl App {
         self.select.take_if(|sel| sel.at.elapsed() > SELECT_IDLE || sel.asks != asks(&self.shared.lock())).is_some()
     }
 
-    /// The reasoning that was open while it came is in the log now: it stays
-    /// open there. True when the screen has to be drawn again.
-    fn tend_thought(&mut self) -> bool {
+    /// Reasoning that was open while it came, or a command or call while it ran,
+    /// is in the log now: it stays open there. True when the screen has to be drawn
+    /// again.
+    fn tend_live(&mut self) -> bool {
         let v = self.log_view.get_mut();
-        let held = v.hold.is_some_and(|h| h.0 == LIVE);
-        if self.expanded != Some(LIVE) && !held {
+        let live = |id: &u64| *id >= RUNNING;
+        let (open, held) = (self.expanded.filter(live), v.hold.map(|h| h.0).filter(live));
+        if open.is_none() && held.is_none() {
             return false;
         }
         let s = self.shared.lock();
-        if s.thinking.entry().is_some() {
-            return false;
+        let log = activity_entries(&s);
+        let ended = |id: &u64| !log.iter().any(|e| e.0 == *id);
+        let logged = |id: u64| {
+            let kinds: &[Kind] = if id == LIVE { &[Kind::Thought] } else { &[Kind::Shell, Kind::Mcp] };
+            // One from before it started is about something else.
+            let since = |e: &ambient::Entry| id == LIVE || RUNNING + e.at >= id;
+            log.iter().rev().find(|(n, e)| !live(n) && kinds.contains(&e.kind) && since(e)).map(|e| e.0)
+        };
+        let (open, held) = (open.filter(ended), held.filter(ended));
+        if let Some(id) = open {
+            self.expanded = logged(id);
         }
-        let logged = activity_entries(&s).into_iter().rev().find(|(_, e)| e.kind == Kind::Thought).map(|(id, _)| id);
-        if self.expanded == Some(LIVE) {
-            self.expanded = logged;
+        if let Some(id) = held {
+            v.hold = v.hold.and_then(|(_, row)| Some((logged(id)?, row)));
         }
-        if held {
-            v.hold = v.hold.and_then(|(_, row)| Some((logged?, row)));
-        }
-        true
+        open.is_some() || held.is_some()
     }
 
     /// False means quit.
@@ -4403,12 +4419,6 @@ impl App {
     fn now(&self, s: &Shared, short: bool, room: usize) -> Vec<(&'static str, Vec<String>, Style)> {
         let (_, color, state) = state_shown(&s.shown_state());
         let mut items = vec![("State", vec![one_line(&state)], Style::new().fg(color))];
-        if let Some(cmd) = &s.background {
-            items.push(("Shell", vec![format!("Still running: {}", command_line(cmd))], Style::new()));
-        }
-        if !s.calls.is_empty() {
-            items.push(("MCP", vec![format!("Still running: {}", one_line(&s.calls.join(", ")))], Style::new()));
-        }
         let working: Vec<_> = s.agents.iter().filter(|a| !a.doing.ended()).collect();
         if short && !working.is_empty() {
             let all: Vec<String> = working.iter().map(|a| format!("{} ({})", a.name, a.doing.label())).collect();
@@ -4973,7 +4983,7 @@ impl App {
         if s.background.is_some() || matches!(s.state, State::Running(_)) {
             says.push("The shell command still running will be stopped.");
         }
-        if !s.calls.is_empty() {
+        if !s.calls.is_empty() || matches!(s.state, State::Calling(_)) {
             says.push("The MCP call still running will be stopped.");
         }
         let says = says.into_iter().flat_map(|t| dim_rows(t, width)).collect();
@@ -5677,6 +5687,55 @@ mod tests {
     fn shows(out: &str, parts: &[&str], not: &[&str]) {
         parts.iter().for_each(|p| assert!(out.contains(p), "no {p:?} in\n{out}"));
         not.iter().for_each(|p| assert!(!out.contains(p), "{p:?} in\n{out}"));
+    }
+
+    /// What runs now is in the activity log, in the background too, and the Now
+    /// panel only says that something runs. Opened, it stays open once it
+    /// has ended, and the next one isn't taken for it.
+    #[test]
+    fn what_runs_now_is_in_the_activity_log() {
+        let a = &mut app(Screen::Home);
+        let entry = |at: u64, text: &str, more: &str| ambient::Entry { at, more: Some(more.into()), ..ambient::Entry::new("14:02:12", Kind::Shell, text) };
+        let runs = |a: &App, at: u64, name: &str| {
+            let mut s = a.shared.lock();
+            s.state = State::Running(format!("{name} --whole"));
+            s.running = Some(entry(at, &format!("Running: {name:?}"), &format!("{name} --whole")));
+        };
+        runs(a, 1, "make");
+        shows(&render(a), &["State         Running a shell command.", "14:02:12 shell   Running: \"make\""], &["--whole"]);
+        press(a, KeyCode::Up);
+        shows(&render(a), &["make --whole"], &[]);
+        assert!(!a.tend_live(), "it still runs");
+        a.shared.lock().push_log(entry(1, "\"make\" → exit 0", "make --whole"));
+        runs(a, 2, "test");
+        assert!(a.tend_live() && !a.tend_live());
+        shows(&render(a), &["\"make\" → exit 0", "make --whole", "Running: \"test\""], &["Running: \"make\"", "test --whole"]);
+        {
+            let mut s = a.shared.lock();
+            (s.state, s.background) = (State::Thinking, Some("test --whole".into()));
+            s.thinking.add("Hm.");
+        }
+        let out = render(a);
+        shows(&out, &["Thinking.", "Running: \"test\""], &["Still running", "test --whole"]);
+        assert!(out.find("Running: \"test\"") < out.find("Hm."), "{out}");
+        {
+            let mut s = a.shared.lock();
+            (s.state, s.calls) = (State::Calling("clay · count".into()), vec!["kiln · fire · 50 %".into()]);
+            let call = |at, text: &str| ambient::Entry { kind: Kind::Mcp, ..entry(at, text, "{}") };
+            s.calling = vec![call(1, "Running: kiln · fire · 50 %"), call(3, "Running: clay · count")];
+        }
+        let out = render(a);
+        shows(&out, &["State         Using an MCP server.", "14:02:12 mcp     Running: kiln · fire · 50 %"], &["Still running"]);
+        let at = ["Running: kiln", "Running: \"test\"", "Running: clay", "Hm."].map(|t| out.find(t).unwrap_or_else(|| panic!("no {t:?} in\n{out}")));
+        assert!(at.is_sorted(), "{out}");
+        // What waits for you is in both.
+        let waits = format!("{}clay in the browser", mcp::SIGN_IN);
+        {
+            let mut s = a.shared.lock();
+            s.calling = vec![ambient::Entry::new("14:02:13", Kind::Mcp, waits.as_str())];
+            s.state = State::Calling(waits);
+        }
+        shows(&render(a), &["WAITING FOR SIGN-IN", "State         Waiting for you to sign in to clay in the browser.", "14:02:13 mcp     waiting for you to sign in to clay in the browser"], &["Using an MCP server."]);
     }
 
     /// A diff shows under its entry as it comes. A long one is cut until its

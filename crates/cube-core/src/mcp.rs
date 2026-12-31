@@ -36,11 +36,15 @@ use platform::output::Text;
 use serde_json::{Value, json};
 
 use crate::access::Level;
-use crate::ambient::ApprovalScope;
+use crate::ambient::{ApprovalScope, Entry, Kind, clock};
 use crate::config::Config;
+use crate::secrets;
 use crate::tools::{Ask, SHOWN, Tools, visible};
 
 pub const NAME: &str = "mcp";
+
+/// How a call says that it waits for you to sign in, before the server's name.
+pub const SIGN_IN: &str = "waiting for you to sign in to ";
 
 /// How long a server may say nothing during a call: some take minutes.
 const CALLS: Duration = Duration::from_secs(600);
@@ -402,7 +406,7 @@ impl Servers {
                     if !cfg.yolo && ask(ApprovalScope::McpSignIn, &signing_in(&server)) == 'n' {
                         return Err(Box::new(Called::declined(&format!("Signing in to {}", server.name))));
                     }
-                    doing(format!("waiting for you to sign in to {} in the browser", server.name));
+                    doing(format!("{SIGN_IN}{} in the browser", server.name));
                     way.sign_in(&challenge, halt)
                 }
                 opened => opened,
@@ -574,12 +578,18 @@ impl Ready {
     }
 }
 
+fn clean(s: &str) -> String {
+    secrets::scrub(s, true).0
+}
+
 /// A call that runs on a thread of its own, so that what you write meanwhile
 /// can be answered.
 pub(crate) struct Going {
     done: Receiver<Called>,
     cancel: Arc<AtomicBool>,
     far: Arc<Mutex<String>>,
+    /// When it started and what the tool is called with, for `entry`.
+    shown: Entry,
 }
 
 impl Going {
@@ -588,15 +598,21 @@ impl Going {
         let (tx, done) = channel();
         let (cancel, far) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(ready.what.clone())));
         let (cancelled, says) = (cancel.clone(), far.clone());
+        let shown = Entry { more: ready.more.as_deref().map(clean), ..Entry::new(clock(), Kind::Mcp, "") };
         std::thread::spawn(move || {
             let _ = tx.send(ready.run(&|| cancelled.load(Ordering::SeqCst) || halt(), &|t| *lock(&says) = t));
         });
-        Self { done, cancel, far }
+        Self { done, cancel, far, shown }
     }
 
     /// The server, the tool and how far it is.
     pub(crate) fn far(&self) -> String {
         lock(&self.far).clone()
+    }
+
+    /// The same as the activity log shows it while it runs.
+    pub(crate) fn entry(&self) -> Entry {
+        Entry { text: clean(&format!("Running: {}", self.far())), ..self.shown.clone() }
     }
 
     /// What came of it, if it ends within `time`. Once.

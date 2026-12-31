@@ -160,7 +160,7 @@ fn status(s: &Shared, settings: u64) -> Value {
         State::Approval => ("approval", None),
         State::Question(q) => ("question", Some(q)),
         State::Acting => ("acting", None),
-        State::Running(cmd) => ("running", Some(cmd)),
+        State::Running(what) | State::Calling(what) => ("running", Some(what)),
     };
     let approval = s.pending.as_ref().map(|a| {
         let scope = match a.scope {
