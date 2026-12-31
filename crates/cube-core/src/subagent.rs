@@ -1702,7 +1702,7 @@ impl Worker {
             let b = agent.book();
             (b.meta.clone(), b.state.folder.clone(), b.store.work(), b.state.turns)
         };
-        let work = work.unwrap_or_else(|| crate::config::dir().join(format!("work/{}-agent-{}", clock::now_ms(), agent.n)));
+        let work = work.unwrap_or_else(|| hub.shared.lock().scratch());
         let wanted = meta.folder.clone().map(PathBuf::from).or_else(tools::launched).unwrap_or_else(|| work.clone());
         let start = wanted.clone();
         let home = *lock(&hub.home);

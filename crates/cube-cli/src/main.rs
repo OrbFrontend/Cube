@@ -566,11 +566,10 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
             Some(d) => Some(std::fs::create_dir_all(&d).and_then(|()| std::path::absolute(&d)).map_err(|e| format!("--workdir {}: {e}", d.display()))?),
             None => tools::launched(),
         };
-        let scratch = config::dir().join(format!("work/{}", agent::now_secs()));
         let asks = console.clone();
         let ask_host: access::AskHost = Arc::new(move |q, over| asks.choose_until(q, &ambient::CHOICES, over));
         let access = access::Access { works_in: start.clone(), ask_host: Some(ask_host), ..access };
-        Some(tools::Tools::new(scratch, false)?.with(access).starting_in(start))
+        Some(tools::Tools::new(config::scratch(&config::dir()), false)?.with(access).starting_in(start))
     } else {
         None
     };

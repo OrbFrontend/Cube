@@ -496,6 +496,16 @@ pub fn dir() -> PathBuf {
     cube_dirs::config()
 }
 
+/// A new folder's path in `settings` (`dir`) for shell commands' temporary
+/// files, where no saved session has one. Never one that another Cube gets,
+/// also if both start at the same moment: they would share what commands have
+/// as `/tmp`, too (`access::private`).
+pub fn scratch(settings: &std::path::Path) -> PathBuf {
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    settings.join(format!("work/{}-{}-{n}", crate::clock::now_ms(), std::process::id()))
+}
+
 /// Close the settings folder to everyone but you, making it if needed:
 /// what Cube saw and did is kept there. Once, as Cube starts.
 pub fn make_private() -> Result<(), String> {

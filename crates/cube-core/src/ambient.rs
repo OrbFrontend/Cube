@@ -435,6 +435,13 @@ impl Shared {
         self.store().agents()
     }
 
+    /// A new folder for shell commands' temporary files where the session, or
+    /// an agent of it, isn't saved: beside the sessions (`config::scratch`).
+    pub(crate) fn scratch(&self) -> PathBuf {
+        let root = self.store().root();
+        crate::config::scratch(root.parent().unwrap_or(&root))
+    }
+
     /// Ask this once it is its turn: `first`, or after those that wait.
     pub(crate) fn queue(&mut self, a: Approval, first: bool) {
         if first { self.waiting.push_front(a) } else { self.waiting.push_back(a) }
@@ -2390,7 +2397,7 @@ pub(crate) fn options(cfg: &Config, work: &std::path::Path, hub: &Arc<Hub>, agen
 /// The folder for shell commands' temporary files: the session's, or one of
 /// its own for a session that isn't saved.
 fn work_dir(link: &Link) -> PathBuf {
-    link.store(|s| s.work()).unwrap_or_else(|| crate::config::dir().join(format!("work/{}", now_ms())))
+    link.store(|s| s.work()).unwrap_or_else(|| link.shared.lock().scratch())
 }
 
 impl<'a> Engine<'a> {
