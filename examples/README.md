@@ -121,7 +121,7 @@ Render the full `question` and every button in `choices` with the supplied label
 | `access` | Grant extra access or a work folder for an agent |
 | `network` | Let a running command connect to a host |
 | `secret` | Let one command use a hidden secret. No session-wide choice is available. |
-| `mcp` | Start or connect to an MCP server, or let it run one of its tools. The session-wide choice covers that server only. |
+| `mcp` | Start or connect to an MCP server, or let it run one of its tools. For a tool, `t` allows it for the session and `s` allows all of that server’s tools. For a start, `s` covers only the start. |
 
 **Allow all this session** (`s`) grants every shell permission set to **Ask** to Cube and all its agents. Blocked permissions stay blocked. [Review the full effects](../docs/shell-access.md#answer-a-request).
 

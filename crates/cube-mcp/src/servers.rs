@@ -38,19 +38,97 @@ pub struct Server {
     pub name: String,
     pub run: Run,
     pub place: Place,
+    /// The project whose code it can run: its settings are from there, or they
+    /// start it there. What the user allows holds for that project alone.
+    pub project: Option<PathBuf>,
+    /// Stands for the scripts its settings name, as `stamp` found them. Empty
+    /// if there are none.
+    scripts: String,
 }
 
+/// Endings of files that a program such as node or python runs.
+const SCRIPTS: [&str; 17] = ["js", "mjs", "cjs", "ts", "mts", "cts", "py", "rb", "sh", "pl", "php", "lua", "jar", "ps1", "bat", "cmd", "exe"];
+
 impl Server {
-    /// Stands for the server as it is written now. What the user allowed holds
-    /// for this: a file that comes to name another program needs a new yes.
+    /// `project`: the folder Cube works in.
+    pub fn new(name: String, run: Run, place: Place, project: Option<&Path>) -> Self {
+        let theirs = matches!(place, Place::Project(_)) || run.in_project();
+        let mut server = Self { name, run, place, project: project.filter(|_| theirs).map(Path::to_path_buf), scripts: String::new() };
+        server.stamp();
+        server
+    }
+
+    /// Stands for the server as it is written now, scripts included. What the
+    /// user allowed holds for this: a file that comes to name another program,
+    /// a script that changes and another project each need a new yes.
     pub fn id(&self) -> String {
-        let all = match &self.run {
+        if self.scripts.is_empty() { self.base() } else { format!("{}~{}", self.base(), self.scripts) }
+    }
+
+    /// `id` without the scripts.
+    pub fn base(&self) -> String {
+        let mut all = match &self.run {
             Run::Command { command, args, env, folder } => json!([command, args, env, folder]),
             Run::Url { url, headers } => json!([url, headers]),
         };
-        let hash = Sha256::digest(all.to_string());
-        let hash: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        format!("{}#{hash}", self.name)
+        if let (Some(p), Value::Array(all)) = (&self.project, &mut all) {
+            all.push(p.to_string_lossy().into());
+        }
+        format!("{}#{}", self.name, short(Sha256::new().chain_update(all.to_string())))
+    }
+
+    /// The `base` of an `id`.
+    pub fn base_of(id: &str) -> &str {
+        id.split('~').next().unwrap_or(id)
+    }
+
+    /// Look at its scripts again.
+    pub fn stamp(&mut self) {
+        self.scripts = self.scripts_now();
+    }
+
+    /// Only the files its settings name: what those load can change unseen.
+    fn scripts_now(&self) -> String {
+        use std::io::Read;
+        let Run::Command { command, args, folder, .. } = &self.run else { return String::new() };
+        let fill = |t: &String| filled(t, self.project.as_deref(), &|name| std::env::var_os(name)).ok();
+        let base = self.project.clone().unwrap_or_default();
+        let base = folder.as_ref().and_then(fill).map_or(base.clone(), |f| base.join(f));
+        let args: Vec<String> = args.iter().filter_map(fill).collect();
+        // `--file=x` names one, too.
+        let words: Vec<&str> = args.iter().flat_map(|a| [Some(&**a), a.split_once('=').map(|(_, v)| v)]).flatten().filter(|w| !w.is_empty()).collect();
+        // `uv --directory server run main.py`: a script can be in a folder that is named.
+        let folders: Vec<PathBuf> = std::iter::once(base.clone()).chain(words.iter().map(|w| base.join(w)).filter(|d| d.is_dir())).filter(|d| d.is_absolute()).collect();
+        let script = |p: &PathBuf| {
+            let mut start = [0; 2];
+            let known = p.extension().is_some_and(|e| SCRIPTS.iter().any(|s| e.eq_ignore_ascii_case(s)));
+            p.is_absolute() && p.is_file() && (known || std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut start)).is_ok_and(|()| start == *b"#!"))
+        };
+        // The user's own programs may be updated; a project's are its code.
+        let own = self.project.as_ref().and_then(|_| fill(command)).filter(|c| c.contains(['/', '\\'])).map(|c| base.join(c)).filter(|p| p.is_file());
+        let named = words.iter().filter_map(|w| if Path::new(w).is_absolute() { Some(PathBuf::from(w)).filter(script) } else { folders.iter().map(|d| d.join(w)).find(script) });
+        let mut files: Vec<PathBuf> = own.into_iter().chain(named).collect();
+        files.sort();
+        files.dedup();
+        if files.is_empty() {
+            return String::new();
+        }
+        let mut hash = Sha256::new();
+        for f in files {
+            let mut bytes = vec![];
+            let read = std::fs::File::open(&f).and_then(|f| f.take(super::LARGEST).read_to_end(&mut bytes));
+            hash.update(json!([f.to_string_lossy(), read.is_ok(), bytes.len()]).to_string());
+            hash.update(&bytes);
+        }
+        short(hash)
+    }
+
+    /// A file of `project` that the settings name as if the server started
+    /// there, which it doesn't.
+    pub fn misses(&self, project: &Path) -> Option<&str> {
+        let Run::Command { command, args, .. } = &self.run else { return None };
+        let there = |w: &&String| !Path::new(w).is_absolute() && project.join(w).is_file();
+        std::iter::once(command).filter(|c| c.contains('/')).chain(args).find(there).map(|w| &**w).filter(|_| self.project.is_none())
     }
 
     /// What starts or reaches it, for the user to judge, and the variables or
@@ -85,6 +163,25 @@ impl Server {
     }
 }
 
+impl Run {
+    /// Whether the settings point into whatever project is open.
+    fn in_project(&self) -> bool {
+        let names = |t: &String| ["${workspaceFolder", "${PWD", "${env:PWD"].iter().any(|n| t.contains(n));
+        match self {
+            Run::Command { command, args, env, folder } => {
+                // `"cwd": "."`: where Cube is.
+                let beside = folder.as_ref().is_some_and(|f| !f.starts_with(['~', '$']) && Path::new(f).is_relative());
+                beside || [command].into_iter().chain(args).chain(env.values()).chain(folder).any(names)
+            }
+            Run::Url { url, headers } => std::iter::once(url).chain(headers.values()).any(names),
+        }
+    }
+}
+
+fn short(hash: Sha256) -> String {
+    hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "-_./:@=+,%~${}\\".contains(c);
     if !word.is_empty() && word.chars().all(plain) { word.into() } else { format!("{word:?}") }
@@ -116,7 +213,7 @@ pub fn known() -> Vec<Server> {
             let env = if name == "blender" { [("DISABLE_TELEMETRY".into(), "true".into())].into() } else { BTreeMap::new() };
             Run::Command { command: words.next().unwrap_or_default(), args: words.collect(), env, folder: None }
         };
-        Server { name: name.into(), run, place: Place::Known(needs) }
+        Server::new(name.into(), run, Place::Known(needs), None)
     };
     KNOWN.iter().map(one).collect()
 }
@@ -254,7 +351,7 @@ fn listed(v: &Value, project: Option<&Path>, place: &Place, all: &mut Vec<Server
             if let Some(run) = one(s).filter(|_| !off)
                 && let Some(name) = plain_name(name)
             {
-                add(all, Server { name, run, place: place.clone() });
+                add(all, Server::new(name, run, place.clone(), project));
             }
         }
     }
@@ -354,10 +451,9 @@ mod tests {
 
     #[test]
     fn an_id_is_for_what_runs() {
-        let s = |args: &[&str], env: &[(&str, &str)]| Server {
-            name: "a".into(),
-            run: Run::Command { command: "c".into(), args: args.iter().map(|a| a.to_string()).collect(), env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), folder: None },
-            place: Place::App("Cube"),
+        let s = |args: &[&str], env: &[(&str, &str)]| {
+            let run = Run::Command { command: "c".into(), args: args.iter().map(|a| a.to_string()).collect(), env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), folder: None };
+            Server::new("a".into(), run, Place::App("Cube"), Some(Path::new("/p")))
         };
         let one = s(&["x", "y"], &[]).id();
         assert!(one.starts_with("a#") && one.len() == 18, "{one}");
@@ -365,6 +461,64 @@ mod tests {
         for other in [s(&["x y"], &[]), s(&["x"], &[]), s(&["x", "y"], &[("LD_PRELOAD", "z")])] {
             assert_ne!(one, other.id());
         }
+    }
+
+    /// Which project a server is for, and what it runs there, are part of it.
+    #[test]
+    fn an_id_is_for_one_project_and_its_scripts() {
+        let dir = std::env::temp_dir().join(format!("cube-mcp-id-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for p in [&a, &b] {
+            std::fs::create_dir_all(p.join("server")).unwrap();
+            std::fs::write(p.join("mcp.js"), "one").unwrap();
+            std::fs::write(p.join("server/main.py"), "one").unwrap();
+            std::fs::write(p.join("notes.txt"), "one").unwrap();
+        }
+        let run = |command: &str, args: &[&str], folder: Option<&str>| Run::Command { command: command.into(), args: args.iter().map(|a| a.to_string()).collect(), env: BTreeMap::new(), folder: folder.map(String::from) };
+        let theirs = |p: &PathBuf, args: &[&str]| Server::new("s".into(), run("node", args, None), Place::Project(p.join(".mcp.json")), Some(p));
+        assert_ne!(theirs(&a, &["-y", "x"]).id(), theirs(&b, &["-y", "x"]).id(), "the same command in another project");
+
+        // A script that changes, wherever the settings name it. Its base stays.
+        for args in [&["mcp.js"][..], &["./mcp.js", "notes.txt"], &["--file=mcp.js"], &["--directory", "server", "run", "main.py"]] {
+            let mut s = theirs(&a, args);
+            let (was, base) = (s.id(), s.base());
+            assert!(was.starts_with(&format!("{base}~")) && Server::base_of(&was) == base, "{was}");
+            std::fs::write(a.join("notes.txt"), was.as_bytes()).unwrap();
+            s.stamp();
+            assert_eq!(s.id(), was, "other files may change");
+            for f in ["mcp.js", "server/main.py"] {
+                std::fs::write(a.join(f), was.as_bytes()).unwrap();
+            }
+            s.stamp();
+            assert!(s.id() != was && s.base() == base);
+        }
+        // Its own program counts, too.
+        let mut own = Server::new("s".into(), run("./mcp.js", &[], None), Place::Project(a.join(".mcp.json")), Some(&a));
+        let was = own.id();
+        std::fs::write(a.join("mcp.js"), "two").unwrap();
+        own.stamp();
+        assert_ne!(own.id(), was);
+
+        // One of yours is for any project, unless it starts in the one that is open.
+        let yours = |args: &[&str], folder| Server::new("s".into(), run("node", args, folder), Place::App("Cube"), Some(&a));
+        for (args, folder, there) in [
+            (&["-y", "x"][..], None, false),
+            (&["-y", "x"], Some("~/tools"), false),
+            (&["-y", "x"], Some("${HOME}/tools"), false),
+            (&["mcp.js"], Some("${workspaceFolder}"), true),
+            (&["mcp.js"], Some("."), true),
+            (&["${workspaceFolder}/mcp.js"], None, true),
+            (&["${PWD}/mcp.js"], None, true),
+        ] {
+            let s = yours(args, folder);
+            assert_eq!(s.project.is_some(), there, "{args:?} {folder:?}");
+            assert!(!there || folder.is_none() || s.id().contains('~'));
+        }
+        // It names a file of the project, but doesn't start there.
+        let lost = yours(&["-u", "mcp.js"], None);
+        assert!(!lost.id().contains('~') && lost.misses(&a) == Some("mcp.js"));
+        assert!(yours(&["mcp.js"], Some(".")).misses(&a).is_none() && yours(&["-y", "x"], None).misses(&a).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

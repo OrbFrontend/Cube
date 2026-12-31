@@ -513,11 +513,11 @@ const SAME_MODEL: &str = "Same as Cube’s";
 impl Field {
     /// ←→ step through values (shown in ‹ ›).
     fn steps(self, c: &Config) -> bool {
-        !matches!(self, Field::Model(_) | Field::Tools | Field::Security | Field::Access) && !self.lacks_shell(c)
+        !matches!(self, Field::Model(_) | Field::Tools | Field::Security | Field::Access) && !self.no_use(c)
     }
-    /// It is about shell commands alone, and there are none: no key changes it.
-    fn lacks_shell(self, c: &Config) -> bool {
-        self == Field::Yolo && !c.tool_on(cube_core::tools::NAME)
+    /// It is about shell commands and MCP servers, and there are neither: no key changes it.
+    fn no_use(self, c: &Config) -> bool {
+        self == Field::Yolo && ![cube_core::tools::NAME, cube_core::mcp::NAME].iter().any(|t| c.tool_on(t))
     }
     /// What the setting does, or what the choice it is on does.
     fn help(self, c: &Config) -> &'static str {
@@ -542,7 +542,7 @@ impl Field {
             Field::Tools => c.tools_on().join(", "),
             Field::Access if c.yolo => "Not used in YOLO mode".into(),
             Field::Access => access_line(c),
-            Field::Yolo if self.lacks_shell(c) => "Enable the shell in Tools".into(),
+            Field::Yolo if self.no_use(c) => "Enable shell or mcp in Tools".into(),
             Field::Yolo => onoff(c.yolo),
             Field::Quiet => format!("{:.1} s", c.quiet_secs),
             Field::MinLook => format!("{:.0} s", c.min_look_secs),
@@ -571,7 +571,7 @@ impl Field {
                 let now = (c.allow_cursor, c.allow_cursor && c.human_cursor);
                 (c.allow_cursor, c.human_cursor) = step(&[(false, false), (true, false), (true, true)], &now, way);
             }
-            Field::Yolo if self.lacks_shell(c) => {}
+            Field::Yolo if self.no_use(c) => {}
             Field::Yolo => c.yolo = !c.yolo,
             Field::Suggest => c.suggest = !c.suggest,
             Field::Notify => c.notify = !c.notify,
@@ -2296,9 +2296,9 @@ impl App {
                 }
             }
             PanelOf::Tools if sel >= TOOLS.len() => {
-                let Some(id) = p.servers(&cfg).get(sel - TOOLS.len()).map(Server::id) else { return };
-                let now = cfg.mcp_servers.get(&id).copied().unwrap_or_default();
-                cfg.set_mcp_level(&id, if way == 0 { Level::default() } else { step(&Level::ALL, &now, way) });
+                let Some(server) = p.servers(&cfg).get(sel - TOOLS.len()) else { return };
+                let now = cfg.mcp_set(server);
+                cfg.set_mcp_level(server, if way == 0 { Level::default() } else { step(&Level::ALL, &now, way) });
             }
             PanelOf::Tools if way == 0 => return,
             PanelOf::Tools => {
@@ -3906,7 +3906,7 @@ impl App {
             },
             Screen::Settings { sel } => match FIELDS[*sel].0 {
                 Field::Model(Role::Agents) => &[enter("open"), CHOOSE, del("use Cube’s"), RECHECK, tab("help"), esc("back")],
-                field if field.lacks_shell(&self.cfg) => &[CHOOSE, RECHECK, tab("help"), esc("back")],
+                field if field.no_use(&self.cfg) => &[CHOOSE, RECHECK, tab("help"), esc("back")],
                 field => &[if field.steps(&self.cfg) { CHANGE } else { enter("open") }, CHOOSE, RECHECK, tab("help"), esc("back")],
             },
             Screen::Help if self.help.borrow().max() > 0 => &[("↑↓", "scroll", None), ("any other key", "back", Some((KeyCode::Esc, NONE)))],
@@ -3983,7 +3983,7 @@ impl App {
             left.push(Span::raw(" "));
             left.push(badge_span(what, color));
         }
-        if self.cfg.yolo && self.cfg.tool_on(cube_core::tools::NAME) {
+        if self.cfg.yolo && !Field::Yolo.no_use(&self.cfg) {
             left.push(Span::raw(" "));
             left.push(badge_span("YOLO", Color::LightRed));
         }
@@ -4467,7 +4467,7 @@ impl App {
                 _ => Line::from(arrows(steps, shown)),
             };
             let mut spans = vec![label];
-            if fl == Field::Yolo && self.cfg.yolo && !fl.lacks_shell(&self.cfg) {
+            if fl == Field::Yolo && self.cfg.yolo && !fl.no_use(&self.cfg) {
                 spans.extend(value.spans.into_iter().map(|s| s.patch_style(Style::new().yellow())));
             } else {
                 spans.extend(cyan(value));
@@ -4623,7 +4623,7 @@ impl App {
         let pad = servers.iter().map(|s| s.name.len()).max().unwrap_or(0) + 2;
         rows.extend(servers.iter().enumerate().map(|(i, s)| {
             let on = TOOLS.len() + i == sel;
-            let level = self.cfg.mcp_servers.get(&s.id()).copied().unwrap_or_default();
+            let level = self.cfg.mcp_set(s);
             let value = arrows(on, level.label().into());
             let from = if let cube_core::mcp::Place::Project(_) = s.place { "this project".into() } else { s.from() };
             // What it is set to isn't what holds.
@@ -6011,8 +6011,23 @@ mod tests {
         }
     }
 
+    /// All four answers to a server's call can be read in a small window, and
+    /// the one for the tool gets through.
+    #[test]
+    fn a_servers_tool_can_be_allowed_alone() {
+        let (mut a, rx) = app_with(Screen::Home);
+        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::McpCall, question: "Let blender run look?\nmax_size: 512".into(), agent: None });
+        for (width, height) in [(110, 30), (60, 16)] {
+            shows(&sized(&a, width, height), &["Let blender run look?", "Allow once", "Allow this tool all session", "Allow all its tools all session", "Decline"], &[]);
+        }
+        settle(&a);
+        press(&mut a, KeyCode::Char('t'));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Answer(7, 't'))));
+    }
+
     /// One key turns it on and off, and it shows on every screen while
-    /// commands can run. While they can't, the row says what to turn on first.
+    /// commands or MCP servers can run. While they can't, the row says what to
+    /// turn on first.
     #[test]
     fn yolo_mode_is_a_setting_and_shows() {
         let (mut a, rx) = app_with(settings(Field::Yolo));
@@ -6022,7 +6037,7 @@ mod tests {
             let out = render(a);
             shows(&out, &[], &[" YOLO  ", "‹", "←→ Enter"]);
             // The row itself: the help below says it, too.
-            shows(out.lines().find(|l| l.contains("▸ YOLO mode")).unwrap(), &["Enable the shell in Tools"], &[]);
+            shows(out.lines().find(|l| l.contains("▸ YOLO mode")).unwrap(), &["Enable shell or mcp in Tools"], &[]);
             press_keys(a, [KeyCode::Left, KeyCode::Right, KeyCode::Enter]);
             assert!(a.cfg == was && rx.try_recv().is_err());
         };
@@ -6036,6 +6051,16 @@ mod tests {
         shows(&render(&a), &[" YOLO  "], &[]);
         given(&mut a, |c| c.set_tool(cube_core::tools::NAME, false));
         shows(&render(&a), &[], &[" YOLO  "]);
+        // It is for MCP servers, too: without the shell it shows and turns off.
+        given(&mut a, |c| c.set_tool(cube_core::mcp::NAME, true));
+        shows(&render(&a), &[" YOLO  "], &[]);
+        a.screen = settings(Field::Yolo);
+        shows(&render(&a), &["▸ YOLO mode", "‹ On ›"], &[]);
+        press(&mut a, KeyCode::Left);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if !c.yolo));
+        press(&mut a, KeyCode::Left);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.yolo));
+        given(&mut a, |c| c.set_tool(cube_core::mcp::NAME, false));
         a.screen = settings(Field::Yolo);
         no_shell(&mut a);
         given(&mut a, |c| c.set_tool(cube_core::tools::NAME, true));

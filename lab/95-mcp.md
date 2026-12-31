@@ -31,10 +31,21 @@ Version 2026-07-28 dropped the handshake and sessions: each request says all the
 - `mcp`, off by default. One tool: `server` alone connects and lists, with `tool` describes, with `arguments` calls. Its schema only names the servers, so the prompt cache holds and 200 tools cost nothing until they are looked at.
 - Tools are listed as functions, `look(target?: string[], max_size?: integer = 768)`: whole descriptions up to 12 kB, then their first sentence, then names only.
 - Found in: Cube's `mcp.json`, Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI, LM Studio, then the project's files, then `KNOWN`. The first of a name counts, so a project can't replace yours.
-- Ask, Allow or Block for each server in Settings › Tools, kept by a hash of what it runs. A changed command asks again.
-- YOLO mode doesn't cover a project's servers: the model starts one by name and can't see the command.
+- Ask, Allow or Block for each server in Settings › Tools, kept by a hash of what it runs. A changed command asks again. See Permissions.
+- YOLO mode doesn't cover servers that run a project's code: the model starts one by name and can't see the command.
 - Variables that look like keys, and Cube's own keys, aren't passed on. A server gets those its settings name.
 - `cube mcp [SERVER [TOOL [JSON]]]` does the same by hand.
+
+## Permissions
+A second look, the same day, found three holes in the first version:
+
+1. Every server started in the project. There `npx -y chrome-devtools-mcp` runs `node_modules/.bin/chrome-devtools-mcp` if the project has one, and the project's `.npmrc` says where packages come from. A server you allowed, or any in YOLO mode, could so run the project's code. Now servers start in an empty folder of Cube's (`~/.local/share/cube/mcp`), with `PWD` set to it and without PATH entries inside the project. Replayed with a planted package: it ran before, the real one runs now.
+2. An Allow for `node ./mcp.js` held in every project with that line. Now the project is part of the hash, and so is the content of scripts the command names (also `--file=x` and `--directory d run main.py`). It is read again before each call, and after you answered. Not covered: what a script loads, `npm run`, `python -m`.
+3. With the shell off, YOLO mode still covered servers, but its label was gone and its switch locked.
+
+A server of yours whose settings point into the project (`${workspaceFolder}`, `${PWD}`, a relative `cwd`) counts as the project's: tied to it, and asking in YOLO mode. Block holds whatever a script becomes.
+
+Allowing the start for the session no longer allows the tools, and a tool can be allowed alone (`t`).
 
 ## Results
 | Content | Becomes |
@@ -52,6 +63,8 @@ The reference server (`server-everything`) over a pipe and HTTP: every content t
 Blender 5.3.1 with mcp-for-blender 2.7.1, through `cube mcp`: a tree of 5 meshes built in two calls of multi-line Python, found again by `get_scene_info`, seen by `look` (0.6–4.6 s) and rendered. A 20 s call and a 3 MB result came through. Python errors, a syntax error and a closed Blender all come without `isError`, and Cube said `ok` to them at first. `look` had its `views` as `string|number[][]`, now `(string|number[])[]`. `install-addon` finds no folder until Blender was opened once. A server whose call is cut short by Ctrl+C or SIGKILL of Cube ends once Blender is done with it (4–5 s).
 
 ## Open
+- Servers run in no sandbox. Each needs other files, hosts and sockets, so one profile for all would break some.
+- `KNOWN` runs the newest version of each package. Pinned ones would be safer, but each update would need a Cube release.
 - A model using it.
 - Signing in through a browser (OAuth): GitHub, Notion, Linear and Figma's remote server want it. A key in `headers` works where the service has one.
 - A call holds up what you write until it ends; pausing stops it. Shell commands go on in the background instead.

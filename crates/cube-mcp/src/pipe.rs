@@ -29,7 +29,7 @@ pub(crate) struct Pipe {
 
 impl Pipe {
     /// Start `command` in `folder` with the variables `env` and no others.
-    pub fn start(command: &str, args: &[String], env: Vec<(OsString, OsString)>, folder: Option<&Path>) -> Result<Self, String> {
+    pub fn start(command: &str, args: &[String], env: Vec<(OsString, OsString)>, folder: &Path) -> Result<Self, String> {
         let program = program(command, &env, folder).ok_or_else(|| missing(command))?;
         let mut c = Command::new(&program);
         c.args(args).env_clear().envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -41,9 +41,10 @@ impl Pipe {
                 c.env("PATH", path);
             }
         }
-        if let Some(f) = folder {
-            c.current_dir(f);
-        }
+        c.current_dir(folder);
+        // Cube's own would send it to the project after all.
+        #[cfg(unix)]
+        c.env("PWD", folder).env_remove("OLDPWD");
         #[cfg(unix)]
         {
             // Ctrl+C in Cube's terminal isn't for it, and it is stopped with what it started.
@@ -177,7 +178,7 @@ impl Drop for Pipe {
 
 /// The program `command` names: from PATH, then from where installers put
 /// theirs, as an app started from a desktop often has a shorter PATH.
-fn program(command: &str, env: &[(OsString, OsString)], folder: Option<&Path>) -> Option<PathBuf> {
+fn program(command: &str, env: &[(OsString, OsString)], folder: &Path) -> Option<PathBuf> {
     let var = |name: &str| env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
     let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
     let named = match command.strip_prefix("~/") {
@@ -188,7 +189,7 @@ fn program(command: &str, env: &[(OsString, OsString)], folder: Option<&Path>) -
     let endings: &[&str] = if cfg!(windows) && named.extension().is_none() { &[".exe", ".cmd", ".bat"] } else { &[""] };
     let there = |p: &Path| endings.iter().map(|e| PathBuf::from(format!("{}{e}", p.display()))).find(|p| runs(p));
     if named.components().count() > 1 {
-        return there(&folder.map_or(named.clone(), |f| f.join(&named)));
+        return there(&folder.join(&named));
     }
     let usual = [home.join(".local/bin"), home.join(".cargo/bin"), home.join(".bun/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into(), "/usr/bin".into()];
     let path = var("PATH").unwrap_or_default();

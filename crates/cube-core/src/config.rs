@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::access::Level;
-use crate::mcp::{Place, Server};
+use crate::mcp::Server;
 use cube_llm::options::Options;
 use cube_llm::route;
 
@@ -662,22 +662,33 @@ impl Config {
         TOOLS.iter().map(|t| t.0).filter(|t| self.tool_on(t)).collect()
     }
 
-    /// What this MCP server may do. YOLO mode covers yours, not one that came
-    /// with a project: the model starts it by its name and can't tell what it runs.
+    /// What this MCP server may do. YOLO mode covers yours, not one that runs a
+    /// project's code: the model starts it by its name and can't tell what it runs.
     pub fn mcp_level(&self, server: &Server) -> Level {
-        match self.mcp_servers.get(&server.id()).copied().unwrap_or_default() {
-            Level::Ask if self.yolo && !matches!(server.place, Place::Project(_)) => Level::Allow,
+        match self.mcp_set(server) {
+            Level::Ask if self.yolo && server.project.is_none() => Level::Allow,
             level => level,
         }
     }
 
-    /// Only a change from Ask is kept.
-    pub fn set_mcp_level(&mut self, id: &str, level: Level) {
-        if level == Level::Ask {
-            self.mcp_servers.remove(id);
-        } else {
-            self.mcp_servers.insert(id.into(), level);
+    /// The same as it is set, whatever YOLO mode makes of it.
+    pub fn mcp_set(&self, server: &Server) -> Level {
+        match self.mcp_servers.get(&server.base()) {
+            Some(Level::Block) => Level::Block,
+            _ => self.mcp_servers.get(&server.id()).copied().unwrap_or_default(),
         }
+    }
+
+    /// Only a change from Ask is kept. Allow ends when a script of the server's
+    /// changes, Block doesn't.
+    pub fn set_mcp_level(&mut self, server: &Server, level: Level) {
+        let base = server.base();
+        self.mcp_servers.retain(|id, _| Server::base_of(id) != base);
+        match level {
+            Level::Ask => None,
+            Level::Allow => self.mcp_servers.insert(server.id(), level),
+            Level::Block => self.mcp_servers.insert(base, level),
+        };
     }
 
     /// While you keep using the computer, Cube can look this often: never more

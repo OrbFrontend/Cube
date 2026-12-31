@@ -791,9 +791,12 @@ pub enum ApprovalScope {
     /// A command that names what `secrets` hid, and all else it needs. Each one
     /// asks, whatever you allowed for the session.
     Secret,
-    /// An MCP server that is to start, or to run one of its tools. Allowed for
-    /// the session, that server asks no more. The others do.
-    Mcp,
+    /// An MCP server that is to start or be reached. What it may then do is
+    /// asked with `McpCall`.
+    McpStart,
+    /// One of its tools that is to run. The session's yes can be for that tool
+    /// or for all of the server's, never for another server.
+    McpCall,
 }
 
 /// The answers to an approval: the key, and what it does.
@@ -803,10 +806,12 @@ impl ApprovalScope {
     /// The answers it takes.
     pub fn choices(self) -> &'static [(char, &'static str)] {
         const ONCE: [(char, &str); 2] = [CHOICES[0], CHOICES[2]];
-        const SERVER: [(char, &str); 3] = [CHOICES[0], ('s', "Allow this server all session"), CHOICES[2]];
+        const START: [(char, &str); 3] = [CHOICES[0], ('s', "Allow the start all session"), CHOICES[2]];
+        const CALL: [(char, &str); 4] = [CHOICES[0], ('t', "Allow this tool all session"), ('s', "Allow all its tools all session"), CHOICES[2]];
         match self {
             Self::Secret => &ONCE,
-            Self::Mcp => &SERVER,
+            Self::McpStart => &START,
+            Self::McpCall => &CALL,
             _ => &CHOICES,
         }
     }
@@ -7541,7 +7546,7 @@ mod tests {
         cfg.set_tool("computer", false);
         cfg.set_tool(mcp::NAME, true);
         let server = mcp::clay(mcp::Place::App("Cube"));
-        cfg.set_mcp_level(&server.id(), access::Level::Allow);
+        cfg.set_mcp_level(&server, access::Level::Allow);
         let (h, link) = started_with(&cfg, &root, Session::New, false);
         let mut e = engine_with(cfg.clone(), &link);
         link.agents.mcp.have(vec![server]);

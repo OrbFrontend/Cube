@@ -114,13 +114,17 @@ Some apps can be controlled through a [Model Context Protocol](https://modelcont
 
 **For Blender**, install [uv](https://docs.astral.sh/uv/), open Blender once and run `uvx mcp-for-blender install-addon`. Restart Blender, enable **MCP for Blender** in its add-ons, and keep Blender open while Cube uses it.
 
-**A server runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In YOLO mode, only servers from a project still ask.
+**A server runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In [YOLO mode](shell-access.md#run-without-limits-yolo-mode), only servers that run a project’s code still ask.
 
 | Choice for a server | What to expect |
 | --- | --- |
-| **Ask** (default) | Cube asks before it starts the server and before each call. **Allow this server all session** covers both. |
-| **Allow** | Cube uses the server without asking. If its command or address changes, Cube asks again. |
+| **Ask** (default) | Cube asks before it starts the server and before each call. For a call, you can allow that tool or all of the server’s tools for the session. In Blender, for example, allow `look` and keep approving each `execute_blender_code`. |
+| **Allow** | Cube uses the server without asking. It asks again if the command, the address or a script named in the command changes. It can’t notice changes in other files that a script loads. |
 | **Block** | The model isn’t told about the server. |
+
+Your choice for a project’s server holds in that project only.
+
+Your own servers start in an empty folder, not in your project, so that a project can’t replace the program you allowed. If a server needs the project, add `"cwd": "${workspaceFolder}"` to its settings. Cube then treats it like one that comes from the project.
 
 To add a server for Cube alone, put the snippet from its documentation in `mcp.json` in Cube’s settings folder.
 

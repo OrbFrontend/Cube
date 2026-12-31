@@ -168,7 +168,7 @@ fn status(s: &Shared, settings: u64) -> Value {
             ambient::ApprovalScope::Access => "access",
             ambient::ApprovalScope::Network => "network",
             ambient::ApprovalScope::Secret => "secret",
-            ambient::ApprovalScope::Mcp => "mcp",
+            ambient::ApprovalScope::McpStart | ambient::ApprovalScope::McpCall => "mcp",
         };
         let choices: Vec<Value> = a.scope.choices().iter().map(|(key, label)| json!({"key": key.to_string(), "label": label})).collect();
         json!({"id": a.id, "scope": scope, "question": a.question, "choices": choices, "agent": a.agent})

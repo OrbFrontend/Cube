@@ -84,7 +84,7 @@ Cube adds permission entries to folders it opens for commands. They remain after
 
 ## Run without limits (YOLO mode)
 
-**Settings › YOLO mode** removes the shell sandbox and skips ordinary approvals for commands and edits. It overrides **Block** and all other **Shell access** settings. Commands using hidden secrets still ask. The setting persists for future sessions, background agents and `cube agent --code`. Look for **YOLO** at the top of the screen and turn it off when finished.
+**Settings › YOLO mode** removes the shell sandbox and skips ordinary approvals for commands and edits. It overrides **Block** and all other **Shell access** settings. Commands using hidden secrets still ask. [MCP servers](using-cube.md#use-apps-through-mcp-servers) set to **Ask** don’t ask either, except ones that run a project’s code. Blocked servers stay blocked. The setting persists for future sessions, background agents and `cube agent --code`. Look for **YOLO** at the top of the screen and turn it off when finished.
 
 A command can change or delete any file your account can access. Content on screen or in files can mislead the model. Check whether a narrower exception would solve the problem first.
 

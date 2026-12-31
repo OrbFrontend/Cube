@@ -3338,10 +3338,12 @@ mod tests {
         let (_root, h, link, _over) = cube("mcp", &c);
         link.agents.mcp.have(vec![mcp::clay(mcp::Place::App("Cube"))]);
         start(&link, "a");
-        until("it asks", || h.shared.lock().pending.is_some());
-        let a = h.shared.lock().pending.clone().unwrap();
-        assert!(a.scope == ApprovalScope::Mcp && a.question.starts_with("Agent a: Start the MCP server clay?\n"), "{}", a.question);
-        h.answer(a.id, 's').unwrap();
+        for (scope, asks, key) in [(ApprovalScope::McpStart, "Agent a: Start the MCP server clay?\n", 'y'), (ApprovalScope::McpCall, "Agent a: Let clay run count?\n", 't')] {
+            until("it asks", || h.shared.lock().pending.as_ref().is_some_and(|a| a.question.starts_with(asks)));
+            let a = h.shared.lock().pending.clone().unwrap();
+            assert!(a.scope == scope);
+            h.answer(a.id, key).unwrap();
+        }
         result(&link, "a", Status::Finished);
         start(&link, "b");
         result(&link, "b", Status::Finished);

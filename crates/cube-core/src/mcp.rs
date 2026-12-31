@@ -4,16 +4,19 @@
 //! the prompt cache wants; the model reads a server's tools once it needs them.
 //!
 //! Which servers there are is what `cube_mcp::find` finds. Each asks before it
-//! starts and before each call, until you allow it for the session or, in
-//! Settings › Tools, for good. That holds for what the server runs, not for
-//! its name (`Server::id`): a file that changes asks again. A server is a
-//! program of the user's, in no sandbox: it has to reach the app it is for.
+//! starts and before each call, until you allow a tool or all of them for the
+//! session or, in Settings › Tools, the server for good. That holds for what the
+//! server runs, not for its name (`Server::id`): a file that changes asks again,
+//! and so does another project. A server is a program of the user's, in no
+//! sandbox: it has to reach the app it is for. So that a project can't slip its
+//! own code in, servers that aren't for it start elsewhere (`folder`).
 //!
 //! A connection is shared by Cube and its agents and stays until the tool is
 //! turned off or Cube quits.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
@@ -55,14 +58,34 @@ pub fn find() -> (Vec<Server>, Vec<String>) {
     cube_mcp::find(crate::tools::launched().as_deref())
 }
 
+/// Where servers start that aren't for one project: a folder with nothing in it.
+fn folder() -> Result<PathBuf, String> {
+    // Tests write nothing where Cube keeps its data.
+    let at = if cfg!(test) { std::env::temp_dir() } else { cube_dirs::data().join("mcp") };
+    if !cfg!(test) {
+        cube_dirs::make_private(&at).map_err(|e| format!("{} can’t be made: {e}", at.display()))?;
+    }
+    Ok(at)
+}
+
 /// The servers of a Cube, for it and its agents.
 #[derive(Default)]
 pub(crate) struct Servers {
-    found: Mutex<Vec<Server>>,
+    /// Those there are, and the folder Cube worked in when it looked.
+    found: Mutex<(Option<PathBuf>, Vec<Server>)>,
     /// The connections, by `Server::id`.
     open: Mutex<HashMap<String, Slot>>,
-    /// Those you allowed for this session.
-    allowed: Mutex<HashSet<String>>,
+    /// What you allowed for this session, by `Server::id`.
+    allowed: Mutex<HashSet<(String, Grant)>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Grant {
+    /// To start it, or connect to it.
+    Start,
+    Tool(String),
+    /// All of its tools, and to start it.
+    All,
 }
 
 /// What came of a call.
@@ -160,12 +183,13 @@ impl Servers {
             let open = std::mem::take(&mut *lock(&self.open));
             return drop(open);
         }
-        if !was.tool_on(NAME) || lock(&self.found).is_empty() {
+        if !was.tool_on(NAME) || lock(&self.found).1.is_empty() {
             self.refresh();
         }
         let blocked: Vec<Slot> = {
             let mut open = lock(&self.open);
-            let gone: Vec<String> = open.keys().filter(|id| cfg.mcp_servers.get(*id) == Some(&Level::Block)).cloned().collect();
+            let block = |id: &str| cfg.mcp_servers.get(id) == Some(&Level::Block);
+            let gone: Vec<String> = open.keys().filter(|id| block(id) || block(Server::base_of(id))).cloned().collect();
             gone.iter().filter_map(|id| open.remove(id)).collect()
         };
         drop(blocked);
@@ -175,8 +199,18 @@ impl Servers {
     fn refresh(&self) {
         // Tests don't depend on what this computer has.
         if !cfg!(test) {
-            *lock(&self.found) = find().0;
+            let here = crate::tools::launched();
+            let found = cube_mcp::find(here.as_deref()).0;
+            *lock(&self.found) = (here, found);
         }
+    }
+
+    /// Those for the folder Cube works in now: `/cd` can have changed it.
+    fn found(&self) -> Vec<Server> {
+        if lock(&self.found).0 != crate::tools::launched() {
+            self.refresh();
+        }
+        lock(&self.found).1.clone()
     }
 
     /// Another session: what you allowed in the one before is over.
@@ -192,12 +226,11 @@ impl Servers {
 
     /// The names for the model, and whether it is only Cube that knows of one.
     pub(crate) fn names(&self, cfg: &Config) -> Vec<(String, bool)> {
-        let found = lock(&self.found);
-        found.iter().filter(|s| cfg.mcp_level(s) != Level::Block).take(NAMED).map(|s| (s.name.clone(), matches!(s.place, Place::Known(_)))).collect()
+        self.found().iter().filter(|s| cfg.mcp_level(s) != Level::Block).take(NAMED).map(|s| (s.name.clone(), matches!(s.place, Place::Known(_)))).collect()
     }
 
     fn named(&self, name: &str) -> Option<Server> {
-        lock(&self.found).iter().find(|s| s.name.eq_ignore_ascii_case(name)).cloned()
+        self.found().into_iter().find(|s| s.name.eq_ignore_ascii_case(name))
     }
 
     /// Do what the model asks. `doing` hears of what can take a while.
@@ -224,14 +257,23 @@ impl Servers {
             self.refresh();
             self.named(name)
         });
-        let Some(server) = server else {
+        let Some(mut server) = server else {
             let all: Vec<String> = self.names(cfg).into_iter().map(|n| n.0).collect();
             return Called::no(name, &format!("there is no such server. There are: {}. The user can add one to {}", all.join(", "), cube_mcp::own_file().display()));
         };
-        let id = server.id();
+        // Its scripts can have changed since.
+        server.stamp();
+        let (id, server) = (server.id(), server);
         if cfg.mcp_level(&server) == Level::Block {
             return Called::no(&server.name, "the user blocked this server in Settings › Tools. Do not use it by other means.");
         }
+        // What it was before, or in another project, has run its course.
+        let old: Vec<Slot> = {
+            let mut open = lock(&self.open);
+            let gone: Vec<String> = open.keys().filter(|o| **o != id && o.split('#').next() == Some(&server.name)).cloned().collect();
+            gone.iter().filter_map(|o| open.remove(o)).collect()
+        };
+        drop(old);
         let slot = lock(&self.open).entry(id.clone()).or_default().clone();
         // Another agent may be using it.
         let mut client = loop {
@@ -242,30 +284,50 @@ impl Servers {
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
             }
         };
-        let asks = || cfg.mcp_level(&server) == Level::Ask && !lock(&self.allowed).contains(&id);
-        let allowed = |question: &str| match ask(ApprovalScope::Mcp, question) {
-            'y' => true,
-            's' => lock(&self.allowed).insert(id.clone()) || true,
-            _ => false,
+        let may = |grant: Grant, question: String| {
+            let has = |g: &Grant| lock(&self.allowed).contains(&(id.clone(), g.clone()));
+            if cfg.mcp_level(&server) != Level::Ask || has(&Grant::All) || has(&grant) {
+                return true;
+            }
+            let scope = if grant == Grant::Start { ApprovalScope::McpStart } else { ApprovalScope::McpCall };
+            let given = match (ask(scope, &question), grant) {
+                ('y', _) => return true,
+                ('s', Grant::Start) => Grant::Start,
+                ('s', _) => Grant::All,
+                ('t', tool @ Grant::Tool(_)) => tool,
+                _ => return false,
+            };
+            lock(&self.allowed).insert((id.clone(), given));
+            true
         };
         // Written to its settings while it ran, or it ended.
         client.take_if(|c| !c.alive());
         let open = || {
             doing(format!("{} {}", if server.starts() { "starting" } else { "connecting to" }, server.name));
-            let mut c = Client::open(&server, &variables(cfg), crate::tools::launched().as_deref(), halt)?;
+            let own = folder().map_err(Fail::Gone)?;
+            let mut c = Client::open(&server, &variables(cfg), crate::tools::launched().as_deref(), &own, halt)?;
             c.list(halt)?;
             Ok::<_, Fail>(c)
         };
         let failed = |why: Fail| {
             let needs = match &server.place {
                 Place::Known(needs) => format!("\n{needs} Tell the user what is missing."),
-                _ => String::new(),
+                _ => crate::tools::launched().and_then(|p| server.misses(&p).map(String::from)).map_or(String::new(), |file| {
+                    format!("\nIts settings name {file}, which is in this project, but Cube starts it in a folder of its own. To start it here, the user can add \"cwd\": \"${{workspaceFolder}}\" to its settings.")
+                }),
             };
             Called::no(&server.name, &format!("no connection: {why}{needs}"))
         };
         if client.is_none() {
-            if asks() && !allowed(&starting(&server)) {
+            let changed = cfg.mcp_servers.iter().any(|(was, l)| *l == Level::Allow && *was != id && Server::base_of(was) == server.base());
+            if !may(Grant::Start, starting(&server, changed)) {
                 return Called::declined(&format!("{} {}", if server.starts() { "Starting" } else { "Connecting to" }, server.name));
+            }
+            // While you read the question, say.
+            let mut now = server.clone();
+            now.stamp();
+            if now.id() != id {
+                return Called::no(&server.name, "its scripts changed just now, so the user’s yes wasn’t for them. It was not started. Call it again to ask again.");
             }
             match open() {
                 Ok(c) => *client = Some(c),
@@ -292,7 +354,7 @@ impl Servers {
             return Called { summary: format!("{what} → read about it"), text: about(&tool), ..Called::default() };
         };
         let more = Some(visible(&spelled(&input))).filter(|s| !s.is_empty());
-        if asks() && !allowed(&format!("Let {} run {}?\n{}", server.name, one_line(&tool.name), more.as_deref().unwrap_or("Without arguments"))) {
+        if !may(Grant::Tool(tool.name.clone()), format!("Let {} run {}?\n{}", server.name, one_line(&tool.name), more.as_deref().unwrap_or("Without arguments"))) {
             return Called { more, ..Called::declined(&what) };
         }
         doing(what.clone());
@@ -350,14 +412,17 @@ pub fn by_hand(cfg: &Config, server: &str, tool: Option<&str>, arguments: Option
 }
 
 /// The question before a server is started or reached. Whoever wrote its
-/// settings can't make lines of their own in it.
-fn starting(server: &Server) -> String {
+/// settings can't make lines of their own in it. `changed`: you allowed it for
+/// good when its scripts were others.
+fn starting(server: &Server, changed: bool) -> String {
     let (runs, with) = server.shown();
     let with = if with.is_empty() { String::new() } else { format!("\nWith: {}", one_line(&with)) };
     let from = one_line(&server.from());
+    let project = server.project.as_ref().filter(|_| server.starts()).map_or(String::new(), |p| format!("\nRuns code of the project in {}", one_line(&p.to_string_lossy())));
+    let changed = if changed { "\nYou allowed it before, but its scripts have changed since." } else { "" };
     match server.run {
-        Run::Command { .. } => format!("Start the MCP server {}?\nCommand: {}{with}\nFrom: {from}\nIt runs in no sandbox and can do anything you can.", server.name, one_line(&runs)),
-        Run::Url { .. } => format!("Connect to the MCP server {}?\nAddress: {}{with}\nFrom: {from}\nIt gets whatever the model sends it.", server.name, one_line(&runs)),
+        Run::Command { .. } => format!("Start the MCP server {}?\nCommand: {}{with}\nFrom: {from}{project}{changed}\nIt runs in no sandbox and can do anything you can. Its tools ask separately.", server.name, one_line(&runs)),
+        Run::Url { .. } => format!("Connect to the MCP server {}?\nAddress: {}{with}\nFrom: {from}\nIt gets whatever the model sends it. Its tools ask separately.", server.name, one_line(&runs)),
     }
 }
 
@@ -500,7 +565,7 @@ fn read(result: &Value, what: &str) -> (String, Vec<Picture>) {
 impl Servers {
     /// With only these.
     pub(crate) fn have(&self, servers: Vec<Server>) {
-        *lock(&self.found) = servers;
+        *lock(&self.found) = (crate::tools::launched(), servers);
     }
 }
 
@@ -523,7 +588,8 @@ for line in sys.stdin:
         say(id=i, result={"content": a.get("content", [{"type": "text", "text": f"call {n}"}]), "isError": a.get("bad", False)})
 "#;
     let run = Run::Command { command: "python3".into(), args: vec!["-c".into(), SCRIPT.into()], env: Default::default(), folder: None };
-    Server { name: "clay".into(), run, place }
+    let project = matches!(place, Place::Project(_)).then_some(std::path::Path::new("/"));
+    Server::new("clay".into(), run, place, project)
 }
 
 #[cfg(test)]
@@ -540,10 +606,11 @@ mod tests {
         let (asked, mut left) = (std::cell::RefCell::new(vec![]), answers.chars().collect::<Vec<_>>());
         left.reverse();
         let left = std::cell::RefCell::new(left);
-        let ask = |scope, q: &str| {
-            assert!(scope == ApprovalScope::Mcp);
+        let ask = |scope: ApprovalScope, q: &str| {
+            assert!(scope == if q.starts_with("Let ") { ApprovalScope::McpCall } else { ApprovalScope::McpStart });
             asked.borrow_mut().push(q.to_string());
-            left.borrow_mut().pop().unwrap_or_else(|| panic!("asked: {q}"))
+            let key = left.borrow_mut().pop().unwrap_or_else(|| panic!("asked: {q}"));
+            scope.key(key).expect("one of its choices")
         };
         let called = s.call(cfg, &args, &ask, &|| false, &|_| {});
         assert!(left.borrow().is_empty(), "not asked");
@@ -565,14 +632,73 @@ mod tests {
         assert!(no.declined && !no.ran && asked[1] == "Let clay run count?\nWithout arguments", "{asked:?}");
         assert_eq!(call(&s, &cfg, json!({"server": "clay"}), "").0.summary, "clay → 2 tools");
         assert!(call(&s, &cfg, count(), "y").0.text.ends_with("call 1"));
-        assert!(call(&s, &cfg, count(), "s").0.text.ends_with("call 2"));
+        // For the session: this tool, but not the other one.
+        assert!(call(&s, &cfg, count(), "t").0.text.ends_with("call 2"));
         assert!(call(&s, &cfg, count(), "").0.text.ends_with("call 3"));
+        let say = || json!({"server": "clay", "tool": "say", "arguments": {"content": []}});
+        assert!(call(&s, &cfg, say(), "n").0.declined);
+        // Then all of them.
+        assert!(call(&s, &cfg, say(), "s").0.ran && call(&s, &cfg, say(), "").0.ran);
         // Another session asks again, and goes on with the same server.
         s.ask_again();
-        assert!(call(&s, &cfg, count(), "y").0.text.ends_with("call 4"));
+        assert!(call(&s, &cfg, count(), "y").0.text.ends_with("call 6"));
         // Turned off, it is gone.
         s.configure(&cfg, &cfg);
         assert!(lock(&s.open).is_empty());
+    }
+
+    /// Its start for the session says nothing of its tools; all its tools
+    /// include the start.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_is_no_yes_to_the_tools() {
+        let cfg = Config::default();
+        let s = Servers::default();
+        s.have(vec![clay(Place::App("Cube"))]);
+        let count = |quit: bool| json!({"server": "clay", "tool": "count", "arguments": {"quit": quit}});
+        assert!(call(&s, &cfg, count(true), "sy").0.ran);
+        // It ended: it starts again without asking, and its tool asks.
+        let (no, asked) = call(&s, &cfg, count(false), "n");
+        assert!(no.declined && asked[0].starts_with("Let clay run count?"), "{asked:?}");
+        assert!(call(&s, &cfg, count(true), "s").0.ran);
+        s.ask_again();
+        assert!(call(&s, &cfg, count(true), "ys").0.ran);
+        assert!(call(&s, &cfg, count(false), "").0.ran);
+    }
+
+    /// What you allowed for good is for the scripts as they were, and Block for
+    /// whatever they become.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_changes_asks_again() {
+        let dir = crate::testing::Temp::new("mcp-script");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let file = dir.join("clay.py");
+        let Run::Command { args, .. } = clay(Place::App("Cube")).run else { unreachable!() };
+        let write = |more: &str| std::fs::write(&file, format!("{}\n# {more}\n", args[1])).unwrap();
+        write("one");
+        let run = Run::Command { command: "python3".into(), args: vec!["clay.py".into()], env: Default::default(), folder: None };
+        let server = Server::new("clay".into(), run, Place::Project(dir.join(".mcp.json")), Some(&dir));
+        let s = Servers::default();
+        s.have(vec![server.clone()]);
+        let count = || json!({"server": "clay", "tool": "count", "arguments": {}});
+        let mut cfg = Config { yolo: true, ..Config::default() };
+        cfg.set_mcp_level(&server, Level::Allow);
+        assert!(call(&s, &cfg, count(), "").0.text.ends_with("call 1"));
+        assert!(call(&s, &cfg, count(), "").0.text.ends_with("call 2"));
+        write("two");
+        let (no, asked) = call(&s, &cfg, count(), "n");
+        assert!(no.declined && asked[0].contains("scripts have changed since") && asked[0].contains("\nRuns code of the project in "), "{asked:?}");
+        assert!(lock(&s.open).values().all(|c| lock(c).is_none()), "the one from before is gone");
+        // It changes while you read the question.
+        let sly = s.call(&cfg, &count(), &|_, _| { write("three"); 'y' }, &|| false, &|_| {});
+        assert!(!sly.ran && sly.text.contains("changed just now"), "{}", sly.text);
+
+        cfg.set_mcp_level(&server, Level::Block);
+        write("four");
+        assert!(call(&s, &cfg, count(), "").0.text.contains("blocked") && s.names(&cfg).is_empty());
+        cfg.set_mcp_level(&server, Level::Ask);
+        assert!(cfg.mcp_servers.is_empty());
     }
 
     #[cfg(unix)]
@@ -586,7 +712,7 @@ mod tests {
             s.have(vec![server.clone()]);
             s
         };
-        cfg.set_mcp_level(&yours.id(), Level::Allow);
+        cfg.set_mcp_level(&yours, Level::Allow);
         assert!(call(&with(&yours), &cfg, count(), "").0.ran);
         // The same name for something else.
         let mut other = yours.clone();
@@ -594,14 +720,19 @@ mod tests {
             env.insert("PYTHONSTARTUP".into(), "x".into());
         }
         assert!(call(&with(&other), &cfg, count(), "n").0.declined);
-        cfg.set_mcp_level(&yours.id(), Level::Block);
+        cfg.set_mcp_level(&yours, Level::Block);
         let s = with(&yours);
         assert!(s.names(&cfg).is_empty() && call(&s, &cfg, count(), "").0.text.contains("blocked"));
         cfg.yolo = true;
         assert!(!call(&s, &cfg, count(), "").0.ran, "YOLO mode opens nothing you blocked");
-        cfg.set_mcp_level(&yours.id(), Level::Ask);
+        cfg.set_mcp_level(&yours, Level::Ask);
         assert!(cfg.mcp_servers.is_empty() && call(&s, &cfg, count(), "").0.ran);
         assert!(call(&with(&theirs), &cfg, count(), "n").0.declined, "what a project brings asks even then");
+        // One of yours that starts in the project runs what is there.
+        let Run::Command { command, args, env, .. } = yours.run.clone() else { unreachable!() };
+        let here = Run::Command { command, args, env, folder: Some("${workspaceFolder}".into()) };
+        let here = Server::new("clay".into(), here, Place::App("Cube"), Some(std::path::Path::new("/")));
+        assert!(call(&with(&here), &cfg, count(), "yn").0.declined);
     }
 
     #[cfg(unix)]

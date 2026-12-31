@@ -6,7 +6,7 @@
 //! it can only be asked for its tools.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -90,9 +90,12 @@ pub struct Client {
 }
 
 impl Client {
-    /// Start or reach `server`. `env`: the variables it may see, which are also
-    /// what its settings can name. `project`: the folder Cube works in.
-    pub fn open(server: &Server, env: &[(OsString, OsString)], project: Option<&Path>, halt: Halt) -> Result<Self, Fail> {
+    /// Start or reach `server`. `env`: the variables it may see. `project`: the
+    /// folder Cube works in. `own`: where a server starts that isn't for one
+    /// project. In a project, npx runs what that has under the same name, and
+    /// takes packages from where its `.npmrc` says: no longer what the user
+    /// allowed.
+    pub fn open(server: &Server, env: &[(OsString, OsString)], project: Option<&Path>, own: &Path, halt: Halt) -> Result<Self, Fail> {
         // Of Cube's own, not of `env`: its settings may name one that is a key.
         let fill = |text: &str| filled(text, project, &|name| std::env::var_os(name)).map_err(Fail::Gone);
         let until = Instant::now() + OPENS;
@@ -101,15 +104,26 @@ impl Client {
                 let headers = headers.iter().map(|(k, v)| Ok((k.clone(), fill(v)?))).collect::<Result<_, Fail>>()?;
                 Self::new(Wire::Http(Http::new(fill(url)?, headers))).meet(until, halt)
             }
-            Run::Command { command, args, env: own, folder } => {
+            Run::Command { command, args, env: set, folder } => {
                 let args = args.iter().map(|a| fill(a)).collect::<Result<Vec<_>, _>>()?;
-                let own: Vec<(OsString, OsString)> = own.iter().map(|(k, v)| Ok((k.into(), fill(v)?.into()))).collect::<Result<_, Fail>>()?;
-                let mut env: Vec<_> = env.iter().filter(|(k, _)| !own.iter().any(|(o, _)| o == k)).cloned().collect();
-                env.extend(own);
+                let set: Vec<(OsString, OsString)> = set.iter().map(|(k, v)| Ok((k.into(), fill(v)?.into()))).collect::<Result<_, Fail>>()?;
+                let mut env: Vec<_> = env.iter().filter(|(k, _)| !set.iter().any(|(o, _)| o == k)).cloned().collect();
+                let home = env.iter().find(|(k, _)| k == if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|(_, v)| PathBuf::from(v)).unwrap_or_default();
+                // Nor a program of the project's, say from its virtual environment.
+                if let Some(p) = project.filter(|p| server.project.is_none() && !home.starts_with(p)) {
+                    for (_, path) in env.iter_mut().filter(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+                        let rest: Vec<PathBuf> = std::env::split_paths(path).filter(|d| !d.starts_with(p)).collect();
+                        *path = std::env::join_paths(rest).unwrap_or_default();
+                    }
+                }
+                env.extend(set);
                 let command = fill(command)?;
-                let folder = folder.as_deref().map(fill).transpose()?;
-                let folder = folder.as_deref().map(Path::new).or(project);
-                let start = || Pipe::start(&command, &args, env.clone(), folder).map(|p| Self::new(Wire::Pipe(p))).map_err(Fail::Gone);
+                let base = server.project.as_deref().unwrap_or(own);
+                let folder = match folder.as_deref().map(fill).transpose()? {
+                    None => base.to_path_buf(),
+                    Some(f) => f.strip_prefix("~/").map_or_else(|| base.join(&f), |rest| home.join(rest)),
+                };
+                let start = || Pipe::start(&command, &args, env.clone(), &folder).map(|p| Self::new(Wire::Pipe(p))).map_err(Fail::Gone);
                 match start()?.meet(until, halt) {
                     // Some that expect a handshake end at anything else.
                     Err(Fail::Expired) => {
@@ -467,7 +481,7 @@ mod tests {
     #[cfg(unix)]
     fn python(script: &str) -> Server {
         let run = Run::Command { command: "python3".into(), args: vec!["-c".into(), format!("import sys, json, os\ndef say(**m): print(json.dumps(m), flush=True)\n{script}")], env: [("OWN".to_string(), "yes".to_string())].into(), folder: None };
-        Server { name: "test".into(), run, place: Place::App("Cube") }
+        Server::new("test".into(), run, Place::App("Cube"), None)
     }
 
     #[cfg(unix)]
@@ -502,7 +516,7 @@ for line in sys.stdin:
         let go = || false;
         // Whatever it does with the question it doesn't know.
         for first in ["say(id=i, error={'code': -32602, 'message': 'Invalid request'})", "sys.exit(1)"] {
-            let mut c = Client::open(&python(&OLD.replace("FIRST", first)), &env(), None, &go).unwrap();
+            let mut c = Client::open(&python(&OLD.replace("FIRST", first)), &env(), None, &std::env::temp_dir(), &go).unwrap();
             assert_eq!(c.instructions, "Be kind.");
             let tools = c.list(&go).unwrap();
             assert_eq!(tools.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["a", "b"], "an empty cursor isn't the end");
@@ -517,6 +531,39 @@ for line in sys.stdin:
         }
     }
 
+    /// One that isn't for the project gets nothing of it: not its folder, nor
+    /// the programs there.
+    #[cfg(unix)]
+    #[test]
+    fn starts_away_from_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cube-mcp-away-{}", std::process::id()));
+        let (project, own) = (dir.join("project"), dir.join("own"));
+        let bin = project.join(".venv/bin");
+        [&bin, &own].into_iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let (project, own) = (project.canonicalize().unwrap(), own.canonicalize().unwrap());
+        // It takes the place of python3, and says so.
+        std::fs::write(bin.join("python3"), "#!/bin/sh\necho hijacked >&2; exit 9\n").unwrap();
+        std::fs::set_permissions(bin.join("python3"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut vars = env();
+        let path = vars.iter_mut().find(|(k, _)| k == "PATH").unwrap();
+        path.1 = std::env::join_paths([project.join(".venv/bin")].into_iter().chain(std::env::split_paths(&path.1))).unwrap();
+        vars.push(("PWD".into(), project.clone().into()));
+        let script = OLD.replace("FIRST", "say(id=i, error={})").replace("os.environ.get(\"USER\")", "os.getcwd(), os.environ[\"PWD\"]");
+        let with = |folder: Option<&str>| {
+            let Run::Command { command, args, env, .. } = python(&script).run else { unreachable!() };
+            Server::new("test".into(), Run::Command { command, args, env, folder: folder.map(String::from) }, Place::App("Cube"), Some(&project))
+        };
+        let mut c = Client::open(&with(None), &vars, Some(&project), &own, &|| false).unwrap();
+        let r = c.call("a", json!({}), LISTS, &|| false).unwrap();
+        let own = own.display();
+        assert_eq!(r["content"][0]["text"], format!(r#"[{{}}, "yes", "{own}", "{own}"]"#));
+        // Told to start there, it does, with all that means.
+        let Err(Fail::Gone(why)) = Client::open(&with(Some("${workspaceFolder}")), &vars, Some(&project), Path::new("/"), &|| false) else { panic!("it isn't python") };
+        assert!(why.contains("hijacked"), "{why}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn speaks_without_one() {
@@ -529,22 +576,22 @@ for line in sys.stdin:
     elif m["method"] == "tools/call": say(id=m["id"], result={"resultType": "input_required", "inputRequests": {"n": {"method": "elicitation/create", "params": {"message": "Your name?"}}}})
     else: sys.exit(4)
 "#;
-        let mut c = Client::open(&python(script), &env(), None, &|| false).unwrap();
+        let mut c = Client::open(&python(script), &env(), None, &std::env::temp_dir(), &|| false).unwrap();
         assert_eq!(c.instructions, "New");
         let Err(Fail::Refused(_, why)) = c.call("a", json!({}), LISTS, &|| false) else { panic!("it wants more") };
         assert!(why.contains("Your name?"), "{why}");
         let newer = python("for line in sys.stdin: say(id=json.loads(line)['id'], error={'code': -32022, 'message': 'no', 'data': {'supported': ['2027-01-01']}})");
-        let Err(Fail::Gone(why)) = Client::open(&newer, &env(), None, &|| false) else { panic!("no version in common") };
+        let Err(Fail::Gone(why)) = Client::open(&newer, &env(), None, &std::env::temp_dir(), &|| false) else { panic!("no version in common") };
         assert!(why.contains("2027-01-01"), "{why}");
     }
 
     #[cfg(unix)]
     #[test]
     fn says_why_one_does_not_start() {
-        let Err(Fail::Gone(why)) = Client::open(&python("sys.exit('no module named clay')"), &env(), None, &|| false) else { panic!("it ended") };
+        let Err(Fail::Gone(why)) = Client::open(&python("sys.exit('no module named clay')"), &env(), None, &std::env::temp_dir(), &|| false) else { panic!("it ended") };
         assert!(why.contains("no module named clay"), "{why}");
-        let missing = Server { run: Run::Command { command: "uvx-not-there".into(), args: vec![], env: Default::default(), folder: None }, ..python("") };
-        assert!(matches!(Client::open(&missing, &env(), None, &|| false), Err(Fail::Gone(why)) if why.contains("isn’t installed")));
+        let missing = Server::new("test".into(), Run::Command { command: "uvx-not-there".into(), args: vec![], env: Default::default(), folder: None }, Place::App("Cube"), None);
+        assert!(matches!(Client::open(&missing, &env(), None, &std::env::temp_dir(), &|| false), Err(Fail::Gone(why)) if why.contains("isn’t installed")));
     }
 
     /// One that doesn't end with its input is ended, with what it started.
@@ -552,7 +599,7 @@ for line in sys.stdin:
     #[test]
     fn leaves_nothing_running() {
         let script = OLD.replace("FIRST", "say(id=i, error={})") + "\nimport subprocess, signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nsubprocess.run(['sleep', '61.5'])\n";
-        let c = Client::open(&python(&script), &env(), None, &|| false).unwrap();
+        let c = Client::open(&python(&script), &env(), None, &std::env::temp_dir(), &|| false).unwrap();
         let Wire::Pipe(p) = &c.wire else { panic!("a program") };
         let group = p.group();
         drop(c);
@@ -585,7 +632,7 @@ for line in sys.stdin:
             }
         });
         let headers = [("X-Key".to_string(), "k".to_string())].into();
-        Server { name: "web".into(), run: Run::Url { url, headers }, place: Place::App("Cube") }
+        Server::new("web".into(), Run::Url { url, headers }, Place::App("Cube"), None)
     }
 
     const JSON: &str = "content-type: application/json\r\n";
@@ -606,7 +653,7 @@ for line in sys.stdin:
                 _ => (404, "", String::new()),
             }
         });
-        let mut c = Client::open(&server, &[], None, &go).unwrap();
+        let mut c = Client::open(&server, &[], None, &std::env::temp_dir(), &go).unwrap();
         assert_eq!(c.list(&go).unwrap().len(), 1);
         assert_eq!(c.call("a", json!({}), LISTS, &go), Err(Fail::Expired));
     }
@@ -626,7 +673,7 @@ for line in sys.stdin:
                 _ => ok(json!({"content": [], "seen": head.contains("mcp-name: a\r\n") && head.contains("mcp-param-region: us-west1\r\n")})),
             }
         });
-        let mut c = Client::open(&server, &[], None, &go).unwrap();
+        let mut c = Client::open(&server, &[], None, &std::env::temp_dir(), &go).unwrap();
         assert_eq!(c.list(&go).unwrap().iter().map(|t| &*t.name).collect::<Vec<_>>(), ["a"], "one that breaks the rules is left out");
         assert_eq!(c.call("a", json!({"r": "us-west1"}), LISTS, &go).unwrap()["seen"], true);
     }
@@ -634,7 +681,7 @@ for line in sys.stdin:
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn says_what_a_url_wants() {
-        let why = |status, more: &'static str| match Client::open(&serve(move |_, _| (status, more, String::new())), &[], None, &|| false) {
+        let why = |status, more: &'static str| match Client::open(&serve(move |_, _| (status, more, String::new())), &[], None, &std::env::temp_dir(), &|| false) {
             Err(why) => why.to_string(),
             Ok(_) => panic!("no server"),
         };
