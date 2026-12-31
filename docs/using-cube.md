@@ -113,7 +113,14 @@ An app or online service can offer its own tools through a [Model Context Protoc
 3. Highlight a server and press **Enter** to check that it works. If it needs an account, your browser opens so you can sign in.
 4. Ask for what you want done. Approve the server when Cube asks.
 
-**A server on your computer runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In [YOLO mode](shell-access.md#run-without-limits-yolo-mode), only servers that run a project’s code still ask.
+With **mcp** on, you can also point Cube to a server in a message, without setting it up first. Give its URL or the command that starts it:
+
+- “Use https://mcp.deepwiki.com/mcp to explain how ratatui draws a frame.”
+- “I’m writing an MCP server. Start it with `python3 server.py` and try its tools.”
+
+Cube shows you the address or command before it uses the server. The server is available until the session ends. To keep it, ask Cube to add it to your servers. Servers you sign in to are always added, so you can sign out later by removing them.
+
+**A server on your computer runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In [YOLO mode](shell-access.md#run-without-limits-yolo-mode), Cube doesn’t ask, even for a server that comes with a project or a sign-in. Blocked servers stay blocked.
 
 | Choice for a server | What to expect |
 | --- | --- |
@@ -128,7 +135,7 @@ You can keep writing while a server works on something long. Cube answers you an
 ### Fix a server that doesn’t work
 
 - **See the error** — Press **Enter** on the server in **Settings › Tools**, or run `cube mcp NAME`. `cube mcp` alone lists all servers.
-- **It needs your project** — Your own servers start in an empty folder, so that a project can’t replace the program you allowed. Add `"cwd": "${workspaceFolder}"` to the server’s settings to start it in the project. Cube then treats it like one that comes from the project.
+- **It needs your project** — Your own servers start in an empty folder, so that a project can’t replace the program you allowed. Add `"cwd": "${workspaceFolder}"` to the server’s settings to start it in the project. Your choice for it then holds in that project only.
 - **It needs a key** — Add the key under `env` for a command or `headers` for a URL. Servers you add are in `mcp.json` in Cube’s settings folder.
 
 ## Follow the model’s reasoning

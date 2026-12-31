@@ -25,7 +25,7 @@ mod imp {
     pub const PERM_NOTE: &str = "Grant access to this terminal app in System Settings › Privacy & Security, then restart Cube.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as macOS notifications while another app has focus.";
     pub const CODE_HELP: &str = "Let Cube run zsh commands, edit files and open image files. By default, commands run in a sandbox. Adjust permissions in Shell access.";
-    pub const YOLO_HELP: &str = "Commands run without a sandbox and with all your permissions, so they can use sudo. Cube asks only before one uses a key or password you pasted. This overrides Shell access, even Block. MCP servers don’t ask either, except ones that run a project’s code. Enable shell or mcp in Tools.";
+    pub const YOLO_HELP: &str = "Commands run without a sandbox and with all your permissions, so they can use sudo. Cube asks only before one uses a key or password you pasted. This overrides Shell access, even Block. MCP servers don’t ask either. Enable shell or mcp in Tools.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. While it uses the screen, the titles of all open windows are sent to the model.";
@@ -52,7 +52,7 @@ mod imp {
     pub const PERM_NOTE: &str = "Run cube setup to enable accessibility, request desktop access, and configure the pause shortcut.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as desktop notifications while another app has focus.";
     pub const CODE_HELP: &str = "Let Cube run Bash commands (or sh if Bash is unavailable), edit files and open image files. By default, bubblewrap limits commands. Adjust permissions in Shell access.";
-    pub const YOLO_HELP: &str = "Commands run without a sandbox and with all your permissions, so they can use sudo and open devices in /dev. Cube asks only before one uses a key or password you pasted. This overrides Shell access, even Block. MCP servers don’t ask either, except ones that run a project’s code. Enable shell or mcp in Tools.";
+    pub const YOLO_HELP: &str = "Commands run without a sandbox and with all your permissions, so they can use sudo and open devices in /dev. Cube asks only before one uses a key or password you pasted. This overrides Shell access, even Block. MCP servers don’t ask either. Enable shell or mcp in Tools.";
     pub const NO_TIER2: &str = "Enable Borrow cursor for coordinate-based pointer actions";
     pub const WINDOW_HELP: &str = "Cube captures one app window. Some Wayland desktops supply the shared display instead.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front (not on GNOME). While it uses the screen, the titles of all open windows are sent to the model. Some Wayland desktops supply the shared display instead of a window.";
@@ -79,7 +79,7 @@ mod imp {
     pub const PERM_NOTE: &str = "Run cube setup to check what Cube can reach. Apps running as administrator don’t accept Cube’s input unless Cube runs as administrator too.";
     pub const NOTIFY_HELP: &str = "Show replies and approval requests as Windows notifications while another app has focus.";
     pub const CODE_HELP: &str = "Let Cube run PowerShell commands, edit files and open image files. By default, Cube asks before each command and edit, and limits which files it can read and change. Adjust permissions in Shell access.";
-    pub const YOLO_HELP: &str = "Commands run without Cube’s limits and with all your permissions. Cube asks only before one uses a key or password you pasted. This overrides Shell access, even Block. MCP servers don’t ask either, except ones that run a project’s code. Enable shell or mcp in Tools.";
+    pub const YOLO_HELP: &str = "Commands run without Cube’s limits and with all your permissions. Cube asks only before one uses a key or password you pasted. This overrides Shell access, even Block. MCP servers don’t ask either. Enable shell or mcp in Tools.";
     pub const NO_TIER2: &str = "Try Borrow cursor for pointer actions that the app ignores";
     pub const WINDOW_HELP: &str = "Cube captures one app window.";
     pub const AUTO_HELP: &str = "Cube captures one app window and can bring others to the front. While it uses the screen, the titles of all open windows are sent to the model.";

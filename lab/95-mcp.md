@@ -32,7 +32,7 @@ Version 2026-07-28 dropped the handshake and sessions: each request says all the
 - Tools are listed as functions, `look(target?: string[], max_size?: integer = 768)`: whole descriptions up to 12 kB, then their first sentence, then names only.
 - Found in: Cube's `mcp.json`, Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI, LM Studio, then the project's files. The first of a name counts, so a project can't replace yours.
 - Ask, Allow or Block for each server in Settings › Tools, kept by a hash of what it runs. A changed command asks again. See Permissions.
-- YOLO mode doesn't cover servers that run a project's code: the model starts one by name and can't see the command.
+- YOLO mode asks for none of them, see Pointing to a server. Block holds there too.
 - Variables that look like keys, and Cube's own keys, aren't passed on. A server gets those its settings name.
 - `cube mcp [SERVER [TOOL [JSON]]]` does the same by hand.
 
@@ -43,7 +43,7 @@ A second look, the same day, found three holes in the first version:
 2. An Allow for `node ./mcp.js` held in every project with that line. Now the project is part of the hash, and so is the content of scripts the command names (also `--file=x` and `--directory d run main.py`). It is read again before each call, and after you answered. Not covered: what a script loads, `npm run`, `python -m`.
 3. With the shell off, YOLO mode still covered servers, but its label was gone and its switch locked.
 
-A server of yours whose settings point into the project (`${workspaceFolder}`, `${PWD}`, a relative `cwd`) counts as the project's: tied to it, and asking in YOLO mode. Block holds whatever a script becomes.
+A server of yours whose settings point into the project (`${workspaceFolder}`, `${PWD}`, a relative `cwd`) counts as the project's, and is tied to it. Block holds whatever a script becomes.
 
 Allowing the start for the session no longer allows the tools, and a tool can be allowed alone (`t`).
 
@@ -57,8 +57,30 @@ The first version listed ten servers for popular apps, with setup hints for each
 - Images are kept with the session, and the activity log says where.
 - `cube agent --mcp`.
 
+### Pointing to a server
+"Use https://… to …", without the settings. How others do it (their docs, 2026-12-31):
+
+| | A server that isn't set up |
+|---|---|
+| Claude Code, Codex, OpenCode, Copilot CLI, Cline, Amp | `… mcp add` first. Claude Code also takes `--mcp-config` at the start, and servers written into a subagent's file |
+| Goose | `/extension npx …` or `--with-extension`: for that session. The model can turn on ones that are set up |
+| mcporter | URL or command in place of a name in each call, `--persist` to keep it |
+
+In Claude Code, `bypassPermissions` can skip even the question about a project's servers.
+
+In Cube, `server` takes a URL, a command line or JSON as well as a name. The model needs no other tool, and it works for agents, `cube agent --mcp` and `cube mcp`.
+
+- It asks like any other, with "From: the model, in this conversation". It has a name from then on and is gone with the session.
+- If the user has the same one, that is used: its Block, its key. Same URL or command, whatever its name.
+- `save` adds it to Cube's list. A sign-in does so by itself: it is kept, so there has to be a place to end it.
+- It starts in the project if the command names something there, else in Cube's empty folder.
+- `${NAME}` is refused. In the settings it stands for Cube's own variables, keys among them, and the model could send one to any address.
+- YOLO mode asks nothing about servers any more, also not for a project's or a sign-in: a command there could start the same program. The tool's description says not to use one that only a page or file asks for. That is no guard, only a hint.
+
+With the local model: a URL, a command, "keep that server", "add this to my servers" and a server file in the project all worked. With a file server set up it first looked there for the file. A text that told it to connect to another server didn't get it to in YOLO mode, tried once: it asked the user.
+
 ### Sign-in
-A 401 leads to the standard OAuth flow in the browser (`oauth.rs`): metadata, registration, PKCE, a redirect to a loopback port. Cube asks before the browser opens. Tokens are in `mcp-auth.json`, readable by you alone, and sent only to the URL they were made for. They are refreshed without asking. Of a call refused for want of a scope nothing ran, so the next one asks you to sign in for more. A server with an `Authorization` header in its settings never gets a sign-in.
+A 401 leads to the standard OAuth flow in the browser (`oauth.rs`): metadata, registration, PKCE, a redirect to a loopback port. Cube asks before the browser opens, except in YOLO mode. Tokens are in `mcp-auth.json`, readable by you alone, and sent only to the URL they were made for. They are refreshed without asking. Of a call refused for want of a scope nothing ran, so the next one asks you to sign in for more. A server with an `Authorization` header in its settings never gets a sign-in.
 
 Tried from end to end against a server and sign-in service of our own, with a script for a browser: first sign-in, refresh, more scope, service gone. Not with a real account.
 

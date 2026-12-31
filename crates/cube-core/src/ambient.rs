@@ -3199,9 +3199,10 @@ impl Engine<'_> {
         self.closed = state.closed;
         self.changes = state.changes;
         self.wake = state.wake.map(|w| Wake { late: w.due < now_ms(), due: w.due, check: w.check });
-        // Its own folder, and no approval from another session.
+        // Its own folder, and no approval or server from another session.
         self.work = work_dir(self.link);
         self.link.agents.ask_again();
+        self.link.agents.mcp.leave();
         self.ctx.opts = options(&self.cfg, &self.work, &self.link.agents, None);
         self.folder = state.folder.map(PathBuf::from);
         if let Some(t) = &mut self.ctx.opts.code
@@ -5068,7 +5069,8 @@ impl Engine<'_> {
         // Pausing, quitting or leaving stops it, as it does a command.
         let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst) || link.leaving();
         // It takes one call at a time: waiting for this one would leave you waiting.
-        let busy = self.calls.iter().find(|(_, what, _)| args["server"].as_str().is_some_and(|s| what.split(" · ").next().is_some_and(|w| w.eq_ignore_ascii_case(s.trim()))));
+        let name = link.agents.mcp.name_of(args);
+        let busy = self.calls.iter().find(|(_, what, _)| what.split(" · ").next() == name.as_deref());
         let ready = match busy {
             Some((at, _, call)) => Err(Box::new(mcp::Called::busy(at, &call.far()))),
             None => link.agents.mcp.ready(&self.cfg, args, &ask, &halt, &|what| link.set_state(State::Running(what))),

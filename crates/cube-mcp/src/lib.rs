@@ -11,7 +11,7 @@ mod pipe;
 mod servers;
 
 pub use client::{Client, Fail, Tool};
-pub use servers::{OWN, Place, Run, Server, add, find, own_file, remove};
+pub use servers::{OWN, Place, Run, Server, add, find, given, keep, own_file, remove};
 
 /// Whether to stop waiting: the user paused or quit.
 pub type Halt<'a> = &'a dyn Fn() -> bool;

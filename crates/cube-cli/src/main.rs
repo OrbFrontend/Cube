@@ -37,7 +37,7 @@ Usage
   cube --resume [ID]         Continue the session ID, or choose one
   cube sessions              List the saved sessions
   cube mcp                   List the MCP servers Cube can use
-  cube mcp SERVER [TOOL [JSON]]
+  cube mcp SERVER [TOOL [JSON]]   (SERVER: a name, a URL or a command in quotes)
                              Connect to one and list its tools, read about a tool,
                              or call it with these arguments. Asks nothing first.
   cube --version             Print Cube's version

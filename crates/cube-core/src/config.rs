@@ -662,11 +662,11 @@ impl Config {
         TOOLS.iter().map(|t| t.0).filter(|t| self.tool_on(t)).collect()
     }
 
-    /// What this MCP server may do. YOLO mode covers yours, not one that runs a
-    /// project's code: the model starts it by its name and can't tell what it runs.
+    /// What this MCP server may do. In YOLO mode none asks: commands don't
+    /// either, and one could start the same program. Block stays.
     pub fn mcp_level(&self, server: &Server) -> Level {
         match self.mcp_set(server) {
-            Level::Ask if self.yolo && server.project.is_none() => Level::Allow,
+            Level::Ask if self.yolo => Level::Allow,
             level => level,
         }
     }
