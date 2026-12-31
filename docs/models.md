@@ -47,7 +47,7 @@ Cube saves one key per URL and separate request options for each model at that U
 
 ## Set the reasoning effort
 
-In **Settings › Model**, select **Reasoning effort** and use **←** or **→**. Or type `/effort` in the message box and pick a level from the list; it sets the same option at once. Higher effort can increase latency and cost. **Provider default** leaves the choice to the server.
+In **Settings › Model**, select **Reasoning effort** and use **←** or **→**. Or type `/effort` in the message box and pick a level from the list; it sets the same option at once. Higher effort can increase latency and cost. **Provider default** leaves the choice to the server. The level in use is next to the model’s name at the top of the screen, except with **Provider default**.
 
 | Protocol | Levels Cube offers |
 | --- | --- |

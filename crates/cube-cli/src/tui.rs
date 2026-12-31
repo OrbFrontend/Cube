@@ -4092,12 +4092,16 @@ impl App {
     }
 
     /// The banner over every screen: `◆ Cube` with the state badge (and a
-    /// voice or YOLO badge beside it), the model and what it has spent past
-    /// the hour on the right. The state itself is explained in the Now
+    /// voice or YOLO badge beside it), the model with its reasoning effort
+    /// (unless that is the provider's default) and what it has spent past the
+    /// hour on the right. The state itself is explained in the Now
     /// panel, not repeated here.
     fn draw_banner(&self, f: &mut Frame, head: Rect, s: &Shared) {
         let (badge, color, _) = state_shown(&s.shown_state());
-        let model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
+        let mut model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
+        if let Some(effort) = &s.effort {
+            model += &format!(" · {effort}");
+        }
         let budget = if self.cfg.budget_per_hour > 0.0 { format!(" / ${:.2}", self.cfg.budget_per_hour) } else { String::new() };
         let more = if s.spent_partial { "+" } else { "" };
         let mut right = if s.cost_unknown { format!("{model}  spend unknown ") } else { format!("{model}  ${:.3}{more}{budget} past hour ", s.spent_hour) };
@@ -5772,6 +5776,16 @@ mod tests {
         shows(&sized(&a, 120, 20), &["$0.004 / $0.50 past hour"], &[]);
         a.cube.shared.lock().spent_partial = true;
         shows(&sized(&a, 120, 20), &["$0.004+ / $0.50 past hour"], &["spend unknown"]);
+    }
+
+    #[test]
+    fn the_effort_is_next_to_the_model() {
+        let a = app(Screen::Home);
+        shows(&sized(&a, 120, 20), &["claude-haiku-5.5  $0.004"], &[]);
+        a.cube.shared.lock().effort = Some("high".into());
+        shows(&sized(&a, 120, 20), &["claude-haiku-5.5 · high  $0.004"], &[]);
+        a.cube.shared.lock().cost_unknown = true;
+        shows(&sized(&a, 120, 20), &["claude-haiku-5.5 · high  spend unknown"], &[]);
     }
 
     #[test]

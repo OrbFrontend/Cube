@@ -481,6 +481,14 @@ impl Client {
         self.notice.lock().unwrap().0.take()
     }
 
+    /// The reasoning effort requests ask for now, as far as is known: the one
+    /// set, or what the model gets in its place. None: the provider's default.
+    pub fn effort(&self) -> Option<String> {
+        let routes = self.routes();
+        let fields = self.fields(routes.first()?, &Value::Null, None, &self.load(&self.model).refused);
+        refused::sent_effort(&fields, &Map::new())
+    }
+
     /// A request with `fields` was taken: whether it had the effort that is set.
     fn compare_effort(&self, fields: &Map<String, Value>) {
         let set = self.options.reasoning.as_deref().map(str::trim).filter(|s| !s.is_empty() && !refused::effort_is_yours(&self.options.extra));
@@ -1517,6 +1525,25 @@ mod tests {
         assert_eq!((&b["tool_choice"], &b["reasoning_effort"]), (&json!("auto"), &json!("low")));
     }
 
+    #[test]
+    fn the_effort_is_the_one_sent() {
+        let effort = |url: &str, options: Value| {
+            let mut c = Client::new(url, "k", "test");
+            c.options = serde_json::from_value(options).unwrap();
+            c.effort()
+        };
+        let (chat, messages) = ("https://openrouter.ai/api/v1/chat/completions", "https://api.anthropic.com/v1/messages");
+        for url in [chat, messages] {
+            assert_eq!(effort(url, json!({})), None);
+            assert_eq!(effort(url, json!({"reasoning":"high"})).as_deref(), Some("high"));
+        }
+        assert_eq!(effort(chat, json!({"reasoning":"none"})).as_deref(), Some("none"));
+        assert_eq!(effort(messages, json!({"reasoning":"none"})).as_deref(), Some("low"), "Messages has no such level");
+        // Your extra fields come last.
+        assert_eq!(effort(chat, json!({"reasoning":"high","extra":{"reasoning":{"effort":"low"}}})).as_deref(), Some("low"));
+        assert_eq!(effort(chat, json!({"reasoning":"high","extra":{"reasoning":null}})), None);
+    }
+
     /// Down a level for each refusal. What was taken is sent from then on, and
     /// the user hears of it once, and again after setting the refused one anew.
     #[test]
@@ -1531,6 +1558,7 @@ mod tests {
             c.options = set(level);
             c.one_tool_call(&turn(), &json!([])).unwrap();
             assert_eq!(c.take_notice().as_deref(), notice, "{level}");
+            assert_eq!(c.effort().as_deref(), Some(if level == "low" { "low" } else { "medium" }));
         }
         let sent: Vec<_> = server.join().unwrap().into_iter().map(|s| s.2["reasoning_effort"].clone()).collect();
         assert_eq!(sent, ["xhigh", "high", "medium", "medium", "low", "medium"]);

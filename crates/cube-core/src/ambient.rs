@@ -375,6 +375,9 @@ pub struct Shared {
     /// it comes after `said`, and is unread too.
     pub sent: crate::config::Said,
     pub model: String,
+    /// The reasoning effort `model` is asked for (`Client::effort`). None: the
+    /// provider's default.
+    pub effort: Option<String>,
     /// The model's pending wake: (clock time it's due, what to check).
     pub wake: Option<(String, String)>,
     /// The pause switch: the TUI flips it on Esc, without waiting for the engine.
@@ -1594,6 +1597,13 @@ impl Link {
         self.shared.lock().push_log(Entry::new(clock(), kind, text));
     }
 
+    /// The model in use and its reasoning effort, for the frontends.
+    fn show_model(&self, client: &Client) {
+        let effort = client.effort();
+        let mut s = self.shared.lock();
+        (s.model, s.effort) = (client.model.clone(), effort);
+    }
+
     /// Log something about this run of Cube, not the conversation (`Entry::status`).
     fn log_status(&self, kind: Kind, text: impl Into<String>) {
         self.shared.lock().push_log(Entry::status(clock(), kind, text));
@@ -2431,7 +2441,7 @@ fn run_engine(cfg: Config, link: &Link, start: &Start) -> Result<(), String> {
     crate::ahead::warm();
     link.agents.configure(&cfg, home);
     let Some(parked) = link.parked.lock().unwrap().take() else { return Err("no session is open".into()) };
-    link.shared.lock().model = client.model.clone();
+    link.show_model(&client);
     let mut e = Engine::new(cfg, link, client, home);
     if let Some(cmd) = session::capture_fix() {
         link.log_status(Kind::Error, format!("To let Cube capture windows directly, run: {cmd}"));
@@ -2728,15 +2738,14 @@ impl Engine<'_> {
             self.warned_cost = false;
             // Looks that failed on the old endpoint or key say nothing about this one.
             self.failed_looks = 0;
-            self.link.shared.lock().model = self.client.model.clone();
             self.link.log(Kind::Info, format!("endpoint: {}, model: {}", self.client.endpoint, self.client.model));
         } else if cfg.model() != self.client.model {
             self.failed_looks = 0;
             self.drop_suggestion();
             self.client.model = cfg.model();
-            self.link.shared.lock().model = self.client.model.clone();
         }
         self.client.options = cfg.options();
+        self.link.show_model(&self.client);
         self.link.store(|s| s.set_model(&self.client.model));
         if let Some(mut o) = opts {
             // The conversation goes on, and the model takes commands to start
@@ -4552,6 +4561,8 @@ impl Engine<'_> {
         drop(messages);
         leave.ended(&self.client, &result, Instant::now());
         if let Some(notice) = self.client.take_notice() {
+            // Another effort than the one set, from now on.
+            self.link.show_model(&self.client);
             self.link.log(Kind::Info, notice);
         }
         if self.link.leaving() || self.link.wanted() {
@@ -7921,6 +7932,26 @@ mod tests {
         let client = link.client(&fake.config("m"));
         let summary = client.prose(cube_llm::Piece::Summary, &[json!({"role": "user", "content": "Sum it up."})]);
         assert_eq!(summary.unwrap().text, "The user said hi.");
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn the_effort_is_shown_with_the_model() {
+        let fake = Fake::new(|_| Answer::Words("Hi."));
+        let (root, cfg) = (Temp::new("ambient-effort"), fake.config("m"));
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg.clone(), &link);
+        let mut shown = |model: &str, effort: Option<&str>| {
+            let mut c = cfg.clone();
+            c.set_model(Role::Cube, model);
+            c.set_options(Role::Cube, cube_llm::options::Options { reasoning: effort.map(String::from), ..Default::default() });
+            e.apply(c);
+            let s = h.shared.lock();
+            (s.model.clone(), s.effort.clone())
+        };
+        for (model, effort) in [("m", Some("high")), ("m", None), ("another", Some("low"))] {
+            assert_eq!(shown(model, effort), (model.to_string(), effort.map(String::from)));
+        }
     }
 
     /// The model has the screen while it acts or watches, and no longer (lab 83).
