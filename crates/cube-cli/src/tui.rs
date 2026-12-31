@@ -43,6 +43,7 @@ use cube_core::ambient::Cmd;
 use cube_core::reach::Reach;
 use cube_core::agent::{Scope, over_ssh};
 use cube_core::config::{Config, KeySource, Role, TOOLS};
+use cube_core::mcp::Server;
 use cube_core::folders::{self, Finder, Folder, Why};
 use cube_core::images::{self, Pasted};
 use cube_core::mentions;
@@ -1375,13 +1376,15 @@ struct Panel {
     /// been confirmed, and the field `edit` is for.
     rule: Rule,
     field: RuleField,
+    /// The MCP servers there were when the panel opened or `mcp` was turned on.
+    servers: Vec<Server>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum PanelOf {
     /// The endpoint, key, model and options of one role: `Part::all`.
     Model(Role),
-    /// `config::TOOLS`.
+    /// `config::TOOLS`, then the MCP servers while that tool is on.
     Tools,
     /// What shell commands may do: `access_rows`.
     Access,
@@ -1391,13 +1394,28 @@ enum PanelOf {
 
 impl Panel {
     fn new(of: PanelOf) -> Self {
-        Self { of, sel: 0, edit: None, rule: Rule::default(), field: RuleField::Name }
+        let servers = if of == PanelOf::Tools { cube_core::mcp::find().0 } else { vec![] };
+        Self { of, sel: 0, edit: None, rule: Rule::default(), field: RuleField::Name, servers }
+    }
+
+    /// Those of them that have a row.
+    fn servers(&self, c: &Config) -> &[Server] {
+        if c.tool_on(cube_core::mcp::NAME) { &self.servers } else { &[] }
+    }
+
+    /// The help for the row it is on, for `PanelOf::Tools`.
+    fn tool_help(&self, c: &Config) -> String {
+        match (TOOLS.get(self.sel), self.servers(c).get(self.sel.saturating_sub(TOOLS.len()))) {
+            (Some(t), _) => tool_help(t.0).into(),
+            (None, Some(s)) => server_help(s),
+            (None, None) => String::new(),
+        }
     }
 
     fn rows(&self, c: &Config) -> usize {
         match self.of {
             PanelOf::Model(_) => Part::all().len(),
-            PanelOf::Tools => TOOLS.len(),
+            PanelOf::Tools => TOOLS.len() + self.servers(c).len(),
             PanelOf::Access => access_rows().len(),
             PanelOf::Security => BUILTIN.len() + c.security_rules.len() + 1,
         }
@@ -1443,8 +1461,17 @@ fn tool_help(name: &str) -> &'static str {
         "idle" => "Wait, keep watching the screen, and set or cancel a timer.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
         cube_core::subagent::TOOL => "Start background agents that work on tasks of their own while Cube goes on. Each makes its own model calls, so this costs more. They have a shell if it is on, and take turns on screen unless Capture scope is Active window. They use at most 80 % of the hourly budget.",
+        cube_core::mcp::NAME => "Use apps such as Blender or Figma through their MCP servers. Cube finds the servers you set up for other apps. Each asks before it starts and before each call. They run outside the sandbox.",
         _ => "",
     }
+}
+
+/// What an MCP server runs, where Cube found it and what it needs.
+fn server_help(s: &Server) -> String {
+    let (runs, with) = s.shown();
+    let with = if with.is_empty() { String::new() } else { format!(" with {with}") };
+    let needs = if let cube_core::mcp::Place::Known(needs) = &s.place { format!(" {needs}") } else { String::new() };
+    format!("{}: {runs}{with}.{needs}", s.from())
 }
 
 const TEMPERATURES: [Option<f64>; 5] = [None, Some(0.0), Some(0.5), Some(0.7), Some(1.0)];
@@ -1976,7 +2003,7 @@ fn kind_style(k: Kind) -> Style {
     match k {
         Kind::Info | Kind::Idle | Kind::Files => DIM,
         Kind::Look | Kind::Thought => Style::new().magenta(),
-        Kind::Act | Kind::Shell => Style::new().light_red().bold(),
+        Kind::Act | Kind::Shell | Kind::Mcp => Style::new().light_red().bold(),
         Kind::Step => Style::new().red(),
         Kind::Edit => Style::new().light_cyan().bold(),
         Kind::Tell => Style::new().light_yellow().bold(),
@@ -2267,6 +2294,11 @@ impl App {
                 if matches!(Part::all()[sel], Part::Opt(_)) {
                     cfg.set_options(role, o);
                 }
+            }
+            PanelOf::Tools if sel >= TOOLS.len() => {
+                let Some(id) = p.servers(&cfg).get(sel - TOOLS.len()).map(Server::id) else { return };
+                let now = cfg.mcp_servers.get(&id).copied().unwrap_or_default();
+                cfg.set_mcp_level(&id, if way == 0 { Level::default() } else { step(&Level::ALL, &now, way) });
             }
             PanelOf::Tools if way == 0 => return,
             PanelOf::Tools => {
@@ -4375,8 +4407,8 @@ impl App {
                 (self.model_text(p, role, width), role.label())
             }
             PanelOf::Tools => {
-                about.show(tool_help(TOOLS[p.sel].0));
-                (self.tools_text(p.sel, width), "Tools")
+                about.show(&p.tool_help(&self.cfg));
+                (self.tools_text(p, width), "Tools")
             }
             PanelOf::Access => {
                 about.show(&access_help(&self.cfg, access_rows()[p.sel]));
@@ -4580,13 +4612,27 @@ impl App {
         Line::from(vec![Span::styled(format!("Sends ({shape}): "), DIM), Span::raw(serde_json::Value::Object(sends).to_string())])
     }
 
-    /// The tools, on or off, wrapped to `width` columns.
-    fn tools_text(&self, sel: usize, width: usize) -> OptsText {
-        let rows = TOOLS.iter().enumerate().map(|(i, &(name, _))| {
+    /// The tools, on or off, and what each MCP server may do, wrapped to
+    /// `width` columns.
+    fn tools_text(&self, p: &Panel, width: usize) -> OptsText {
+        let (sel, servers) = (p.sel, p.servers(&self.cfg));
+        let mut rows: Vec<Line> = TOOLS.iter().enumerate().map(|(i, &(name, _))| {
             let value = if self.cfg.tool_on(name) { "On" } else { "Off" };
             Line::from(vec![Span::raw(row_label(i == sel, name, 11)), Span::styled(arrows(i == sel, value.into()), CYAN)])
-        });
-        OptsText::one_line_each(rows.collect(), sel, dim_rows(tool_help(TOOLS[sel].0), width), tallest(TOOLS.iter().map(|t| tool_help(t.0)), width))
+        }).collect();
+        let pad = servers.iter().map(|s| s.name.len()).max().unwrap_or(0) + 2;
+        rows.extend(servers.iter().enumerate().map(|(i, s)| {
+            let on = TOOLS.len() + i == sel;
+            let level = self.cfg.mcp_servers.get(&s.id()).copied().unwrap_or_default();
+            let value = arrows(on, level.label().into());
+            let from = if let cube_core::mcp::Place::Project(_) = s.place { "this project".into() } else { s.from() };
+            // What it is set to isn't what holds.
+            let from = if self.cfg.mcp_level(s) == level { from } else { format!("{from} · YOLO mode allows it") };
+            Line::from(vec![Span::raw(row_label(on, &format!("  {}", s.name), pad + 2)), Span::styled(format!("{value:<9} "), CYAN), Span::styled(from, DIM)])
+        }));
+        let helps = servers.iter().map(server_help).collect::<Vec<_>>();
+        let most = tallest(TOOLS.iter().map(|t| tool_help(t.0)).chain(helps.iter().map(|h| &**h)), width);
+        OptsText::one_line_each(rows, sel, dim_rows(&p.tool_help(&self.cfg), width), most)
     }
 
     /// What commands may do: a level for each privilege, then what is open besides.
@@ -5932,6 +5978,37 @@ mod tests {
         a.ask(Doubt::DeleteRule(0));
         a.settings.change(|now| Ok(Config { security_rules: vec![Rule::default()], ..now.clone() })).ok().unwrap();
         assert!(a.tend_settings() && a.cfg.security_rules.len() == 1 && a.confirm.is_none(), "it was about another list");
+    }
+
+    /// The servers have rows of their own while the tool is on, and only a
+    /// real change is saved.
+    #[test]
+    fn mcp_servers_are_listed_under_the_tools() {
+        let (mut a, rx) = app_with(settings(Field::Tools));
+        given(&mut a, |c| c.set_tool(cube_core::mcp::NAME, false));
+        press(&mut a, KeyCode::Enter);
+        a.panel.as_mut().unwrap().servers = cube_core::mcp::known();
+        shows(&render(&a), &["mcp"], &["blender"]);
+        // Past the first tool, the last one is one up from it.
+        press(&mut a, KeyCode::Up);
+        shows(&render(&a), &["▸ mcp", "‹ Off ›", "They run outside the sandbox."], &[]);
+        press(&mut a, KeyCode::Right);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::mcp::NAME)));
+        press(&mut a, KeyCode::Down);
+        let blender = a.panel.as_ref().unwrap().servers[0].id();
+        shows(&render(&a), &["▸   blender", "‹ Ask ›", "Cube’s list: uvx mcp-for-blender with DISABLE_TELEMETRY", "install-addon"], &["YOLO mode allows it"]);
+        press(&mut a, KeyCode::Right);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.get(&blender) == Some(&Level::Allow)));
+        press(&mut a, KeyCode::Backspace);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.is_empty()));
+        given(&mut a, |c| c.yolo = true);
+        shows(&render(&a), &["YOLO mode allows it"], &[]);
+        // Every row can be reached in a small window.
+        for (i, s) in cube_core::mcp::known().iter().enumerate() {
+            a.panel.as_mut().unwrap().sel = TOOLS.len() + i;
+            let small = sized(&a, 70, 18);
+            assert!(small.contains(&format!("▸   {}", s.name)), "{small}");
+        }
     }
 
     /// One key turns it on and off, and it shows on every screen while

@@ -127,6 +127,7 @@ use crate::desk::{Acting, Who};
 use crate::holds::Holds;
 use crate::mentions::Attached;
 use crate::images::{self, Pasted};
+use crate::mcp;
 use crate::secrets;
 use crate::repeats::{Circles, Repeats};
 use crate::subagent::{self, AgentLog, Hub, Where};
@@ -146,6 +147,8 @@ pub enum Kind {
     Step,
     /// A shell command.
     Shell,
+    /// A call to an MCP server.
+    Mcp,
     /// What a shell command changed in the project it worked in, or the model
     /// with the edit tool.
     Edit,
@@ -173,6 +176,7 @@ impl Kind {
             Self::Act => "actions",
             Self::Step => "step",
             Self::Shell => "shell",
+            Self::Mcp => "mcp",
             Self::Edit => "edits",
             Self::Files => "files",
             Self::Tell => "reply",
@@ -787,6 +791,9 @@ pub enum ApprovalScope {
     /// A command that names what `secrets` hid, and all else it needs. Each one
     /// asks, whatever you allowed for the session.
     Secret,
+    /// An MCP server that is to start, or to run one of its tools. Allowed for
+    /// the session, that server asks no more. The others do.
+    Mcp,
 }
 
 /// The answers to an approval: the key, and what it does.
@@ -796,7 +803,12 @@ impl ApprovalScope {
     /// The answers it takes.
     pub fn choices(self) -> &'static [(char, &'static str)] {
         const ONCE: [(char, &str); 2] = [CHOICES[0], CHOICES[2]];
-        if self == Self::Secret { &ONCE } else { &CHOICES }
+        const SERVER: [(char, &str); 3] = [CHOICES[0], ('s', "Allow this server all session"), CHOICES[2]];
+        match self {
+            Self::Secret => &ONCE,
+            Self::Mcp => &SERVER,
+            _ => &CHOICES,
+        }
     }
 
     /// `choice` as one of its keys, in any case; None if it isn't one.
@@ -1290,11 +1302,11 @@ impl Parked {
         let Loaded { mut transcript, mut state, last, .. } = l;
         // These may have done something; what else was called did nothing.
         let during = transcript.unfinished().map(str::to_string);
-        if let Some("computer" | "ask" | crate::tools::NAME | EDIT) = during.as_deref() {
+        if let Some("computer" | "ask" | crate::tools::NAME | EDIT | mcp::NAME) = during.as_deref() {
             transcript.note(STOPPED_DURING);
         }
         // The call is in the last turn. What a command did, the next one tells.
-        if let Some("computer" | crate::tools::NAME | EDIT) = during.as_deref() {
+        if let Some("computer" | crate::tools::NAME | EDIT | mcp::NAME) = during.as_deref() {
             state.changes.add(Effect::Changed, last_look(&transcript));
         }
         transcript.finish();
@@ -1700,6 +1712,7 @@ pub fn run_until_quit(mut cfg: Config, link: &Link, start: &Start) {
         cfg = c;
         link.shared.lock().state = State::Starting;
     }
+    link.agents.mcp.close();
     link.close();
 }
 
@@ -1775,7 +1788,12 @@ const TELL: &str = "tell";
 /// Calls that do something or ask you: they wait while Cube is paused, and for
 /// what you wrote.
 fn acts(name: &str) -> bool {
-    matches!(name, "computer" | "ask") || crate::tools::with_shell(name) || subagent::ours(name)
+    matches!(name, "computer" | "ask") || unseen(name)
+}
+
+/// Those of them whose results aren't on screen.
+fn unseen(name: &str) -> bool {
+    name == mcp::NAME || crate::tools::with_shell(name) || subagent::ours(name)
 }
 
 /// What a reply says to the user, as one message: its words, alone or beside
@@ -1795,8 +1813,9 @@ fn words(call: &cube_llm::ToolCall) -> Option<String> {
 /// The schemas of the tools in `on` (names from `config::TOOLS`), in that
 /// list's order, and `TELL` if it is there; `computer` has `window` only in
 /// Auto window, and a question takes one of the character's expressions, if it has any.
-/// `work` is the shell's folder for temporary files, `access` what it may do.
-fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access) -> Value {
+/// `work` is the shell's folder for temporary files, `access` what it may do;
+/// `servers` are those `mcp` can use.
+fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access, servers: &[(String, bool)]) -> Value {
     let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name) && *name != subagent::TOOL).map(|&(name, _)| match name {
         "computer" => {
             let mut tool = agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto));
@@ -1810,6 +1829,7 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
         "idle" => json!({"type":"function","function":{"name":"idle","description":"Wait without acting.",
             "parameters":{"type":"object","required":["note"],"properties":{"note":{"type":"string","description":"One brief observation."}}}}}),
         crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work, access, on.contains(&"computer")),
+        mcp::NAME => mcp::schema(servers, on.contains(&"computer")),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
     if on.contains(&TELL) {
@@ -3358,7 +3378,8 @@ impl Engine<'_> {
     fn wording(&self, on: &[&str]) -> (String, Value) {
         let (scope, who) = (self.scope(), self.character.as_ref());
         let access = self.ctx.opts.code.as_ref().map(|t| t.access.clone()).unwrap_or_default();
-        (system_prompt(on, scope, who), tools(on, scope, who, &self.work, &access))
+        let servers = self.link.agents.mcp.names(&self.cfg);
+        (system_prompt(on, scope, who), tools(on, scope, who, &self.work, &access, &servers))
     }
 
     /// The turns of these looks are in the summary now: keep what the user
@@ -4730,7 +4751,7 @@ impl Engine<'_> {
         if acts && self.sync_pause() {
             self.link.log(Kind::Pause, format!("Held back the model’s {name} call"));
             self.transcript.note(paused_before(name));
-            self.unread_result = self.sight == Sight::Off || crate::tools::with_shell(name) || subagent::ours(name);
+            self.unread_result = self.sight == Sight::Off || unseen(name);
             return Ok(());
         }
         // The log may be the other session's already. If that can't be opened,
@@ -4831,6 +4852,7 @@ impl Engine<'_> {
             }
             name if name == crate::tools::VIEW && self.ctx.opts.code.is_some() => self.view_image(args, shot, view),
             EDIT if self.ctx.opts.code.is_some() => self.edit_file(args, shot, view),
+            mcp::NAME => self.use_server(args, shot, view),
             name if subagent::ours(name) => {
                 // Unless you say no to the folder or the worktree.
                 self.went(true);
@@ -5006,6 +5028,41 @@ impl Engine<'_> {
             self.read_result(shot, view);
         }
         self.circles(EDIT, args, edited.summary, Duration::ZERO);
+    }
+
+    /// Use an MCP server for the model, which reads what came of it at once.
+    fn use_server(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
+        self.ctx.release_cursor();
+        let (link, since, unanswered) = (self.link, Instant::now(), std::cell::Cell::new(false));
+        let ask = link.approval(self.notify(Notice::Approval), &unanswered);
+        // Pausing, quitting or leaving stops it, as it does a command.
+        let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst) || link.leaving();
+        let mut called = link.agents.mcp.call(&self.cfg, args, &ask, &halt, &|what| link.set_state(State::Running(what)));
+        link.set_state(State::Thinking);
+        link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "args": args}), &mut called));
+        self.did(called.ran.then_some(Effect::Changed));
+        self.went(!called.declined);
+        if called.declined && unanswered.get() {
+            if self.sync_pause() {
+                // Pausing closed the approval: not a decline.
+                self.transcript.note(PAUSED_BEFORE);
+                self.unread_result = true;
+            } else {
+                self.not_approved(&called.summary);
+            }
+            return;
+        }
+        let digest = called.digest();
+        let (store, answered) = (self.link, &mut self.answered);
+        called.note(&mut self.transcript, &self.ctx.opts.guard, self.ctx.opts.code.as_mut(), |jpeg| {
+            let number = store.store(|s| s.add_image(jpeg));
+            answered.push(number);
+            number
+        });
+        if !called.declined {
+            self.read_result(shot, view);
+        }
+        self.circles(mcp::NAME, args, digest, since.elapsed());
     }
 
     /// Run an approved command, the one from before stopped first. None: you
@@ -5586,6 +5643,15 @@ pub(crate) fn shell_log(entry: Value, summary: &str, mut ran: Option<&mut crate:
     let mut out = vec![Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) }];
     out.extend(files.into_iter().flat_map(files_log));
     out
+}
+
+/// The same for a call to an MCP server.
+pub(crate) fn mcp_log(mut entry: Value, called: &mut mcp::Called) -> Entry {
+    let clean = |s: String| secrets::scrub(&s, true).0;
+    let summary = clean(called.summary.clone());
+    entry["summary"] = json!(summary);
+    agent::audit(entry);
+    Entry { more: called.more.take().map(clean), ..Entry::new(clock(), Kind::Mcp, summary) }
 }
 
 /// The same for a call of the edit tool: what it changed, or why nothing. Its
@@ -7352,7 +7418,7 @@ mod tests {
     }
 
     fn schemas(on: &[&str], scope: Scope) -> Value {
-        tools(on, scope, None, "/scratch".as_ref(), &Access::default())
+        tools(on, scope, None, "/scratch".as_ref(), &Access::default(), &[("clay".into(), false)])
     }
 
     #[test]
@@ -7376,7 +7442,7 @@ mod tests {
     #[test]
     fn guidance_follows_the_available_tools() {
         let who = Character { name: "Pet".into(), persona: "Concise".into(), expressions: vec!["happy".into()] };
-        for mask in 0..32 {
+        for mask in 0..1 << crate::config::TOOLS.len() {
             let on: Vec<_> = crate::config::TOOLS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, t)| t.0).collect();
             let prompt = system_prompt(&on, Scope::Window, Some(&who));
             let tools = schemas(&on, Scope::Window);
@@ -7457,12 +7523,52 @@ mod tests {
         assert!(suggestion("NONE").is_none());
     }
 
+    /// What a server's tool gave, a picture too, is in the turn that follows at once.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_server_is_used_in_a_conversation() {
+        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC";
+        let content = json!([{"type": "text", "text": "a cup"}, {"type": "image", "mimeType": "image/png", "data": PIXEL}]);
+        let fake = Fake::new(move |r| match fake::turn(r) {
+            0 => Answer::Calls(vec![
+                (mcp::NAME, json!({"server": "clay", "tool": "count", "arguments": {}})),
+                (mcp::NAME, json!({"server": "clay", "tool": "say", "arguments": {"content": content}})),
+            ]),
+            _ => Answer::Words("Done."),
+        });
+        let (root, mut cfg) = (Temp::new("ambient-mcp"), fake.config("m"));
+        cfg.set_tool("computer", false);
+        cfg.set_tool(mcp::NAME, true);
+        let server = mcp::clay(mcp::Place::App("Cube"));
+        cfg.set_mcp_level(&server.id(), access::Level::Allow);
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg.clone(), &link);
+        link.agents.mcp.have(vec![server]);
+        e.hear("make a cup".into(), 1, vec![]);
+        e.chat(NO_SCREEN).unwrap();
+        assert!(e.unread_result, "it goes on at once");
+        e.chat(NO_SCREEN).unwrap();
+        let asked = fake.asked();
+        assert!(asked[0]["tools"].to_string().contains("Set up here: clay.") && asked[1]["tools"] == asked[0]["tools"]);
+        let next = asked[1].to_string();
+        assert!(next.contains("call 1") && next.contains("a cup") && next.contains("Image 1") && next.contains("image_url"), "{next}");
+        let shown: Vec<String> = h.shared.lock().log.iter().filter(|e| e.kind == Kind::Mcp).map(|e| e.text.clone()).collect();
+        assert_eq!(shown, ["clay · count → answered", "clay · say → answered, 1 image"]);
+        // Off, it is gone from the next request.
+        cfg.set_tool(mcp::NAME, false);
+        e.apply(cfg);
+        e.hear("and now?".into(), 2, vec![]);
+        e.chat(NO_SCREEN).unwrap();
+        assert!(!fake.asked().last().unwrap()["tools"].to_string().contains("clay"));
+    }
+
     /// With `computer` off, nothing the model is sent speaks of the screen.
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
     fn with_computer_off_the_model_hears_nothing_of_the_screen() {
         let fake = Fake::new(|_| Answer::Words("hi"));
-        for tools in [&["ask", "idle"][..], &["ask", "idle", subagent::TOOL], &["ask", "idle", crate::tools::NAME, subagent::TOOL]] {
+        for tools in [&["ask", "idle"][..], &["ask", "idle", mcp::NAME], &["ask", "idle", subagent::TOOL], &["ask", "idle", crate::tools::NAME, subagent::TOOL]] {
             for scope in Scope::ALL {
                 let (root, mut cfg) = (Temp::new("ambient-computer-off"), fake.config("m"));
                 cfg.scope = scope;

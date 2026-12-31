@@ -4,7 +4,7 @@
 
 Run `cube` to start a conversation. **Enter** sends a message. **Ctrl+R** starts a desktop task in the app named above the message box. **Esc** on the main screen pauses or resumes Cube.
 
-[Send a request](#send-a-request) · [Include files](#include-files) · [Use voice](#speak-to-cube) · [Review edits](#review-file-changes) · [Manage sessions](#manage-sessions) · [Background agents](#use-background-agents)
+[Send a request](#send-a-request) · [Include files](#include-files) · [Use voice](#speak-to-cube) · [MCP servers](#use-apps-through-mcp-servers) · [Review edits](#review-file-changes) · [Manage sessions](#manage-sessions) · [Background agents](#use-background-agents)
 
 ## Send a request
 
@@ -103,6 +103,34 @@ Cube normally returns the pointer when it finishes. Pausing sends it back immedi
 ### Type with an input method on
 
 Cube temporarily switches off supported input methods while typing. These include IBus and Fcitx 5 on X11, Hyprland and Sway, and Japanese and Traditional Chinese (Taiwan) input methods on Windows. On KDE and GNOME with Wayland, switch to a plain keyboard layout yourself if text comes out wrong.
+
+## Use apps through MCP servers
+
+Some apps can be controlled through a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, which is often faster and more exact than clicking. With one, Cube can build a scene in Blender or read a design in Figma.
+
+1. Open **Settings › Tools** and turn on **mcp**. It’s off by default.
+2. Check the servers listed below it. Cube finds the ones you set up for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI and LM Studio, and those in the project you work in. It also lists servers for a few popular apps. Highlight one to see what it runs and what it needs.
+3. Ask for something, such as “Add a low-poly tree to my Blender scene.” Approve the server when Cube asks.
+
+**For Blender**, install [uv](https://docs.astral.sh/uv/), open Blender once and run `uvx mcp-for-blender install-addon`. Restart Blender, enable **MCP for Blender** in its add-ons, and keep Blender open while Cube uses it.
+
+**A server runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In YOLO mode, only servers from a project still ask.
+
+| Choice for a server | What to expect |
+| --- | --- |
+| **Ask** (default) | Cube asks before it starts the server and before each call. **Allow this server all session** covers both. |
+| **Allow** | Cube uses the server without asking. If its command or address changes, Cube asks again. |
+| **Block** | The model isn’t told about the server. |
+
+To add a server for Cube alone, put the snippet from its documentation in `mcp.json` in Cube’s settings folder.
+
+```json
+{"mcpServers": {"blender": {"command": "uvx", "args": ["mcp-for-blender"]}}}
+```
+
+`cube mcp` lists the servers and the path of that file. `cube mcp blender` connects to one and shows its tools, which is a quick way to find out why it doesn’t work.
+
+Servers that need you to sign in through a browser don’t work yet. If the service offers a key, add it under `headers`. `cube agent` doesn’t use MCP servers.
 
 ## Follow the model’s reasoning
 

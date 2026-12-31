@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::access::Level;
+use crate::mcp::{Place, Server};
 use cube_llm::options::Options;
 use cube_llm::route;
 
@@ -71,6 +73,9 @@ pub struct Config {
     /// Always-on tools turned on or off, by name: only those that differ
     /// from `TOOLS`. One that's on is in the model's schema and allowed.
     pub tools: BTreeMap<String, bool>,
+    /// What each MCP server may do without asking, by what it runs
+    /// (`cube_mcp::Server::id`): only those that aren't on Ask.
+    pub mcp_servers: BTreeMap<String, Level>,
     /// Ask before each shell command where not all they do can be limited
     /// (Windows). Elsewhere `shell_access` alone says what is asked about.
     pub ask_commands: bool,
@@ -133,6 +138,7 @@ impl Default for Config {
             human_cursor: false,
             scope: Default::default(),
             tools: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
             ask_commands: true,
             shell_access: Default::default(),
             shell_also: Default::default(),
@@ -162,7 +168,8 @@ impl Default for Config {
 /// each is on until you change it. `agents` stands for three
 /// (`subagent::main_tools`). None is needed to write to the user: the
 /// model's words do that.
-pub const TOOLS: [(&str, bool); 5] = [("computer", true), ("ask", true), ("idle", true), (crate::tools::NAME, false), (crate::subagent::TOOL, false)];
+pub const TOOLS: [(&str, bool); 6] =
+    [("computer", true), ("ask", true), ("idle", true), (crate::tools::NAME, false), (crate::subagent::TOOL, false), (crate::mcp::NAME, false)];
 
 /// Where a key in use came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -653,6 +660,24 @@ impl Config {
     /// The tools that are on, in `TOOLS` order.
     pub fn tools_on(&self) -> Vec<&'static str> {
         TOOLS.iter().map(|t| t.0).filter(|t| self.tool_on(t)).collect()
+    }
+
+    /// What this MCP server may do. YOLO mode covers yours, not one that came
+    /// with a project: the model starts it by its name and can't tell what it runs.
+    pub fn mcp_level(&self, server: &Server) -> Level {
+        match self.mcp_servers.get(&server.id()).copied().unwrap_or_default() {
+            Level::Ask if self.yolo && !matches!(server.place, Place::Project(_)) => Level::Allow,
+            level => level,
+        }
+    }
+
+    /// Only a change from Ask is kept.
+    pub fn set_mcp_level(&mut self, id: &str, level: Level) {
+        if level == Level::Ask {
+            self.mcp_servers.remove(id);
+        } else {
+            self.mcp_servers.insert(id.into(), level);
+        }
     }
 
     /// While you keep using the computer, Cube can look this often: never more

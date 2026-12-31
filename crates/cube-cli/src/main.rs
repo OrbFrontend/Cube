@@ -36,6 +36,10 @@ Usage
   cube                       Open the terminal UI in a new session (also cube --new)
   cube --resume [ID]         Continue the session ID, or choose one
   cube sessions              List the saved sessions
+  cube mcp                   List the MCP servers Cube can use
+  cube mcp SERVER [TOOL [JSON]]
+                             Connect to one and list its tools, read about a tool,
+                             or call it with these arguments. Asks nothing first.
   cube --version             Print Cube's version
   cube update [--check]      Update Cube, or only check for an update
   cube ambient [--app] [--paused] [--new | --resume ID] [MESSAGE...]
@@ -291,6 +295,7 @@ fn run() -> Result<(), String> {
         "ambient" => ambient_cmd(a)?,
         "sessions" => a.done().map(|_| list_sessions())?,
         "agent" => agent_cmd(a)?,
+        "mcp" => mcp_cmd(a)?,
         "click" => click(a)?,
         "menu" => menu(a)?,
         "hover" => hover(a)?,
@@ -372,6 +377,34 @@ fn list_sessions() {
         let open = if s.held { "(open) " } else { "" };
         println!("{:<24} {}  {:>8}  {open}{}", s.id, clock::stamp(s.used), sessions::size(s.bytes), s.title);
     }
+}
+
+/// `cube mcp [SERVER [TOOL [JSON]]]`: which servers there are, or a call by hand.
+fn mcp_cmd(a: Args) -> Result<(), String> {
+    use cube_core::mcp;
+    let cfg = config::Config::load();
+    let words: Vec<&str> = a.rest.iter().map(String::as_str).collect();
+    let (server, tool, args) = match words[..] {
+        [] => {
+            let (all, notes) = mcp::find();
+            for s in &all {
+                let from = if let mcp::Place::Project(_) = s.place { "This project".into() } else { s.from() };
+                println!("{:<18} {:<6} {from:<15} {}", s.name, cfg.mcp_level(s).label(), s.shown().0);
+            }
+            println!("\nAdd one to {}, in the form other apps take: {{\"mcpServers\": {{…}}}}", mcp::own_file().display());
+            if !cfg.tool_on(mcp::NAME) {
+                println!("The model can’t use them yet: turn on mcp in Settings › Tools (Tab in cube).");
+            }
+            notes.iter().for_each(|n| eprintln!("{n}"));
+            return Ok(());
+        }
+        [server] => (server, None, None),
+        [server, tool] => (server, Some(tool), None),
+        [server, tool, args] => (server, Some(tool), Some(args)),
+        _ => return Err("cube mcp takes a server, a tool and its arguments as one JSON object, in quotes".into()),
+    };
+    println!("{}", mcp::by_hand(&cfg, server, tool, args)?);
+    Ok(())
 }
 
 /// `cube ambient [--app] [--paused] [--new | --resume ID] [MESSAGE...]`:

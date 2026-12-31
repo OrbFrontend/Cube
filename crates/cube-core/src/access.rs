@@ -93,6 +93,20 @@ impl Level {
     }
 }
 
+impl Serialize for Level {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
+/// Never fails: that would lose the settings around it. What can't be read is Block.
+impl<'de> Deserialize<'de> for Level {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        Ok(Self::ALL.into_iter().find(|l| v.as_str() == Some(l.name())).unwrap_or(Self::Block))
+    }
+}
+
 /// `shell_access` in the settings: a level for each privilege.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Levels {

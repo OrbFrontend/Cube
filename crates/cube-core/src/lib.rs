@@ -21,6 +21,7 @@ pub mod files;
 pub mod folders;
 mod holds;
 pub mod images;
+pub mod mcp;
 pub mod mentions;
 pub mod os;
 mod project;

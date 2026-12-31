@@ -147,7 +147,7 @@ const TIMEOUT: f64 = 30.0;
 const TIMEOUT_MAX: f64 = 600.0;
 
 /// Bytes of output the model is shown: about 10k tokens.
-const SHOWN: usize = 30_000;
+pub(crate) const SHOWN: usize = 30_000;
 
 /// Linux: bash wherever it is (NixOS has no /bin/bash), else POSIX sh
 /// (Alpine and other minimal systems). Non-interactive bash reads only
@@ -345,6 +345,12 @@ impl Tools {
         }
         self.workdir = made;
         Ok(())
+    }
+
+    /// Keep a long result where commands can read it, until Cube quits.
+    pub(crate) fn save(&mut self, name: &str, text: &str) -> Option<PathBuf> {
+        self.make_workdir().ok()?;
+        self.saved.write(&self.workdir, name, text).inspect_err(|e| eprintln!("Could not save the output: {e}")).ok()
     }
 
     /// The folder to go on in, once a command has run.

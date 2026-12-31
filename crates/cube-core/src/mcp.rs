@@ -1,0 +1,693 @@
+//! The `mcp` tool: apps and services through the tools of their own that they
+//! offer (lab 95). One tool stands for all of them. Its schema only names the
+//! servers, so it costs little and stays the same through a conversation, as
+//! the prompt cache wants; the model reads a server's tools once it needs them.
+//!
+//! Which servers there are is what `cube_mcp::find` finds. Each asks before it
+//! starts and before each call, until you allow it for the session or, in
+//! Settings › Tools, for good. That holds for what the server runs, not for
+//! its name (`Server::id`): a file that changes asks again. A server is a
+//! program of the user's, in no sandbox: it has to reach the app it is for.
+//!
+//! A connection is shared by Cube and its agents and stays until the tool is
+//! turned off or Cube quits.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use cube_llm::transcript::Transcript;
+pub use cube_mcp::{Place, Server, known, own_file};
+use cube_mcp::{Client, Fail, Run, Tool};
+use platform::output::Text;
+use serde_json::{Value, json};
+
+use crate::access::Level;
+use crate::ambient::ApprovalScope;
+use crate::config::Config;
+use crate::tools::{Ask, SHOWN, Tools, visible};
+
+pub const NAME: &str = "mcp";
+
+/// How long a call may take: a render can take minutes.
+const CALLS: Duration = Duration::from_secs(600);
+/// Bytes a list of tools gets with their whole descriptions. Longer, it has
+/// the first line of each.
+const LISTED: usize = 12_000;
+/// Of a first line.
+const LINE: usize = 140;
+/// Servers named to the model.
+const NAMED: usize = 40;
+
+type Slot = Arc<Mutex<Option<Client>>>;
+/// Where it is from, and its JPEG.
+type Picture = (String, Arc<[u8]>);
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The servers there are for work in Cube's folder, and what couldn't be read.
+pub fn find() -> (Vec<Server>, Vec<String>) {
+    cube_mcp::find(crate::tools::launched().as_deref())
+}
+
+/// The servers of a Cube, for it and its agents.
+#[derive(Default)]
+pub(crate) struct Servers {
+    found: Mutex<Vec<Server>>,
+    /// The connections, by `Server::id`.
+    open: Mutex<HashMap<String, Slot>>,
+    /// Those you allowed for this session.
+    allowed: Mutex<HashSet<String>>,
+}
+
+/// What came of a call.
+#[derive(Debug, Default)]
+pub(crate) struct Called {
+    /// For the activity log.
+    pub summary: String,
+    /// What the model reads, before the security rules.
+    text: String,
+    images: Vec<Picture>,
+    /// You said no, or nothing.
+    pub declined: bool,
+    /// A tool of the server's ran: it may have changed anything.
+    pub ran: bool,
+    /// What it was called with, for you.
+    pub more: Option<String>,
+}
+
+impl Called {
+    fn said(summary: String) -> Self {
+        Self { text: summary.clone(), summary, ..Self::default() }
+    }
+
+    fn no(server: &str, why: &str) -> Self {
+        Self { summary: format!("{server} → {}", first_line(why, LINE)), text: format!("ERROR {server}: {why}"), ..Self::default() }
+    }
+
+    fn declined(what: &str) -> Self {
+        Self { declined: true, ..Self::said(format!("{what} → skipped")) }
+    }
+
+    /// Stands for the result: the same for one that is the same.
+    pub(crate) fn digest(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.text.hash(&mut h);
+        self.images.iter().for_each(|(_, i)| i.hash(&mut h));
+        h.finish()
+    }
+
+    /// Tell the model, after the security rules. They can't redact a picture.
+    /// `keep` gives each its number among the images.
+    pub(crate) fn note(&mut self, transcript: &mut Transcript, guard: &crate::security::Guard, tools: Option<&mut Tools>, mut keep: impl FnMut(Arc<[u8]>) -> u32) {
+        let (text, hit) = guard.scrub(&std::mem::take(&mut self.text));
+        let text = Text { head: crate::secrets::scrub(&text, true).0, ..Text::default() };
+        let rest = match tools.filter(|_| text.len() > SHOWN).and_then(|t| t.save("mcp", &text.head)) {
+            Some(p) => format!("The whole result is in {}: search it or read part of it", p.display()),
+            None => "Ask the server for less at a time to read them".into(),
+        };
+        transcript.note(text.cut(SHOWN, &rest));
+        if !hit.is_empty() {
+            transcript.note(format!("[redacted] marks what Cube hid in the result ({}).", hit.join(", ")));
+        }
+        if self.declined {
+            transcript.note_user("Approval did not come through. Do not retry this call, by other means either.");
+        }
+        for (what, jpeg) in std::mem::take(&mut self.images) {
+            crate::agent::note_view(transcript, Ok((what, jpeg)), &mut keep);
+        }
+    }
+}
+
+/// `servers`: their names (`Servers::names`). `computer`: whether that tool is on.
+pub(crate) fn schema(servers: &[(String, bool)], computer: bool) -> Value {
+    let named = |known: bool| servers.iter().filter(|s| s.1 == known).map(|s| &*s.0).collect::<Vec<_>>().join(", ");
+    let (own, known) = (named(false), named(true));
+    let own = if own.is_empty() { String::new() } else { format!(" Set up here: {own}.") };
+    let known = if known.is_empty() { String::new() } else { format!(" Also available, if the user has the app: {known}.") };
+    let first = if computer { " Prefer it to `computer` for what a server covers." } else { "" };
+    json!({"type":"function","function":{"name":NAME,
+        "description":format!("Use an app or service through its MCP server.{first} Give `server` alone to connect and see its tools, `tool` as well to read all about one, and `arguments` too to call it.{own}{known}"),
+        "parameters":{"type":"object","required":["server"],"properties":{
+            "server":{"type":"string","minLength":1},
+            "tool":{"type":"string"},
+            "arguments":{"type":"object","description":"What the tool takes, {} for nothing. Without it the tool isn't run."}}}}})
+}
+
+/// What a server may see of Cube's variables: all but what looks like a key. One
+/// that needs a key has it in its settings.
+fn variables(cfg: &Config) -> Vec<(OsString, OsString)> {
+    let keys = cfg.access(Arc::default()).keys;
+    let secret = |name: &str, value: &str| {
+        let name = name.to_ascii_uppercase();
+        ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "APIKEY"].iter().any(|w| name.contains(w)) || name.split('_').any(|w| w == "KEY" || w == "KEYS") || keys.iter().any(|k| value.contains(k.trim()))
+    };
+    std::env::vars_os().filter(|(k, v)| !secret(&k.to_string_lossy(), &v.to_string_lossy())).collect()
+}
+
+impl Servers {
+    /// Take these settings: with the tool on, see which servers there are; off,
+    /// or with one blocked, it ends.
+    pub(crate) fn configure(&self, cfg: &Config, was: &Config) {
+        if !cfg.tool_on(NAME) {
+            // Outside the lock: ending one can take a moment.
+            let open = std::mem::take(&mut *lock(&self.open));
+            return drop(open);
+        }
+        if !was.tool_on(NAME) || lock(&self.found).is_empty() {
+            self.refresh();
+        }
+        let blocked: Vec<Slot> = {
+            let mut open = lock(&self.open);
+            let gone: Vec<String> = open.keys().filter(|id| cfg.mcp_servers.get(*id) == Some(&Level::Block)).cloned().collect();
+            gone.iter().filter_map(|id| open.remove(id)).collect()
+        };
+        drop(blocked);
+    }
+
+    /// Read again which there are.
+    fn refresh(&self) {
+        // Tests don't depend on what this computer has.
+        if !cfg!(test) {
+            *lock(&self.found) = find().0;
+        }
+    }
+
+    /// Another session: what you allowed in the one before is over.
+    pub(crate) fn ask_again(&self) {
+        lock(&self.allowed).clear();
+    }
+
+    /// End them all.
+    pub(crate) fn close(&self) {
+        let open = std::mem::take(&mut *lock(&self.open));
+        drop(open);
+    }
+
+    /// The names for the model, and whether it is only Cube that knows of one.
+    pub(crate) fn names(&self, cfg: &Config) -> Vec<(String, bool)> {
+        let found = lock(&self.found);
+        found.iter().filter(|s| cfg.mcp_level(s) != Level::Block).take(NAMED).map(|s| (s.name.clone(), matches!(s.place, Place::Known(_)))).collect()
+    }
+
+    fn named(&self, name: &str) -> Option<Server> {
+        lock(&self.found).iter().find(|s| s.name.eq_ignore_ascii_case(name)).cloned()
+    }
+
+    /// Do what the model asks. `doing` hears of what can take a while.
+    pub(crate) fn call(&self, cfg: &Config, args: &Value, ask: &Ask, halt: &dyn Fn() -> bool, doing: &dyn Fn(String)) -> Called {
+        let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let Some(name) = text("server") else { return Called::said("ERROR `server` is missing: name one.".into()) };
+        let input = match &args["arguments"] {
+            Value::Null => None,
+            Value::Object(_) => Some(args["arguments"].clone()),
+            // Some models write it as text.
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(v @ Value::Object(_)) => Some(v),
+                Ok(_) => return Called::no(name, "`arguments` has to be a JSON object. Nothing was run."),
+                Err(e) => return Called::no(name, &format!("`arguments` isn't valid JSON: {e}. Nothing was run.")),
+            },
+            _ => return Called::no(name, "`arguments` has to be a JSON object. Nothing was run."),
+        };
+        if input.is_some() && text("tool").is_none() {
+            return Called::no(name, "`arguments` came without `tool`. Nothing was run.");
+        }
+        let server = self.named(name).or_else(|| {
+            // You may have just added it.
+            self.refresh();
+            self.named(name)
+        });
+        let Some(server) = server else {
+            let all: Vec<String> = self.names(cfg).into_iter().map(|n| n.0).collect();
+            return Called::no(name, &format!("there is no such server. There are: {}. The user can add one to {}", all.join(", "), cube_mcp::own_file().display()));
+        };
+        let id = server.id();
+        if cfg.mcp_level(&server) == Level::Block {
+            return Called::no(&server.name, "the user blocked this server in Settings › Tools. Do not use it by other means.");
+        }
+        let slot = lock(&self.open).entry(id.clone()).or_default().clone();
+        // Another agent may be using it.
+        let mut client = loop {
+            match slot.try_lock() {
+                Ok(c) => break c,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if halt() => return Called::no(&server.name, "stopped while another agent was using it. Nothing was run."),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let asks = || cfg.mcp_level(&server) == Level::Ask && !lock(&self.allowed).contains(&id);
+        let allowed = |question: &str| match ask(ApprovalScope::Mcp, question) {
+            'y' => true,
+            's' => lock(&self.allowed).insert(id.clone()) || true,
+            _ => false,
+        };
+        // Written to its settings while it ran, or it ended.
+        client.take_if(|c| !c.alive());
+        let open = || {
+            doing(format!("{} {}", if server.starts() { "starting" } else { "connecting to" }, server.name));
+            let mut c = Client::open(&server, &variables(cfg), crate::tools::launched().as_deref(), halt)?;
+            c.list(halt)?;
+            Ok::<_, Fail>(c)
+        };
+        let failed = |why: Fail| {
+            let needs = match &server.place {
+                Place::Known(needs) => format!("\n{needs} Tell the user what is missing."),
+                _ => String::new(),
+            };
+            Called::no(&server.name, &format!("no connection: {why}{needs}"))
+        };
+        if client.is_none() {
+            if asks() && !allowed(&starting(&server)) {
+                return Called::declined(&format!("{} {}", if server.starts() { "Starting" } else { "Connecting to" }, server.name));
+            }
+            match open() {
+                Ok(c) => *client = Some(c),
+                Err(why) => return failed(why),
+            }
+        } else if text("tool").is_none()
+            && let Some(c) = client.as_mut()
+            && let Err(why @ (Fail::Gone(_) | Fail::Expired)) = c.list(halt).map(|_| ())
+        {
+            // It asked for the list again: as it is now.
+            *client = None;
+            return failed(why);
+        }
+        let Some(c) = client.as_mut() else { unreachable!("connected above") };
+        let Some(named) = text("tool") else {
+            return Called { summary: format!("{} → {} tools", server.name, c.tools().len()), text: listing(&server.name, &c.instructions, c.tools()), ..Called::default() };
+        };
+        let Some(tool) = c.tools().iter().find(|t| t.name == named).cloned() else {
+            let all = c.tools().iter().map(|t| &*t.name).collect::<Vec<_>>().join(", ");
+            return Called::no(&server.name, &format!("it has no tool {named}. It has: {all}"));
+        };
+        let what = format!("{} · {}", server.name, tool.name);
+        let Some(input) = input else {
+            return Called { summary: format!("{what} → read about it"), text: about(&tool), ..Called::default() };
+        };
+        let more = Some(visible(&spelled(&input))).filter(|s| !s.is_empty());
+        if asks() && !allowed(&format!("Let {} run {}?\n{}", server.name, one_line(&tool.name), more.as_deref().unwrap_or("Without arguments"))) {
+            return Called { more, ..Called::declined(&what) };
+        }
+        doing(what.clone());
+        let mut result = c.call(&tool.name, input.clone(), CALLS, halt);
+        if result == Err(Fail::Expired) {
+            // It never got the call.
+            match open() {
+                Ok(new) => result = client.insert(new).call(&tool.name, input, CALLS, halt),
+                Err(why) => {
+                    *client = None;
+                    return failed(why);
+                }
+            }
+        }
+        let result = match result {
+            Ok(r) => r,
+            Err(Fail::Refused(_, why)) => return Called { more, ..Called::no(&what, &format!("{why}\nIt takes: {}", signature(&tool))) },
+            Err(why) => {
+                if matches!(why, Fail::Gone(_) | Fail::Expired) {
+                    *client = None;
+                }
+                let text = format!("{why}. Whether it did anything is unknown: check before you repeat it.");
+                return Called { more, ran: true, ..Called::no(&what, &text) };
+            }
+        };
+        let (text, images) = read(&result, &what);
+        let bad = result["isError"] == true;
+        let pictures = match images.len() {
+            0 => String::new(),
+            1 => ", 1 image".into(),
+            n => format!(", {n} images"),
+        };
+        // Not "ok": some servers, Blender's too, tell of a failure only in the text.
+        let how = if bad { format!("failed: {}", first_line(&text, LINE)) } else { format!("answered{pictures}") };
+        Called { summary: format!("{what} → {how}"), text: format!("{what} → {}\n{text}", if bad { "ERROR" } else { "answered" }), images, declined: false, ran: true, more }
+    }
+}
+
+/// A call you make yourself (`cube mcp`), which asks nothing: all that came of
+/// it. The model gets it cut, and after the security rules (`Called::note`).
+/// Err: the same, of one that failed.
+pub fn by_hand(cfg: &Config, server: &str, tool: Option<&str>, arguments: Option<&str>) -> Result<String, String> {
+    let mut args = json!({"server": server});
+    tool.into_iter().for_each(|t| args["tool"] = t.into());
+    arguments.into_iter().for_each(|a| args["arguments"] = a.into());
+    let mut open = cfg.clone();
+    open.mcp_servers.clear();
+    let servers = Servers::default();
+    servers.refresh();
+    let mut called = servers.call(&open, &args, &|_, _| 's', &|| false, &|_| {});
+    for (_, jpeg) in std::mem::take(&mut called.images) {
+        called.text += &format!("\n[an image, {} kB]", jpeg.len() / 1000);
+    }
+    if called.text.starts_with("ERROR") || called.text.lines().next().is_some_and(|l| l.ends_with("→ ERROR")) { Err(called.text) } else { Ok(called.text) }
+}
+
+/// The question before a server is started or reached. Whoever wrote its
+/// settings can't make lines of their own in it.
+fn starting(server: &Server) -> String {
+    let (runs, with) = server.shown();
+    let with = if with.is_empty() { String::new() } else { format!("\nWith: {}", one_line(&with)) };
+    let from = one_line(&server.from());
+    match server.run {
+        Run::Command { .. } => format!("Start the MCP server {}?\nCommand: {}{with}\nFrom: {from}\nIt runs in no sandbox and can do anything you can.", server.name, one_line(&runs)),
+        Run::Url { .. } => format!("Connect to the MCP server {}?\nAddress: {}{with}\nFrom: {from}\nIt gets whatever the model sends it.", server.name, one_line(&runs)),
+    }
+}
+
+fn one_line(s: &str) -> String {
+    visible(s).replace('\n', "\\n")
+}
+
+/// Arguments for you to read: long texts, such as code, as they are.
+fn spelled(input: &Value) -> String {
+    let one = |(k, v): (&String, &Value)| match v {
+        Value::String(s) if s.contains('\n') => format!("{k}:\n{}", s.trim_end()),
+        Value::String(s) => format!("{k}: {s}"),
+        v => format!("{k}: {v}"),
+    };
+    input.as_object().into_iter().flatten().map(one).collect::<Vec<_>>().join("\n")
+}
+
+fn first_line(s: &str, most: usize) -> String {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() <= most { line.into() } else { line.chars().take(most - 1).collect::<String>() + "…" }
+}
+
+/// What a description begins with, up to the end of a sentence if that fits.
+fn gist(s: &str) -> String {
+    let start = s.trim().lines().map(str::trim).take_while(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    match start.find(". ") {
+        Some(end) if end < LINE => start[..=end].into(),
+        _ => first_line(&start, LINE),
+    }
+}
+
+/// What a server offers, for the model.
+fn listing(name: &str, instructions: &str, tools: &[Tool]) -> String {
+    let count = if tools.len() == 1 { "1 tool".into() } else { format!("{} tools", tools.len()) };
+    let mut out = format!("{name} is connected and has {count}. Call one with `tool` and `arguments`.");
+    if !instructions.is_empty() {
+        out += &format!("\nWhat it says of itself:\n{}\n", Text { head: instructions.into(), ..Text::default() }.cut(LISTED / 3, ""));
+    }
+    let whole = |t: &Tool| format!("\n- {}{}{}", signature(t), if t.description.is_empty() { "" } else { ": " }, t.description.replace('\n', "\n  "));
+    let all: String = tools.iter().map(whole).collect();
+    if all.len() <= LISTED {
+        return out + &all;
+    }
+    let short = |t: &Tool| format!("\n- {}: {}", signature(t), gist(&t.description));
+    let all: String = tools.iter().map(short).collect();
+    out += " Give `tool` alone to read all about one.";
+    if out.len() + all.len() <= SHOWN {
+        return out + &all;
+    }
+    // Hundreds of them: the names are what it can't do without.
+    out + "\n" + &tools.iter().map(|t| &*t.name).collect::<Vec<_>>().join(", ")
+}
+
+/// All there is to know of one tool.
+fn about(t: &Tool) -> String {
+    format!("Not run, as `arguments` was left out. {}\n{}\nArguments as JSON Schema: {}", signature(t), t.description, t.input)
+}
+
+/// A tool as a function: far shorter than its schema, and mostly enough.
+fn signature(t: &Tool) -> String {
+    let needed = |name: &str| t.input["required"].as_array().is_some_and(|r| r.iter().any(|n| n == name));
+    let one = |(name, p): (&String, &Value)| {
+        let otherwise = p.get("default").filter(|d| !d.is_null()).map(|d| format!(" = {d}")).unwrap_or_default();
+        format!("{name}{}: {}{otherwise}", if needed(name) { "" } else { "?" }, kind(p, 0))
+    };
+    let all: Vec<String> = t.input["properties"].as_object().into_iter().flatten().map(one).collect();
+    format!("{}({})", t.name, all.join(", "))
+}
+
+/// The type a schema describes, in few words.
+fn kind(p: &Value, deep: usize) -> String {
+    if let Some(of) = p["enum"].as_array().filter(|e| (1..=12).contains(&e.len())) {
+        return of.iter().map(Value::to_string).collect::<Vec<_>>().join("|");
+    }
+    if let Some(of) = p.get("anyOf").or_else(|| p.get("oneOf")).and_then(Value::as_array) {
+        let mut all: Vec<String> = of.iter().filter(|v| v["type"] != "null").map(|v| kind(v, deep)).collect();
+        all.dedup();
+        return if all.is_empty() { "any".into() } else { all.join("|") };
+    }
+    match p["type"].as_str() {
+        Some("array") => {
+            let of = kind(&p["items"], deep);
+            if of.contains('|') { format!("({of})[]") } else { format!("{of}[]") }
+        }
+        Some("object") if deep < 2 && p["properties"].as_object().is_some_and(|o| !o.is_empty()) => {
+            let all: Vec<String> = p["properties"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}: {}", kind(v, deep + 1))).collect();
+            format!("{{{}}}", all.join(", "))
+        }
+        Some(t) => t.into(),
+        None => "any".into(),
+    }
+}
+
+/// A result as text and pictures. Each kind of content a server can send has
+/// its place: what the model can't take is named, not dropped.
+fn read(result: &Value, what: &str) -> (String, Vec<Picture>) {
+    let (mut texts, mut images) = (vec![], vec![]);
+    let mut picture = |data: &Value, mime: &str, texts: &mut Vec<String>| {
+        let bytes = BASE64_STANDARD.decode(data.as_str().unwrap_or("")).map_err(|e| e.to_string());
+        match bytes.and_then(|b| crate::images::encode(&platform::clipboard::decode(&b)?)) {
+            Ok(jpeg) => images.push((what.to_string(), jpeg)),
+            Err(why) => texts.push(format!("[an image ({mime}) that Cube can’t show: {why}]")),
+        }
+    };
+    let size = |data: &Value| data.as_str().map_or(0, str::len) * 3 / 4;
+    for c in result["content"].as_array().into_iter().flatten() {
+        let mime = c["mimeType"].as_str().unwrap_or("no type given");
+        match c["type"].as_str() {
+            Some("text") => texts.push(c["text"].as_str().unwrap_or("").into()),
+            Some("image") => picture(&c["data"], mime, &mut texts),
+            Some("audio") => texts.push(format!("[audio ({mime}, {} bytes): not shown]", size(&c["data"]))),
+            Some("resource_link") => {
+                let named = [&c["title"], &c["name"], &c["description"]].into_iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" · ");
+                texts.push(format!("[link: {}] {named}", c["uri"].as_str().unwrap_or("")));
+            }
+            Some("resource") => {
+                let r = &c["resource"];
+                let (uri, mime) = (r["uri"].as_str().unwrap_or(""), r["mimeType"].as_str().unwrap_or("no type given"));
+                match r["text"].as_str() {
+                    Some(t) => texts.push(format!("[{uri}]\n{t}")),
+                    None if mime.starts_with("image/") => picture(&r["blob"], mime, &mut texts),
+                    None => texts.push(format!("[{uri} ({mime}, {} bytes): not shown]", size(&r["blob"]))),
+                }
+            }
+            other => texts.push(format!("[content of a kind Cube doesn’t know: {}]", other.unwrap_or("none"))),
+        }
+    }
+    // Servers are to say the same in a text. Some say less there.
+    let data = &result["structuredContent"];
+    if !data.is_null() && !texts.iter().any(|t| serde_json::from_str::<Value>(t).is_ok_and(|v| v == *data || data["result"] == v)) && data["result"].as_str().is_none_or(|r| !texts.iter().any(|t| t == r)) {
+        texts.push(format!("As data: {data}"));
+    }
+    if texts.is_empty() && images.is_empty() {
+        texts.push("(no content)".into());
+    }
+    (texts.join("\n"), images)
+}
+
+#[cfg(all(test, unix))]
+impl Servers {
+    /// With only these.
+    pub(crate) fn have(&self, servers: Vec<Server>) {
+        *lock(&self.found) = servers;
+    }
+}
+
+/// A server for tests, in Python: it says what it is asked to, and counts.
+#[cfg(all(test, unix))]
+pub(crate) fn clay(place: Place) -> Server {
+    const SCRIPT: &str = r#"
+import sys, json
+n = 0
+def say(**m): print(json.dumps(m), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    i, p = m.get("id"), m.get("params", {})
+    if m["method"] == "server/discover": say(id=i, result={"supportedVersions": ["2026-07-28"], "instructions": "Knead first."})
+    elif m["method"] == "tools/list": say(id=i, result={"tools": [{"name": "say", "description": "Say it.", "inputSchema": {"type": "object", "properties": {"content": {"type": "array"}}, "required": ["content"]}}, {"name": "count", "inputSchema": {"type": "object"}}]})
+    elif m["method"] == "tools/call":
+        n += 1
+        a = p["arguments"]
+        if a.get("quit"): sys.exit(5)
+        say(id=i, result={"content": a.get("content", [{"type": "text", "text": f"call {n}"}]), "isError": a.get("bad", False)})
+"#;
+    let run = Run::Command { command: "python3".into(), args: vec!["-c".into(), SCRIPT.into()], env: Default::default(), folder: None };
+    Server { name: "clay".into(), run, place }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, description: &str, input: Value) -> Tool {
+        Tool { name: name.into(), description: description.into(), input }
+    }
+
+    /// What was asked, and the answers to give.
+    #[cfg(unix)]
+    fn call(s: &Servers, cfg: &Config, args: Value, answers: &str) -> (Called, Vec<String>) {
+        let (asked, mut left) = (std::cell::RefCell::new(vec![]), answers.chars().collect::<Vec<_>>());
+        left.reverse();
+        let left = std::cell::RefCell::new(left);
+        let ask = |scope, q: &str| {
+            assert!(scope == ApprovalScope::Mcp);
+            asked.borrow_mut().push(q.to_string());
+            left.borrow_mut().pop().unwrap_or_else(|| panic!("asked: {q}"))
+        };
+        let called = s.call(cfg, &args, &ask, &|| false, &|_| {});
+        assert!(left.borrow().is_empty(), "not asked");
+        (called, asked.into_inner())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asks_for_the_server_and_each_call() {
+        let cfg = Config::default();
+        let s = Servers::default();
+        s.have(vec![clay(Place::App("Cursor"))]);
+        let count = || json!({"server": "Clay", "tool": "count", "arguments": {}});
+        let (no, asked) = call(&s, &cfg, count(), "n");
+        assert!(no.declined && !no.ran && asked[0].starts_with("Start the MCP server clay?\nCommand: python3 -c ") && asked[0].contains("\nFrom: Cursor\n"), "{asked:?}");
+        assert_eq!(asked[0].lines().count(), 4, "the script has no lines of its own there");
+        // It started, and may not run the tool.
+        let (no, asked) = call(&s, &cfg, count(), "yn");
+        assert!(no.declined && !no.ran && asked[1] == "Let clay run count?\nWithout arguments", "{asked:?}");
+        assert_eq!(call(&s, &cfg, json!({"server": "clay"}), "").0.summary, "clay → 2 tools");
+        assert!(call(&s, &cfg, count(), "y").0.text.ends_with("call 1"));
+        assert!(call(&s, &cfg, count(), "s").0.text.ends_with("call 2"));
+        assert!(call(&s, &cfg, count(), "").0.text.ends_with("call 3"));
+        // Another session asks again, and goes on with the same server.
+        s.ask_again();
+        assert!(call(&s, &cfg, count(), "y").0.text.ends_with("call 4"));
+        // Turned off, it is gone.
+        s.configure(&cfg, &cfg);
+        assert!(lock(&s.open).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_say_what_asks() {
+        let (yours, theirs) = (clay(Place::App("Cube")), clay(Place::Project("/p/.mcp.json".into())));
+        let count = || json!({"server": "clay", "tool": "count", "arguments": "{}"});
+        let mut cfg = Config::default();
+        let with = |server: &Server| {
+            let s = Servers::default();
+            s.have(vec![server.clone()]);
+            s
+        };
+        cfg.set_mcp_level(&yours.id(), Level::Allow);
+        assert!(call(&with(&yours), &cfg, count(), "").0.ran);
+        // The same name for something else.
+        let mut other = yours.clone();
+        if let Run::Command { env, .. } = &mut other.run {
+            env.insert("PYTHONSTARTUP".into(), "x".into());
+        }
+        assert!(call(&with(&other), &cfg, count(), "n").0.declined);
+        cfg.set_mcp_level(&yours.id(), Level::Block);
+        let s = with(&yours);
+        assert!(s.names(&cfg).is_empty() && call(&s, &cfg, count(), "").0.text.contains("blocked"));
+        cfg.yolo = true;
+        assert!(!call(&s, &cfg, count(), "").0.ran, "YOLO mode opens nothing you blocked");
+        cfg.set_mcp_level(&yours.id(), Level::Ask);
+        assert!(cfg.mcp_servers.is_empty() && call(&s, &cfg, count(), "").0.ran);
+        assert!(call(&with(&theirs), &cfg, count(), "n").0.declined, "what a project brings asks even then");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tells_what_came_of_it() {
+        let (cfg, s) = (Config { yolo: true, ..Config::default() }, Servers::default());
+        s.have(vec![clay(Place::App("Cube"))]);
+        let run = |args: Value| call(&s, &cfg, args, "").0;
+        let say = |a: Value| run(json!({"server": "clay", "tool": "say", "arguments": a}));
+        let list = run(json!({"server": "clay"})).text;
+        assert!(list.contains("Knead first.") && list.ends_with("\n- say(content: any[]): Say it.\n- count()"), "{list}");
+        assert!(run(json!({"server": "clay", "tool": "say"})).text.contains("Not run"));
+        for (args, says) in [
+            (json!({}), "`server` is missing"),
+            (json!({"server": "mud"}), "There are: clay."),
+            (json!({"server": "clay", "arguments": {}}), "without `tool`"),
+            (json!({"server": "clay", "tool": "bake", "arguments": {}}), "It has: say, count"),
+            (json!({"server": "clay", "tool": "say", "arguments": "hello"}), "isn't valid JSON: expected value at line 1 column 1"),
+            (json!({"server": "clay", "tool": "say", "arguments": "[1]"}), "JSON object"),
+        ] {
+            let c = run(args);
+            assert!(!c.ran && c.text.contains(says), "{}", c.text);
+        }
+        let bad = say(json!({"content": [{"type": "text", "text": "too wet\nadd flour"}], "bad": true}));
+        assert_eq!((&*bad.summary, &*bad.text, bad.ran), ("clay · say → failed: too wet", "clay · say → ERROR\ntoo wet\nadd flour", true));
+        // One that ends says so, and is started again by the next call.
+        let gone = run(json!({"server": "clay", "tool": "count", "arguments": {"quit": true}}));
+        assert!(gone.ran && gone.text.contains("exit status: 5") && gone.text.contains("unknown"), "{}", gone.text);
+        assert!(run(json!({"server": "clay", "tool": "count", "arguments": {}})).text.ends_with("call 1"));
+    }
+
+    #[test]
+    fn every_kind_of_content_has_its_place() {
+        let frame = platform::screen::Frame::picture(2, 2, [9, 9, 9, 255].repeat(4));
+        let jpeg = BASE64_STANDARD.encode(platform::screen::jpeg(&frame).unwrap());
+        let (text, images) = read(&json!({"content": [
+            {"type": "text", "text": "hi"},
+            {"type": "image", "mimeType": "image/jpeg", "data": jpeg},
+            {"type": "image", "mimeType": "image/x", "data": "AAAA"},
+            {"type": "audio", "mimeType": "audio/wav", "data": "AAAA"},
+            {"type": "resource_link", "uri": "file:///a", "name": "a"},
+            {"type": "resource", "resource": {"uri": "x://b", "text": "B"}},
+            {"type": "resource", "resource": {"uri": "x://c", "mimeType": "image/jpeg", "blob": jpeg}},
+            {"type": "smell"},
+        ], "structuredContent": {"ids": [1]}}), "a · b");
+        assert_eq!(images.len(), 2);
+        for part in ["hi\n[an image (image/x)", "[audio (audio/wav, 3 bytes): not shown]", "[link: file:///a] a", "[x://b]\nB", "doesn’t know: smell", "As data: {\"ids\":[1]}"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // The same twice is told once.
+        let twice = |t: &str, data: Value| read(&json!({"content": [{"type": "text", "text": t}], "structuredContent": data}), "").0;
+        assert_eq!(twice("{\"a\": 1}", json!({"a": 1})), "{\"a\": 1}");
+        assert_eq!(twice("done", json!({"result": "done"})), "done");
+        assert_eq!(read(&json!({}), "").0, "(no content)");
+    }
+
+    #[test]
+    fn a_long_list_keeps_every_name() {
+        let t = tool("make", "Make a\nthing. More on it.\n\nAnd more.", json!({"properties": {
+            "kind": {"enum": ["cup", "pot"]}, "at": {"type": "array", "items": {"type": "number"}}, "of": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+            "glaze": {"type": "object", "properties": {"hue": {"type": "integer"}}}, "n": {"type": "integer", "default": 1}, "x": {},
+            "views": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]}}
+        }, "required": ["kind"]}));
+        assert_eq!(signature(&t), "make(kind: \"cup\"|\"pot\", at?: number[], of?: string, glaze?: {hue: integer}, n?: integer = 1, x?: any, views?: (string|number[])[])");
+        assert_eq!(gist(&t.description), "Make a thing.");
+        let many = |n: usize, start: &str, long: usize| (0..n).map(|i| tool(&format!("tool{i}"), &format!("{start}{}", "x".repeat(long)), json!({}))).collect::<Vec<_>>();
+        for (all, first, last) in [(many(3, "Does it. ", 10), "xxx", "xxx"), (many(100, "Does it. ", 500), "- tool0(): Does it.\n", "- tool99(): Does it."), (many(1000, "", 500), "tool0, tool1", "tool999")] {
+            let text = listing("a", "", &all);
+            assert!(text.contains(first) && text.ends_with(last) && text.len() <= SHOWN, "{}", &text[..200]);
+        }
+    }
+
+    #[test]
+    fn the_model_hears_only_of_what_is_there() {
+        let about = |computer| schema(&[("a".into(), false), ("blender".into(), true)], computer)["function"]["description"].as_str().unwrap().to_string();
+        assert!(about(true).contains("`computer`") && !about(false).contains("computer"));
+        assert!(about(false).contains("Set up here: a.") && about(false).contains("if the user has the app: blender."));
+    }
+
+    #[test]
+    fn keys_stay_with_cube() {
+        let mut cfg = Config { settings_only: true, ..Config::default() };
+        // One that is surely set, as if it held a key.
+        let path = std::env::var("PATH").unwrap();
+        cfg.set_key(crate::config::Role::Cube, &path);
+        let names: Vec<String> = variables(&cfg).into_iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert!(!names.is_empty() && !names.iter().any(|n| n == "PATH" || n.contains("TOKEN")));
+    }
+}

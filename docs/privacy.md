@@ -53,6 +53,7 @@ Turning off **computer** removes previous automatic screenshots, window listings
 - **Suggest messages** is on by default. The terminal can send your latest message and Cube’s visible reply in a separate request for a suggested follow-up. It leaves out attachments, images, tool definitions and the rest of the chat.
 - **Desktop notifications** can display replies and approval requests outside Cube. Turn them off in Settings if others can see your screen.
 - [Connected apps](../examples/README.md) running under your account can read activity, change settings and approve commands. Only run clients you trust.
+- [MCP servers](using-cube.md#use-apps-through-mcp-servers) get what the model passes to them, and their results go to the model. Security rules hide matching text in results, but not in images.
 - [Background agents](models.md#set-a-different-model-for-background-agents) can use a different model provider. Check **Subagent model** before delegating private work.
 
 ## Hide sensitive text

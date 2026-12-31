@@ -71,7 +71,7 @@ pub(crate) fn plan(call: &ToolCall) -> Vec<Option<Not>> {
 /// The rule, for the system prompt of a model that has the tools `on`.
 pub(crate) fn rule(on: &[&str]) -> String {
     let mut lines = vec![];
-    if on.contains(&crate::tools::NAME) || on.contains(&crate::subagent::TOOL) {
+    if [crate::tools::NAME, crate::subagent::TOOL, crate::mcp::NAME].iter().any(|t| on.contains(t)) {
         lines.push("Group independent calls. They run in order even on failure.");
     }
     if on.contains(&crate::tools::NAME) {

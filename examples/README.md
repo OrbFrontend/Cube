@@ -121,6 +121,7 @@ Render the full `question` and every button in `choices` with the supplied label
 | `access` | Grant extra access or a work folder for an agent |
 | `network` | Let a running command connect to a host |
 | `secret` | Let one command use a hidden secret. No session-wide choice is available. |
+| `mcp` | Start or connect to an MCP server, or let it run one of its tools. The session-wide choice covers that server only. |
 
 **Allow all this session** (`s`) grants every shell permission set to **Ask** to Cube and all its agents. Blocked permissions stay blocked. [Review the full effects](../docs/shell-access.md#answer-a-request).
 
@@ -153,6 +154,7 @@ Each `log` event has a `seq` number. Use `entry` for expanded content when `deta
 | --- | --- |
 | `you`, `reply` | User message or Cube’s reply, including questions. Replies can contain Markdown, a plain `spoken` version for speech and an optional `expression`. An empty `spoken` means silence. |
 | `look`, `actions`, `step` | Screen check, desktop action batch or individual step |
+| `mcp` | A call to an [MCP server](../docs/using-cube.md#use-apps-through-mcp-servers) |
 | `shell`, `edits`, `files` | Command or image activity, recorded edits and other files accessed. [Coverage varies by platform](../docs/using-cube.md#review-file-changes). |
 | `agent`, `skip`, `hold`, `pause`, `info`, `error` | Agent updates, skipped actions, delays, pauses and diagnostics |
 | `thought`, `ended` | Optional reasoning or a legacy conversation ending |

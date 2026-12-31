@@ -1,0 +1,58 @@
+# 95: MCP servers
+
+Date: 2026-12-31. Box: Linux, with a portable Blender 5.3.1 for the test. Figma has no desktop app for Linux; Unity isn't installed.
+
+## Question
+A tool for MCP servers that can be turned on and off: what people use them for, what results look like, and how to find servers without setting them up again.
+
+## What people use
+GitHub stars, 2026-12-31, apps on the desktop first, as Cube is for those.
+
+| For | Server | Stars | Starts with |
+|---|---|---|---|
+| Blender | ahujasid/mcp-for-blender (was blender-mcp) | 42.8k | `uvx mcp-for-blender`, add-on in Blender |
+| Unity | CoplayDev/unity-mcp | 17.3k | `http://127.0.0.1:8080/mcp`, package in Unity |
+| Figma | Figma's own | – | `http://127.0.0.1:3845/mcp`, desktop app |
+| IDA Pro | mrexodia/ida-pro-mcp | 13.9k | `http://127.0.0.1:13337/mcp`, plugin |
+| Browsers | chrome-devtools-mcp, playwright-mcp | 65k, 41.7k | `npx` |
+| Library docs | upstash/context7 | 67.2k | `https://mcp.context7.com/mcp` |
+| GitHub | github-mcp-server | 35.7k | needs a token or sign-in |
+
+The official registry has a search, but a poor one to install from: the first hits for "blender" are a paid cloud renderer, a server at a URL and a shop for kitchen blenders. Cube has a short list of its own instead (`KNOWN`: 10 that take no key), and doesn't search the registry.
+
+## Protocol
+Version 2026-07-28 dropped the handshake and sessions: each request says all there is to know. Context7, Microsoft Learn and DeepWiki answer it. Older local servers still want the handshake. So `Client::open` asks `server/discover` first and shakes hands if that comes to nothing.
+
+- Over a pipe, a server may still be downloading (`uvx`): after 5 s both questions are out and the first good answer counts. One that quits at the unknown question is started again and greeted the old way.
+- Cube offers servers nothing (sampling, questions to you, folders).
+
+## Built
+- `cube-mcp`: finds servers, talks to one. No async runtime.
+- `mcp`, off by default. One tool: `server` alone connects and lists, with `tool` describes, with `arguments` calls. Its schema only names the servers, so the prompt cache holds and 200 tools cost nothing until they are looked at.
+- Tools are listed as functions, `look(target?: string[], max_size?: integer = 768)`: whole descriptions up to 12 kB, then their first sentence, then names only.
+- Found in: Cube's `mcp.json`, Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI, LM Studio, then the project's files, then `KNOWN`. The first of a name counts, so a project can't replace yours.
+- Ask, Allow or Block for each server in Settings › Tools, kept by a hash of what it runs. A changed command asks again.
+- YOLO mode doesn't cover a project's servers: the model starts one by name and can't see the command.
+- Variables that look like keys, and Cube's own keys, aren't passed on. A server gets those its settings name.
+- `cube mcp [SERVER [TOOL [JSON]]]` does the same by hand.
+
+## Results
+| Content | Becomes |
+|---|---|
+| text, embedded text | text, through the security rules, cut at 30 kB with the rest in a file |
+| image, embedded image | an image for the model, as from `view_image`; one Cube can't read is named instead |
+| structured data | left out if a text says the same, else added |
+| link | its address and name |
+| audio, other files | a note with type and size |
+| `isError` | `ERROR`, so the model can correct itself. Without it `answered`, not `ok`: Blender's server reports most failures as plain text |
+
+## Tried
+The reference server (`server-everything`) over a pipe and HTTP: every content type above except audio, wrong arguments, a tool that wants to ask the user, a header argument with an accent. Nothing was left running.
+
+Blender 5.3.1 with mcp-for-blender 2.7.1, through `cube mcp`: a tree of 5 meshes built in two calls of multi-line Python, found again by `get_scene_info`, seen by `look` (0.6–4.6 s) and rendered. A 20 s call and a 3 MB result came through. Python errors, a syntax error and a closed Blender all come without `isError`, and Cube said `ok` to them at first. `look` had its `views` as `string|number[][]`, now `(string|number[])[]`. `install-addon` finds no folder until Blender was opened once. A server whose call is cut short by Ctrl+C or SIGKILL of Cube ends once Blender is done with it (4–5 s).
+
+## Open
+- A model using it.
+- Signing in through a browser (OAuth): GitHub, Notion, Linear and Figma's remote server want it. A key in `headers` works where the service has one.
+- A call holds up what you write until it ends; pausing stops it. Shell commands go on in the background instead.
+- `cube agent` doesn't have it.
