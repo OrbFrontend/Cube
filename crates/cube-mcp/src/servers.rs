@@ -774,8 +774,11 @@ mod tests {
         let s = |t: &str| given(t, Some(&dir)).unwrap();
         let web = s("https://mcp.linear.app/mcp");
         assert!(web.name == "linear" && web.place == Place::Chat && web.project.is_none());
+        // On Windows, `/` alone is on whatever drive is current.
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let elsewhere = format!(r#"{{"command": "a", "env": {{"K": "v"}}, "cwd": "{root}"}}"#);
         // It starts in the project if that is where its files are.
-        for (text, there) in [("node dist/index.js", true), ("./dist/index.js", true), ("npx -y server-filesystem .", true), ("uv --directory dist run x", true), ("npx -y server-memory", false), (r#"{"command": "a", "cwd": "/"}"#, false)] {
+        for (text, there) in [("node dist/index.js", true), ("./dist/index.js", true), ("npx -y server-filesystem .", true), ("uv --directory dist run x", true), ("npx -y server-memory", false), (elsewhere.as_str(), false)] {
             assert_eq!(s(text).project.is_some(), there, "{text}");
         }
         assert!(s("node dist/index.js").id().contains('~'), "a script that changes asks again");
@@ -791,7 +794,7 @@ mod tests {
 
         // Kept, it is the same one: what is open and allowed goes on.
         let file = dir.join("mcp.json");
-        for text in ["node dist/index.js", "https://mcp.linear.app/mcp", r#"{"command": "a", "env": {"K": "v"}, "cwd": "/"}"#, r#"{"url": "https://pots.example/c", "headers": {"X": "y"}}"#] {
+        for text in ["node dist/index.js", "https://mcp.linear.app/mcp", elsewhere.as_str(), r#"{"url": "https://pots.example/c", "headers": {"X": "y"}}"#] {
             let one = s(text);
             assert_eq!(keep_in(&file, &one).as_ref(), Ok(&one.name));
             let all = look(&file, None, &dir, Some(&dir)).0;
