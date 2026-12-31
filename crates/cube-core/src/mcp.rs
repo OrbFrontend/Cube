@@ -12,19 +12,22 @@
 //! own code in, servers that aren't for it start elsewhere (`folder`).
 //!
 //! A connection is shared by Cube and its agents and stays until the tool is
-//! turned off or Cube quits.
+//! turned off or Cube quits. A call has two parts: `Servers::ready` asks you all
+//! there is to ask, and `Ready::run` can then go on while you write (`Going`).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use cube_llm::transcript::Transcript;
-pub use cube_mcp::{Place, Server, known, own_file};
-use cube_mcp::{Client, Fail, Run, Tool};
+pub use cube_mcp::{OWN, Place, Run, Server, add, own_file, remove};
+use cube_mcp::{Client, Fail, Tool};
 use platform::output::Text;
 use serde_json::{Value, json};
 
@@ -35,7 +38,7 @@ use crate::tools::{Ask, SHOWN, Tools, visible};
 
 pub const NAME: &str = "mcp";
 
-/// How long a call may take: a render can take minutes.
+/// How long a server may say nothing during a call: some take minutes.
 const CALLS: Duration = Duration::from_secs(600);
 /// Bytes a list of tools gets with their whole descriptions. Longer, it has
 /// the first line of each.
@@ -77,6 +80,9 @@ pub(crate) struct Servers {
     open: Mutex<HashMap<String, Slot>>,
     /// What you allowed for this session, by `Server::id`.
     allowed: Mutex<HashSet<(String, Grant)>>,
+    /// Those that refused a call until you sign in, by `Server::id`, with what
+    /// they said of how. The next call asks you.
+    wants: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,8 +119,20 @@ impl Called {
         Self { summary: format!("{server} → {}", first_line(why, LINE)), text: format!("ERROR {server}: {why}"), ..Self::default() }
     }
 
+    /// The server is still at the call from `at`.
+    pub(crate) fn busy(at: &str, far: &str) -> Self {
+        Self::no(far, &format!("this server is still at your call from {at}. Its result comes by itself in a later turn. Nothing was run."))
+    }
+
     fn declined(what: &str) -> Self {
         Self { declined: true, ..Self::said(format!("{what} → skipped")) }
+    }
+
+    /// Say in the activity log where its images are.
+    pub(crate) fn show(&mut self, files: &[PathBuf]) {
+        let files = files.iter().map(|f| format!("Image: {}", f.display()));
+        let all: Vec<String> = self.more.take().into_iter().chain(files).collect();
+        self.more = Some(all.join("\n")).filter(|a| !a.is_empty());
     }
 
     /// Stands for the result: the same for one that is the same.
@@ -126,37 +144,38 @@ impl Called {
         h.finish()
     }
 
-    /// Tell the model, after the security rules. They can't redact a picture.
-    /// `keep` gives each its number among the images.
-    pub(crate) fn note(&mut self, transcript: &mut Transcript, guard: &crate::security::Guard, tools: Option<&mut Tools>, mut keep: impl FnMut(Arc<[u8]>) -> u32) {
+    /// What the model reads of it, after the security rules. They can't redact
+    /// a picture. `keep` gives each its number among the images.
+    pub(crate) fn lines(&mut self, guard: &crate::security::Guard, tools: Option<&mut Tools>, mut keep: impl FnMut(Arc<[u8]>) -> u32) -> Vec<String> {
         let (text, hit) = guard.scrub(&std::mem::take(&mut self.text));
         let text = Text { head: crate::secrets::scrub(&text, true).0, ..Text::default() };
         let rest = match tools.filter(|_| text.len() > SHOWN).and_then(|t| t.save("mcp", &text.head)) {
             Some(p) => format!("The whole result is in {}: search it or read part of it", p.display()),
             None => "Ask the server for less at a time to read them".into(),
         };
-        transcript.note(text.cut(SHOWN, &rest));
+        let mut lines = vec![text.cut(SHOWN, &rest)];
         if !hit.is_empty() {
-            transcript.note(format!("[redacted] marks what Cube hid in the result ({}).", hit.join(", ")));
+            lines.push(format!("[redacted] marks what Cube hid in the result ({}).", hit.join(", ")));
         }
+        lines.extend(std::mem::take(&mut self.images).into_iter().map(|(what, jpeg)| format!("{what} → Image {}", keep(jpeg))));
+        lines
+    }
+
+    /// Tell it, as the result of the call.
+    pub(crate) fn note(&mut self, transcript: &mut Transcript, guard: &crate::security::Guard, tools: Option<&mut Tools>, keep: impl FnMut(Arc<[u8]>) -> u32) {
+        self.lines(guard, tools, keep).into_iter().for_each(|l| transcript.note(l));
         if self.declined {
             transcript.note_user("Approval did not come through. Do not retry this call, by other means either.");
-        }
-        for (what, jpeg) in std::mem::take(&mut self.images) {
-            crate::agent::note_view(transcript, Ok((what, jpeg)), &mut keep);
         }
     }
 }
 
 /// `servers`: their names (`Servers::names`). `computer`: whether that tool is on.
-pub(crate) fn schema(servers: &[(String, bool)], computer: bool) -> Value {
-    let named = |known: bool| servers.iter().filter(|s| s.1 == known).map(|s| &*s.0).collect::<Vec<_>>().join(", ");
-    let (own, known) = (named(false), named(true));
-    let own = if own.is_empty() { String::new() } else { format!(" Set up here: {own}.") };
-    let known = if known.is_empty() { String::new() } else { format!(" Also available, if the user has the app: {known}.") };
+pub(crate) fn schema(servers: &[String], computer: bool) -> Value {
+    let there = if servers.is_empty() { "The user has set up none so far.".into() } else { format!("Servers: {}.", servers.join(", ")) };
     let first = if computer { " Prefer it to `computer` for what a server covers." } else { "" };
     json!({"type":"function","function":{"name":NAME,
-        "description":format!("Use an app or service through its MCP server.{first} Give `server` alone to connect and see its tools, `tool` as well to read all about one, and `arguments` too to call it.{own}{known}"),
+        "description":format!("Use an app or service through its MCP server.{first} Give `server` alone to connect and see its tools, `tool` as well to read all about one, and `arguments` too to call it. {there}"),
         "parameters":{"type":"object","required":["server"],"properties":{
             "server":{"type":"string","minLength":1},
             "tool":{"type":"string"},
@@ -177,15 +196,13 @@ fn variables(cfg: &Config) -> Vec<(OsString, OsString)> {
 impl Servers {
     /// Take these settings: with the tool on, see which servers there are; off,
     /// or with one blocked, it ends.
-    pub(crate) fn configure(&self, cfg: &Config, was: &Config) {
+    pub(crate) fn configure(&self, cfg: &Config) {
         if !cfg.tool_on(NAME) {
             // Outside the lock: ending one can take a moment.
             let open = std::mem::take(&mut *lock(&self.open));
             return drop(open);
         }
-        if !was.tool_on(NAME) || lock(&self.found).1.is_empty() {
-            self.refresh();
-        }
+        self.refresh();
         let blocked: Vec<Slot> = {
             let mut open = lock(&self.open);
             let block = |id: &str| cfg.mcp_servers.get(id) == Some(&Level::Block);
@@ -224,9 +241,9 @@ impl Servers {
         drop(open);
     }
 
-    /// The names for the model, and whether it is only Cube that knows of one.
-    pub(crate) fn names(&self, cfg: &Config) -> Vec<(String, bool)> {
-        self.found().iter().filter(|s| cfg.mcp_level(s) != Level::Block).take(NAMED).map(|s| (s.name.clone(), matches!(s.place, Place::Known(_)))).collect()
+    /// The names for the model.
+    pub(crate) fn names(&self, cfg: &Config) -> Vec<String> {
+        self.found().into_iter().filter(|s| cfg.mcp_level(s) != Level::Block).take(NAMED).map(|s| s.name).collect()
     }
 
     fn named(&self, name: &str) -> Option<Server> {
@@ -235,8 +252,18 @@ impl Servers {
 
     /// Do what the model asks. `doing` hears of what can take a while.
     pub(crate) fn call(&self, cfg: &Config, args: &Value, ask: &Ask, halt: &dyn Fn() -> bool, doing: &dyn Fn(String)) -> Called {
+        match self.ready(cfg, args, ask, halt, doing) {
+            Ok(ready) => ready.run(halt, doing),
+            Err(called) => *called,
+        }
+    }
+
+    /// Connect and ask you, up to where a tool runs. Err: none is to run, and
+    /// this is the answer.
+    pub(crate) fn ready(&self, cfg: &Config, args: &Value, ask: &Ask, halt: &dyn Fn() -> bool, doing: &dyn Fn(String)) -> Result<Ready, Box<Called>> {
+        let no = |server: &str, why: &str| Err(Box::new(Called::no(server, why)));
         let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-        let Some(name) = text("server") else { return Called::said("ERROR `server` is missing: name one.".into()) };
+        let Some(name) = text("server") else { return Err(Box::new(Called::said("ERROR `server` is missing: name one.".into()))) };
         let input = match &args["arguments"] {
             Value::Null => None,
             Value::Object(_) => Some(args["arguments"].clone()),
@@ -244,13 +271,13 @@ impl Servers {
             Value::String(s) if s.trim().is_empty() => None,
             Value::String(s) => match serde_json::from_str::<Value>(s) {
                 Ok(v @ Value::Object(_)) => Some(v),
-                Ok(_) => return Called::no(name, "`arguments` has to be a JSON object. Nothing was run."),
-                Err(e) => return Called::no(name, &format!("`arguments` isn't valid JSON: {e}. Nothing was run.")),
+                Ok(_) => return no(name, "`arguments` has to be a JSON object. Nothing was run."),
+                Err(e) => return no(name, &format!("`arguments` isn't valid JSON: {e}. Nothing was run.")),
             },
-            _ => return Called::no(name, "`arguments` has to be a JSON object. Nothing was run."),
+            _ => return no(name, "`arguments` has to be a JSON object. Nothing was run."),
         };
         if input.is_some() && text("tool").is_none() {
-            return Called::no(name, "`arguments` came without `tool`. Nothing was run.");
+            return no(name, "`arguments` came without `tool`. Nothing was run.");
         }
         let server = self.named(name).or_else(|| {
             // You may have just added it.
@@ -258,14 +285,15 @@ impl Servers {
             self.named(name)
         });
         let Some(mut server) = server else {
-            let all: Vec<String> = self.names(cfg).into_iter().map(|n| n.0).collect();
-            return Called::no(name, &format!("there is no such server. There are: {}. The user can add one to {}", all.join(", "), cube_mcp::own_file().display()));
+            let all = self.names(cfg);
+            let all = if all.is_empty() { "There are none".into() } else { format!("There are: {}", all.join(", ")) };
+            return no(name, &format!("there is no such server. {all}. The user can add one in Settings › Tools."));
         };
         // Its scripts can have changed since.
         server.stamp();
         let (id, server) = (server.id(), server);
         if cfg.mcp_level(&server) == Level::Block {
-            return Called::no(&server.name, "the user blocked this server in Settings › Tools. Do not use it by other means.");
+            return no(&server.name, "the user blocked this server in Settings › Tools. Do not use it by other means.");
         }
         // What it was before, or in another project, has run its course.
         let old: Vec<Slot> = {
@@ -275,15 +303,6 @@ impl Servers {
         };
         drop(old);
         let slot = lock(&self.open).entry(id.clone()).or_default().clone();
-        // Another agent may be using it.
-        let mut client = loop {
-            match slot.try_lock() {
-                Ok(c) => break c,
-                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(TryLockError::WouldBlock) if halt() => return Called::no(&server.name, "stopped while another agent was using it. Nothing was run."),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
         let may = |grant: Grant, question: String| {
             let has = |g: &Grant| lock(&self.allowed).contains(&(id.clone(), g.clone()));
             if cfg.mcp_level(&server) != Level::Ask || has(&Grant::All) || has(&grant) {
@@ -300,38 +319,29 @@ impl Servers {
             lock(&self.allowed).insert((id.clone(), given));
             true
         };
-        // Written to its settings while it ran, or it ended.
+        let Some(mut client) = waited(&slot, halt) else { return no(&server.name, "stopped while another call was using it. Nothing was run.") };
         client.take_if(|c| !c.alive());
-        let open = || {
-            doing(format!("{} {}", if server.starts() { "starting" } else { "connecting to" }, server.name));
-            let own = folder().map_err(Fail::Gone)?;
-            let mut c = Client::open(&server, &variables(cfg), crate::tools::launched().as_deref(), &own, halt)?;
-            c.list(halt)?;
-            Ok::<_, Fail>(c)
-        };
-        let failed = |why: Fail| {
-            let needs = match &server.place {
-                Place::Known(needs) => format!("\n{needs} Tell the user what is missing."),
-                _ => crate::tools::launched().and_then(|p| server.misses(&p).map(String::from)).map_or(String::new(), |file| {
-                    format!("\nIts settings name {file}, which is in this project, but Cube starts it in a folder of its own. To start it here, the user can add \"cwd\": \"${{workspaceFolder}}\" to its settings.")
-                }),
-            };
-            Called::no(&server.name, &format!("no connection: {why}{needs}"))
-        };
+        let way = Way { server: server.clone(), id: id.clone(), env: variables(cfg), wants: self.wants.clone() };
         if client.is_none() {
             let changed = cfg.mcp_servers.iter().any(|(was, l)| *l == Level::Allow && *was != id && Server::base_of(was) == server.base());
             if !may(Grant::Start, starting(&server, changed)) {
-                return Called::declined(&format!("{} {}", if server.starts() { "Starting" } else { "Connecting to" }, server.name));
+                return Err(Box::new(Called::declined(&format!("{} {}", if server.starts() { "Starting" } else { "Connecting to" }, server.name))));
             }
-            // While you read the question, say.
-            let mut now = server.clone();
-            now.stamp();
-            if now.id() != id {
-                return Called::no(&server.name, "its scripts changed just now, so the user’s yes wasn’t for them. It was not started. Call it again to ask again.");
-            }
-            match open() {
+            doing(format!("{} {}", if server.starts() { "starting" } else { "connecting to" }, server.name));
+            let wanted = lock(&self.wants).remove(&id);
+            let opened = match wanted.map_or_else(|| way.open(halt), |c| Err(Fail::SignIn(c))) {
+                Err(Fail::SignIn(challenge)) => {
+                    if ask(ApprovalScope::McpSignIn, &signing_in(&server)) == 'n' {
+                        return Err(Box::new(Called::declined(&format!("Signing in to {}", server.name))));
+                    }
+                    doing(format!("waiting for you to sign in to {} in the browser", server.name));
+                    way.sign_in(&challenge, halt)
+                }
+                opened => opened,
+            };
+            match opened {
                 Ok(c) => *client = Some(c),
-                Err(why) => return failed(why),
+                Err(why) => return Err(Box::new(way.failed(&why))),
             }
         } else if text("tool").is_none()
             && let Some(c) = client.as_mut()
@@ -339,39 +349,131 @@ impl Servers {
         {
             // It asked for the list again: as it is now.
             *client = None;
-            return failed(why);
+            return Err(Box::new(way.failed(&why)));
         }
         let Some(c) = client.as_mut() else { unreachable!("connected above") };
         let Some(named) = text("tool") else {
-            return Called { summary: format!("{} → {} tools", server.name, c.tools().len()), text: listing(&server.name, &c.instructions, c.tools()), ..Called::default() };
+            return Err(Box::new(Called { summary: format!("{} → {} tools", server.name, c.tools().len()), text: listing(&server.name, &c.instructions, c.tools()), ..Called::default() }));
         };
+        if !c.tools().iter().any(|t| t.name == named) {
+            // Some offer more once an app is open, say.
+            let _ = c.list(halt);
+        }
         let Some(tool) = c.tools().iter().find(|t| t.name == named).cloned() else {
             let all = c.tools().iter().map(|t| &*t.name).collect::<Vec<_>>().join(", ");
-            return Called::no(&server.name, &format!("it has no tool {named}. It has: {all}"));
+            return no(&server.name, &format!("it has no tool {named}. It has: {all}"));
         };
+        // Others may use it while you read the question.
+        drop(client);
         let what = format!("{} · {}", server.name, tool.name);
         let Some(input) = input else {
-            return Called { summary: format!("{what} → read about it"), text: about(&tool), ..Called::default() };
+            return Err(Box::new(Called { summary: format!("{what} → read about it"), text: about(&tool), ..Called::default() }));
         };
         let more = Some(visible(&spelled(&input))).filter(|s| !s.is_empty());
         if !may(Grant::Tool(tool.name.clone()), format!("Let {} run {}?\n{}", server.name, one_line(&tool.name), more.as_deref().unwrap_or("Without arguments"))) {
-            return Called { more, ..Called::declined(&what) };
+            return Err(Box::new(Called { more, ..Called::declined(&what) }));
         }
+        Ok(Ready { way, slot, tool, input, what, more })
+    }
+}
+
+/// The connection of `slot`, once nobody else uses it. None: `halt` came first.
+fn waited<'a>(slot: &'a Slot, halt: &dyn Fn() -> bool) -> Option<MutexGuard<'a, Option<Client>>> {
+    loop {
+        match slot.try_lock() {
+            Ok(c) => return Some(c),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if halt() => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// How to reach a server that you allowed.
+struct Way {
+    server: Server,
+    /// Its `Server::id` when you did.
+    id: String,
+    env: Vec<(OsString, OsString)>,
+    /// `Servers::wants`.
+    wants: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Way {
+    fn open(&self, halt: &dyn Fn() -> bool) -> Result<Client, Fail> {
+        // While you read the question, say.
+        let mut now = self.server.clone();
+        now.stamp();
+        if now.id() != self.id {
+            return Err(Fail::Gone("its scripts changed just now, so the user’s yes wasn’t for them. It was not started. Call it again to ask again".into()));
+        }
+        let own = folder().map_err(Fail::Gone)?;
+        let mut c = Client::open(&self.server, &self.env, crate::tools::launched().as_deref(), &own, halt)?;
+        c.list(halt)?;
+        Ok(c)
+    }
+
+    /// Have you sign in in the browser, then connect.
+    fn sign_in(&self, challenge: &str, halt: &dyn Fn() -> bool) -> Result<Client, Fail> {
+        self.server.sign_in(challenge, halt).map_err(Fail::Gone)?;
+        self.open(halt)
+    }
+
+    fn failed(&self, why: &Fail) -> Called {
+        let hint = crate::tools::launched().and_then(|p| self.server.misses(&p).map(String::from)).map_or(String::new(), |file| {
+            format!("\nIts settings name {file}, which is in this project, but Cube starts it in a folder of its own. To start it here, the user can add \"cwd\": \"${{workspaceFolder}}\" to its settings.")
+        });
+        Called::no(&self.server.name, &format!("no connection: {why}{hint}"))
+    }
+}
+
+/// A call you allowed.
+pub(crate) struct Ready {
+    way: Way,
+    slot: Slot,
+    tool: Tool,
+    input: Value,
+    /// The server and the tool.
+    pub what: String,
+    more: Option<String>,
+}
+
+impl Ready {
+    /// Run it. `doing` hears how far it is.
+    pub(crate) fn run(self, halt: &dyn Fn() -> bool, doing: &dyn Fn(String)) -> Called {
+        let Self { way, slot, tool, input, what, more } = self;
         doing(what.clone());
-        let mut result = c.call(&tool.name, input.clone(), CALLS, halt);
-        if result == Err(Fail::Expired) {
-            // It never got the call.
-            match open() {
-                Ok(new) => result = client.insert(new).call(&tool.name, input, CALLS, halt),
-                Err(why) => {
-                    *client = None;
-                    return failed(why);
+        let Some(mut client) = waited(&slot, halt) else {
+            return Called { more, ..Called::no(&what, "stopped while another call was using the server. Nothing was run.") };
+        };
+        let far = |far: String| doing(if far.is_empty() { what.clone() } else { format!("{what} · {far}") });
+        let mut result = Err(Fail::Expired);
+        for _ in 0..2 {
+            // Another call may have ended it, or the server the session.
+            if client.as_mut().is_none_or(|c| !c.alive()) {
+                match way.open(halt) {
+                    Ok(c) => *client = Some(c),
+                    Err(why) => {
+                        *client = None;
+                        return Called { more, ..way.failed(&why) };
+                    }
                 }
             }
+            result = client.as_mut().expect("just opened").call(&tool.name, input.clone(), CALLS, halt, &far);
+            // Then it never got the call.
+            if result != Err(Fail::Expired) {
+                break;
+            }
+            *client = None;
         }
         let result = match result {
             Ok(r) => r,
             Err(Fail::Refused(_, why)) => return Called { more, ..Called::no(&what, &format!("{why}\nIt takes: {}", signature(&tool))) },
+            Err(Fail::SignIn(challenge)) => {
+                *client = None;
+                lock(&way.wants).insert(way.id, challenge);
+                return Called { more, ..Called::no(&what, "the user has to sign in for this first. Nothing was run. Repeat the same call now: Cube then asks the user to sign in, and you needn't.") };
+            }
             Err(why) => {
                 if matches!(why, Fail::Gone(_) | Fail::Expired) {
                     *client = None;
@@ -387,9 +489,88 @@ impl Servers {
             1 => ", 1 image".into(),
             n => format!(", {n} images"),
         };
-        // Not "ok": some servers, Blender's too, tell of a failure only in the text.
+        // Not "ok": some servers tell of a failure only in the text.
         let how = if bad { format!("failed: {}", first_line(&text, LINE)) } else { format!("answered{pictures}") };
         Called { summary: format!("{what} → {how}"), text: format!("{what} → {}\n{text}", if bad { "ERROR" } else { "answered" }), images, declined: false, ran: true, more }
+    }
+}
+
+/// A call that runs on a thread of its own, so that what you write meanwhile
+/// can be answered.
+pub(crate) struct Going {
+    done: Receiver<Called>,
+    cancel: Arc<AtomicBool>,
+    far: Arc<Mutex<String>>,
+}
+
+impl Going {
+    /// Start it. It stops once `halt` holds, or with `stop`.
+    pub(crate) fn start(ready: Ready, halt: impl Fn() -> bool + Send + 'static) -> Self {
+        let (tx, done) = channel();
+        let (cancel, far) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(ready.what.clone())));
+        let (cancelled, says) = (cancel.clone(), far.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ready.run(&|| cancelled.load(Ordering::SeqCst) || halt(), &|t| *lock(&says) = t));
+        });
+        Self { done, cancel, far }
+    }
+
+    /// The server, the tool and how far it is.
+    pub(crate) fn far(&self) -> String {
+        lock(&self.far).clone()
+    }
+
+    /// What came of it, if it ends within `time`. Once.
+    pub(crate) fn wait(&self, time: Duration) -> Option<Called> {
+        match self.done.recv_timeout(time) {
+            Ok(c) => Some(c),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(self.lost()),
+        }
+    }
+
+    pub(crate) fn stop(self) -> Called {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.done.recv().unwrap_or_else(|_| self.lost())
+    }
+
+    fn lost(&self) -> Called {
+        Called { ran: true, ..Called::no(&self.far(), "the call failed inside Cube: what it did is unknown.") }
+    }
+}
+
+/// Connect to `server` because you asked to, and end that again. If it wants an
+/// account, your browser opens. Returns how many tools it has.
+pub fn check(cfg: &Config, server: &Server, halt: &dyn Fn() -> bool) -> Result<usize, String> {
+    let mut server = server.clone();
+    server.stamp();
+    let way = Way { id: server.id(), env: variables(cfg), server, wants: Arc::default() };
+    let opened = match way.open(halt) {
+        Err(Fail::SignIn(challenge)) => way.sign_in(&challenge, halt),
+        opened => opened,
+    };
+    opened.map(|c| c.tools().len()).map_err(|why| way.failed(&why).text)
+}
+
+/// The servers of one task (`cube agent --mcp`), which end with it.
+pub struct ForTask {
+    cfg: Config,
+    servers: Servers,
+}
+
+impl ForTask {
+    pub fn new(cfg: Config) -> Self {
+        let servers = Servers::default();
+        servers.refresh();
+        Self { cfg, servers }
+    }
+
+    pub(crate) fn schema(&self) -> Value {
+        schema(&self.servers.names(&self.cfg), true)
+    }
+
+    pub(crate) fn call(&self, args: &Value, ask: &Ask, halt: &dyn Fn() -> bool, doing: &dyn Fn(String)) -> Called {
+        self.servers.call(&self.cfg, args, ask, halt, doing)
     }
 }
 
@@ -404,7 +585,11 @@ pub fn by_hand(cfg: &Config, server: &str, tool: Option<&str>, arguments: Option
     open.mcp_servers.clear();
     let servers = Servers::default();
     servers.refresh();
-    let mut called = servers.call(&open, &args, &|_, _| 's', &|| false, &|_| {});
+    let call = || servers.call(&open, &args, &|_, _| 's', &|| false, &|what| eprintln!("{what}…"));
+    let mut called = call();
+    if !lock(&servers.wants).is_empty() {
+        called = call();
+    }
     for (_, jpeg) in std::mem::take(&mut called.images) {
         called.text += &format!("\n[an image, {} kB]", jpeg.len() / 1000);
     }
@@ -424,6 +609,10 @@ fn starting(server: &Server, changed: bool) -> String {
         Run::Command { .. } => format!("Start the MCP server {}?\nCommand: {}{with}\nFrom: {from}{project}{changed}\nIt runs in no sandbox and can do anything you can. Its tools ask separately.", server.name, one_line(&runs)),
         Run::Url { .. } => format!("Connect to the MCP server {}?\nAddress: {}{with}\nFrom: {from}\nIt gets whatever the model sends it. Its tools ask separately.", server.name, one_line(&runs)),
     }
+}
+
+fn signing_in(server: &Server) -> String {
+    format!("Sign in to the MCP server {}?\nAddress: {}\nYour browser opens. Cube stays signed in until you sign out in Settings › Tools.", server.name, one_line(&server.shown().0))
 }
 
 fn one_line(s: &str) -> String {
@@ -573,7 +762,7 @@ impl Servers {
 #[cfg(all(test, unix))]
 pub(crate) fn clay(place: Place) -> Server {
     const SCRIPT: &str = r#"
-import sys, json
+import sys, json, time
 n = 0
 def say(**m): print(json.dumps(m), flush=True)
 for line in sys.stdin:
@@ -585,6 +774,9 @@ for line in sys.stdin:
         n += 1
         a = p["arguments"]
         if a.get("quit"): sys.exit(5)
+        if a.get("wait"):
+            say(method="notifications/progress", params={"progressToken": p["_meta"]["progressToken"], "progress": 1, "total": 2, "message": "firing"})
+            time.sleep(a["wait"])
         say(id=i, result={"content": a.get("content", [{"type": "text", "text": f"call {n}"}]), "isError": a.get("bad", False)})
 "#;
     let run = Run::Command { command: "python3".into(), args: vec!["-c".into(), SCRIPT.into()], env: Default::default(), folder: None };
@@ -643,7 +835,7 @@ mod tests {
         s.ask_again();
         assert!(call(&s, &cfg, count(), "y").0.text.ends_with("call 6"));
         // Turned off, it is gone.
-        s.configure(&cfg, &cfg);
+        s.configure(&cfg);
         assert!(lock(&s.open).is_empty());
     }
 
@@ -807,9 +999,9 @@ mod tests {
 
     #[test]
     fn the_model_hears_only_of_what_is_there() {
-        let about = |computer| schema(&[("a".into(), false), ("blender".into(), true)], computer)["function"]["description"].as_str().unwrap().to_string();
+        let about = |computer| schema(&["a".into(), "b".into()], computer)["function"]["description"].as_str().unwrap().to_string();
         assert!(about(true).contains("`computer`") && !about(false).contains("computer"));
-        assert!(about(false).contains("Set up here: a.") && about(false).contains("if the user has the app: blender."));
+        assert!(about(false).ends_with("Servers: a, b.") && schema(&[], false).to_string().contains("none so far"));
     }
 
     #[test]

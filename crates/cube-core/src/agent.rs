@@ -52,7 +52,7 @@ pub(crate) fn display_view() -> &'static str {
     }
 }
 
-pub(crate) fn system(screen: bool, shell: bool) -> String {
+pub(crate) fn system(screen: bool, shell: bool, mcp: bool) -> String {
     let view = if screen {
         format!("Work on the display shown. Clicking another app brings it forward. Keys, typing and menus go to the front app. {} \
                  Use display to view another listed monitor. It ends the batch.", display_view())
@@ -60,8 +60,8 @@ pub(crate) fn system(screen: bool, shell: bool) -> String {
         "Work in the front window.".into()
     };
     let mut on = vec!["computer", "done"];
-    let proof = if shell {
-        on.push(crate::tools::NAME);
+    on.extend([(shell, crate::tools::NAME), (mcp, crate::mcp::NAME)].iter().filter(|t| t.0).map(|t| t.1));
+    let proof = if shell || mcp {
         "For file or command results, describe the verification in summary. If you used computer or have no file or command result, cite screenshot evidence."
     } else {
         "For success, cite screenshot evidence."
@@ -239,6 +239,8 @@ pub struct Options {
     pub human_cursor: bool,
     /// The code tool (shell), if enabled with --code.
     pub code: Option<crate::tools::Tools>,
+    /// The MCP servers, if enabled with --mcp. Always-on mode has its own.
+    pub mcp: Option<crate::mcp::ForTask>,
     /// What to look at.
     pub scope: Scope,
     /// The security rules that are on, checked on every look.
@@ -2806,7 +2808,9 @@ pub fn run(goal: &str, max_turns: usize, save_dir: Option<PathBuf>, opts: Option
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let (display, shell) = (ctx.opts.scope == Scope::Displays, ctx.opts.code.is_some());
-    let (system, mut tools) = (system(display, shell), tools(display, shell));
+    let mcp = ctx.opts.mcp.as_ref().map(|m| m.schema());
+    let (system, mut tools) = (system(display, shell, mcp.is_some()), tools(display, shell || mcp.is_some()));
+    tools.as_array_mut().expect("a list of tools").extend(mcp);
     if let Some(t) = &ctx.opts.code {
         tools.as_array_mut().expect("a list of tools").push(crate::tools::schema(t.folder(), &t.workdir, &t.access, true));
         tools.as_array_mut().expect("a list of tools").extend(crate::tools::beside_shell(&t.access));
@@ -3190,6 +3194,30 @@ impl Task<'_> {
                 say!(self.ctx.console, "turn {turn}: {summary}");
                 audit(json!({"ts": now_secs(), "turn": turn, "tool": name, "args": args, "summary": summary}));
                 return self.after_shell(name, args, picture, Duration::ZERO);
+            }
+            crate::mcp::NAME if self.ctx.opts.mcp.is_some() => {
+                let console = self.ctx.console.clone();
+                let (quiet, since) = (std::cell::Cell::new(self.quiet_since), Instant::now());
+                let said = std::cell::RefCell::new(String::new());
+                let doing = |what: String| {
+                    if *said.borrow() != what {
+                        say!(console, "turn {turn}: {what}");
+                        *said.borrow_mut() = what;
+                    }
+                };
+                let mut called = self.ctx.opts.mcp.as_ref().expect("checked above").call(args, &approval(&*console, &quiet), &platform::watch::cancelled, &doing);
+                self.quiet_since = quiet.get();
+                self.went(!called.declined);
+                self.file_result |= called.ran;
+                let digest = called.digest();
+                called.note(&mut self.transcript, &self.ctx.opts.guard, self.ctx.opts.code.as_mut(), |jpeg| {
+                    self.viewed += 1;
+                    self.images.push(cube_llm::transcript::Image { number: self.viewed, jpeg });
+                    self.viewed
+                });
+                let entry = json!({"ts": now_secs(), "turn": turn, "tool": name, "args": args});
+                say!(self.ctx.console, "turn {turn}: {}", crate::ambient::mcp_log(entry, &mut called).text);
+                return self.after_shell(name, args, digest, since.elapsed());
             }
             other => {
                 self.transcript.note(format!("unknown tool {other}"));
@@ -4364,7 +4392,7 @@ pub(crate) mod tests {
     fn zoom_fixture() -> (Ctx, Frame) {
         let bounds = ax::Rect { x: -100.0, y: 40.0, w: 2880.0, h: 1554.0 };
         let frame = Frame::new(1440, 777, vec![0; 1440 * 777 * 4], bounds);
-        let opts = Options { allow_cursor: false, human_cursor: false, code: None, scope: Scope::Window, guard: Default::default() };
+        let opts = Options { allow_cursor: false, human_cursor: false, code: None, mcp: None, scope: Scope::Window, guard: Default::default() };
         let mut ctx = Ctx::bare(None, opts, false, Arc::new(Terminal { home: None }));
         (ctx.pid, ctx.win, ctx.hidden) = (1, WindowInfo { bounds, ..no_window(1) }, vec![]);
         (ctx, frame)

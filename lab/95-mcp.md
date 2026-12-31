@@ -30,7 +30,7 @@ Version 2026-07-28 dropped the handshake and sessions: each request says all the
 - `cube-mcp`: finds servers, talks to one. No async runtime.
 - `mcp`, off by default. One tool: `server` alone connects and lists, with `tool` describes, with `arguments` calls. Its schema only names the servers, so the prompt cache holds and 200 tools cost nothing until they are looked at.
 - Tools are listed as functions, `look(target?: string[], max_size?: integer = 768)`: whole descriptions up to 12 kB, then their first sentence, then names only.
-- Found in: Cube's `mcp.json`, Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI, LM Studio, then the project's files, then `KNOWN`. The first of a name counts, so a project can't replace yours.
+- Found in: Cube's `mcp.json`, Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI, LM Studio, then the project's files. The first of a name counts, so a project can't replace yours.
 - Ask, Allow or Block for each server in Settings › Tools, kept by a hash of what it runs. A changed command asks again. See Permissions.
 - YOLO mode doesn't cover servers that run a project's code: the model starts one by name and can't see the command.
 - Variables that look like keys, and Cube's own keys, aren't passed on. A server gets those its settings name.
@@ -46,6 +46,34 @@ A second look, the same day, found three holes in the first version:
 A server of yours whose settings point into the project (`${workspaceFolder}`, `${PWD}`, a relative `cwd`) counts as the project's: tied to it, and asking in YOLO mode. Block holds whatever a script becomes.
 
 Allowing the start for the session no longer allows the tools, and a tool can be allowed alone (`t`).
+
+## Any server, any use
+The first version listed ten servers for popular apps, with setup hints for each. That list is gone: MCP is a protocol, what is behind a server is the user's business, and a list ages. Instead:
+
+- **Add a server** in Settings › Tools takes what documentation gives: a URL, a command, or JSON in any of the usual forms. It goes to Cube's `mcp.json`. Nothing runs until you connect or the model uses it.
+- Enter on a server connects and says how many tools it has, or why it failed.
+- While `mcp` is off, its help names the servers found.
+- A long call goes on while you write, as a shell command does. Progress shows in the state, and each notice gives the call its full time anew. The server takes no other call meanwhile, and the model is told so instead of waiting.
+- Images are kept with the session, and the activity log says where.
+- `cube agent --mcp`.
+
+### Sign-in
+A 401 leads to the standard OAuth flow in the browser (`oauth.rs`): metadata, registration, PKCE, a redirect to a loopback port. Cube asks before the browser opens. Tokens are in `mcp-auth.json`, readable by you alone, and sent only to the URL they were made for. They are refreshed without asking. Of a call refused for want of a scope nothing ran, so the next one asks you to sign in for more. A server with an `Authorization` header in its settings never gets a sign-in.
+
+Tried from end to end against a server and sign-in service of our own, with a script for a browser: first sign-in, refresh, more scope, service gone. Not with a real account.
+
+### A model that uses it
+`muse-glimmer-1.5-30b-qengine`, local, no hint on how to use the tool beyond its description:
+
+| Task | What it did |
+|---|---|
+| Which invoice is due first (filesystem server) | Listed the tools, found the folder, read both files in one call. Right |
+| Shapes in a canvas, then press a button (Chrome server) | Page, screenshot, named both shapes and colours, clicked. Right |
+| A 14 s operation, with a question from the user after 5 s | Answered the question, then reported the end |
+| A tool under a wrong name | Looked at the list and took the right one |
+| Read two files, type the sum into a dialog (`cube agent --mcp`) | Right, screen and server in one task |
+
+It always listed the tools first, then called without asking for a tool's description: the signatures are enough.
 
 ## Results
 | Content | Becomes |
@@ -64,8 +92,5 @@ Blender 5.3.1 with mcp-for-blender 2.7.1, through `cube mcp`: a tree of 5 meshes
 
 ## Open
 - Servers run in no sandbox. Each needs other files, hosts and sockets, so one profile for all would break some.
-- `KNOWN` runs the newest version of each package. Pinned ones would be safer, but each update would need a Cube release.
-- A model using it.
-- Signing in through a browser (OAuth): GitHub, Notion, Linear and Figma's remote server want it. A key in `headers` works where the service has one.
-- A call holds up what you write until it ends; pausing stops it. Shell commands go on in the background instead.
-- `cube agent` doesn't have it.
+- A sign-in with a real account.
+- While `mcp` is off, the model doesn't know that there are servers.

@@ -60,6 +60,7 @@ Task options
   --human-cursor             The same, moving it the way a hand would
   --model ID                 Set the model ID
   --code                     Enable shell commands
+  --mcp                      Let it use your MCP servers
   --allow LIST               Grant shell permissions for this task, e.g. --allow read,network
                              Choose from write, read, network, desktop and env.
   --workdir DIR              Start shell commands in DIR, not the current directory
@@ -561,6 +562,7 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     let screen = a.flag("--screen");
     let save_dir = a.opt("--save")?.map(std::path::PathBuf::from);
     let code_on = a.flag("--code");
+    let mcp = a.flag("--mcp");
     let allow = a.opt("--allow")?;
     let workdir = a.opt("--workdir")?.map(std::path::PathBuf::from);
     let model = a.opt("--model")?;
@@ -611,7 +613,8 @@ fn agent_cmd(mut a: Args) -> Result<(), String> {
     for e in &guard.errors {
         eprintln!("Security rule not in use · {e}");
     }
-    let opts = agent::Options { allow_cursor, human_cursor, code, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
+    let mcp = mcp.then(|| cube_core::mcp::ForTask::new(cfg.clone()));
+    let opts = agent::Options { allow_cursor, human_cursor, code, mcp, scope: if screen { agent::Scope::Displays } else { agent::Scope::Window }, guard: Arc::new(guard) };
     let ended = agent::run(&goal, max_turns, save_dir, opts, cfg.client(), console.clone());
     let left = platform::session::left_running();
     if !left.is_empty() {

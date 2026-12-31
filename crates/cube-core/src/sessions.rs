@@ -130,6 +130,8 @@ pub(crate) struct State {
     /// A shell command that goes on while the model does something else: when
     /// it started, as the model knows it.
     pub job: Option<String>,
+    /// The same of calls to MCP servers: when they started, and what for.
+    pub calls: Vec<String>,
     /// When Cube closed, until the model has been told.
     pub closed: Option<u64>,
     /// What was changed, for a rewind.
@@ -791,6 +793,11 @@ impl Store {
         self.images.insert(number, jpeg);
         self.save_images();
         number
+    }
+
+    /// Where that is on disk, for the user to open. None: it isn't saved.
+    pub(crate) fn image_path(&self, n: u32) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| image_file(d, n)).filter(|p| p.is_file())
     }
 
     pub(crate) fn image(&self, n: u32) -> Option<Arc<[u8]>> {

@@ -127,7 +127,7 @@ use crate::desk::{Acting, Who};
 use crate::holds::Holds;
 use crate::mentions::Attached;
 use crate::images::{self, Pasted};
-use crate::mcp;
+use crate::mcp::{self, Going};
 use crate::secrets;
 use crate::repeats::{Circles, Repeats};
 use crate::subagent::{self, AgentLog, Hub, Where};
@@ -339,6 +339,9 @@ pub struct Shared {
     /// The shell command that goes on while Cube does what `state` says: you
     /// wrote while it ran.
     pub background: Option<String>,
+    /// The calls to MCP servers that go on in the same way: the server, the
+    /// tool and how far it is.
+    pub calls: Vec<String>,
     /// Where the next shell command starts. None while the shell is off.
     pub folder: Option<PathBuf>,
     pub action_batches: usize,
@@ -473,7 +476,7 @@ impl Shared {
         let busy = matches!(self.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Switching(_))
             || matches!(self.state, State::WaitingForApp(_) | State::Yielding(IfBusy::DropsSteps) | State::Approval | State::Question(_));
         // On the way to another session, what you send is for that one.
-        (busy || self.background.is_some() || self.agents.iter().any(|a| !a.doing.ended())) && !self.store().leaving()
+        (busy || self.background.is_some() || !self.calls.is_empty() || self.agents.iter().any(|a| !a.doing.ended())) && !self.store().leaving()
     }
 
     /// Whether an answer would reach a question. On the way to another session
@@ -797,6 +800,9 @@ pub enum ApprovalScope {
     /// One of its tools that is to run. The session's yes can be for that tool
     /// or for all of the server's, never for another server.
     McpCall,
+    /// An MCP server wants you to sign in, for which your browser opens. That
+    /// asks each time, whatever you allowed.
+    McpSignIn,
 }
 
 /// The answers to an approval: the key, and what it does.
@@ -808,8 +814,10 @@ impl ApprovalScope {
         const ONCE: [(char, &str); 2] = [CHOICES[0], CHOICES[2]];
         const START: [(char, &str); 3] = [CHOICES[0], ('s', "Allow the start all session"), CHOICES[2]];
         const CALL: [(char, &str); 4] = [CHOICES[0], ('t', "Allow this tool all session"), ('s', "Allow all its tools all session"), CHOICES[2]];
+        const BROWSER: [(char, &str); 2] = [('y', "Open the browser"), CHOICES[2]];
         match self {
             Self::Secret => &ONCE,
+            Self::McpSignIn => &BROWSER,
             Self::McpStart => &START,
             Self::McpCall => &CALL,
             _ => &CHOICES,
@@ -1319,6 +1327,10 @@ impl Parked {
             state.changes.add(Effect::Changed, Changes::NEXT);
             transcript.note_next(format!("The shell command from {at} was still running when Cube stopped. What it did is unknown: check before repeating it."));
         }
+        for call in std::mem::take(&mut state.calls) {
+            state.changes.add(Effect::Changed, Changes::NEXT);
+            transcript.note_next(format!("The MCP call from {call} was still running when Cube stopped. What it did is unknown: check before repeating it."));
+        }
         if !transcript.is_empty() || !state.earlier.is_empty() || !state.unread.is_empty() {
             state.closed.get_or_insert(last);
         }
@@ -1820,7 +1832,7 @@ fn words(call: &cube_llm::ToolCall) -> Option<String> {
 /// Auto window, and a question takes one of the character's expressions, if it has any.
 /// `work` is the shell's folder for temporary files, `access` what it may do;
 /// `servers` are those `mcp` can use.
-fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access, servers: &[(String, bool)]) -> Value {
+fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::path::Path, access: &Access, servers: &[String]) -> Value {
     let mut out: Vec<Value> = crate::config::TOOLS.iter().filter(|(name, _)| on.contains(name) && *name != subagent::TOOL).map(|&(name, _)| match name {
         "computer" => {
             let mut tool = agent::computer_tool(agent::Navigation::ambient(scope == Scope::Auto));
@@ -2213,6 +2225,8 @@ struct Engine<'a> {
     /// A command still running since you wrote during it, and when it
     /// started (clock time). One at a time.
     job: Option<(String, Job)>,
+    /// The calls to MCP servers that do so, with when they started and what for.
+    calls: Vec<(String, String, Going)>,
     /// Where shell commands were when the shell was turned off.
     folder: Option<PathBuf>,
     /// The session's folder for their temporary files.
@@ -2430,6 +2444,7 @@ fn run_engine(cfg: Config, link: &Link, start: &Start) -> Result<(), String> {
     link.shared.lock().folder = None;
     e.stop_agents(if e.stopped.is_some() { "Cube can't go on with the settings as they are" } else { "Cube quit" }, QUITTING);
     e.stop_job("Cube quit");
+    e.stop_calls();
     e.ctx.release_cursor();
     if let Some(g) = e.ctx.ghost.as_mut() {
         g.hide();
@@ -2450,7 +2465,7 @@ pub(crate) fn options(cfg: &Config, work: &std::path::Path, hub: &Arc<Hub>, agen
         let access = Access { session: access::session_of(work), ask_host: Some(hub.asks_hosts(agent)), ..cfg.access(hub.granted()) };
         crate::tools::Tools::later(work.into(), false).with(access).starting_in(crate::tools::launched())
     });
-    agent::Options { allow_cursor: cfg.allow_cursor, human_cursor: cfg.human_cursor, code, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
+    agent::Options { allow_cursor: cfg.allow_cursor, human_cursor: cfg.human_cursor, code, mcp: None, scope: cfg.scope, guard: Arc::new(crate::security::Guard::new(&cfg.rules())) }
 }
 
 /// The folder for shell commands' temporary files: the session's, or one of
@@ -2507,6 +2522,7 @@ impl<'a> Engine<'a> {
             counted: false,
             ran_at: None,
             job: None,
+            calls: vec![],
             folder: None,
             work,
             closed: None,
@@ -2540,6 +2556,7 @@ impl Engine<'_> {
             self.publish_folder();
             self.report_trouble();
             self.collect_job();
+            self.collect_calls();
             self.collect_agents();
             self.link.agents.you_are_in(self.target.as_ref().map(|(pid, _)| (*pid, self.target_win)));
             let now = Instant::now();
@@ -2733,6 +2750,9 @@ impl Engine<'_> {
         }
         if !cfg.tool_on(crate::tools::NAME) {
             self.stop_job("the user turned the shell off");
+        }
+        if !cfg.tool_on(mcp::NAME) {
+            self.stop_calls();
         }
         // The project's instructions come and go with the shell.
         if cfg.tool_on(crate::tools::NAME) != self.cfg.tool_on(crate::tools::NAME) || !cfg.same_access(&self.cfg) || cfg.rules() != self.cfg.rules() {
@@ -3049,6 +3069,7 @@ impl Engine<'_> {
     /// End what goes on in this session, and save it: what `Store::close` takes.
     fn leave_as_is(&mut self) -> (Value, sessions::State) {
         self.stop_job("the user left this session");
+        self.stop_calls();
         // What they say of it stays with them until this session is open again.
         self.stop_agents("the user left this session", LEAVING);
         self.link.agents.leave();
@@ -3090,7 +3111,7 @@ impl Engine<'_> {
         }
         transcript.load_images(|n| self.link.store(|s| s.image(n)));
         // One still at work may be changing something.
-        let working = self.job.is_some() || self.link.agents.unfinished().is_some();
+        let working = self.job.is_some() || !self.calls.is_empty() || self.link.agents.unfinished().is_some();
         let mut now = self.state();
         // The agents stay with this session, and so does what they did.
         for (_, effect) in self.link.agents.effects() {
@@ -3219,6 +3240,7 @@ impl Engine<'_> {
             folder: folder.map(|f| f.to_string_lossy().into_owned()),
             ended: self.ended.clone(),
             job: self.job.as_ref().map(|(at, _)| at.clone()),
+            calls: self.calls.iter().map(|(at, what, _)| format!("{at} ({what})")).collect(),
             closed: self.closed,
             changes: self.changes.clone(),
         }
@@ -3260,7 +3282,7 @@ impl Engine<'_> {
         }
         let due = !self.inbox.is_empty() || self.unread_result || self.follow_up || self.after_batch.is_some() || self.woke.is_some() || self.run.is_some();
         // A command, an agent or the wake goes on by itself.
-        let waits = self.job.is_some() || self.wake.is_some() || self.link.agents.unfinished().is_some();
+        let waits = self.job.is_some() || !self.calls.is_empty() || self.wake.is_some() || self.link.agents.unfinished().is_some();
         if due || waits || self.paused || self.link.pause.is_on() || self.link.wrote() {
             return;
         }
@@ -4479,6 +4501,9 @@ impl Engine<'_> {
         if let Some((at, _)) = &self.job {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
+        for (at, _, call) in &self.calls {
+            look.text.push_str(&format!(" The MCP call from {at} is still running: {}.", call.far()));
+        }
         // "Undo that" isn't about what came after it was written.
         if self.inbox.first().is_some_and(|(at, _)| *at < self.busy_until) {
             look.text.push_str(&format!(" Your last calls ended at {}. The user hadn't seen all their results in anything written before that.", clock::time_or_date(self.busy_until)));
@@ -5042,12 +5067,23 @@ impl Engine<'_> {
         let ask = link.approval(self.notify(Notice::Approval), &unanswered);
         // Pausing, quitting or leaving stops it, as it does a command.
         let halt = || link.pause.is_on() || link.abort.load(Ordering::SeqCst) || link.leaving();
-        let mut called = link.agents.mcp.call(&self.cfg, args, &ask, &halt, &|what| link.set_state(State::Running(what)));
+        // It takes one call at a time: waiting for this one would leave you waiting.
+        let busy = self.calls.iter().find(|(_, what, _)| args["server"].as_str().is_some_and(|s| what.split(" · ").next().is_some_and(|w| w.eq_ignore_ascii_case(s.trim()))));
+        let ready = match busy {
+            Some((at, _, call)) => Err(Box::new(mcp::Called::busy(at, &call.far()))),
+            None => link.agents.mcp.ready(&self.cfg, args, &ask, &halt, &|what| link.set_state(State::Running(what))),
+        };
+        let mut called = match ready.map(|r| self.run_server(r)) {
+            Ok(Some(called)) => called,
+            // You wrote: read that first.
+            Ok(None) => return audit(json!({"tool": mcp::NAME, "args": args, "summary": "still running"})),
+            Err(not_run) => *not_run,
+        };
         link.set_state(State::Thinking);
-        link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "args": args}), &mut called));
         self.did(called.ran.then_some(Effect::Changed));
         self.went(!called.declined);
         if called.declined && unanswered.get() {
+            link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "args": args}), &mut called));
             if self.sync_pause() {
                 // Pausing closed the approval: not a decline.
                 self.transcript.note(PAUSED_BEFORE);
@@ -5058,16 +5094,91 @@ impl Engine<'_> {
             return;
         }
         let digest = called.digest();
-        let (store, answered) = (self.link, &mut self.answered);
-        called.note(&mut self.transcript, &self.ctx.opts.guard, self.ctx.opts.code.as_mut(), |jpeg| {
-            let number = store.store(|s| s.add_image(jpeg));
-            answered.push(number);
-            number
-        });
+        let mut kept = vec![];
+        called.note(&mut self.transcript, &self.ctx.opts.guard, self.ctx.opts.code.as_mut(), keeps(link, &mut self.answered, &mut kept));
+        called.show(&kept);
+        link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "args": args}), &mut called));
         if !called.declined {
             self.read_result(shot, view);
         }
         self.circles(mcp::NAME, args, digest, since.elapsed());
+    }
+
+    /// Run an approved call. None: you wrote before it ended. It goes on
+    /// (`calls`) while the model reads that, as in `run_shell`.
+    fn run_server(&mut self, ready: mcp::Ready) -> Option<mcp::Called> {
+        let (at, what) = (clock(), ready.what.clone());
+        let (pause, abort) = (self.link.pause.clone(), self.link.abort.clone());
+        let call = Going::start(ready, move || pause.is_on() || abort.load(Ordering::SeqCst));
+        loop {
+            if let Some(ended) = call.wait(Duration::from_millis(50)) {
+                return Some(ended);
+            }
+            self.link.set_state(State::Running(call.far()));
+            let goes_on = self.link.leaving() || !self.more && self.link.wrote();
+            if goes_on && !self.link.pause.is_on() && !self.link.abort.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        self.link.log(Kind::Info, format!("Still running while Cube reads what you wrote: {what}"));
+        self.transcript.note(format!("Still running: the user wrote meanwhile, so read that first. {LATER}. Until then the server takes no other call of yours."));
+        self.changes.waits_in(last_look(&self.transcript));
+        self.calls.push((at, what, call));
+        self.show_calls();
+        self.follow_up = true;
+        None
+    }
+
+    /// The calls that go on and how far they are, for frontends.
+    fn show_calls(&self) {
+        let now: Vec<String> = self.calls.iter().map(|(_, _, c)| c.far()).collect();
+        let mut s = self.link.shared.lock();
+        if s.calls != now {
+            s.calls = now;
+        }
+    }
+
+    /// End the calls that go on: you leave, quit or turned the tool off.
+    fn stop_calls(&mut self) {
+        for (at, _, call) in std::mem::take(&mut self.calls) {
+            let called = call.stop();
+            self.call_ended(&at, called);
+        }
+        self.show_calls();
+    }
+
+    /// Take the results of those that ended.
+    fn collect_calls(&mut self) {
+        if self.calls.is_empty() {
+            return;
+        }
+        let (mut on, mut ended) = (vec![], vec![]);
+        for (at, what, call) in std::mem::take(&mut self.calls) {
+            match call.wait(Duration::ZERO) {
+                Some(called) => ended.push((at, called)),
+                None => on.push((at, what, call)),
+            }
+        }
+        self.calls = on;
+        self.show_calls();
+        if !ended.is_empty() {
+            ended.into_iter().for_each(|(at, called)| self.call_ended(&at, called));
+            self.look_now(self.here_key());
+        }
+    }
+
+    /// The next turn reads what came of the call from `at`, as in `job_ended`.
+    fn call_ended(&mut self, at: &str, mut called: mcp::Called) {
+        if called.ran {
+            self.changes.add(Effect::Changed, Changes::NEXT);
+        }
+        let mut kept = vec![];
+        let lines = called.lines(&self.ctx.opts.guard, self.ctx.opts.code.as_mut(), keeps(self.link, &mut self.answered, &mut kept));
+        called.show(&kept);
+        self.link.shared.lock().push_log(mcp_log(json!({"tool": mcp::NAME, "started": at}), &mut called));
+        self.transcript.note_next(format!("The MCP call from {at} has ended:\n  {}", lines.join("\n").replace('\n', "\n  ")));
+        self.unread_result = true;
+        self.save();
     }
 
     /// Run an approved command, the one from before stopped first. None: you
@@ -5648,6 +5759,20 @@ pub(crate) fn shell_log(entry: Value, summary: &str, mut ran: Option<&mut crate:
     let mut out = vec![Entry { more: command, ..Entry::new(clock(), Kind::Shell, shown) }];
     out.extend(files.into_iter().flat_map(files_log));
     out
+}
+
+/// Keep the images of a call in the session: the model sees them (`answered`),
+/// and `files` has where they are, if it is saved.
+fn keeps<'a>(link: &'a Link, answered: &'a mut Vec<u32>, files: &'a mut Vec<PathBuf>) -> impl FnMut(Arc<[u8]>) -> u32 + 'a {
+    |jpeg| {
+        let (number, file) = link.store(|s| {
+            let n = s.add_image(jpeg);
+            (n, s.image_path(n))
+        });
+        answered.push(number);
+        files.extend(file);
+        number
+    }
 }
 
 /// The same for a call to an MCP server.
@@ -7423,7 +7548,7 @@ mod tests {
     }
 
     fn schemas(on: &[&str], scope: Scope) -> Value {
-        tools(on, scope, None, "/scratch".as_ref(), &Access::default(), &[("clay".into(), false)])
+        tools(on, scope, None, "/scratch".as_ref(), &Access::default(), &["clay".into()])
     }
 
     #[test]
@@ -7555,7 +7680,7 @@ mod tests {
         assert!(e.unread_result, "it goes on at once");
         e.chat(NO_SCREEN).unwrap();
         let asked = fake.asked();
-        assert!(asked[0]["tools"].to_string().contains("Set up here: clay.") && asked[1]["tools"] == asked[0]["tools"]);
+        assert!(asked[0]["tools"].to_string().contains("Servers: clay.") && asked[1]["tools"] == asked[0]["tools"]);
         let next = asked[1].to_string();
         assert!(next.contains("call 1") && next.contains("a cup") && next.contains("Image 1") && next.contains("image_url"), "{next}");
         let shown: Vec<String> = h.shared.lock().log.iter().filter(|e| e.kind == Kind::Mcp).map(|e| e.text.clone()).collect();
@@ -7566,6 +7691,57 @@ mod tests {
         e.hear("and now?".into(), 2, vec![]);
         e.chat(NO_SCREEN).unwrap();
         assert!(!fake.asked().last().unwrap()["tools"].to_string().contains("clay"));
+    }
+
+    /// A long call shows how far it is. What you write meanwhile is read first,
+    /// and the result, with where its image is, comes by itself.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_call_goes_on_while_you_write() {
+        let count = |wait: f64| Answer::Call(mcp::NAME, json!({"server": "clay", "tool": "count", "arguments": {"wait": wait}}));
+        let fake = Fake::new(move |r| match fake::turn(r) {
+            0 => count(1.2),
+            1 => count(0.0),
+            _ => Answer::Words("Done."),
+        });
+        let (root, mut cfg) = (Temp::new("ambient-mcp-long"), fake.config("m"));
+        cfg.set_tool("computer", false);
+        cfg.set_tool(mcp::NAME, true);
+        let server = mcp::clay(mcp::OWN);
+        cfg.set_mcp_level(&server, access::Level::Allow);
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg, &link);
+        link.agents.mcp.have(vec![server]);
+        takes(&mut e, h.say("fire the cup"));
+        let you = h.clone();
+        let writes = std::thread::spawn(move || {
+            fake::until("it says how far it is", || matches!(&you.shared.lock().state, State::Running(what) if what == "clay · count · 50 % · firing"));
+            you.say("how is it going?").unwrap();
+        });
+        e.chat(NO_SCREEN).unwrap();
+        writes.join().unwrap();
+        assert!(e.calls.len() == 1 && h.shared.lock().calls == ["clay · count · 50 % · firing"]);
+        assert!(e.state().calls[0].ends_with(" (clay · count)"), "a crash leaves word of it");
+        e.handle_cmds();
+        // The same server has no time for another one, and you aren't kept waiting.
+        e.chat(NO_SCREEN).unwrap();
+        let next = fake.asked()[1].to_string();
+        assert!(next.contains("Still running: the user wrote meanwhile") && next.contains("how is it going?") && next.contains("is still running: clay · count · 50 %"), "{next}");
+        assert!(request(&e).contains("this server is still at your call from"));
+        fake::until("it ends", || {
+            e.collect_calls();
+            e.calls.is_empty()
+        });
+        assert!(h.shared.lock().calls.is_empty() && e.unread_result);
+        let r = request(&e);
+        assert!(r.contains("The MCP call from ") && r.contains(" has ended:") && r.contains("call 1"), "{r}");
+        // Leaving ends one.
+        let ready = link.agents.mcp.ready(&e.cfg, &json!({"server": "clay", "tool": "count", "arguments": {"wait": 60}}), &|_, _| 'n', &|| false, &|_| {}).unwrap_or_else(|_| panic!("allowed"));
+        e.calls.push((clock(), ready.what.clone(), Going::start(ready, || false)));
+        let since = Instant::now();
+        e.stop_calls();
+        assert!(e.calls.is_empty() && since.elapsed() < Duration::from_secs(5) && request(&e).contains("stopped. Whether it did anything is unknown"));
     }
 
     /// With `computer` off, nothing the model is sent speaks of the screen.

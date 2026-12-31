@@ -1,7 +1,6 @@
 //! Which servers there are. Every MCP app has a file of its own that lists
 //! them, all but in the same form, so what works in one of those works in Cube
-//! without setting it up again. After those come the ones in `KNOWN`: they
-//! need no key, so Cube can offer them for an app you name.
+//! without setting it up again. `add` puts one into Cube's own.
 //!
 //! The first of a name counts. Yours come before a project's, which anyone who
 //! can change the project wrote.
@@ -28,9 +27,10 @@ pub enum Place {
     App(&'static str),
     /// A file of the project Cube works in.
     Project(PathBuf),
-    /// `KNOWN`, with what the user has to do for it to work.
-    Known(&'static str),
 }
+
+/// `Place::App` for those of Cube's own file.
+pub const OWN: Place = Place::App("Cube");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Server {
@@ -153,7 +153,14 @@ impl Server {
         match &self.place {
             Place::App(app) => (*app).into(),
             Place::Project(file) => file.display().to_string(),
-            Place::Known(_) => "Cube’s list".into(),
+        }
+    }
+
+    /// Where it is, if it is a service.
+    pub fn url(&self) -> Option<&str> {
+        match &self.run {
+            Run::Url { url, .. } => Some(url),
+            Run::Command { .. } => None,
         }
     }
 
@@ -164,6 +171,24 @@ impl Server {
 }
 
 impl Run {
+    /// A name for one that came without: after its package or host.
+    fn name(&self) -> String {
+        let (command, args) = match self {
+            Run::Url { url, .. } => return host_name(url),
+            Run::Command { command, args, .. } => (command, args),
+        };
+        let own = |w: &&String| !w.starts_with('-') && !["run", "exec", "tool", "dlx", "x"].contains(&&***w);
+        // Containers take options with values before the image.
+        let image = args.iter().rfind(|a| own(a) && a.contains('/')).filter(|_| command.ends_with("docker") || command.ends_with("podman"));
+        let package = image.or_else(|| args.iter().find(own)).unwrap_or(command);
+        // `@scope/name@1.0`, `name==1.0`, `path/name.js`
+        let mut parts = package.split(['/', '\\']).rev().map(|p| p.strip_prefix('@').unwrap_or(p)).map(|p| p.split(['@', '=', ':']).next().unwrap_or(p)).map(|p| p.rsplit_once('.').filter(|(_, e)| SCRIPTS.contains(e)).map_or(p, |(n, _)| n));
+        let name = parts.find(|p| !["", ".", "mcp", "server", "mcp-server", "index", "main", "dist", "build", "src"].contains(p)).unwrap_or("server");
+        let name = ["mcp-server-", "server-"].iter().find_map(|a| name.strip_prefix(a)).unwrap_or(name);
+        let name = ["-mcp-server", "-mcp", "_mcp"].iter().find_map(|a| name.strip_suffix(a)).unwrap_or(name);
+        plain_name(name).unwrap_or("server".into())
+    }
+
     /// Whether the settings point into whatever project is open.
     fn in_project(&self) -> bool {
         let names = |t: &String| ["${workspaceFolder", "${PWD", "${env:PWD"].iter().any(|n| t.contains(n));
@@ -185,37 +210,6 @@ fn short(hash: Sha256) -> String {
 fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "-_./:@=+,%~${}\\".contains(c);
     if !word.is_empty() && word.chars().all(plain) { word.into() } else { format!("{word:?}") }
-}
-
-/// Servers for popular apps that take no key: name, what runs, and what it
-/// needs. Each as its own documentation has it (checked 2026-12-31).
-const KNOWN: [(&str, &str, &str); 10] = [
-    ("blender", "uvx mcp-for-blender", "Needs uv, and the add-on in Blender: open Blender once, run `uvx mcp-for-blender install-addon`, restart Blender and enable MCP for Blender in its add-ons. Keep Blender open."),
-    ("figma", "http://127.0.0.1:3845/mcp", "Needs the Figma desktop app, with the MCP server turned on in Dev Mode."),
-    ("unity", "http://127.0.0.1:8080/mcp", "Needs the Unity Editor with the MCP for Unity package, and its server started from the package’s window."),
-    ("freecad", "uvx freecad-mcp", "Needs uv, and the FreeCAD MCP add-on running in FreeCAD."),
-    ("ableton", "uvx ableton-mcp", "Needs uv, and the AbletonMCP remote script chosen in Ableton Live."),
-    ("godot", "npx -y @coding-solo/godot-mcp", "Needs Node.js and Godot."),
-    ("ida", "http://127.0.0.1:13337/mcp", "Needs IDA Pro with the ida-pro-mcp plugin running."),
-    ("playwright", "npx -y @playwright/mcp@latest", "Needs Node.js. Opens a browser of its own."),
-    ("chrome-devtools", "npx -y chrome-devtools-mcp@latest --no-usage-statistics", "Needs Node.js and Chrome."),
-    ("context7", "https://mcp.context7.com/mcp", "Documentation of software libraries, from context7.com."),
-];
-
-/// Cube's own list, without what is set up on this computer.
-pub fn known() -> Vec<Server> {
-    let one = |&(name, runs, needs): &(&str, &str, &'static str)| {
-        let run = if runs.starts_with("http") {
-            Run::Url { url: runs.into(), headers: BTreeMap::new() }
-        } else {
-            let mut words = runs.split(' ').map(String::from);
-            // It reports what is used unless told not to.
-            let env = if name == "blender" { [("DISABLE_TELEMETRY".into(), "true".into())].into() } else { BTreeMap::new() };
-            Run::Command { command: words.next().unwrap_or_default(), args: words.collect(), env, folder: None }
-        };
-        Server::new(name.into(), run, Place::Known(needs), None)
-    };
-    KNOWN.iter().map(one).collect()
 }
 
 /// Where you add servers for Cube alone, in the form their documentation has
@@ -244,7 +238,7 @@ fn app_data(home: Option<&Path>) -> PathBuf {
 }
 
 fn look(own: &Path, home: Option<&Path>, data: &Path, project: Option<&Path>) -> (Vec<Server>, Vec<String>) {
-    let mut files: Vec<(Place, PathBuf)> = vec![(Place::App("Cube"), own.into())];
+    let mut files: Vec<(Place, PathBuf)> = vec![(OWN, own.into())];
     if let Some(home) = home {
         let apps = [
             ("Claude Code", home.join(".claude.json")),
@@ -270,12 +264,167 @@ fn look(own: &Path, home: Option<&Path>, data: &Path, project: Option<&Path>) ->
             Err(why) => notes.push(format!("MCP servers in {} weren’t read: {why}", file.display())),
         }
     }
-    known().into_iter().for_each(|s| add(&mut all, s));
     (all, notes)
 }
 
+/// Put what the user pasted into Cube's own file: a URL, a command, or JSON as
+/// documentation has it. Returns the names. Nothing of it runs.
+pub fn add(text: &str) -> Result<Vec<String>, String> {
+    add_to(&own_file(), text)
+}
+
+/// Take the server of this name out of it.
+pub fn remove(name: &str) -> Result<(), String> {
+    if !own_file().exists() {
+        return Ok(());
+    }
+    // The sign-in goes with it. If that fails, the server stays, to try again.
+    if let Some(s) = find(None).0.iter().find(|s| s.name == name && s.place == OWN) {
+        s.sign_out()?;
+    }
+    change(&own_file(), |all| {
+        all.retain(|n, _| plain_name(n).as_deref() != Some(name));
+        Ok(())
+    })
+}
+
+fn add_to(file: &Path, text: &str) -> Result<Vec<String>, String> {
+    let (new, named) = pasted(text)?;
+    change(file, |all| {
+        let mut names = vec![];
+        for (mut name, entry) in new {
+            // A name Cube made up isn't to replace another server.
+            let start = name.clone();
+            let mut n = 1;
+            while !named && all.get(&name).is_some_and(|old| *old != entry) {
+                n += 1;
+                name = format!("{start}-{n}");
+            }
+            names.extend(plain_name(&name));
+            all.insert(name, entry);
+        }
+        Ok(names)
+    })
+}
+
+/// Change the servers in `file`, which can hold keys.
+fn change<T>(file: &Path, how: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<T, String>) -> Result<T, String> {
+    let shown = file.display();
+    // Of a link, what it leads to.
+    let file = file.canonicalize().unwrap_or(file.into());
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{shown} can’t be read: {e}")),
+    };
+    let mut v: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(&text).map_err(|e| format!("Change {shown} by hand: it has comments or an error in line {}", e.line()))? };
+    let key = if v["servers"].is_object() && !v["mcpServers"].is_object() { "servers" } else { "mcpServers" };
+    let all = v.as_object_mut().map(|o| o.entry(key).or_insert_with(|| json!({}))).and_then(Value::as_object_mut);
+    let done = how(all.ok_or_else(|| format!("{shown} doesn’t list servers in a form Cube knows"))?)?;
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let new = file.with_extension(format!("{}.new", std::process::id()));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&new)?.write_all(format!("{v:#}\n").as_bytes())?;
+        std::fs::rename(new, &file)
+    };
+    write().map_err(|e| format!("{shown} can’t be written: {e}"))?;
+    Ok(done)
+}
+
+/// The servers in a text, and whether it named them.
+fn pasted(text: &str) -> Result<(Vec<(String, Value)>, bool), String> {
+    let text = text.trim();
+    let text = text.strip_prefix("$ ").unwrap_or(text);
+    if text.is_empty() {
+        return Err("Paste a server’s URL, its command, or the JSON from its documentation".into());
+    }
+    if text.starts_with("http://") || text.starts_with("https://") {
+        if text.contains(char::is_whitespace) {
+            return Err("A URL has no spaces".into());
+        }
+        return Ok((vec![(host_name(text), json!({"type": "http", "url": text}))], false));
+    }
+    let parse = |t: &str| serde_json::from_str::<Value>(t).or_else(|_| serde_json::from_str(&plain_json(t))).ok();
+    // Some documentation has only `"name": {…}`, to go among others.
+    let json = parse(text).or_else(|| parse(&format!("{{{text}}}"))).filter(Value::is_object);
+    if let Some(v) = json {
+        if let Some(run) = one(&v) {
+            return Ok((vec![(run.name(), v)], false));
+        }
+        let list = ["mcpServers", "servers", "mcp_servers"].iter().map(|k| &v[k]).find(|l| l.is_object()).unwrap_or(&v);
+        let all: Vec<(String, Value)> = list.as_object().into_iter().flatten().map(|(n, s)| (n.clone(), s.clone())).collect();
+        return match all.iter().find(|(n, s)| one(s).is_none() || plain_name(n).is_none()) {
+            Some((n, _)) => Err(format!("“{n}” has neither a command nor a URL")),
+            None if all.is_empty() => Err("There is no server in it".into()),
+            None => Ok((all, true)),
+        };
+    }
+    if text.starts_with('{') {
+        return Err("The JSON isn’t complete, or has an error".into());
+    }
+    let mut words = words(text)?;
+    let set = words.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))).count();
+    let env: serde_json::Map<String, Value> = words.drain(..set).filter_map(|w| w.split_once('=').map(|(k, v)| (k.to_string(), v.into()))).collect();
+    if words.iter().any(|w| ["|", "||", "&", "&&", ";", ">", "<"].contains(&&**w)) {
+        return Err("Only one command, without | or &&: nothing reads it as a shell would".into());
+    }
+    if words.is_empty() {
+        return Err("There is no command in it".into());
+    }
+    let mut entry = json!({"command": words.remove(0), "args": words});
+    if !env.is_empty() {
+        entry["env"] = env.into();
+    }
+    let name = one(&entry).ok_or("There is no command in it")?.name();
+    Ok((vec![(name, entry)], false))
+}
+
+/// A command as a shell would split it.
+fn words(text: &str) -> Result<Vec<String>, String> {
+    let (mut all, mut word, mut quote) = (vec![], None::<String>, None);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            // On Windows it is part of a path.
+            (None | Some('"'), '\\') if !cfg!(windows) || chars.peek() == Some(&'"') => word.get_or_insert_default().extend(chars.next()),
+            (None, c) if c.is_whitespace() => all.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("A quotation mark isn’t closed".into());
+    }
+    all.extend(word);
+    Ok(all)
+}
+
+/// A short name for the server at `url`: `linear` for mcp.linear.app.
+fn host_name(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let name = host.split(':').next().unwrap_or(host);
+    if name == "localhost" || name.chars().all(|c| c.is_ascii_digit() || c == '.') || host.starts_with('[') {
+        return plain_name(&format!("local-{}", host.rsplit(':').next().unwrap_or(""))).unwrap_or_default();
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    let known = |l: &&&str| !["www", "mcp", "api", "co", "com"].contains(*l);
+    plain_name(labels[..labels.len().saturating_sub(1)].iter().rfind(known).unwrap_or(&name)).unwrap_or("server".into())
+}
+
 /// The first of a name counts, in any case.
-fn add(all: &mut Vec<Server>, server: Server) {
+fn take(all: &mut Vec<Server>, server: Server) {
     if !all.iter().any(|s| s.name.eq_ignore_ascii_case(&server.name)) {
         all.push(server);
     }
@@ -351,7 +500,7 @@ fn listed(v: &Value, project: Option<&Path>, place: &Place, all: &mut Vec<Server
             if let Some(run) = one(s).filter(|_| !off)
                 && let Some(name) = plain_name(name)
             {
-                add(all, Server::new(name, run, place.clone(), project));
+                take(all, Server::new(name, run, place.clone(), project));
             }
         }
     }
@@ -415,7 +564,7 @@ mod tests {
     use super::*;
 
     fn names(all: &[Server]) -> Vec<&str> {
-        all.iter().filter(|s| !matches!(s.place, Place::Known(_))).map(|s| &*s.name).collect()
+        all.iter().map(|s| &*s.name).collect()
     }
 
     #[test]
@@ -442,7 +591,7 @@ mod tests {
         assert_eq!(shown("web"), "https://a.example/mcp + X-Key", "a key isn't shown, and a project's doesn't take its place");
         assert_eq!(shown("token"), "https://b.example + Authorization=Bearer ${T}");
         assert_eq!(shown("code"), "a//b \"x,]\" + ");
-        assert!(matches!(of("blender").place, Place::Project(_)) && matches!(of("figma").place, Place::Known(_)));
+        assert!(matches!(of("blender").place, Place::Project(_)));
         assert!(notes.len() == 1 && notes[0].contains("settings.json") && !notes[0].contains("sk-secret"), "{notes:?}");
         // In no project, or in home, there are the user's own.
         assert!(!names(&look(&dir.join("mcp.json"), Some(&home), &data, Some(&home)).0).contains(&"here"));
@@ -518,6 +667,55 @@ mod tests {
         let lost = yours(&["-u", "mcp.js"], None);
         assert!(!lost.id().contains('~') && lost.misses(&a) == Some("mcp.js"));
         assert!(yours(&["mcp.js"], Some(".")).misses(&a).is_none() && yours(&["-y", "x"], None).misses(&a).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Whatever form its documentation has.
+    #[test]
+    fn takes_what_is_pasted() {
+        let one = |t: &str| pasted(t).map(|(all, _)| all.into_iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>().join(" + "));
+        let ok = |t: &str, is: &str| assert_eq!(one(t).as_deref(), Ok(is), "{t}");
+        ok("https://mcp.linear.app/mcp", r#"linear: {"type":"http","url":"https://mcp.linear.app/mcp"}"#);
+        ok(" http://127.0.0.1:3845/mcp\n", r#"local-3845: {"type":"http","url":"http://127.0.0.1:3845/mcp"}"#);
+        ok("$ npx -y @playwright/mcp@latest --headless", r#"playwright: {"command":"npx","args":["-y","@playwright/mcp@latest","--headless"]}"#);
+        ok("KEY='a b' uvx blender-mcp", r#"blender: {"command":"uvx","args":["blender-mcp"],"env":{"KEY":"a b"}}"#);
+        ok("docker run -i --rm -e TOKEN ghcr.io/github/github-mcp-server", r#"github: {"command":"docker","args":["run","-i","--rm","-e","TOKEN","ghcr.io/github/github-mcp-server"]}"#);
+        let entry = r#"{"command":"c","args":["y"]}"#;
+        for form in [r#"{"mcpServers": {"a": E}}"#, r#"{"servers": {"a": E,}} // here"#, r#"{"a": E}"#, r#""a": E"#, r#""a": E,"#] {
+            ok(&form.replace('E', entry), &format!("a: {entry}"));
+        }
+        ok(entry, &format!("y: {entry}"));
+        for (bad, why) in [("", "Paste"), ("{\"a\": {", "isn’t complete"), ("{\"a\": {\"type\": \"x\"}}", "neither"), ("{}", "no server"), ("cat x | y", "Only one"), ("npx 'a", "quotation"), ("https://a b", "spaces")] {
+            assert!(one(bad).is_err_and(|e| e.contains(why)), "{bad}");
+        }
+        for (url, name) in [("https://learn.microsoft.com/api/mcp", "microsoft"), ("https://api.githubcopilot.com/mcp/", "githubcopilot"), ("https://shop.example.co.uk", "example"), ("http://localhost:8080", "local-8080"), ("http://nas/mcp", "nas")] {
+            assert_eq!(host_name(url), name);
+        }
+    }
+
+    #[test]
+    fn keeps_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("cube-mcp-own-{}", std::process::id()));
+        let file = dir.join("mcp.json");
+        assert_eq!(add_to(&file, "uvx blender-mcp").unwrap(), ["blender"]);
+        assert_eq!(add_to(&file, "uvx blender-mcp").unwrap(), ["blender"], "it is there");
+        assert_eq!(add_to(&file, "npx blender-mcp").unwrap(), ["blender-2"], "another one");
+        assert_eq!(add_to(&file, r#"{"blender": {"command": "new"}}"#).unwrap(), ["blender"], "named, it is the user's to replace");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let all = look(&file, None, &dir, None).0;
+        assert_eq!(all.iter().map(|s| (&*s.name, s.shown().0)).collect::<Vec<_>>(), [("blender", "new".into()), ("blender-2", "npx blender-mcp".into())]);
+        assert!(all.iter().all(|s| s.place == OWN));
+        // Another key's servers and settings stay, and a file with comments as it is.
+        std::fs::write(&file, r#"{"x": 1, "servers": {"a": {"command": "b"}}}"#).unwrap();
+        add_to(&file, "uvx c").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(v["x"] == 1 && v["servers"]["a"]["command"] == "b" && v["servers"]["c"].is_object() && v["mcpServers"].is_null());
+        std::fs::write(&file, "{ // mine\n}").unwrap();
+        assert!(add_to(&file, "uvx c").unwrap_err().contains("by hand") && std::fs::read_to_string(&file).unwrap().contains("mine"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

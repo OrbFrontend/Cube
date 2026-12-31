@@ -8,14 +8,20 @@ publish.workspace = true
 # Model Context Protocol servers: which there are on this computer, and how to
 # talk to one. What Cube may do with them is up to cube-core.
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 cube-http = { path = "../cube-http" }
 cube-dirs = { path = "../cube-dirs" }
 base64 = "0.23"
 sha2 = "0.11"
+getrandom = "0.4"
 # Codex keeps its servers in config.toml.
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# To open a sign-in in the browser. The version rustls-platform-verifier uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

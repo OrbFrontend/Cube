@@ -106,35 +106,30 @@ Cube temporarily switches off supported input methods while typing. These includ
 
 ## Use apps through MCP servers
 
-Some apps can be controlled through a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, which is often faster and more exact than clicking. With one, Cube can build a scene in Blender or read a design in Figma.
+An app or online service can offer its own tools through a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server. Using them is often faster and more exact than clicking.
 
 1. Open **Settings › Tools** and turn on **mcp**. It’s off by default.
-2. Check the servers listed below it. Cube finds the ones you set up for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI and LM Studio, and those in the project you work in. It also lists servers for a few popular apps. Highlight one to see what it runs and what it needs.
-3. Ask for something, such as “Add a low-poly tree to my Blender scene.” Approve the server when Cube asks.
+2. Check the servers listed below it. Cube finds the ones you set up for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Gemini CLI and LM Studio, and those in the project you work in. To add another, choose **Add a server** and paste its URL, its command or the JSON from its documentation.
+3. Highlight a server and press **Enter** to check that it works. If it needs an account, your browser opens so you can sign in.
+4. Ask for what you want done. Approve the server when Cube asks.
 
-**For Blender**, install [uv](https://docs.astral.sh/uv/), open Blender once and run `uvx mcp-for-blender install-addon`. Restart Blender, enable **MCP for Blender** in its add-ons, and keep Blender open while Cube uses it.
-
-**A server runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In [YOLO mode](shell-access.md#run-without-limits-yolo-mode), only servers that run a project’s code still ask.
+**A server on your computer runs outside the sandbox with your permissions**, whatever **Shell access** says. Check the command before you approve it, above all one that comes from a project. In [YOLO mode](shell-access.md#run-without-limits-yolo-mode), only servers that run a project’s code still ask.
 
 | Choice for a server | What to expect |
 | --- | --- |
-| **Ask** (default) | Cube asks before it starts the server and before each call. For a call, you can allow that tool or all of the server’s tools for the session. In Blender, for example, allow `look` and keep approving each `execute_blender_code`. |
+| **Ask** (default) | Cube asks before it starts the server and before each call. For a call, you can allow that tool or all of the server’s tools for the session. |
 | **Allow** | Cube uses the server without asking. It asks again if the command, the address or a script named in the command changes. It can’t notice changes in other files that a script loads. |
 | **Block** | The model isn’t told about the server. |
 
 Your choice for a project’s server holds in that project only.
 
-Your own servers start in an empty folder, not in your project, so that a project can’t replace the program you allowed. If a server needs the project, add `"cwd": "${workspaceFolder}"` to its settings. Cube then treats it like one that comes from the project.
+You can keep writing while a server works on something long. Cube answers you and reports the result when it arrives. Pause Cube to stop the call. Open an entry in **Activity** to see what a tool was called with and where the images it returned are saved.
 
-To add a server for Cube alone, put the snippet from its documentation in `mcp.json` in Cube’s settings folder.
+### Fix a server that doesn’t work
 
-```json
-{"mcpServers": {"blender": {"command": "uvx", "args": ["mcp-for-blender"]}}}
-```
-
-`cube mcp` lists the servers and the path of that file. `cube mcp blender` connects to one and shows its tools, which is a quick way to find out why it doesn’t work.
-
-Servers that need you to sign in through a browser don’t work yet. If the service offers a key, add it under `headers`. `cube agent` doesn’t use MCP servers.
+- **See the error** — Press **Enter** on the server in **Settings › Tools**, or run `cube mcp NAME`. `cube mcp` alone lists all servers.
+- **It needs your project** — Your own servers start in an empty folder, so that a project can’t replace the program you allowed. Add `"cwd": "${workspaceFolder}"` to the server’s settings to start it in the project. Cube then treats it like one that comes from the project.
+- **It needs a key** — Add the key under `env` for a command or `headers` for a URL. Servers you add are in `mcp.json` in Cube’s settings folder.
 
 ## Follow the model’s reasoning
 

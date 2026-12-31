@@ -14,10 +14,10 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Value, json};
 
-use crate::http::Http;
+use crate::http::{Got, Http};
 use crate::pipe::Pipe;
 use crate::servers::{Run, Server, filled};
-use crate::Halt;
+use crate::{Halt, oauth};
 
 const MODERN: &str = "2026-07-28";
 /// The newest that starts with a handshake.
@@ -31,6 +31,11 @@ const OPENS: Duration = Duration::from_secs(180);
 const PROBE: Duration = Duration::from_secs(5);
 const LISTS: Duration = Duration::from_secs(30);
 const SLICE: Duration = Duration::from_millis(50);
+/// The longest a request to a URL may be open, however often the server says
+/// that it is at it.
+const LONGEST: Duration = Duration::from_secs(3600);
+/// How a server says that the user's access doesn't go that far.
+const SCOPE: &str = "insufficient_scope";
 /// Tools taken from one server.
 const MOST_TOOLS: usize = 1000;
 
@@ -47,6 +52,8 @@ pub enum Fail {
     Gone(String),
     /// It never got the request: safe to send again to a new `Client`.
     Expired,
+    /// It wants the user to sign in: what it said of how (`WWW-Authenticate`).
+    SignIn(String),
 }
 
 impl std::fmt::Display for Fail {
@@ -56,6 +63,7 @@ impl std::fmt::Display for Fail {
             Fail::Late(t) => write!(f, "no answer in {} s", t.as_secs()),
             Fail::Refused(_, why) | Fail::Gone(why) => write!(f, "{why}"),
             Fail::Expired => write!(f, "the server closed the session"),
+            Fail::SignIn(_) => write!(f, "the server wants the user to sign in"),
         }
     }
 }
@@ -87,6 +95,57 @@ pub struct Client {
     /// What the server says of how to use it.
     pub instructions: String,
     tools: Vec<Tool>,
+    /// Of a server at a URL whose settings have no key of their own.
+    account: Option<Account>,
+}
+
+/// The URL that the user's sign-in is for, and the access it gave.
+struct Account {
+    url: String,
+    token: Option<String>,
+}
+
+/// The settings' text with its variables, which are Cube's own: they may name
+/// one that is a key and that the server isn't given.
+fn fill(text: &str, project: Option<&Path>) -> Result<String, Fail> {
+    filled(text, project, &|name| std::env::var_os(name)).map_err(Fail::Gone)
+}
+
+/// `what` on a thread of its own: it can wait for a sign-in service, and has to
+/// go on to keep what that sends, but the user may stop waiting.
+fn beside<T: Send + 'static>(halt: Halt, what: impl FnOnce() -> T + Send + 'static) -> Result<T, Fail> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(what()));
+    loop {
+        match rx.recv_timeout(SLICE) {
+            Ok(v) => return Ok(v),
+            Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone("the sign-in failed inside Cube".into())),
+            Err(RecvTimeoutError::Timeout) if halt() => return Err(Fail::Halted),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// What a sign-in is kept under: the server's URL as Cube calls it.
+impl Server {
+    fn account(&self) -> Option<String> {
+        fill(self.url()?, self.project.as_deref()).ok()
+    }
+
+    /// Whether the user signed in to it.
+    pub fn signed_in(&self) -> bool {
+        self.account().is_some_and(|url| oauth::signed_in(&url))
+    }
+
+    pub fn sign_out(&self) -> Result<(), String> {
+        self.account().map_or(Ok(()), |url| oauth::forget(&url))
+    }
+
+    /// Have the user sign in, in the browser. `challenge`: of `Fail::SignIn`.
+    pub fn sign_in(&self, challenge: &str, halt: Halt) -> Result<(), String> {
+        let url = self.account().ok_or("it has no URL to sign in to")?;
+        oauth::sign_in(&url, challenge, &oauth::open_browser, halt)
+    }
 }
 
 impl Client {
@@ -96,13 +155,17 @@ impl Client {
     /// takes packages from where its `.npmrc` says: no longer what the user
     /// allowed.
     pub fn open(server: &Server, env: &[(OsString, OsString)], project: Option<&Path>, own: &Path, halt: Halt) -> Result<Self, Fail> {
-        // Of Cube's own, not of `env`: its settings may name one that is a key.
-        let fill = |text: &str| filled(text, project, &|name| std::env::var_os(name)).map_err(Fail::Gone);
+        let fill = |text: &str| fill(text, project);
         let until = Instant::now() + OPENS;
         match &server.run {
             Run::Url { url, headers } => {
+                let keyed = headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"));
                 let headers = headers.iter().map(|(k, v)| Ok((k.clone(), fill(v)?))).collect::<Result<_, Fail>>()?;
-                Self::new(Wire::Http(Http::new(fill(url)?, headers))).meet(until, halt)
+                let url = fill(url)?;
+                let of = url.clone();
+                let token = if keyed { None } else { beside(halt, move || oauth::token(&of))? };
+                let account = (!keyed).then(|| Account { token, url: url.clone() });
+                Self { account, ..Self::new(Wire::Http(Http::new(url, headers))) }.meet(until, halt)
             }
             Run::Command { command, args, env: set, folder } => {
                 let args = args.iter().map(|a| fill(a)).collect::<Result<Vec<_>, _>>()?;
@@ -138,7 +201,7 @@ impl Client {
     }
 
     fn new(wire: Wire) -> Self {
-        Self { wire, era: Era::Modern, last: 0, instructions: String::new(), tools: vec![] }
+        Self { wire, era: Era::Modern, last: 0, instructions: String::new(), tools: vec![], account: None }
     }
 
     fn number(&mut self) -> u64 {
@@ -225,7 +288,7 @@ impl Client {
         self.era = Era::Legacy(LEGACY.into(), None);
         let id = self.number();
         let left = until.saturating_duration_since(Instant::now());
-        let (result, session) = self.exchange(id, "initialize", hello_params(), left, halt)?;
+        let (result, session) = self.exchange(id, "initialize", hello_params(), left, halt, None)?;
         self.greeted(&result, session);
         Ok(())
     }
@@ -279,9 +342,12 @@ impl Client {
         Ok(&self.tools)
     }
 
-    /// Call `tool`: its result as the server sent it.
-    pub fn call(&mut self, tool: &str, args: Value, within: Duration, halt: Halt) -> Result<Value, Fail> {
-        let result = self.ask("tools/call", json!({"name": tool, "arguments": args}), within, halt)?;
+    /// Call `tool`: its result as the server sent it. `within` starts anew each
+    /// time the server says how far it is, which `far` hears.
+    pub fn call(&mut self, tool: &str, args: Value, within: Duration, halt: Halt, far: &dyn Fn(String)) -> Result<Value, Fail> {
+        let id = self.number();
+        let params = json!({"name": tool, "arguments": args, "_meta": {"progressToken": id}});
+        let (result, _) = self.exchange(id, "tools/call", params, within, halt, Some(far))?;
         if result["resultType"] == "input_required" {
             let asks = result["inputRequests"].as_object().into_iter().flatten().find_map(|(_, r)| r["params"]["message"].as_str()).unwrap_or("it doesn’t say what");
             return Err(Fail::Refused(0, format!("the server wants more from the user, which Cube can’t pass on: {asks}")));
@@ -291,13 +357,15 @@ impl Client {
 
     fn ask(&mut self, method: &str, params: Value, within: Duration, halt: Halt) -> Result<Value, Fail> {
         let id = self.number();
-        self.exchange(id, method, params, within, halt).map(|(result, _)| result)
+        self.exchange(id, method, params, within, halt, None).map(|(result, _)| result)
     }
 
     /// A message as this server takes it.
     fn message(&self, id: Option<u64>, method: &str, mut params: Value) -> Value {
         if matches!(self.era, Era::Modern) {
-            params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientInfo": me(), "io.modelcontextprotocol/clientCapabilities": {}});
+            for (key, v) in [("protocolVersion", json!(MODERN)), ("clientInfo", me()), ("clientCapabilities", json!({}))] {
+                params["_meta"][format!("io.modelcontextprotocol/{key}")] = v;
+            }
         }
         match id {
             Some(id) => json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
@@ -313,31 +381,58 @@ impl Client {
             Wire::Http(h) => {
                 // Taken in before the next request goes out, which counts on it.
                 let asked = h.post(&message, &self.headers(method, &params), None, Duration::from_secs(10));
-                let _ = asked.reply.recv();
+                while let Ok(Got::Notice(_)) = asked.got.recv() {}
             }
         }
     }
 
     /// One question and its answer, with the session a handshake began.
-    fn exchange(&mut self, id: u64, method: &str, params: Value, within: Duration, halt: Halt) -> Result<(Value, Option<String>), Fail> {
-        let until = Instant::now() + within;
+    fn exchange(&mut self, id: u64, method: &str, params: Value, within: Duration, halt: Halt, far: Option<&dyn Fn(String)>) -> Result<(Value, Option<String>), Fail> {
+        let first = self.once(id, method, params.clone(), within, halt, far);
+        // The access can have ended. It was refused, not run: safe to send again.
+        if let (Err(Fail::SignIn(why)), Some(a)) = (&first, &mut self.account)
+            && !why.contains(SCOPE)
+            && let Some(old) = a.token.clone()
+        {
+            let url = a.url.clone();
+            let Some(new) = beside(halt, move || oauth::renew(&url, &old))? else {
+                // Signing in again would need the same service.
+                return if oauth::signed_in(&a.url) { Err(Fail::Gone("the user’s access has ended, and the sign-in service doesn’t answer to renew it".into())) } else { first };
+            };
+            a.token = Some(new);
+            return self.once(id, method, params, within, halt, far);
+        }
+        first
+    }
+
+    fn once(&mut self, id: u64, method: &str, params: Value, within: Duration, halt: Halt, far: Option<&dyn Fn(String)>) -> Result<(Value, Option<String>), Fail> {
+        let mut until = Instant::now() + within;
+        let heard = |v: &Value| {
+            let far = far.filter(|_| v["method"] == "notifications/progress" && v["params"]["progressToken"] == id)?;
+            far(how_far(&v["params"]));
+            Some(Instant::now() + within)
+        };
         let message = self.message(Some(id), method, params.clone());
         if let Wire::Http(h) = &self.wire {
-            let asked = h.post(&message, &self.headers(method, &params), Some(id), within);
+            let asked = h.post(&message, &self.headers(method, &params), Some(id), if far.is_some() { LONGEST } else { within });
             let reply = loop {
-                match asked.reply.recv_timeout(SLICE) {
-                    Ok(Ok(reply)) => break reply,
-                    Ok(Err(_)) if Instant::now() >= until => return Err(Fail::Late(within)),
-                    Ok(Err(why)) => return Err(Fail::Gone(format!("the server can’t be reached: {why}"))),
+                match asked.got.recv_timeout(SLICE) {
+                    Ok(Got::Notice(v)) => until = heard(&v).unwrap_or(until),
+                    Ok(Got::Reply(Ok(reply))) => break reply,
+                    Ok(Got::Reply(Err(why))) => return Err(if Instant::now() >= until { Fail::Late(within) } else { Fail::Gone(format!("the server can’t be reached: {why}")) }),
                     Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone("the request failed inside Cube".into())),
                     Err(RecvTimeoutError::Timeout) if halt() => return Err(Fail::Halted),
+                    Err(RecvTimeoutError::Timeout) if Instant::now() >= until => return Err(Fail::Late(within)),
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             };
             return match (reply.status, reply.body) {
                 (200..300, mut body) if body["result"].is_object() => Ok((body["result"].take(), reply.session)),
                 (404, _) if matches!(self.era, Era::Legacy(_, Some(_))) => Err(Fail::Expired),
-                (401 | 403, _) => Err(Fail::Gone(format!("the server wants a sign-in or a key (HTTP {}). Cube has no sign-in for MCP servers: put a key in the server’s headers in {}", reply.status, crate::own_file().display()))),
+                (401, _) if self.account.is_some() => Err(Fail::SignIn(reply.hint)),
+                (403, _) if self.account.is_some() && reply.hint.contains(SCOPE) => Err(Fail::SignIn(reply.hint)),
+                (401, _) => Err(Fail::Gone("the server refused the key in its settings (HTTP 401)".into())),
+                (403, _) => Err(Fail::Gone(format!("the server refused this account or key (HTTP {})", reply.status))),
                 (300..=399, _) => Err(Fail::Gone(format!("the server sends Cube on to {}: use that URL", reply.hint))),
                 (_, body) if body["error"].is_object() => Err(refused(&body["error"])),
                 (500.., _) => Err(Fail::Gone(format!("the server failed (HTTP {})", reply.status))),
@@ -351,7 +446,10 @@ impl Client {
                 Ok(mut v) if v["id"] == id && v.get("method").is_none() => {
                     return if v["error"].is_object() { Err(refused(&v["error"])) } else { Ok((v["result"].take(), None)) };
                 }
-                Ok(v) => self.serve(&v),
+                Ok(v) => {
+                    until = heard(&v).unwrap_or(until);
+                    self.serve(&v);
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(Fail::Gone(pipe.end())),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -371,7 +469,8 @@ impl Client {
     }
 
     fn headers(&self, method: &str, params: &Value) -> Vec<(String, String)> {
-        let mut out = vec![];
+        let token = self.account.as_ref().and_then(|a| a.token.as_ref());
+        let mut out: Vec<(String, String)> = token.map(|t| ("Authorization".into(), format!("Bearer {t}"))).into_iter().collect();
         match &self.era {
             Era::Legacy(..) if method == "initialize" => {}
             Era::Legacy(version, session) => {
@@ -398,6 +497,16 @@ impl Client {
         }
         out
     }
+}
+
+/// A notice of progress in a few words. The server wrote them.
+fn how_far(v: &Value) -> String {
+    let part = match (v["progress"].as_f64(), v["total"].as_f64()) {
+        (Some(p), Some(all)) if all > 0.0 => format!("{:.0} %", (p / all * 100.0).clamp(0.0, 100.0)),
+        _ => String::new(),
+    };
+    let says: String = v["message"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+    [part, says].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 fn me() -> Value {
@@ -480,7 +589,7 @@ mod tests {
     /// A server written in Python, run by `python3`. `None` where there is none.
     #[cfg(unix)]
     fn python(script: &str) -> Server {
-        let run = Run::Command { command: "python3".into(), args: vec!["-c".into(), format!("import sys, json, os\ndef say(**m): print(json.dumps(m), flush=True)\n{script}")], env: [("OWN".to_string(), "yes".to_string())].into(), folder: None };
+        let run = Run::Command { command: "python3".into(), args: vec!["-c".into(), format!("import sys, json, os, time\ndef say(**m): print(json.dumps(m), flush=True)\n{script}")], env: [("OWN".to_string(), "yes".to_string())].into(), folder: None };
         Server::new("test".into(), run, Place::App("Cube"), None)
     }
 
@@ -505,6 +614,10 @@ for line in sys.stdin:
         else: say(id=i, result={"tools": [{"name": "a", "description": "A", "inputSchema": {"type": "object"}}], "nextCursor": ""})
     elif method == "tools/call":
         if p["name"] == "slow": continue
+        if p["name"] == "far":
+            for n in range(5):
+                say(method="notifications/progress", params={"progressToken": p["_meta"]["progressToken"], "progress": n, "total": 4, "message": "firing\n" if n else ""})
+                time.sleep(0.05)
         if p["name"] == "die": sys.stderr.write("out of clay\n"); sys.exit(7)
         if p["name"] == "no": say(id=i, error={"code": -32602, "message": "Unknown tool"})
         say(id=i, result={"content": [{"type": "text", "text": json.dumps([p["arguments"], os.environ.get("OWN"), os.environ.get("USER")])}]})
@@ -520,12 +633,16 @@ for line in sys.stdin:
             assert_eq!(c.instructions, "Be kind.");
             let tools = c.list(&go).unwrap();
             assert_eq!(tools.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["a", "b"], "an empty cursor isn't the end");
-            let r = c.call("a", json!({"x": 1}), LISTS, &go).unwrap();
+            let r = c.call("a", json!({"x": 1}), LISTS, &go, &|_| {}).unwrap();
             assert_eq!(r["content"][0]["text"], r#"[{"x": 1}, "yes", null]"#, "it has its own variables, and only those Cube gives it");
-            assert_eq!(c.call("no", json!({}), LISTS, &go), Err(Fail::Refused(-32602, "Unknown tool".into())));
-            assert_eq!(c.call("slow", json!({}), Duration::from_millis(100), &go), Err(Fail::Late(Duration::from_millis(100))));
-            assert_eq!(c.call("slow", json!({}), LISTS, &|| true), Err(Fail::Halted));
-            let Err(Fail::Gone(why)) = c.call("die", json!({}), LISTS, &go) else { panic!("it ended") };
+            assert_eq!(c.call("no", json!({}), LISTS, &go, &|_| {}), Err(Fail::Refused(-32602, "Unknown tool".into())));
+            assert_eq!(c.call("slow", json!({}), Duration::from_millis(100), &go, &|_| {}), Err(Fail::Late(Duration::from_millis(100))));
+            // Each word of it gives it more time.
+            let far = std::cell::RefCell::new(vec![]);
+            c.call("far", json!({}), Duration::from_millis(150), &go, &|t| far.borrow_mut().push(t)).unwrap();
+            assert_eq!(far.into_inner(), ["0 %", "25 % · firing", "50 % · firing", "75 % · firing", "100 % · firing"]);
+            assert_eq!(c.call("slow", json!({}), LISTS, &|| true, &|_| {}), Err(Fail::Halted));
+            let Err(Fail::Gone(why)) = c.call("die", json!({}), LISTS, &go, &|_| {}) else { panic!("it ended") };
             assert!(why.contains("exit status: 7") && why.contains("out of clay"), "{why}");
             assert!(!c.alive());
         }
@@ -555,7 +672,7 @@ for line in sys.stdin:
             Server::new("test".into(), Run::Command { command, args, env, folder: folder.map(String::from) }, Place::App("Cube"), Some(&project))
         };
         let mut c = Client::open(&with(None), &vars, Some(&project), &own, &|| false).unwrap();
-        let r = c.call("a", json!({}), LISTS, &|| false).unwrap();
+        let r = c.call("a", json!({}), LISTS, &|| false, &|_| {}).unwrap();
         let own = own.display();
         assert_eq!(r["content"][0]["text"], format!(r#"[{{}}, "yes", "{own}", "{own}"]"#));
         // Told to start there, it does, with all that means.
@@ -578,7 +695,7 @@ for line in sys.stdin:
 "#;
         let mut c = Client::open(&python(script), &env(), None, &std::env::temp_dir(), &|| false).unwrap();
         assert_eq!(c.instructions, "New");
-        let Err(Fail::Refused(_, why)) = c.call("a", json!({}), LISTS, &|| false) else { panic!("it wants more") };
+        let Err(Fail::Refused(_, why)) = c.call("a", json!({}), LISTS, &|| false, &|_| {}) else { panic!("it wants more") };
         assert!(why.contains("Your name?"), "{why}");
         let newer = python("for line in sys.stdin: say(id=json.loads(line)['id'], error={'code': -32022, 'message': 'no', 'data': {'supported': ['2027-01-01']}})");
         let Err(Fail::Gone(why)) = Client::open(&newer, &env(), None, &std::env::temp_dir(), &|| false) else { panic!("no version in common") };
@@ -655,7 +772,7 @@ for line in sys.stdin:
         });
         let mut c = Client::open(&server, &[], None, &std::env::temp_dir(), &go).unwrap();
         assert_eq!(c.list(&go).unwrap().len(), 1);
-        assert_eq!(c.call("a", json!({}), LISTS, &go), Err(Fail::Expired));
+        assert_eq!(c.call("a", json!({}), LISTS, &go, &|_| {}), Err(Fail::Expired));
     }
 
     #[test]
@@ -675,7 +792,7 @@ for line in sys.stdin:
         });
         let mut c = Client::open(&server, &[], None, &std::env::temp_dir(), &go).unwrap();
         assert_eq!(c.list(&go).unwrap().iter().map(|t| &*t.name).collect::<Vec<_>>(), ["a"], "one that breaks the rules is left out");
-        assert_eq!(c.call("a", json!({"r": "us-west1"}), LISTS, &go).unwrap()["seen"], true);
+        assert_eq!(c.call("a", json!({"r": "us-west1"}), LISTS, &go, &|_| {}).unwrap()["seen"], true);
     }
 
     #[test]
@@ -685,7 +802,7 @@ for line in sys.stdin:
             Err(why) => why.to_string(),
             Ok(_) => panic!("no server"),
         };
-        assert!(why(401, "www-authenticate: Bearer\r\n").contains("sign-in or a key"));
+        assert!(why(401, "www-authenticate: Bearer\r\n").contains("to sign in") && why(403, "").contains("refused this account"));
         assert!(why(307, "location: https://elsewhere.example/\r\n").contains("https://elsewhere.example/"), "the key in the headers isn't sent there");
         assert!(why(500, "").contains("HTTP 500") && why(405, "").contains("HTTP 405"));
     }

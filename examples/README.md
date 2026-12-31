@@ -65,7 +65,7 @@ On connection you receive one `status` followed by eligible entries from the las
  "model": "anthropic/claude-haiku-5.5",
  "spent_hour": 0.012, "spent_total": 0.31, "cost_unknown": false, "spent_partial": false,
  "looks": 14, "commands": 3, "action_batches": 2,
- "background": null, "agents": [], "computer": null,
+ "background": null, "calls": [], "agents": [], "computer": null,
  "approval": null,
  "said": [{"clock": "14:02:11", "text": "skip the tutorial"}], "unread": 0,
  "wake": {"at": "14:30:00", "check": "whether the download finished"},
@@ -82,6 +82,7 @@ On connection you receive one `status` followed by eligible entries from the las
 | `said`, `unread`, `wake` | User messages, number still unread and next scheduled check, if any |
 | `spent_hour`, `spent_total` | Reported spend. Check `cost_unknown` for missing costs. With `spent_partial`, the hourly figure is a lower bound. |
 | `background` | A shell command still running while Cube handles another message, or null |
+| `calls` | Calls to MCP servers still running in the same way: server, tool and progress |
 | `voice` | `hearing` is `off`, `preparing`, `listening` or `transcribing`. `speaking` indicates audible replies. |
 | `character` | Active character name or null |
 
@@ -121,7 +122,7 @@ Render the full `question` and every button in `choices` with the supplied label
 | `access` | Grant extra access or a work folder for an agent |
 | `network` | Let a running command connect to a host |
 | `secret` | Let one command use a hidden secret. No session-wide choice is available. |
-| `mcp` | Start or connect to an MCP server, or let it run one of its tools. For a tool, `t` allows it for the session and `s` allows all of that server’s tools. For a start, `s` covers only the start. |
+| `mcp` | Start or connect to an MCP server, or let it run one of its tools. For a tool, `t` allows it for the session and `s` allows all of that server’s tools. For a start, `s` covers only the start. It also asks before the browser opens to sign in. |
 
 **Allow all this session** (`s`) grants every shell permission set to **Ask** to Cube and all its agents. Blocked permissions stay blocked. [Review the full effects](../docs/shell-access.md#answer-a-request).
 

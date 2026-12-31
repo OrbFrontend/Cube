@@ -13,7 +13,7 @@
 | Give a voice instruction | [Speak to Cube](using-cube.md#speak-to-cube) |
 | Run one desktop task and exit | [Use `cube agent`](command-line.md#run-one-task) |
 | Edit files without sharing your screen | [Set up a shell-only session](shell-access.md#work-with-files-only) |
-| Control Blender, Figma or Unity without clicking | [Use apps through MCP servers](using-cube.md#use-apps-through-mcp-servers) |
+| Use an app or service through its own tools | [Use apps through MCP servers](using-cube.md#use-apps-through-mcp-servers) |
 | Split work across agents | [Use background agents](using-cube.md#use-background-agents) |
 | Review changes or retry an instruction | [Inspect file changes](using-cube.md#review-file-changes) or [rewind a session](using-cube.md#manage-sessions) |
 | Use your own interface | [Connect an app](../examples/README.md) or [run the desktop pet](../examples/pet/README.md) |

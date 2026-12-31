@@ -822,6 +822,8 @@ enum Doubt {
     DeleteRule(usize),
     /// The endpoint in use for a role.
     DeleteEndpoint(Role),
+    /// An MCP server of Cube's own list.
+    RemoveServer(String),
     DeleteSession(sessions::Listed),
     /// Open this session: what another Cube runs in it stops, and the
     /// conversation here is lost if `loses`.
@@ -975,6 +977,8 @@ struct App {
     pasted: Vec<Pasted>,
     /// What was hidden in the text you are writing.
     hidden: Vec<Hidden>,
+    /// The MCP servers you tried to connect to, by `Server::id`.
+    tried: HashMap<String, Tried>,
     /// The question `reply` was typed for.
     reply_for: Option<String>,
     /// What waits for your yes or no before it is done.
@@ -1405,17 +1409,26 @@ impl Panel {
 
     /// The help for the row it is on, for `PanelOf::Tools`.
     fn tool_help(&self, c: &Config) -> String {
-        match (TOOLS.get(self.sel), self.servers(c).get(self.sel.saturating_sub(TOOLS.len()))) {
+        match (TOOLS.get(self.sel), self.server(c)) {
+            (Some(&(cube_core::mcp::NAME, _)), _) if !c.tool_on(cube_core::mcp::NAME) && !self.servers.is_empty() => {
+                let names: Vec<&str> = self.servers.iter().map(|s| &*s.name).collect();
+                format!("{} Found on this computer: {}.", tool_help(cube_core::mcp::NAME), names.join(", "))
+            }
             (Some(t), _) => tool_help(t.0).into(),
             (None, Some(s)) => server_help(s),
-            (None, None) => String::new(),
+            (None, None) => ADD_SERVER.into(),
         }
+    }
+
+    /// The server it is on.
+    fn server(&self, c: &Config) -> Option<&Server> {
+        self.servers(c).get(self.sel.checked_sub(TOOLS.len())?)
     }
 
     fn rows(&self, c: &Config) -> usize {
         match self.of {
             PanelOf::Model(_) => Part::all().len(),
-            PanelOf::Tools => TOOLS.len() + self.servers(c).len(),
+            PanelOf::Tools => TOOLS.len() + self.servers(c).len() + usize::from(c.tool_on(cube_core::mcp::NAME)),
             PanelOf::Access => access_rows().len(),
             PanelOf::Security => BUILTIN.len() + c.security_rules.len() + 1,
         }
@@ -1461,17 +1474,26 @@ fn tool_help(name: &str) -> &'static str {
         "idle" => "Wait, keep watching the screen, and set or cancel a timer.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
         cube_core::subagent::TOOL => "Start background agents that work on tasks of their own while Cube goes on. Each makes its own model calls, so this costs more. They have a shell if it is on, and take turns on screen unless Capture scope is Active window. They use at most 80 % of the hourly budget.",
-        cube_core::mcp::NAME => "Use apps such as Blender or Figma through their MCP servers. Cube finds the servers you set up for other apps. Each asks before it starts and before each call. They run outside the sandbox.",
+        cube_core::mcp::NAME => "Use apps and services through MCP servers. Cube finds the ones you set up for other apps. Each asks before it starts and before each call. They run outside the sandbox.",
         _ => "",
     }
 }
 
-/// What an MCP server runs, where Cube found it and what it needs.
+const ADD_SERVER: &str = "Paste a server’s URL, its command, or the JSON from its documentation. Nothing runs until you connect to it or Cube uses it.";
+
+/// A try to connect to an MCP server from the settings.
+enum Tried {
+    /// It runs until its flag is set.
+    Going(mpsc::Receiver<Result<usize, String>>, Arc<AtomicBool>),
+    /// How many tools it has, or why there is no connection.
+    Done(Result<usize, String>),
+}
+
+/// What an MCP server runs, and where Cube found it.
 fn server_help(s: &Server) -> String {
     let (runs, with) = s.shown();
     let with = if with.is_empty() { String::new() } else { format!(" with {with}") };
-    let needs = if let cube_core::mcp::Place::Known(needs) = &s.place { format!(" {needs}") } else { String::new() };
-    format!("{}: {runs}{with}.{needs}", s.from())
+    format!("{}: {runs}{with}", s.from())
 }
 
 const TEMPERATURES: [Option<f64>; 5] = [None, Some(0.0), Some(0.5), Some(0.7), Some(1.0)];
@@ -1783,6 +1805,7 @@ fn ui_main(cube: Handle, voice: Voice, settings: Settings, log_path: String, off
         input |= app.tend_offer();
         input |= app.perms.tend();
         input |= app.tend_settings();
+        input |= app.tend_tried();
         if app.restart.is_some() && app.confirm.is_none() {
             break Ok(app.quit());
         }
@@ -2158,7 +2181,7 @@ impl App {
     fn new(cube: Handle, voice: Voice, settings: Settings, log_path: String) -> Self {
         let (cfg, settings_seen) = settings.now();
         let perms = Perms { key: cfg.api_key().1, reach: None, checking: None };
-        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), tall_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
+        Self { shared: cube.shared.clone(), cube, drawn: Cell::default(), voice, draft_of: String::new(), settings, settings_seen, cfg, screen: Screen::Home, perms, log_path, flash: None, input: Editor::default(), reply: Editor::default(), pasted: vec![], hidden: vec![], tried: HashMap::new(), reply_for: None, confirm: None, question_from: None, restart: None, exits: false, unsent: false, help_back: None, slash: Default::default(), finder: Finder::default(), folders: Default::default(), file_finder: Default::default(), files: Default::default(), approval: Default::default(), expanded: None, told_open: None, help: Default::default(), asked: Default::default(), list: Default::default(), about: Default::default(), setup: Default::default(), opt_list: Default::default(), now_view: Default::default(), log_view: Default::default(), tall_rows: Default::default(), hits: Default::default(), texts: Default::default(), last: Default::default(), last_asks: Default::default(), select: None, copy: None, picker: None, picker_only: false, models: Default::default(), panel: None, offer: None, update_view: Default::default() }
     }
 
     fn list_of(&self, role: Role) -> ListOf {
@@ -2296,9 +2319,28 @@ impl App {
                 }
             }
             PanelOf::Tools if sel >= TOOLS.len() => {
-                let Some(server) = p.servers(&cfg).get(sel - TOOLS.len()) else { return };
+                let Some(server) = p.server(&cfg) else {
+                    if enter {
+                        p.edit = Some(Editor::default());
+                    }
+                    return;
+                };
+                if enter {
+                    let server = server.clone();
+                    return self.try_server(&server);
+                }
+                if way == 0 {
+                    let name = server.name.clone();
+                    if server.place == cube_core::mcp::OWN {
+                        return self.ask(Doubt::RemoveServer(name));
+                    }
+                    if server.signed_in() {
+                        return self.flash = server.sign_out().map_or_else(red, |()| green(format!("Signed out of {name}")));
+                    }
+                    return self.flash = yellow(format!("{name} is set up in {}. Remove it there, or set it to Block here.", server.from()));
+                }
                 let now = cfg.mcp_set(server);
-                cfg.set_mcp_level(server, if way == 0 { Level::default() } else { step(&Level::ALL, &now, way) });
+                cfg.set_mcp_level(server, step(&Level::ALL, &now, way));
             }
             PanelOf::Tools if way == 0 => return,
             PanelOf::Tools => {
@@ -2388,10 +2430,61 @@ impl App {
                     None => cfg.security_rules.push(rule),
                 }
             }
-            PanelOf::Tools => {}
+            PanelOf::Tools => match cube_core::mcp::add(&text) {
+                Err(e) => return self.flash = red(e),
+                Ok(names) => {
+                    p.edit = None;
+                    self.reread_servers(names.first().map(String::as_str));
+                    return self.flash = green(format!("Added {}. Press Enter to connect.", names.join(", ")));
+                }
+            },
         }
         p.edit = None;
         self.commit(cfg);
+    }
+
+    /// Cube's own list changed: show it, with the server `on` selected, and
+    /// have the engine read it.
+    fn reread_servers(&mut self, on: Option<&str>) {
+        if let Some(p) = self.panel.as_mut().filter(|p| p.of == PanelOf::Tools) {
+            p.servers = cube_core::mcp::find().0;
+            if let Some(i) = p.servers.iter().position(|s| Some(&*s.name) == on) {
+                p.sel = TOOLS.len() + i;
+            }
+            p.sel = p.sel.min(p.rows(&self.cfg) - 1);
+        }
+        let _ = self.settings.send();
+    }
+
+    /// Connect to a server to see whether it works, on a thread: the first
+    /// time it may be downloaded. Again: stop that.
+    fn try_server(&mut self, server: &Server) {
+        if let Some(Tried::Going(_, stop)) = self.tried.get(&server.id()) {
+            return stop.store(true, Ordering::SeqCst);
+        }
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (cfg, one, stopped) = (self.cfg.clone(), server.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(cube_core::mcp::check(&cfg, &one, &|| stopped.load(Ordering::SeqCst)));
+        });
+        self.tried.insert(server.id(), Tried::Going(rx, stop));
+    }
+
+    /// Take in the tries that ended. True when there is something new to draw.
+    fn tend_tried(&mut self) -> bool {
+        let mut new = false;
+        for t in self.tried.values_mut() {
+            if let Tried::Going(rx, _) = t {
+                let done = match rx.try_recv() {
+                    Ok(done) => done,
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => Err("the check failed inside Cube".into()),
+                };
+                (*t, new) = (Tried::Done(done), true);
+            }
+        }
+        new
     }
 
     /// Whether what Cube shows changed since the last draw: a countdown does
@@ -2697,6 +2790,9 @@ impl App {
             Doubt::DeleteRule(_) => {
                 (vec!["Delete this security rule?".into(), "Cube no longer looks for the text it covers.".into()], vec![('y', "Delete")])
             }
+            Doubt::RemoveServer(name) => {
+                (vec![format!("Remove the MCP server {name}?"), "It is taken out of Cube’s list, with any key or sign-in saved for it.".into()], vec![('y', "Remove")])
+            }
             Doubt::DeleteEndpoint(_) => {
                 (vec!["Delete this endpoint?".into(), "The API key, model and request options saved for it are deleted too.".into()], vec![('y', "Delete")])
             }
@@ -2790,6 +2886,13 @@ impl App {
                 }
                 return false;
             }
+            (Doubt::RemoveServer(name), _) => match cube_core::mcp::remove(&name) {
+                Err(e) => self.flash = red(e),
+                Ok(()) => {
+                    self.reread_servers(None);
+                    self.flash = green(format!("Removed {name}"));
+                }
+            },
             (Doubt::DeleteRule(i), _) => {
                 let mut cfg = self.cfg.clone();
                 if i < cfg.security_rules.len() {
@@ -3736,7 +3839,10 @@ impl App {
             }
             // What it warned of stays until a key is pressed.
             Hit::Row(i) if let Some(p @ Panel { of: PanelOf::Tools, .. }) = &mut self.panel => {
-                if std::mem::replace(&mut p.sel, i) == i {
+                if p.edit.is_some() {
+                    p.edit.take_if(|_| p.sel != i);
+                    p.sel = i;
+                } else if std::mem::replace(&mut p.sel, i) == i {
                     self.panel_key(KeyEvent::from(KeyCode::Enter));
                 }
             }
@@ -3894,6 +4000,15 @@ impl App {
                     Part::Model => &[enter("list models"), CHOOSE, del("reset"), esc("back")],
                     Part::Opt(o) => &[if o.steps() { CHANGE } else { enter("edit") }, CHOOSE, del("reset"), esc("back")],
                 },
+                PanelOf::Tools if let Some(s) = p.server(&self.cfg) => {
+                    let connect = if matches!(self.tried.get(&s.id()), Some(Tried::Going(..))) { enter("stop") } else { enter("connect") };
+                    match s.place == cube_core::mcp::OWN {
+                        true => &[connect, STEP, CHOOSE, del("remove"), esc("back")],
+                        false if s.signed_in() => &[connect, STEP, CHOOSE, del("sign out"), esc("back")],
+                        false => &[connect, STEP, CHOOSE, esc("back")],
+                    }
+                }
+                PanelOf::Tools if p.sel >= TOOLS.len() => &[enter("add"), CHOOSE, esc("back")],
                 PanelOf::Tools => &[CHANGE, CHOOSE, esc("back")],
                 PanelOf::Access => match access_rows()[p.sel] {
                     AccessRow::Level(p) if access::limited(p).is_err() => &[CHOOSE, esc("back")],
@@ -4291,6 +4406,9 @@ impl App {
         if let Some(cmd) = &s.background {
             items.push(("Shell", vec![format!("Still running: {}", command_line(cmd))], Style::new()));
         }
+        if !s.calls.is_empty() {
+            items.push(("MCP", vec![format!("Still running: {}", one_line(&s.calls.join(", ")))], Style::new()));
+        }
         let working: Vec<_> = s.agents.iter().filter(|a| !a.doing.ended()).collect();
         if short && !working.is_empty() {
             let all: Vec<String> = working.iter().map(|a| format!("{} ({})", a.name, a.doing.label())).collect();
@@ -4407,7 +4525,7 @@ impl App {
                 (self.model_text(p, role, width), role.label())
             }
             PanelOf::Tools => {
-                about.show(&p.tool_help(&self.cfg));
+                about.show(&self.tools_help(p));
                 (self.tools_text(p, width), "Tools")
             }
             PanelOf::Access => {
@@ -4628,11 +4746,37 @@ impl App {
             let from = if let cube_core::mcp::Place::Project(_) = s.place { "this project".into() } else { s.from() };
             // What it is set to isn't what holds.
             let from = if self.cfg.mcp_level(s) == level { from } else { format!("{from} · YOLO mode allows it") };
+            let from = match self.tried.get(&s.id()) {
+                None => from,
+                Some(Tried::Going(..)) => format!("{from} · connecting…"),
+                Some(Tried::Done(Ok(1))) => format!("{from} · works, 1 tool"),
+                Some(Tried::Done(Ok(n))) => format!("{from} · works, {n} tools"),
+                Some(Tried::Done(Err(_))) => format!("{from} · no connection"),
+            };
             Line::from(vec![Span::raw(row_label(on, &format!("  {}", s.name), pad + 2)), Span::styled(format!("{value:<9} "), CYAN), Span::styled(from, DIM)])
         }));
+        if self.cfg.tool_on(cube_core::mcp::NAME) {
+            let on = sel == rows.len();
+            let mut spans = vec![Span::raw(row_label(on, "", 0))];
+            match &p.edit {
+                Some(ed) if on => spans.extend(cyan(ed.scrolled(width.saturating_sub(3)))),
+                _ => spans.push(Span::raw("  + Add a server")),
+            }
+            rows.push(Line::from(spans));
+        }
         let helps = servers.iter().map(server_help).collect::<Vec<_>>();
         let most = tallest(TOOLS.iter().map(|t| tool_help(t.0)).chain(helps.iter().map(|h| &**h)), width);
-        OptsText::one_line_each(rows, sel, dim_rows(&p.tool_help(&self.cfg), width), most)
+        OptsText::one_line_each(rows, sel, dim_rows(&self.tools_help(p), width), most)
+    }
+
+    /// The help for the row a panel of the tools is on, and why there is no
+    /// connection to its server.
+    fn tools_help(&self, p: &Panel) -> String {
+        let help = p.tool_help(&self.cfg);
+        match p.server(&self.cfg).and_then(|s| self.tried.get(&s.id())) {
+            Some(Tried::Done(Err(why))) => format!("{}\n{help}", why.strip_prefix("ERROR ").unwrap_or(why)),
+            _ => help,
+        }
     }
 
     /// What commands may do: a level for each privilege, then what is open besides.
@@ -4828,6 +4972,9 @@ impl App {
         says.push(if self.cfg.save_sessions { "It goes on in a new session. This one stays as it is, under Ctrl+S." } else { "It goes on in a new session. This one isn’t saved and will be lost." });
         if s.background.is_some() || matches!(s.state, State::Running(_)) {
             says.push("The shell command still running will be stopped.");
+        }
+        if !s.calls.is_empty() {
+            says.push("The MCP call still running will be stopped.");
         }
         let says = says.into_iter().flat_map(|t| dim_rows(t, width)).collect();
         let text = p.selected().map(|p| p.texts.join("\n")).unwrap_or_default();
@@ -5847,6 +5994,8 @@ mod tests {
             let done = match what {
                 Doubt::DeleteRule(_) => a.cfg.security_rules.is_empty() && a.flash.as_ref().unwrap().0 == "Deleted “Notes”",
                 Doubt::DeleteEndpoint(_) => a.cfg.added_endpoints.is_empty(),
+                // It would change your own list.
+                Doubt::RemoveServer(_) => unreachable!("not among them"),
                 // There is none by that name on disk here.
                 Doubt::DeleteSession(_) => a.flash.is_some(),
                 Doubt::OpenSession { .. } => matches!(sent, Ok(Cmd::Open(id, _)) if id == "a"),
@@ -5987,27 +6136,54 @@ mod tests {
         let (mut a, rx) = app_with(settings(Field::Tools));
         given(&mut a, |c| c.set_tool(cube_core::mcp::NAME, false));
         press(&mut a, KeyCode::Enter);
-        a.panel.as_mut().unwrap().servers = cube_core::mcp::known();
-        shows(&render(&a), &["mcp"], &["blender"]);
+        let run = |c: &str| cube_core::mcp::Run::Command { command: c.into(), args: vec!["serve".into()], env: [("TOKEN".to_string(), "secret".to_string())].into(), folder: None };
+        let server = |n: &str, place| Server::new(n.into(), run(n), place, None);
+        let list = vec![server("clay", cube_core::mcp::OWN), server("glaze", cube_core::mcp::Place::App("Cursor"))];
+        a.panel.as_mut().unwrap().servers = list.clone();
+        shows(&render(&a), &["mcp"], &["▸   clay", "Add a server"]);
         // Past the first tool, the last one is one up from it.
         press(&mut a, KeyCode::Up);
-        shows(&render(&a), &["▸ mcp", "‹ Off ›", "They run outside the sandbox."], &[]);
+        shows(&render(&a), &["▸ mcp", "‹ Off ›", "They run outside the sandbox.", "Found on this computer: clay, glaze."], &[]);
         press(&mut a, KeyCode::Right);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.tool_on(cube_core::mcp::NAME)));
         press(&mut a, KeyCode::Down);
-        let blender = a.panel.as_ref().unwrap().servers[0].id();
-        shows(&render(&a), &["▸   blender", "‹ Ask ›", "Cube’s list: uvx mcp-for-blender with DISABLE_TELEMETRY", "install-addon"], &["YOLO mode allows it"]);
+        let clay = list[0].id();
+        shows(&render(&a), &["▸   clay", "‹ Ask ›", "Cube: clay serve with TOKEN", "Enter connect", "Del remove"], &["YOLO mode allows it", "secret"]);
         press(&mut a, KeyCode::Right);
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.get(&blender) == Some(&Level::Allow)));
-        press(&mut a, KeyCode::Backspace);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.get(&clay) == Some(&Level::Allow)));
+        press(&mut a, KeyCode::Left);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.mcp_servers.is_empty()));
+        // Only Cube's own can be removed here.
+        press(&mut a, KeyCode::Delete);
+        shows(&render(&a), &["Remove the MCP server clay?"], &[]);
+        press(&mut a, KeyCode::Char('n'));
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Delete]);
+        assert!(a.confirm.is_none());
+        shows(&render(&a), &["glaze is set up in Cursor."], &["Del remove"]);
+        // What came of connecting, and why it didn't.
+        press(&mut a, KeyCode::Enter);
+        let wait = Instant::now();
+        while !a.tend_tried() && wait.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shows(&render(&a), &["Cursor · no connection", "glaze isn’t installed"], &[]);
+        a.tried.insert(clay, Tried::Done(Ok(14)));
+        shows(&render(&a), &["Cube · works, 14 tools"], &[]);
+        // What can't be a server stays to be corrected.
+        press_keys(&mut a, [KeyCode::Down, KeyCode::Enter]);
+        shows(&render(&a), &["Paste a server’s URL"], &["+ Add a server"]);
+        a.paste("{\n \"a\": {}\n}");
+        press(&mut a, KeyCode::Enter);
+        shows(&render(&a), &["“a” has neither a command nor a URL", "\"a\": {} }"], &[]);
+        press(&mut a, KeyCode::Esc);
+        shows(&render(&a), &["+ Add a server"], &[]);
         given(&mut a, |c| c.yolo = true);
         shows(&render(&a), &["YOLO mode allows it"], &[]);
         // Every row can be reached in a small window.
-        for (i, s) in cube_core::mcp::known().iter().enumerate() {
+        for (i, says) in ["▸   clay", "▸   glaze", "▸   + Add"].iter().enumerate() {
             a.panel.as_mut().unwrap().sel = TOOLS.len() + i;
             let small = sized(&a, 70, 18);
-            assert!(small.contains(&format!("▸   {}", s.name)), "{small}");
+            assert!(small.contains(says), "{small}");
         }
     }
 
@@ -6016,9 +6192,9 @@ mod tests {
     #[test]
     fn a_servers_tool_can_be_allowed_alone() {
         let (mut a, rx) = app_with(Screen::Home);
-        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::McpCall, question: "Let blender run look?\nmax_size: 512".into(), agent: None });
+        a.shared.lock().pending = Some(Approval { id: 7, scope: ambient::ApprovalScope::McpCall, question: "Let clay run look?\nmax_size: 512".into(), agent: None });
         for (width, height) in [(110, 30), (60, 16)] {
-            shows(&sized(&a, width, height), &["Let blender run look?", "Allow once", "Allow this tool all session", "Allow all its tools all session", "Decline"], &[]);
+            shows(&sized(&a, width, height), &["Let clay run look?", "Allow once", "Allow this tool all session", "Allow all its tools all session", "Decline"], &[]);
         }
         settle(&a);
         press(&mut a, KeyCode::Char('t'));

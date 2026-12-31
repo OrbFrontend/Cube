@@ -27,9 +27,16 @@ pub(crate) struct Reply {
     pub hint: String,
 }
 
+pub(crate) enum Got {
+    /// On the way, such as how far it is.
+    Notice(Value),
+    /// The end.
+    Reply(Result<Reply, String>),
+}
+
 /// Dropped, the request is given up: the server takes that as a cancellation.
 pub(crate) struct Asked {
-    pub reply: Receiver<Result<Reply, String>>,
+    pub got: Receiver<Got>,
     over: Arc<AtomicBool>,
 }
 
@@ -48,7 +55,7 @@ impl Http {
 
     /// Send `message`, whose answer has the number `id`, if one comes.
     pub fn post(&self, message: &Value, headers: &[(String, String)], id: Option<u64>, within: Duration) -> Asked {
-        let (tx, reply) = channel();
+        let (tx, got) = channel();
         let over = Arc::new(AtomicBool::new(false));
         let mut req = self.agent.post(&self.url).config().timeout_global(Some(within)).build().header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream");
         for (k, v) in self.headers.iter().chain(headers) {
@@ -56,25 +63,28 @@ impl Http {
         }
         let (body, stop) = (message.to_string(), over.clone());
         std::thread::spawn(move || {
-            let reply = req.send(body.as_bytes()).map_err(|e| e.to_string()).and_then(|resp| read(resp, id, &stop));
-            let _ = tx.send(reply);
+            let notice = |v| _ = tx.send(Got::Notice(v));
+            let reply = req.send(body.as_bytes()).map_err(|e| e.to_string()).and_then(|resp| read(resp, id, &stop, &notice));
+            let _ = tx.send(Got::Reply(reply));
         });
-        Asked { reply, over }
+        Asked { got, over }
     }
 }
 
-fn read(mut resp: ureq::http::Response<ureq::Body>, id: Option<u64>, over: &AtomicBool) -> Result<Reply, String> {
+fn read(mut resp: ureq::http::Response<ureq::Body>, id: Option<u64>, over: &AtomicBool, notice: &dyn Fn(Value)) -> Result<Reply, String> {
     let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
     let (status, session) = (resp.status().as_u16(), header("mcp-session-id"));
     let events = header("content-type").is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
-    let hint = header("location").or_else(|| header("www-authenticate")).unwrap_or_default();
+    // It can say more than one way to sign in, each in a header of its own.
+    let hint = if status < 400 { "location" } else { "www-authenticate" };
+    let hint = resp.headers().get_all(hint).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(", ");
     let reader = resp.body_mut().as_reader().take(super::LARGEST);
-    let body = if events { answer(BufReader::new(reader), id, over)? } else { serde_json::from_reader(reader).unwrap_or(Value::Null) };
+    let body = if events { answer(BufReader::new(reader), id, over, notice)? } else { serde_json::from_reader(reader).unwrap_or(Value::Null) };
     Ok(Reply { status, session, body, hint })
 }
 
-/// The answer to `id` among the events. The rest are notices of progress.
-fn answer(mut lines: impl BufRead, id: Option<u64>, over: &AtomicBool) -> Result<Value, String> {
+/// The answer to `id` among the events. The rest are notices.
+fn answer(mut lines: impl BufRead, id: Option<u64>, over: &AtomicBool, notice: &dyn Fn(Value)) -> Result<Value, String> {
     let (mut data, mut line) = (String::new(), vec![]);
     loop {
         line.clear();
@@ -91,11 +101,10 @@ fn answer(mut lines: impl BufRead, id: Option<u64>, over: &AtomicBool) -> Result
             data.push_str(more.strip_prefix(' ').unwrap_or(more));
         } else if text.is_empty() {
             // An event ends with an empty line, or with the stream.
-            if let Ok(v) = serde_json::from_str::<Value>(&data)
-                && v.get("method").is_none()
-                && (v["id"].is_null() || v["id"].as_u64() == id)
-            {
-                return Ok(v);
+            match serde_json::from_str::<Value>(&data) {
+                Ok(v) if v.get("method").is_some() => notice(v),
+                Ok(v) if v["id"].is_null() || v["id"].as_u64() == id => return Ok(v),
+                _ => {}
             }
             data.clear();
         }
@@ -111,11 +120,13 @@ mod tests {
 
     #[test]
     fn finds_the_answer_among_the_events() {
-        let read = |s: &str| answer(s.as_bytes(), Some(2), &AtomicBool::new(false));
+        let notices = std::cell::Cell::new(0);
+        let read = |s: &str| answer(s.as_bytes(), Some(2), &AtomicBool::new(false), &|_| notices.set(notices.get() + 1));
         let ok = r#"{"id":2,"result":{}}"#;
         assert_eq!(read(&format!(": hi\r\n\r\ndata: {{\"method\":\"notifications/progress\"}}\r\n\r\nevent: message\r\ndata: {{\"id\":1}}\r\n\r\ndata: {ok}\r\n\r\n")).unwrap()["id"], 2);
+        assert_eq!(notices.get(), 1);
         assert_eq!(read("data: {\"id\":2,\ndata: \"result\":1}\n").unwrap()["result"], 1, "the stream may end right after it");
         assert!(read("data: {\"id\":1}\n\n").is_err());
-        assert!(answer(ok.as_bytes(), Some(2), &AtomicBool::new(true)).is_err());
+        assert!(answer(ok.as_bytes(), Some(2), &AtomicBool::new(true), &|_| {}).is_err());
     }
 }

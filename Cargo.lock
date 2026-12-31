@@ -493,11 +493,14 @@ dependencies = [
  "base64 0.23.1",
  "cube-dirs",
  "cube-http",
+ "getrandom 0.4.4",
  "libc",
+ "serde",
  "serde_json",
  "sha2",
  "toml",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -113,7 +113,7 @@ Report results as the line `triage::tally` prints: `7/10 passed · agent error 2
 - [90-a-gui-in-the-tuis-place.md](90-a-gui-in-the-tuis-place.md): what the TUI could do and an app on the socket couldn't: going back, compacting, changed lines, agents' logs, reasoning, models. Also whose window counts as Cube's own when an app started it
 - [91-opensky-eighth-pass.md](91-opensky-eighth-pass.md): opensky since lab 86. Built: a click is skipped when a list moved another row's button under the point, errors that gateways put on the choice, the exact pixel on Windows and X11, a second look at the app in front after the input method goes off. Not tried on a desktop
 - [93-stalled-agents.md](93-stalled-agents.md): an agent that waits for another's file with `sleep`, and what would notice it: a replay over saved sessions (3 minutes finds it, 5 don't), and CPU time to tell waiting from work. Built: whoever an agent works for hears of it, nothing is stopped
-- [95-mcp.md](95-mcp.md): apps such as Blender through their MCP servers: one `mcp` tool with a schema that stays the same, servers found in other apps' settings, both forms of the protocol, what each kind of result becomes. Tried on a running Blender, not yet with a model
+- [95-mcp.md](95-mcp.md): apps and services through their MCP servers: one `mcp` tool with a schema that stays the same, servers found in other apps' settings, both forms of the protocol, what each kind of result becomes. Sign-in, long calls that go on while you write, and how a local model used it
 - `probes/`: throwaway Rust probes; nothing here is product code (`probes/xcheck/xcheck.sh`: check the workspace for another OS)
 
 Run a probe with `cargo run --manifest-path lab/probes/<name>/Cargo.toml`.
