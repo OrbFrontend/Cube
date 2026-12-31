@@ -6,7 +6,7 @@
 
 ## Pause or take over
 
-Click or press a key to interrupt desktop actions. Cube can act again once you’re idle. **To keep Cube paused, press Esc on the main screen.** Press it again to resume. An open menu or question takes **Esc** first.
+Click or press a key to interrupt desktop actions. Cube can act again once you’re idle. **To keep Cube paused, press Esc on the main screen.** Press it again to resume. An open menu or question takes **Esc** first. Sending just `stop` while Cube, a command or an agent is working also pauses. Cube reads that message once you resume.
 
 | System | Pause or resume from another app | Cancel a single `cube agent` task |
 | --- | --- | --- |

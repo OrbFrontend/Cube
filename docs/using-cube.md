@@ -70,7 +70,7 @@ A path that doesn’t exist stays ordinary text. In answers to Cube’s question
 
 ## Speak to Cube
 
-Press **Ctrl+T** and allow microphone access if prompted. The first use downloads about 250 MB for local speech recognition. Wait until Cube is listening, then speak. Pause or press **Ctrl+T** again to finish. Cube sends the transcription as a message or as the answer to an open question.
+Press **Ctrl+T** and allow microphone access if prompted. The first use downloads about 250 MB for local speech recognition. Wait until Cube is listening, then speak. Pause or press **Ctrl+T** again to finish. Cube sends the transcription as a message or as the answer to an open question. Saying just “stop” while Cube is working pauses it.
 
 Turn on **Settings › Speak replies** to hear replies and questions aloud. Cube uses the system voice by default. If you’ve configured a speech server, it receives the text to read aloud. You can [test the microphone and voice separately](command-line.md#check-voice-and-desktop-access).
 
@@ -84,7 +84,7 @@ A “look” is a screen check that sends the model a screenshot and available s
 | **Look interval while you’re busy** | 30 s | Increase it for fewer screen checks while you work. Press **←** until **When you pause** to disable periodic looks while busy. |
 | **Minimum time between looks** | 3 s | Increase it to space out routine checks. This also sets a lower bound on the busy interval. |
 
-Messages and immediate desktop requests can trigger a check sooner. Once you’re idle, Cube can look right after an action that changed the screen. A new message interrupts planned steps. A shell command already running can continue while Cube answers.
+Messages and immediate desktop requests can trigger a check sooner. Once you’re idle, Cube can look right after an action that changed the screen. A new message is queued: Cube finishes the steps it has planned, then reads it. To stop the steps, pause Cube or send just `stop`. Changed settings apply from the next step on. If a shell command is the last thing Cube planned, it keeps running while Cube answers.
 
 ### Choose how Cube uses your pointer
 

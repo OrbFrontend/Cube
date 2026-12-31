@@ -49,7 +49,7 @@ Read the command, working directory, requested access and reason. For a new file
 
 - In ongoing conversations, unanswered approvals expire after two minutes.
 - A command using a [hidden key or password](privacy.md#paste-keys-and-passwords) always needs individual approval. Only **y** and **n** are offered.
-- Cube can plan several commands or edits in a reply. They run in sequence. A failed command can be followed by another. Declining a request, pausing or sending a new message interrupts the remaining steps. Check **Activity** for skipped steps.
+- Cube can plan several commands or edits in a reply. They run in sequence. A failed command can be followed by another. Declining a request or pausing interrupts the remaining steps, and so does sending just `stop`. Cube reads any other message after them. If you change shell access or turn the shell off, that applies to the steps still to come. Check **Activity** for skipped steps.
 
 ## Set permissions and exceptions
 

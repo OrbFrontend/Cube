@@ -4,9 +4,10 @@
 //! They run in the order written, one after the other, as the shell keeps its
 //! folder from one to the next. One that fails doesn't keep the rest from
 //! running. They don't once you decline one, or one has a result to read first
-//! (an answer, the screen), nor when you pause or write meanwhile. A call has to
-//! say that the next one may run (`went`): `rest` holds why it doesn't until then. Each that doesn't run hears why, as
-//! providers want a result for every call.
+//! (an answer, the screen), nor when you pause meanwhile, or an agent gets a
+//! message. What you write to Cube is read after them. A call has to say that
+//! the next one may run (`went`): `rest` holds why it doesn't until then. Each
+//! that doesn't run hears why, as providers want a result for every call.
 
 use cube_llm::{Broken, ToolCall};
 

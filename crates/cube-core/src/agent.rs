@@ -3741,8 +3741,7 @@ pub(crate) enum OnInput<'a> {
     Ask,
     /// Always-on mode: any click, key, Esc or pausing (the gesture, or Esc
     /// in Cube: `paused` is set) drops the rest of the batch.
-    /// So does what `also` finds, such as a message the user writes or says:
-    /// the plan is from before it.
+    /// So does what `also` finds, such as that the user went to another session.
     Abort { paused: &'a std::sync::atomic::AtomicBool, also: &'a dyn Fn() -> Option<Interruption> },
 }
 
@@ -3764,8 +3763,8 @@ pub(crate) enum Interruption {
     Paused,
     Mouse,
     Keyboard,
-    /// The user wrote to Cube.
-    Message,
+    /// The user went to another session.
+    Closed,
     /// The background agent whose batch it was is to stop.
     Stopped,
     /// The screen locked or went to sleep: input can't reach apps then.
@@ -3780,7 +3779,7 @@ impl std::fmt::Display for Interruption {
             Self::Mouse if cfg!(target_os = "linux") => "Mouse or keyboard input detected",
             Self::Mouse => "Mouse click detected",
             Self::Keyboard => "Key press detected",
-            Self::Message => "New message from the user",
+            Self::Closed => "The user closed this session",
             Self::Stopped => "This agent was stopped",
             Self::ScreenLocked => "Screen locked or asleep",
         })

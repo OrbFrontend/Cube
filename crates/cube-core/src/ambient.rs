@@ -28,7 +28,8 @@
 //!   the tool on, a chat runs them as a look does, and another chat reads
 //!   what they gave. A wake that comes due is a chat there too.
 //! - **Pause** (only you, until you resume): Esc in the TUI, a double tap
-//!   of right Option anywhere, or Esc *while Cube is acting* (any other Esc
+//!   of right Option anywhere, a message that is only "stop" while anything
+//!   is at work, or Esc *while Cube is acting* (any other Esc
 //!   belongs to your app). Nothing is captured or sent while paused; Cube
 //!   only keeps noting which app and window you're in, for a run.
 //!
@@ -54,9 +55,13 @@
 //! what it calls for runs, and after that. A call Cube stopped during is
 //! never run again: the model hears that what it did is unknown.
 //!
-//! What the model decided before it read your message doesn't run: a call is
-//! held back, a batch stops before its next step. A shell command that is
-//! running goes on (`Engine::job`) while the model answers you (lab 70).
+//! What you write waits its turn: all calls of the reply at hand run first,
+//! steps on screen included, and the next turn reads it with what came of
+//! them. To stop them, pause. New settings count from the next call on. Some things don't keep it waiting (lab 70): a
+//! question of the model's isn't put to you, as you may have answered it
+//! just now. A chat doesn't take the screen, as your message would give it
+//! back. And a shell command with no call after it goes on by itself
+//! (`Engine::job`) while the model answers you.
 //!
 //! To have something done now rather than answered, you *run* it
 //! (`Handle::run`, Ctrl+R in the TUI): Cube skips the chat, brings back the
@@ -457,6 +462,16 @@ impl Shared {
         self.next_approval();
     }
 
+    /// Whether anything goes on that you can stop: a message would wait for it,
+    /// or it goes on beside that (a command, an agent). Not a watch: Cube is
+    /// free then, and the model reads you at once.
+    fn at_work(&self) -> bool {
+        let busy = matches!(self.state, State::Looking(_) | State::Thinking | State::Acting | State::Running(_) | State::Switching(_))
+            || matches!(self.state, State::WaitingForApp(_) | State::Yielding(IfBusy::DropsSteps) | State::Approval | State::Question(_));
+        // On the way to another session, what you send is for that one.
+        (busy || self.background.is_some() || self.agents.iter().any(|a| !a.doing.ended())) && !self.store().leaving()
+    }
+
     /// Whether an answer would reach a question. On the way to another session
     /// it wouldn't: what you send then is for that one.
     fn question_open(&self) -> bool {
@@ -700,6 +715,15 @@ impl Pause {
         self.flips.fetch_add(1, Ordering::SeqCst);
         on
     }
+}
+
+/// How "stop" paused Cube.
+const SAID_STOP: &str = "you said “stop”";
+
+/// Whether `text` says to stop and nothing else, as typed or as speech
+/// recognition writes it.
+fn only_stop(text: &str) -> bool {
+    text.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("stop")
 }
 
 /// Turn the pause gesture into the switch, for as long as it is in use.
@@ -997,7 +1021,12 @@ impl Handle {
     }
 
     /// Log what you sent and show it as sent, stamped with now, which it returns.
+    /// Only "stop" pauses what is at work first, as it would wait for just
+    /// that. The model reads it once you resume.
     fn show_sent(&self, text: &str) -> Instant {
+        if only_stop(text) && self.shared.lock().at_work() {
+            self.pause.set(true, SAID_STOP);
+        }
         self.agents.you_wrote();
         let at = Instant::now();
         let e = Entry::new(clock_at(at), Kind::User, text);
@@ -1608,12 +1637,12 @@ impl Link {
     }
 
     /// You wrote something the engine hasn't taken in, or asked for another
-    /// session: what the model decided is from before it.
+    /// session.
     fn wrote(&self) -> bool {
         !self.shared.lock().sent.is_empty() || self.leaving()
     }
 
-    /// You asked for another session.
+    /// You asked for another session: nothing more runs in this one.
     fn leaving(&self) -> bool {
         self.store(|s| s.leaving())
     }
@@ -2146,6 +2175,11 @@ struct Engine<'a> {
     unread_result: bool,
     /// Whether the next call of the same reply runs (`calls`).
     rest: calls::Rest,
+    /// The reply has calls to run after the one running now.
+    more: bool,
+    /// When the last call that ran was over (ms since 1970): what you wrote
+    /// before that, you wrote without its result.
+    busy_until: u64,
     /// A refused call of this reply is in `refused` already.
     counted: bool,
     /// What the model saw when it ran that command: while the view stays
@@ -2443,6 +2477,8 @@ impl<'a> Engine<'a> {
             failed_looks: 0,
             unread_result: false,
             rest: Ok(()),
+            more: false,
+            busy_until: 0,
             counted: false,
             ran_at: None,
             job: None,
@@ -2574,6 +2610,22 @@ impl Engine<'_> {
                 }
             }
         }
+    }
+
+    /// Take in new settings, or that you quit. All else you sent stays queued,
+    /// in order: `hear` would take the screen from the steps about to run.
+    fn take_settings(&mut self) {
+        let mut later = vec![];
+        while !self.quit
+            && let Some(c) = self.link.next_cmd()
+        {
+            match c {
+                Cmd::Quit => self.quit = true,
+                Cmd::Config(cfg) => self.apply(*cfg),
+                c => later.push(c),
+            }
+        }
+        self.link.deferred.lock().unwrap().splice(0..0, later);
     }
 
     /// Move to `folder` (`Handle::work_in`). The project's instructions are
@@ -3077,6 +3129,7 @@ impl Engine<'_> {
         self.follow_up = false;
         self.failed_looks = 0;
         self.unread_result = false;
+        self.busy_until = 0;
         self.ran_at = None;
         self.set_sight(Sight::Off);
         self.dead.clear();
@@ -4400,6 +4453,10 @@ impl Engine<'_> {
         if let Some((at, _)) = &self.job {
             look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
         }
+        // "Undo that" isn't about what came after it was written.
+        if self.inbox.first().is_some_and(|(at, _)| *at < self.busy_until) {
+            look.text.push_str(&format!(" Your last calls ended at {}. The user hadn't seen all their results in anything written before that.", clock::time_or_date(self.busy_until)));
+        }
         let on = self.tools_on();
         if on.contains(&subagent::TOOL) {
             look.text.push_str(&self.link.agents.roster(None));
@@ -4557,7 +4614,14 @@ impl Engine<'_> {
             if i > 0 {
                 self.transcript.next_call();
             }
-            let stop = if i > 0 { self.held_back(name, flips) } else { None };
+            // What you turned off or closed counts from here on.
+            let scope = self.cfg.scope;
+            self.take_settings();
+            if self.cfg.scope != scope {
+                // Steps on screen are for a view it no longer has.
+                shot = None;
+            }
+            let stop = if i > 0 || self.quit { self.held_back(name, flips) } else { None };
             match (stop, plan[i].as_ref()) {
                 (Some(why), _) | (None, Some(&calls::Not::Fits(why))) => {
                     self.transcript.note(why);
@@ -4583,6 +4647,8 @@ impl Engine<'_> {
                         self.save();
                     }
                     self.rest = Err(calls::AFTER);
+                    // A question doesn't come once you wrote.
+                    self.more = call.calls().zip(&plan).skip(i + 1).any(|((name, _), not)| not.is_none() && name != "ask");
                     self.run_call(name, args, &mut shot, view, started, &took)?;
                 }
             }
@@ -4600,15 +4666,16 @@ impl Engine<'_> {
     /// switch as it was when the model was asked. Resumed since, it was still
     /// asked for before you paused.
     fn held_back(&mut self, name: &str, flips: u64) -> Option<&'static str> {
-        if self.link.abort.load(Ordering::SeqCst) || self.link.leaving() || self.link.wanted() {
+        if self.stopped.is_some() {
+            return Some(CANT_GO_ON);
+        }
+        if self.quit || self.link.abort.load(Ordering::SeqCst) || self.link.leaving() || self.link.wanted() {
+            // Should Cube stay in this session after all, it goes on.
+            self.unread_result = true;
             return Some(CLOSED_BEFORE);
         }
         if self.sync_pause() || self.link.pause.flips.load(Ordering::SeqCst) != flips {
             return Some(paused_before(name));
-        }
-        if self.link.wrote() {
-            self.follow_up = true;
-            return Some(WROTE_BEFORE);
         }
         self.rest.err()
     }
@@ -4666,8 +4733,17 @@ impl Engine<'_> {
             self.unread_result = self.sight == Sight::Off || crate::tools::with_shell(name) || subagent::ours(name);
             return Ok(());
         }
-        // You wrote while the model thought: its answer is from before that.
-        if acts && self.link.wrote() {
+        // The log may be the other session's already. If that can't be opened,
+        // Cube stays in this one and goes on.
+        if acts && self.link.leaving() {
+            audit(json!({"turn": turn, "skipped": format!("{name} (the session was closed)")}));
+            self.transcript.note(CLOSED_BEFORE);
+            self.unread_result = true;
+            return Ok(());
+        }
+        // What you wrote may answer the question, and would wait until you do.
+        // And it gives back the screen, which is all a chat's call would get.
+        if (name == "ask" || name == "computer" && shot.is_none()) && self.link.wrote() {
             self.follow_up = true;
             return self.skip(format!("Held back the model’s {name} call (you wrote meanwhile)"), WROTE_BEFORE);
         }
@@ -4776,6 +4852,9 @@ impl Engine<'_> {
                 self.link.log(Kind::Error, format!("model called unknown tool {other}"));
                 self.transcript.note(format!("unknown tool {other}"));
             }
+        }
+        if acts {
+            self.busy_until = now_ms();
         }
         Ok(())
     }
@@ -4931,6 +5010,8 @@ impl Engine<'_> {
 
     /// Run an approved command, the one from before stopped first. None: you
     /// wrote before it ended. It goes on (`job`) while the model reads that.
+    /// Not with more calls to run after it: they, and what you wrote, wait
+    /// for its end.
     fn run_shell(&mut self, ready: crate::tools::Ready) -> Option<(String, crate::tools::Ran)> {
         // It can take minutes: shown as work, not as a look.
         self.link.set_state(State::Running(ready.shown()));
@@ -4947,7 +5028,8 @@ impl Engine<'_> {
                 return Some(ended);
             }
             // Paused or quitting, it ends by itself, at once.
-            if self.link.wrote() && !self.link.pause.is_on() && !self.link.abort.load(Ordering::SeqCst) {
+            let goes_on = self.link.leaving() || !self.more && self.link.wrote();
+            if goes_on && !self.link.pause.is_on() && !self.link.abort.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -5352,10 +5434,10 @@ impl Engine<'_> {
         self.link.agents.main_acts(args["note"].as_str().unwrap_or(""));
         // Another Cube's clicks would land among these. First, as they count
         // as yours in the wait for a quiet moment.
-        let acting = Acting::take(&Who::Main, args["note"].as_str().unwrap_or(""), || !self.link.pause.is_on() && !self.link.wrote() && !self.link.abort.load(Ordering::SeqCst));
+        let acting = Acting::take(&Who::Main, args["note"].as_str().unwrap_or(""), || !self.link.pause.is_on() && !self.link.leaving() && !self.link.abort.load(Ordering::SeqCst));
         if let Err(who) = &acting
             && !self.link.pause.is_on()
-            && !self.link.wrote()
+            && !self.link.leaving()
         {
             self.relook_view(view);
             return self.skip(format!("Skipped {steps} ({who})"), format!("Not done: {who}. Look again."));
@@ -5363,7 +5445,8 @@ impl Engine<'_> {
         match self.wait_for_quiet(Duration::from_secs(10)) {
             Ok(()) => {}
             Err(None) => {
-                self.transcript.note(PAUSED_ACTING);
+                self.transcript.note(if self.link.pause.is_on() { PAUSED_ACTING } else if self.stopped.is_some() { CANT_GO_ON } else { CLOSED_BEFORE });
+                self.relook_view(view);
                 return Ok(());
             }
             Err(Some(why)) => {
@@ -5371,11 +5454,6 @@ impl Engine<'_> {
                 self.relook_view(view);
                 return self.skip(format!("Skipped {steps} ({why})"), format!("Not done: {why}. Look again."));
             }
-        }
-        // You wrote while the plan was made or waited: it is from before that.
-        if !self.inbox.is_empty() {
-            self.follow_up = true;
-            return self.skip(format!("Skipped {steps} (you wrote meanwhile)"), WROTE_BEFORE);
         }
         // Re-check holds and the window before spending another capture.
         let planned_view = seen_view(&self.ctx);
@@ -5409,7 +5487,7 @@ impl Engine<'_> {
         let front_pid = self.ctx.pid;
         let link = self.link;
         let seen = agent::Seen { frame: planned.clone(), sample, focus: read.focus.clone() };
-        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.wrote().then_some(agent::Interruption::Message) }, &mut acting);
+        let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.leaving().then_some(agent::Interruption::Closed) }, &mut acting);
         link.agents.main_acted();
         self.did(acted.then(|| plan.effect()));
         let (took, picture) = (since.elapsed(), frame.digest());
@@ -5447,8 +5525,7 @@ impl Engine<'_> {
             BatchEnd::Interrupted(why) => {
                 self.link.log(Kind::Yield, format!("Stopped desktop actions: {why}"));
                 audit(json!({"turn": turn, "interrupted": why.to_string()}));
-                // What you wrote is read at once, not after the time between looks.
-                self.follow_up = why == agent::Interruption::Message;
+                self.follow_up = false;
                 if why == agent::Interruption::Escape {
                     self.link.pause.set(true, "Esc during desktop actions");
                 }
@@ -5476,21 +5553,16 @@ impl Engine<'_> {
     }
 
     /// Wait until you're back in the app the plan is for and still for a
-    /// moment, or you wrote (`inbox`). Err: why the plan is dropped (None:
-    /// paused or quitting meanwhile).
+    /// moment. What you write meanwhile stays queued. Err: why the plan is
+    /// dropped (None: you paused, quit or left the session).
     fn wait_for_quiet(&mut self, patience: Duration) -> Result<(), Option<&'static str>> {
         let pid = self.ctx.pid;
         let app = ax::app_name(pid).unwrap_or_default();
         let t = Instant::now();
         loop {
-            self.handle_cmds();
-            if self.sync_pause() || self.quit {
+            self.take_settings();
+            if self.sync_pause() || self.quit || self.link.leaving() || self.link.wanted() {
                 return Err(None);
-            }
-            // What you wrote is read now: it drops the plan, so there is
-            // nothing left to wait for.
-            if !self.inbox.is_empty() {
-                return Ok(());
             }
             let back = ax::frontmost_pid().ok() == Some(pid);
             if back && input::user_idle_secs() >= self.cfg.quiet_secs {
@@ -5576,7 +5648,11 @@ fn paused_before(name: &str) -> &'static str {
 /// The model's call didn't run because you quit, or went to another session.
 const CLOSED_BEFORE: &str = "Not done: the user closed this session before this ran.";
 
-/// The model's call didn't run because you wrote after it was asked.
+/// The model's call didn't run because Cube can't with the settings you made.
+const CANT_GO_ON: &str = "Not done: the user changed the settings before this ran, and Cube couldn't go on with them. Make the call again if it still fits.";
+
+/// The model's call didn't run because you wrote after it was asked, and it
+/// was a question or for the screen.
 const WROTE_BEFORE: &str = "Not done: the user wrote before this ran. Read their message first.";
 
 /// No answer came to an approval for `what`.
@@ -6076,19 +6152,71 @@ mod tests {
         assert!(!request(&e).contains("isn't in the file") && request(&e).contains("changed at line 1"));
     }
 
-    /// You write while a command runs: it goes on, and what was to follow it
-    /// waits until the model has read that.
+    /// A command that runs until there is a file `go` in `w`.
+    #[cfg(unix)]
+    fn waits(w: &std::path::Path) -> (&'static str, Value) {
+        (crate::tools::NAME, json!({"command": format!("cd '{}'; touch runs; until [ -e go ]; do sleep 0.02; done", w.display())}))
+    }
+
+    /// You write while a command runs: what is to follow it runs too, and then
+    /// the model reads that. Only a question to you doesn't come.
     #[cfg(unix)]
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
-    fn a_message_during_a_command_holds_the_rest_of_the_reply() {
+    fn a_message_waits_for_the_rest_of_the_reply() {
         if crate::tools::no_bwrap() {
             return;
         }
-        calls!(root, h, link, e, fake, work, "several-job", |w: &PathBuf| {
-            let waits = format!("cd '{}'; touch runs; until [ -e go ]; do sleep 0.02; done", w.display());
-            Answer::Calls(vec![(crate::tools::NAME, json!({"command": waits})), (crate::tools::NAME, json!({"command": "true"})), creates(w.join("b"))])
+        calls!(root, h, link, e, fake, work, "several-queued", |w: &PathBuf| {
+            Answer::Calls(vec![waits(w), (crate::tools::NAME, json!({"command": "echo second"})), creates(w.join("b")), ("ask", json!({"question": "Go on?"}))])
         });
+        let (you, w) = (h.clone(), work.clone());
+        let you = std::thread::spawn(move || {
+            fake::until("it runs", || w.join("runs").exists());
+            you.say("and then c").unwrap();
+            // Longer than Cube takes to see it.
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(w.join("go"), "").unwrap();
+        });
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        you.join().unwrap();
+        assert!(e.job.is_none() && work.join("b").exists() && link.wrote());
+        e.handle_cmds();
+        let r = results(&mut e, &fake);
+        assert!(r[0].contains("exit 0") && r[1].contains("second") && r[2].contains("created") && r[3] == WROTE_BEFORE, "{r:?}");
+        let told = fake::told(fake.asked().last().unwrap());
+        assert!(told.contains("and then c") && told.contains("Your last calls ended"), "{told}");
+    }
+
+    /// You ask for another session while the model thinks, and it can't be
+    /// opened: what was dropped for that is told in a turn that comes by itself.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_session_that_cannot_be_opened_leaves_no_stall() {
+        calls!(root, h, link, e, fake, work, "several-stay", {
+            let you = h.clone();
+            move |w: &PathBuf| {
+                you.open_session("nope").unwrap();
+                Answer::Calls(vec![creates(w.join("a"))])
+            }
+        });
+        e.chat(TERMINAL_IN_FRONT).unwrap();
+        assert!(!work.join("a").exists() && link.leaving());
+        e.handle_cmds();
+        assert!(!link.leaving() && e.unread_result, "it stays, and goes on");
+        assert_eq!(results(&mut e, &fake), [CLOSED_BEFORE]);
+    }
+
+    /// With nothing to follow it but a question, the command goes on while the
+    /// model reads what you wrote.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_message_does_not_wait_for_the_last_command() {
+        if crate::tools::no_bwrap() {
+            return;
+        }
+        calls!(root, h, link, e, fake, work, "several-job", |w: &PathBuf| Answer::Calls(vec![creates(w.join("b")), waits(w), ("ask", json!({"question": "Go on?"}))]));
         let (you, runs) = (h.clone(), work.join("runs"));
         let you = std::thread::spawn(move || {
             fake::until("it runs", || runs.exists());
@@ -6096,10 +6224,11 @@ mod tests {
         });
         e.chat(TERMINAL_IN_FRONT).unwrap();
         you.join().unwrap();
-        assert!(e.job.is_some() && !work.join("b").exists(), "a second command would have stopped it");
+        assert!(e.job.is_some() && work.join("b").exists());
         e.handle_cmds();
         let r = results(&mut e, &fake);
-        assert!(r[0].contains("Still running") && r[1..] == [WROTE_BEFORE, WROTE_BEFORE], "{r:?}");
+        assert!(r[1].contains("Still running") && r[2] == calls::AFTER, "{r:?}");
+        assert!(!fake::told(fake.asked().last().unwrap()).contains("Your last calls ended"));
         std::fs::write(work.join("go"), "").unwrap();
         fake::until("it ends", || {
             e.collect_job();
@@ -6109,7 +6238,8 @@ mod tests {
     }
 
     /// The second call asks. What you do then decides about it, and the third
-    /// never runs unless you allowed the second.
+    /// never runs unless you allowed the second. What you write waits for both,
+    /// unless it is only "stop". New settings count for the third.
     #[cfg(unix)]
     #[test]
     #[ignore = "requires permission to bind a loopback socket"]
@@ -6119,7 +6249,10 @@ mod tests {
             ("decline", "Approval did not come through", calls::AFTER),
             ("pause", PAUSED_BEFORE, PAUSED_BEFORE),
             ("pause and resume", "", PAUSED_BEFORE),
-            ("write", "created", WROTE_BEFORE),
+            ("write", "created", "created"),
+            ("stop", PAUSED_BEFORE, PAUSED_BEFORE),
+            ("shell off", "created", "turned the shell tool off"),
+            ("no model", "created", CANT_GO_ON),
             ("quit", "closed this session", CLOSED_BEFORE),
         ] {
             let elsewhere = crate::testing::Temp::closed("ambient-elsewhere");
@@ -6130,7 +6263,7 @@ mod tests {
             });
             e.apply(Config { ask_commands: true, ..fake.with_agents() });
             e.ctx.opts.code.as_mut().unwrap().access.works_in = Some(work.clone());
-            let you = h.clone();
+            let (you, mut cfg) = (h.clone(), e.cfg.clone());
             let you = std::thread::spawn(move || {
                 fake::until("it asks", || you.shared.lock().pending.is_some());
                 let a = you.shared.lock().pending.clone().unwrap();
@@ -6148,13 +6281,21 @@ mod tests {
                         you.say("wait").unwrap();
                         you.answer(a.id, 'y').unwrap();
                     }
+                    "stop" => _ = you.say("Stop.").unwrap(),
+                    "shell off" | "no model" => {
+                        if what == "no model" { cfg.models.clear() } else { cfg.set_tool(crate::tools::NAME, false) }
+                        you.configure(cfg).unwrap();
+                        you.answer(a.id, 'y').unwrap();
+                    }
                     _ => you.quit(),
                 }
             });
             e.chat(TERMINAL_IN_FRONT).unwrap();
             you.join().unwrap();
             assert!(work.join("a").exists(), "{what}");
-            assert_eq!((asks.exists(), work.join("b").exists()), (matches!(what, "allow" | "write"), what == "allow"), "{what}");
+            let allowed = matches!(what, "allow" | "write" | "shell off" | "no model");
+            assert_eq!((asks.exists(), work.join("b").exists()), (allowed, matches!(what, "allow" | "write")), "{what}");
+            assert_eq!(link.wrote(), matches!(what, "write" | "stop"), "{what}: the model still reads it");
             let next = json!({"messages": e.transcript.messages(&e.client, "sys", &Look::default())});
             let r = fake::results(&next);
             assert!(r[0].contains("created") && r[1].contains(second) && r[2].contains(third), "{what}: {r:?}");
@@ -7010,8 +7151,28 @@ mod tests {
         assert!(heard.contains("got no answer") && !heard.contains("The user declined"), "{heard}");
     }
 
+    /// Steps about to run wait for a quiet moment: new settings count at once,
+    /// and what you write stays in line without taking the screen from them.
+    #[test]
+    fn what_you_write_stays_queued_while_steps_wait() {
+        cube!(root, h, link, e, "queued", New);
+        e.set_sight(Sight::Working);
+        let mut cfg = e.cfg.clone();
+        cfg.api_keys.insert(cfg.endpoint(), "k".into());
+        cfg.quiet_secs = 9.0;
+        h.say("one").unwrap();
+        h.configure(cfg).unwrap();
+        h.say("two").unwrap();
+        e.take_settings();
+        assert!(e.inbox.is_empty() && e.sight == Sight::Working && link.wrote() && !e.quit);
+        assert_eq!(e.cfg.quiet_secs, 9.0);
+        e.handle_cmds();
+        assert_eq!(e.inbox.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        assert!(e.sight == Sight::Off && !link.wrote());
+    }
+
     /// What you write is seen before the engine takes it in: that is what
-    /// stops a plan made before it.
+    /// lets a running command go on without Cube waiting for it.
     #[test]
     fn a_message_is_seen_while_the_engine_is_busy() {
         let (h, link) = linked();
@@ -7020,6 +7181,30 @@ mod tests {
         assert!(!link.wrote(), "a run says nothing new");
         h.say("not that one").unwrap();
         assert!(link.wrote());
+    }
+
+    /// Only "stop" pauses, and only what is at work: a watch the model ends.
+    #[test]
+    fn stop_pauses_what_is_at_work() {
+        for (text, state, pauses) in [
+            ("stop", State::Thinking, true),
+            (" STOP!", State::Acting, true),
+            ("stop the music", State::Acting, false),
+            ("don't stop", State::Acting, false),
+            ("stop", State::Watching, false),
+            ("stop", State::Ready(NO_SCREEN.into()), false),
+        ] {
+            let (h, link) = linked();
+            link.pause.set(false, "test");
+            link.set_state(state.clone());
+            h.say(text).unwrap();
+            assert_eq!((link.pause.is_on(), link.wrote()), (pauses, true), "{text:?} in {state:?}");
+        }
+        let (h, link) = linked();
+        link.pause.set(false, "test");
+        link.shared.lock().background = Some("make".into());
+        h.say("stop").unwrap();
+        assert!(link.pause.is_on(), "a command that goes on ends");
     }
 
     /// Whoever sends it, an answer is one of the approval's keys or no.

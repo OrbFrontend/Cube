@@ -169,7 +169,7 @@ Other event types include the following.
 | Message | Effect |
 | --- | --- |
 | `{"type":"hello","name":"Chat","shows":["reply","question","approval"]}` | Identify your app. A new `hello` replaces the previous one. Expect `welcome`. |
-| `{"type":"say","text":"Summarize this document"}` | Send a user message. |
+| `{"type":"say","text":"Summarize this document"}` | Send a user message. Just `stop` pauses Cube while it’s working. |
 | `{"type":"say","text":"Add a heading","run":true}` | Start an immediate run like **Ctrl+R**. Cube brings `target` forward unless using **Displays**. Empty text reuses the last instruction if one exists. With **computer** off, send ordinary messages instead. |
 | `{"type":"reply","text":"The second one"}` | Answer the open question. Empty text dismisses it. An absent question returns an error. |
 | `{"type":"answer","id":4,"choice":"n"}` | Answer the pending approval using a key from its `choices`. Invalid keys and stale IDs return errors. |
