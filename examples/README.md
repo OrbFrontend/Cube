@@ -155,6 +155,7 @@ Each `log` event has a `seq` number. Use `entry` for expanded content when `deta
 | --- | --- |
 | `you`, `reply` | User message or Cube’s reply, including questions. Replies can contain Markdown, a plain `spoken` version for speech and an optional `expression`. An empty `spoken` means silence. |
 | `look`, `actions`, `step` | Screen check, desktop action batch or individual step |
+| `idle` | What Cube noted as it began to wait |
 | `mcp` | A call to an [MCP server](../docs/using-cube.md#use-apps-through-mcp-servers) |
 | `shell`, `edits`, `files` | Command or image activity, recorded edits and other files accessed. [Coverage varies by platform](../docs/using-cube.md#review-file-changes). |
 | `agent`, `skip`, `hold`, `pause`, `info`, `error` | Agent updates, skipped actions, delays, pauses and diagnostics |

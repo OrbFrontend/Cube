@@ -172,7 +172,8 @@ impl Kind {
         match self {
             Self::Info => "info",
             Self::Thought => "thought",
-            Self::Look | Self::Idle => "look",
+            Self::Look => "look",
+            Self::Idle => "idle",
             Self::Act => "actions",
             Self::Step => "step",
             Self::Shell => "shell",
@@ -1928,11 +1929,24 @@ fn missing_text(name: &str, args: &Value) -> Option<&'static str> {
     args[key].as_str().is_none_or(|s| s.trim().is_empty()).then_some(key)
 }
 
+/// The minutes of a call's `wake`. None: it asks for none, as models also say
+/// by leaving its fields empty. Err: it does, in a form Cube can't read.
+fn wake_minutes(wake: &Value) -> Result<Option<f64>, &'static str> {
+    let empty = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+    if empty(wake) || wake.as_object().is_some_and(|w| w.values().all(empty)) {
+        return Ok(None);
+    }
+    wake["minutes"].as_f64().filter(|m| m.is_finite()).map(Some).ok_or(BAD_WAKE_SAYS)
+}
+
 /// Repeated refusals of the same kind before Cube holds.
 const REFUSALS: u32 = 3;
 /// What `refused` counts for a `computer` call whose steps were malformed.
 const MALFORMED: &str = "computer steps";
 const MISSING_TEXT: &str = "missing text";
+/// And for an `idle` whose `wake` can't be read: Cube might never go on.
+const BAD_WAKE: &str = "unreadable wake";
+const BAD_WAKE_SAYS: &str = r#"No wake was set: wake must be an object with minutes as a number, like {"minutes": 5, "check": "whether the build is done"}."#;
 /// And for steps that ran too often already (`Repeats`).
 const LOOPING: &str = "the same steps";
 /// And for a reply that ended at its length limit inside a call.
@@ -3474,7 +3488,11 @@ impl Engine<'_> {
     /// The model asked to look again later: replaces any earlier wake. In 0
     /// minutes, it only cancels that.
     fn set_wake(&mut self, wake: &Value) {
-        let Some(minutes) = wake["minutes"].as_f64().filter(|m| m.is_finite()) else { return };
+        let minutes = match wake_minutes(wake) {
+            Ok(Some(minutes)) => minutes,
+            Ok(None) => return,
+            Err(why) => return self.transcript.note(why),
+        };
         if minutes <= 0.0 {
             let cancelled = self.wake.take();
             self.publish_wake();
@@ -3845,6 +3863,7 @@ impl Engine<'_> {
             let (until, why) = match what.as_str() {
                 MALFORMED => ("Waiting for your message.".into(), format!("The model’s desktop actions were malformed {n} times in a row. Write to go on.")),
                 MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row. Write to go on.")),
+                BAD_WAKE => ("Waiting for your message.".into(), format!("The model’s timed check was malformed {n} times in a row. Write to go on.")),
                 LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished. Check the screen, then write to go on.".into()),
                 CIRCLING => ("Waiting for your message.".into(), "Cube made the same calls over and over, with the same results. Write to go on.".into()),
                 RAMBLING => (
@@ -4796,6 +4815,14 @@ impl Engine<'_> {
         if let Some(key) = missing_text(name, args) {
             self.unread_result = shot.is_none();
             self.refuse(MISSING_TEXT, &format!("Not run. {name} needs a nonempty {key} string."), view);
+            return Ok(());
+        }
+        // It would wait for a wake that never comes.
+        if name == "idle"
+            && let Err(why) = wake_minutes(&args["wake"])
+        {
+            self.unread_result = shot.is_none();
+            self.refuse(BAD_WAKE, &format!("Not run. {why}"), view);
             return Ok(());
         }
         // Malformed or repeated steps count until others run (`act`).
@@ -7952,6 +7979,38 @@ mod tests {
         for (model, effort) in [("m", Some("high")), ("m", None), ("another", Some("low"))] {
             assert_eq!(shown(model, effort), (model.to_string(), effort.map(String::from)));
         }
+    }
+
+    #[test]
+    fn a_wake_is_read_or_refused() {
+        for none in [json!(null), json!(""), json!({}), json!({"minutes": null, "check": ""})] {
+            assert_eq!(wake_minutes(&none), Ok(None), "{none}");
+        }
+        assert_eq!(wake_minutes(&json!({"minutes": 5, "check": "the build"})), Ok(Some(5.0)));
+        assert_eq!(wake_minutes(&json!({"minutes": 0})), Ok(Some(0.0)));
+        for bad in [json!("5 minutes"), json!(5), json!({"check": "the build"}), json!({"minutes": "soon", "check": "the build"})] {
+            assert!(wake_minutes(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Told "ok", the model would count on a wake that was never set.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_idle_with_an_unreadable_wake_doesnt_wait() {
+        let fake = Fake::new(|r| match r.to_string().contains("No wake was set") {
+            false => Answer::Call("idle", json!({"note": "waiting", "wake": "5 minutes", "check": "the build"})),
+            true => Answer::Call("idle", json!({"note": "waiting", "wake": {"minutes": 5, "check": "the build"}})),
+        });
+        let (root, cfg) = (Temp::new("ambient-bad-wake"), fake.config("m"));
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        let mut e = engine_with(cfg, &link);
+        e.hear("tell me when the build is done".into(), 1, vec![]);
+        e.chat(NO_SCREEN).unwrap();
+        assert!(e.wake.is_none() && e.unread_result, "it goes on at once");
+        assert!(!texts(&h).iter().any(|t| t.starts_with("waiting")), "nothing says that it waits");
+        e.chat(NO_SCREEN).unwrap();
+        assert!(e.wake.is_some() && !e.unread_result && e.refused.is_none());
+        assert_eq!(h.shared.lock().wake.as_ref().unwrap().1, "the build");
     }
 
     /// The model has the screen while it acts or watches, and no longer (lab 83).

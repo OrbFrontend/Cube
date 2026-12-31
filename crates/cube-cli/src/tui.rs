@@ -1995,15 +1995,19 @@ fn secs_to(at: Instant) -> u64 {
     at.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000).max(1) as u64
 }
 
-/// A state's badge, its colour, and what it means.
-fn state_shown(st: &State) -> (&'static str, Color, String) {
+/// A state's badge, its colour, and what it means. `wake`: when Cube goes on
+/// by itself, if it set itself a time.
+fn state_shown(st: &State, wake: Option<&str>) -> (&'static str, Color, String) {
     match st {
         State::Starting => ("STARTING", Color::Blue, "Starting Cube.".into()),
         State::Unavailable(why) => ("NOT READY", Color::Yellow, why.split(cube_core::config::KEYS_PAGE).next().unwrap_or(why).into()),
         State::Held(why) => ("ON HOLD", Color::Blue, why.clone()),
         State::HeldUntil { until, .. } => ("ON HOLD", Color::Blue, until.clone()),
         State::Ready(why) if why.starts_with(ambient::LENT) => ("READY", Color::Green, format!("Ready for your message. {why}.")),
-        State::Ready(why) => ("READY", Color::Green, if why == ambient::AWAY { "Ready for your message. Cube looks again once you’re back in the window it works in." } else { "Ready for your message. Cube doesn’t see your screen." }.into()),
+        State::Ready(why) if why == ambient::AWAY => ("READY", Color::Green, "Ready for your message. Cube looks again once you’re back in the window it works in.".into()),
+        // It isn't done: it goes on without you.
+        State::Ready(_) if let Some(at) = wake => ("READY", Color::Green, format!("Ready for your message. Cube continues at {at}.")),
+        State::Ready(_) => ("READY", Color::Green, "Ready for your message. Cube doesn’t see your screen.".into()),
         State::Ended(_) => ("ENDED", Color::Blue, "Waiting for your next message.".into()),
         State::WaitingForApp(app) => ("WAITING FOR APP", Color::Blue, format!("Switch back to {app} to continue the plan.")),
         State::Switching(app) => ("SWITCHING", Color::Blue, format!("Switching to {app}.")),
@@ -4097,7 +4101,7 @@ impl App {
     /// hour on the right. The state itself is explained in the Now
     /// panel, not repeated here.
     fn draw_banner(&self, f: &mut Frame, head: Rect, s: &Shared) {
-        let (badge, color, _) = state_shown(&s.shown_state());
+        let (badge, color, _) = state_shown(&s.shown_state(), None);
         let mut model = s.model.rsplit('/').next().unwrap_or(&s.model).to_string();
         if let Some(effort) = &s.effort {
             model += &format!(" · {effort}");
@@ -4421,7 +4425,7 @@ impl App {
     /// facts has them side by side, in `room` columns. In a `short` window the
     /// background agents share a row.
     fn now(&self, s: &Shared, short: bool, room: usize) -> Vec<(&'static str, Vec<String>, Style)> {
-        let (_, color, state) = state_shown(&s.shown_state());
+        let (_, color, state) = state_shown(&s.shown_state(), s.wake.as_ref().map(|(at, _)| at.as_str()));
         let mut items = vec![("State", vec![one_line(&state)], Style::new().fg(color))];
         let working: Vec<_> = s.agents.iter().filter(|a| !a.doing.ended()).collect();
         if short && !working.is_empty() {
@@ -5786,6 +5790,18 @@ mod tests {
         shows(&sized(&a, 120, 20), &["claude-haiku-5.5 · high  $0.004"], &[]);
         a.cube.shared.lock().cost_unknown = true;
         shows(&sized(&a, 120, 20), &["claude-haiku-5.5 · high  spend unknown"], &[]);
+    }
+
+    /// Ready for you, but not done.
+    #[test]
+    fn a_pending_wake_is_in_the_state() {
+        let a = app(Screen::Home);
+        a.shared.lock().state = State::Ready("Cube doesn’t have the screen".into());
+        shows(&render(&a), &["Ready for your message. Cube doesn’t see your screen."], &["continues at", "Wakes"]);
+        a.shared.lock().wake = Some(("23:42:14".into(), "whether the build is done".into()));
+        shows(&render(&a), &["Ready for your message. Cube continues at 23:42:14.", "Wakes", "whether the build is done"], &["see your screen"]);
+        a.shared.lock().state = State::Ready(ambient::AWAY.into());
+        shows(&render(&a), &["once you’re back in the window", "Wakes"], &["continues at"]);
     }
 
     #[test]
