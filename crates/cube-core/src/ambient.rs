@@ -2493,9 +2493,7 @@ fn run_engine(cfg: Config, link: &Link, start: &Start) -> Result<(), String> {
         link.set_state(State::Paused(how.clone()));
         let resume = format!("Resume with {}", crate::os::PAUSE_SHORT);
         link.log_status(Kind::Pause, if how == STARTUP { format!("Started paused. {resume}.") } else { format!("paused ({how}). {resume}.") });
-    } else if !said && !link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
-        link.log_status(Kind::Info, "Send a message to start watching");
-    } else {
+    } else if said || link.deferred.lock().unwrap().iter().any(|c| matches!(c, Cmd::Say(..) | Cmd::Run(..))) {
         link.log_status(Kind::Info, format!("watching with model {}", e.client.model));
     }
     e.main_loop();
