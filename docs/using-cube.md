@@ -137,7 +137,7 @@ Track progress in **Activity**. Open a call to inspect its arguments and any sav
 
 ## Give Cube skills
 
-Skills are reusable instructions. Type `/` to pick a skill or start a message with its name, as in `/code-review the last commit`. Add a space before `/` to send plain text.
+Skills are reusable instructions. Type `/` to pick a skill, then add your own request after its name, as in `/code-review the last commit`. Your request takes priority over the skill. Add a space before `/` to send plain text.
 
 Choose when each skill applies in **Settings › Skills**.
 

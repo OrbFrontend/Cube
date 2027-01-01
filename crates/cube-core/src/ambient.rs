@@ -6152,12 +6152,16 @@ fn busy_look(on: &[&str]) -> Look {
     }
 }
 
-/// What the user said since the last look, for the top of the next.
+/// Between messages that the model reads as one.
+const NEXT_MESSAGE: &str = "\n\n";
+
+/// What the user said since the last look, for the top of the next. Messages
+/// sent back to back are one, from when the first was sent: what they hadn't
+/// seen by then (`Engine::busy_until`) goes for all of it.
 fn from_user(said: &[(String, String)]) -> String {
-    if said.is_empty() {
-        return String::new();
-    }
-    format!("FROM THE USER (new):\n{}", said.iter().map(|(at, m)| format!("[{at}] {m}")).collect::<Vec<_>>().join("\n"))
+    let Some((at, _)) = said.first() else { return String::new() };
+    let texts: Vec<&str> = said.iter().map(|(_, m)| m.as_str()).collect();
+    format!("FROM THE USER (new):\n[{at}] {}", texts.join(NEXT_MESSAGE))
 }
 
 /// The message in what the model wrote when asked for your next one: its
@@ -6187,10 +6191,16 @@ fn dated(look: u64, at: &str) -> String {
 /// `USER_KEPT` there. True if any moved.
 fn keep_earlier(earlier: &mut Vec<(String, String)>, heard: &mut Vec<(u128, String, String)>, gone: &[Look]) -> bool {
     let before = heard.len();
+    let mut last = None;
     heard.retain(|(id, at, m)| {
         let dropped = gone.iter().any(|l| l.id == *id);
         if dropped {
-            earlier.push((dated(*id as u64, at), m.clone()));
+            // Read in the same look: one message there, and here (`from_user`).
+            match earlier.last_mut().filter(|_| last == Some(*id)) {
+                Some((_, text)) => *text += &format!("{NEXT_MESSAGE}{m}"),
+                None => earlier.push((dated(*id as u64, at), m.clone())),
+            }
+            last = Some(*id);
         }
         !dropped
     });
@@ -7832,6 +7842,22 @@ mod tests {
 
     fn schemas(on: &[&str], scope: Scope) -> Value {
         tools(on, scope, None, "/scratch".as_ref(), &Access::default(), &["clay".into()])
+    }
+
+    /// Messages the model reads together are one to it, also once their look
+    /// is only in the summary.
+    #[test]
+    fn messages_sent_back_to_back_are_one() {
+        let said = |at: &str, m: &str| (format!("12:00:{at}"), m.to_string());
+        let two = [said("01", "is it slow?"), said("09", "only on Linux")];
+        assert_eq!(from_user(&two), "FROM THE USER (new):\n[12:00:01] is it slow?\n\nonly on Linux");
+        assert_eq!(from_user(&[]), "");
+        let mut heard: Vec<_> = two.into_iter().map(|(at, m)| (1, at, m)).chain([(2, "12:00:20".into(), "thanks".into())]).collect();
+        let gone = [1, 2].map(|id| Look { id, ..Look::default() });
+        let mut earlier = vec![];
+        assert!(keep_earlier(&mut earlier, &mut heard, &gone) && heard.is_empty());
+        assert_eq!(earlier.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["is it slow?\n\nonly on Linux", "thanks"]);
+        assert!(earlier[0].0.ends_with("12:00:01"));
     }
 
     #[test]

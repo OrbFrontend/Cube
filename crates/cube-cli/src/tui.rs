@@ -4661,11 +4661,14 @@ impl App {
         f.render_widget(Clear, area);
         // Nothing under it takes clicks.
         self.hits.borrow_mut().retain(|(h, _)| !h.intersects(area));
-        let usage = COMMANDS.iter().map(|c| c.usage().width()).max().unwrap_or(0);
+        let skill = |name: &str| format!("/{name} [request]");
+        // A long name doesn't push what the others are for off the row.
+        let skills = found.iter().filter_map(|c| if let Choice::Skill(name, _) = c { Some(skill(name).width().min(area.width as usize / 3)) } else { None });
+        let usage = COMMANDS.iter().map(|c| c.usage().width()).chain(skills).max().unwrap_or(0);
         let lines = self.list_lines(area, found, sel, Hit::Slash, |c, width| {
             match c {
                 Choice::Command(c) => ellipsize(&format!("{:<usage$}  {}", c.usage(), c.about), width),
-                Choice::Skill(name, about) => ellipsize(&format!("{:<usage$}  {}", format!("/{name}"), one_line(about)), width),
+                Choice::Skill(name, about) => ellipsize(&format!("{:<usage$}  {}", skill(name), one_line(about)), width),
                 Choice::Folder(f) => {
                     let why = match f.why {
                         Why::Recent => "  recent",
@@ -6714,6 +6717,23 @@ mod tests {
         assert!(modes(&rx).is_empty() && !folder.join("release-notes2").exists());
         shows(&render(&a), &["Deleted release-notes2"], &["Write release notes"]);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The list says that a skill takes a request, and that is sent as a
+    /// message with the skill's name.
+    #[test]
+    fn a_skill_takes_a_request() {
+        let (a, _rx) = app_with(Screen::Home);
+        let skill = |name: &str| Choice::Skill(name.into(), format!("About {name}."));
+        let found = [skill("code-review"), skill("quarterly-release-notes")];
+        let mut t = Terminal::new(TestBackend::new(110, 6)).unwrap();
+        t.draw(|f| a.draw_slash(f, f.area(), &found, 0)).unwrap();
+        let out = format!("{}", t.backend());
+        shows(&out, &["/code-review [request]", "/quarterly-release-notes [request]  About quarterly-release-notes."], &[]);
+        let at = |about: &str| out.lines().find_map(|l| l.find(about)).unwrap();
+        assert_eq!(at("About code-review."), at("About quarterly-release-notes."));
+        assert_eq!(commands::parse("/code-review the last commit"), Parsed::Message);
+        assert_eq!(skills::named("/code-review the last commit"), Some("code-review"));
     }
 
     /// Long instructions scroll by the page and the wheel, and no key that
