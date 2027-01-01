@@ -4784,7 +4784,9 @@ impl App {
             items.push(("Wakes", vec![with_facts(at, Some(one_line(check)))], Style::new()));
         }
         let context = s.context.map_or("0".into(), context_shown);
-        let session = vec![format!("Looks {}", s.looks), format!("Commands {}", s.commands), format!("Times acted {}", s.action_batches), format!("Context {context}")];
+        // The state is about something else then. Which one is in the activity log.
+        let commands = with_facts(&format!("Commands {}", s.commands), s.background.as_ref().map(|_| "1 background".into()));
+        let session = vec![format!("Looks {}", s.looks), commands, format!("Times acted {}", s.action_batches), format!("Context {context}")];
         items.push(("Session", session, Style::new()));
         if let Some(o) = &self.offer {
             items.push(("Update", vec![format!("Type /update to install {} or see what’s new", o.release.tag)], Style::new()));
@@ -6091,8 +6093,9 @@ mod tests {
     }
 
     /// What runs now is in the activity log, in the background too, and the Now
-    /// panel only says that something runs. Opened, it stays open once it
-    /// has ended, and the next one isn't taken for it.
+    /// panel only says that something runs: in State, or for a command in the
+    /// background beside the count of them. Opened, it stays open once it has
+    /// ended, and the next one isn't taken for it.
     #[test]
     fn what_runs_now_is_in_the_activity_log() {
         let a = &mut app(Screen::Home);
@@ -6103,7 +6106,7 @@ mod tests {
             s.running = Some(entry(at, &format!("Running: {name:?}"), &format!("{name} --whole")));
         };
         runs(a, 1, "make");
-        shows(&render(a), &["State         Running a shell command.", "14:02:12 shell   Running: \"make\""], &["--whole"]);
+        shows(&render(a), &["State         Running a shell command.", "14:02:12 shell   Running: \"make\""], &["--whole", "1 background"]);
         press(a, KeyCode::Up);
         shows(&render(a), &["make --whole"], &[]);
         assert!(!a.tend_live(), "it still runs");
@@ -6117,7 +6120,7 @@ mod tests {
             s.thinking.add("Hm.");
         }
         let out = render(a);
-        shows(&out, &["Thinking.", "Running: \"test\""], &["Still running", "test --whole"]);
+        shows(&out, &["Thinking.", "(1 background)  Times acted", "Running: \"test\""], &["test --whole"]);
         assert!(out.find("Running: \"test\"") < out.find("Hm."), "{out}");
         {
             let mut s = a.shared.lock();
@@ -6129,6 +6132,8 @@ mod tests {
         shows(&out, &["State         Using an MCP server.", "14:02:12 mcp     Running: kiln · fire · 50 %"], &["Still running"]);
         let at = ["Running: kiln", "Running: \"test\"", "Running: clay", "Hm."].map(|t| out.find(t).unwrap_or_else(|| panic!("no {t:?} in\n{out}")));
         assert!(at.is_sorted(), "{out}");
+        a.shared.lock().background = None;
+        shows(&render(a), &[], &["1 background"]);
         // What waits for you is in both.
         let waits = format!("{}clay", mcp::SIGN_IN);
         {
