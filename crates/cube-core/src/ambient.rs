@@ -129,6 +129,7 @@ use crate::mentions::Attached;
 use crate::images::{self, Pasted};
 use crate::mcp::{self, Going};
 use crate::secrets;
+use crate::settings::{self, How};
 use crate::skills;
 use crate::repeats::{Circles, Repeats};
 use crate::subagent::{self, AgentLog, Hub, Where};
@@ -816,6 +817,9 @@ pub enum ApprovalScope {
     /// An MCP server wants you to sign in, for which your browser opens. That
     /// asks each time, whatever you allowed.
     McpSignIn,
+    /// The model is to change Cube's settings or a skill. Each change asks, in
+    /// YOLO mode too.
+    Settings,
 }
 
 /// The answers to an approval: the key, and what it does.
@@ -829,7 +833,7 @@ impl ApprovalScope {
         const CALL: [(char, &str); 4] = [CHOICES[0], ('t', "This tool for this session"), ('s', "All tools on this server for this session"), CHOICES[2]];
         const BROWSER: [(char, &str); 2] = [('y', "Open browser"), CHOICES[2]];
         match self {
-            Self::Secret => &ONCE,
+            Self::Secret | Self::Settings => &ONCE,
             Self::McpSignIn => &BROWSER,
             Self::McpStart => &START,
             Self::McpCall => &CALL,
@@ -1318,6 +1322,8 @@ pub struct Link {
     holds: Arc<Holds>,
     /// The background agents.
     pub(crate) agents: Arc<Hub>,
+    /// Where the model's changes of the settings go. None: it can't make any.
+    settings: Option<Box<dyn settings::Keeper>>,
 }
 
 /// A conversation between two engines: read from disk, or left by one that
@@ -1333,11 +1339,11 @@ impl Parked {
         let Loaded { mut transcript, mut state, last, .. } = l;
         // These may have done something; what else was called did nothing.
         let during = transcript.unfinished().map(str::to_string);
-        if let Some("computer" | "ask" | crate::tools::NAME | EDIT | mcp::NAME) = during.as_deref() {
+        if let Some("computer" | "ask" | crate::tools::NAME | EDIT | mcp::NAME | settings::NAME) = during.as_deref() {
             transcript.note(STOPPED_DURING);
         }
         // The call is in the last turn. What a command did, the next one tells.
-        if let Some("computer" | crate::tools::NAME | EDIT | mcp::NAME) = during.as_deref() {
+        if let Some("computer" | crate::tools::NAME | EDIT | mcp::NAME | settings::NAME) = during.as_deref() {
             state.changes.add(Effect::Changed, last_look(&transcript));
         }
         transcript.finish();
@@ -1416,7 +1422,13 @@ impl Link {
             wanted: Arc::default(),
             holds: handle.agents.holds.clone(),
             agents: handle.agents.clone(),
+            settings: None,
         }
+    }
+
+    /// Let the model read and change the settings that `keeper` has.
+    pub fn with_settings(self, keeper: impl settings::Keeper + 'static) -> Self {
+        Self { settings: Some(Box::new(keeper)), ..self }
     }
 
     /// Another Cube waits for the session.
@@ -1853,7 +1865,7 @@ fn acts(name: &str) -> bool {
 
 /// Those of them whose results aren't on screen.
 fn unseen(name: &str) -> bool {
-    matches!(name, mcp::NAME | skills::NAME) || crate::tools::with_shell(name) || subagent::ours(name)
+    matches!(name, mcp::NAME | skills::NAME | settings::NAME) || crate::tools::with_shell(name) || subagent::ours(name)
 }
 
 /// What a reply says to the user, as one message: its words, alone or beside
@@ -1890,6 +1902,7 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
             "parameters":{"type":"object","required":["note"],"properties":{"note":{"type":"string","description":"One brief observation."}}}}}),
         crate::tools::NAME => crate::tools::schema(&crate::tools::launched().unwrap_or_else(|| work.into()), work, access, on.contains(&"computer")),
         mcp::NAME => mcp::schema(servers, on.contains(&"computer")),
+        settings::NAME => settings::schema(),
         _ => unreachable!("missing schema for {name}"),
     }).collect();
     if on.contains(&TELL) {
@@ -3659,6 +3672,9 @@ impl Engine<'_> {
         if self.no_desktop {
             on.retain(|t| *t != "computer");
         }
+        if self.link.settings.is_none() {
+            on.retain(|t| *t != settings::NAME);
+        }
         if on.contains(&subagent::TOOL) && !self.link.agents.has_agents()
             && (!(on.contains(&crate::tools::NAME) || on.contains(&"computer") && subagent::on_screen(self.scope()))
                 || self.cfg.not_ready_of(Role::Agents).is_some())
@@ -5022,6 +5038,7 @@ impl Engine<'_> {
             EDIT if self.ctx.opts.code.is_some() => self.edit_file(args, shot, view),
             mcp::NAME => self.use_server(args, shot, view),
             skills::NAME => self.use_skill(args, shot, view),
+            settings::NAME => self.use_settings(args, shot, view),
             name if subagent::ours(name) => {
                 // Unless you say no to the folder or the worktree.
                 self.went(true);
@@ -5214,6 +5231,44 @@ impl Engine<'_> {
         self.transcript.note(&*text);
         self.read_result(shot, view);
         self.circles(skills::NAME, args, text, Duration::ZERO);
+    }
+
+    /// Read or change Cube's settings for the model, which reads what came of
+    /// it at once. A change comes back as `Cmd::Config`, like any other.
+    fn use_settings(&mut self, args: &Value, shot: &mut Option<Shot>, view: u32) {
+        let (Some(keeper), Some(library)) = (&self.link.settings, self.link.agents.library()) else {
+            return self.refuse(settings::NAME, "Not run: the settings can't be reached.", view);
+        };
+        self.ctx.release_cursor();
+        let unanswered = std::cell::Cell::new(false);
+        let approval = self.link.approval(self.notify(Notice::Approval), &unanswered);
+        let done = settings::run(args, &**keeper, &library, &|q| approval(ApprovalScope::Settings, q) == 'y');
+        drop(approval);
+        let text = self.ctx.opts.guard.scrub(&done.text).0;
+        let log = secrets::scrub(&done.log, true).0;
+        // Not the arguments: they can have a key.
+        audit(json!({"tool": settings::NAME, "summary": log}));
+        self.link.log(if done.how == How::Failed { Kind::Error } else { Kind::Info }, log);
+        self.went(done.how != How::Declined);
+        self.did((done.how == How::Changed).then_some(Effect::Changed));
+        if done.how == How::Declined && unanswered.get() {
+            if self.sync_pause() {
+                // Pausing closed the approval: not a decline.
+                self.transcript.note(PAUSED_BEFORE);
+                self.unread_result = true;
+            } else {
+                self.not_approved("the change of the settings");
+            }
+            return;
+        }
+        if done.how == How::Changed && self.link.agents.read_skills() {
+            self.set_head();
+        }
+        self.transcript.note(&*text);
+        if done.how != How::Declined {
+            self.read_result(shot, view);
+        }
+        self.circles(settings::NAME, args, text, Duration::ZERO);
     }
 
     /// The skills that messages start with, by name, once each.
@@ -7995,6 +8050,71 @@ mod tests {
             assert_eq!(e.refused, Some((skills::NAME.into(), n)));
         }
         assert!(request(&e).contains("Cube now waits for the user."));
+    }
+
+    /// The model has the tool only where something keeps the settings. A change
+    /// it makes comes back to the engine like any other, and a skill it writes
+    /// is there for its next call.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn the_model_changes_settings_with_a_yes() {
+        use crate::settings::tests::Kept;
+        let fake = Fake::new(|r| match fake::turn(r) {
+            0 => Answer::Call(settings::NAME, json!({"change": {"suggest": false}})),
+            1 => Answer::Call(settings::NAME, json!({"skill": {"name": "brief", "description": "Be brief.", "instructions": "Write little."}})),
+            2 => Answer::Calls(vec![(settings::NAME, json!({"change": {"speak": true}})), (settings::NAME, json!({}))]),
+            _ => Answer::Words("ok"),
+        });
+        let (root, mut cfg) = (Temp::new("ambient-settings"), fake.config("m"));
+        cfg.set_tool("computer", false);
+        // It asks all the same.
+        cfg.yolo = true;
+        let (h, link) = started_with(&cfg, &root, Session::New, false);
+        assert!(!engine_with(cfg.clone(), &link).tools_on().contains(&settings::NAME));
+        let kept = Kept(Arc::new(Mutex::new(cfg.clone())), Arc::default());
+        drop(link);
+        let (h2, link) = started_with(&cfg, &root, Session::New, false);
+        drop(h);
+        let (h, link) = (h2, link.with_settings(kept.clone()));
+        link.agents.have_library(skills::Library::at(root.join("skills")));
+        let mut e = engine_with(cfg, &link);
+        let answers = |key: char| {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                let open = loop {
+                    if let Some(a) = h.shared.lock().pending.clone() {
+                        break a;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert!(open.scope == ApprovalScope::Settings && open.scope.key('s').is_none());
+                h.answer(open.id, key).unwrap();
+                open.question
+            })
+        };
+        takes(&mut e, h.say("stop suggesting messages"));
+        let asked = answers('y');
+        e.chat(NO_SCREEN).unwrap();
+        assert_eq!(asked.join().unwrap(), "Change Cube’s settings?\nsuggest: on → off");
+        assert!(!kept.0.lock().unwrap().suggest && kept.1.lock().unwrap().len() == 1 && e.unread_result);
+        assert!(texts(&h).contains(&"Changed settings: suggest: on → off".to_string()));
+        let asked = answers('y');
+        e.chat(NO_SCREEN).unwrap();
+        assert!(asked.join().unwrap().starts_with("Create this skill?\nbrief · When needed"));
+        // As the host sends it.
+        let now = kept.1.lock().unwrap().last().unwrap().clone();
+        e.apply(now);
+        let asked = answers('n');
+        e.chat(NO_SCREEN).unwrap();
+        asked.join().unwrap();
+        let sent = fake.asked();
+        let tool = |r: &Value, name: &str| r["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == name).cloned();
+        assert!(tool(&sent[0], settings::NAME).is_some() && tool(&sent[0], skills::NAME).is_none());
+        assert!(tool(&sent[2], skills::NAME).unwrap().to_string().contains("brief"));
+        assert!(fake::told(&sent[2]).contains("suggest: on → off") && fake::told(&sent[2]).contains("Saved the skill brief"));
+        // You said no: nothing changed, and the call after it didn't run.
+        assert!(!kept.0.lock().unwrap().speak);
+        assert!(request(&e).contains("the user declined") && request(&e).contains(calls::AFTER));
     }
 
     /// The files of a skill at the head are in the folder of the session that

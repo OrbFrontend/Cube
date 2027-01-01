@@ -174,10 +174,10 @@ impl Default for Config {
 
 /// The always-on tools, in the order the model is given them, and whether
 /// each is on until you change it. `agents` stands for three
-/// (`subagent::main_tools`). None is needed to write to the user: the
-/// model's words do that.
-pub const TOOLS: [(&str, bool); 6] =
-    [("computer", true), ("ask", true), ("idle", true), (crate::tools::NAME, false), (crate::subagent::TOOL, false), (crate::mcp::NAME, false)];
+/// (`subagent::main_tools`). `mcp` is last, as its servers come after it in
+/// Settings. None is needed to write to the user: the model's words do that.
+pub const TOOLS: [(&str, bool); 7] =
+    [("computer", true), ("ask", true), ("idle", true), (crate::settings::NAME, true), (crate::tools::NAME, false), (crate::subagent::TOOL, false), (crate::mcp::NAME, false)];
 
 /// Where a key in use came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -768,7 +768,7 @@ fn debug_mode(asked: Option<&str>, release: bool) -> bool {
 }
 
 /// The settings that hold keys.
-const KEYS: [&str; 2] = ["api_keys", "speech_key"];
+pub(crate) const KEYS: [&str; 2] = ["api_keys", "speech_key"];
 
 /// The longest wait an app can set, in seconds, and the smallest context, in tokens.
 const HOUR: f64 = 3600.0;
@@ -984,7 +984,7 @@ mod tests {
             (json!({"busy_look_secs": 1e300}), "busy_look_secs must be"),
             (json!({"capture_scope": "everything"}), "capture_scope: "),
             (json!({"tools": {"hammer": true}}), "no tool \"hammer\""),
-            (json!({"tools": {"computer": false, "ask": false, "idle": false}}), "keep at least one on"),
+            (json!({"tools": {"computer": false, "ask": false, "idle": false, "settings": false}}), "keep at least one on"),
             (json!({"shell_access": {"read": "maybe"}}), "block, ask or allow"),
             (json!({"shell_also": {"hosts": "a.org"}}), "list of strings"),
             (json!({"security": {"nothing": "off"}}), "no rule \"nothing\""),

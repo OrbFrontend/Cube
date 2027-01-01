@@ -14,7 +14,7 @@ Instructions the user can turn on, some always there as plain prompt text, other
 - The folder's name counts, not `name`: there can't be two of it. YAML with an unquoted colon in a value is read as other apps do.
 
 ## Built
-- `skills/` in the settings folder, which commands can't write to outside YOLO mode. Other apps' folders aren't searched, and neither is the project: a cloned repository would add to Cube's prompt.
+- `skills/` in the settings folder, which commands in the sandbox can't write to. Full access and YOLO mode can. Other apps' folders aren't searched, and neither is the project: a cloned repository would add to Cube's prompt.
 - **Always**: at the end of the system prompt, before a character. No name, no heading. Also for agents and `cube agent`.
 - **When needed**: one `skill` tool with the names and descriptions in its schema, as with `mcp` (lab 95). The schema changes only with the settings, so the prompt cache holds. No tool while there is nothing to read.
 - **By hand**: `/name` starts a message. The engine finds it, so apps and voice can do it too. The text goes in the look that reads the message, not in the message.

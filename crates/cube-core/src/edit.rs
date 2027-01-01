@@ -346,7 +346,7 @@ impl Tools {
 
 /// The change as an approval shows it: all of it, as a command is, less what
 /// the security rules hide.
-fn shown_change(at: &Path, old: Option<&[u8]>, new: &[u8]) -> String {
+pub(crate) fn shown_change(at: &Path, old: Option<&[u8]>, new: &[u8]) -> String {
     let (what, before) = old.map_or((What::Created, State::Absent), |old| (What::Changed, State::Bytes(old)));
     let d = FileDiff::new(at, what, &before, &State::Bytes(new), None, true, &mut Room::whole());
     let left_out = d.left_out().map(|l| format!("{l}\n")).unwrap_or_default();

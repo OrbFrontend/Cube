@@ -38,9 +38,9 @@ pub fn start(cfg: &Config) -> (Host, Link) {
     if let Err(e) = cube_core::config::make_private() {
         cube.shared.lock().push_log(ambient::Entry::status(ambient::clock(), ambient::Kind::Error, format!("Couldn’t close the settings folder to other users: {e}")));
     }
-    let link = Link::new(&cube, rx);
     let voice = voice::start(cube.clone(), cfg);
     let settings = Settings::new(cube.clone(), voice.clone(), cfg);
+    let link = Link::new(&cube, rx).with_settings(settings.keeper());
     let serving = serve::keep_open(cube.clone(), voice.clone(), settings.clone());
     (Host { cube, voice, settings, serving }, link)
 }

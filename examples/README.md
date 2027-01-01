@@ -122,6 +122,7 @@ Render the full `question` and every button in `choices` with the supplied label
 | `access` | Grant extra access or a work folder for an agent |
 | `network` | Let a running command connect to a host |
 | `secret` | Let one command use a hidden secret. No session-wide choice is available. |
+| `settings` | Change Cube’s settings or save a skill. Asked every time, including in YOLO mode. No session-wide choice is available. |
 | `mcp` | Approve an MCP connection, tool call or browser sign-in. For connections, `s` permits connections only. For calls, `t` permits this tool and `s` permits all tools on this server. Both grants last for the session. |
 
 **Allow all this session** (`s`) grants every shell permission set to **Ask** to Cube and all its agents. Blocked permissions stay blocked. [Review the full effects](../docs/shell-access.md#answer-a-request).

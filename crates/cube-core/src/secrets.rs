@@ -118,6 +118,14 @@ pub(crate) fn named(cmd: &str) -> Result<Vec<Arc<Secret>>, String> {
     vault().named(cmd)
 }
 
+/// The value that `text` stands for, if it is the variable of a secret and
+/// nothing else. Err: one that stands for nothing.
+pub(crate) fn value_of(text: &str) -> Result<Option<String>, String> {
+    let all = named(text)?;
+    let text = text.trim();
+    Ok(all.iter().find(|s| text == s.name || [None, Some('_')].iter().any(|then| text == s.reference(*then))).map(|s| s.value.clone()))
+}
+
 /// Where `text` has a secret, or a part of one, and whether it is the whole.
 pub(crate) fn known(text: &str) -> Vec<(Range<usize>, Option<Arc<Secret>>)> {
     vault().known(text)

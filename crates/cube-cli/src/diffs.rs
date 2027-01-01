@@ -215,10 +215,10 @@ pub fn nothing(c: &Changes) -> String {
     }
 }
 
-/// An approval's lines, with the change of a file in color.
+/// An approval's lines, with the change of a file or skill in color.
 pub fn approval_rows(question: &str, width: usize) -> Vec<Row> {
     let first = question.lines().next().unwrap_or("");
-    let head = if ["Change this file?", "Create this file?"].iter().any(|q| first.ends_with(q)) { question.split_once("\n\n").map(|(head, _)| head.lines().count() + 1) } else { None };
+    let head = if ["Change this file?", "Create this file?", "Change this skill?", "Create this skill?"].iter().any(|q| first.ends_with(q)) { question.split_once("\n\n").map(|(head, _)| head.lines().count() + 1) } else { None };
     let color = |n: usize, line: &str| match (head, line.as_bytes().first()) {
         (Some(h), Some(b'+')) if n > h => Style::new().green(),
         (Some(h), Some(b'-')) if n > h => Style::new().red(),

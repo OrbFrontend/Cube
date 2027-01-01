@@ -4,7 +4,7 @@
 
 Run `cube` to start a conversation. **Enter** sends a message. **Ctrl+R** starts a desktop task in the app named above the message box. **Esc** on the main screen pauses or resumes Cube.
 
-[Send a request](#send-a-request) · [Include files](#include-files) · [Use voice](#speak-to-cube) · [MCP servers](#use-apps-through-mcp-servers) · [Skills](#give-cube-skills) · [Review edits](#review-file-changes) · [Manage sessions](#manage-sessions) · [Background agents](#use-background-agents)
+[Send a request](#send-a-request) · [Include files](#include-files) · [Use voice](#speak-to-cube) · [MCP servers](#use-apps-through-mcp-servers) · [Skills](#give-cube-skills) · [Settings](#change-settings-by-asking) · [Review edits](#review-file-changes) · [Manage sessions](#manage-sessions) · [Background agents](#use-background-agents)
 
 ## Send a request
 
@@ -135,6 +135,17 @@ Track progress in **Activity**. Open a call to inspect its arguments and any sav
 - **Set the working folder.** By default, servers you add start outside the project. If a server needs project files, add `"cwd": "${workspaceFolder}"` to its configuration.
 - **Supply an API key.** In `mcp.json` in Cube’s settings folder, use `env` for commands or `headers` for URLs.
 
+## Change settings by asking
+
+Ask for what you want, such as “Read your replies aloud” or “Raise the budget to $2 an hour.” Cube shows the old and new values. Press **y** to apply them or **n** to decline. Changes take effect right away, apply to later conversations and appear in Settings.
+
+- **Every change asks**, even in [YOLO mode](shell-access.md#run-without-limits-yolo-mode). There’s no session-wide choice.
+- **Any setting can change**, including **Shell access**, **YOLO mode** and **Security**. Read those requests carefully.
+- **API keys stay hidden.** You can paste a key into your message and ask Cube to save it. The model sees only a placeholder.
+- **Some things need Settings.** Delete skills there, and edit security rules there if Cube says a rule hid part of their text.
+
+To turn this off, turn off **settings** in **Settings › Tools**. Background agents and `cube agent` can’t change settings this way. With **Full access** or YOLO mode, shell commands can still edit Cube’s files without this request.
+
 ## Give Cube skills
 
 Skills are reusable instructions. Type `/` to pick a skill, then add your own request after its name, as in `/code-review the last commit`. Your request takes priority over the skill. Add a space before `/` to send plain text.
@@ -147,13 +158,14 @@ Choose when each skill applies in **Settings › Skills**.
 | **When needed** | The name and description. Cube loads the instructions when the task matches or you use `/name`. |
 | **Always** | Up to 8 kB of instructions in every request, including background agents and `cube agent`. |
 
-**safety** defaults to **Always**. **code-review**, **research** and **agent-swarm** default to **When needed**. Skills require their tools to be enabled. For example, **code-review** requires **shell** and **agent-swarm** requires **agents**.
+**safety** defaults to **Always**. **code-review**, **cube-settings**, **research** and **agent-swarm** default to **When needed**. Skills require their tools to be enabled. For example, **code-review** requires **shell** and **agent-swarm** requires **agents**.
 
 The **safety** skill guides the model. [Shell permissions](shell-access.md) and approvals enforce access limits.
 
 ### Add or change a skill
 
 - **Create or edit.** Choose **Add a skill** or press **Enter** on an existing skill. Describe when to use it, then write the steps. **Tab** moves between fields, **PgUp** and **PgDn** scroll, and **Ctrl+S** saves. New skills default to **When needed**.
+- **Ask Cube.** Send “Make a skill for my weekly report.” Cube shows the whole file, or what changes in it, and saves it [once you approve](#change-settings-by-asking).
 - **Import.** Copy an [Agent Skills](https://agentskills.io) folder containing `SKILL.md` into `skills` in Cube’s settings folder. Imported skills start disabled. Read the instructions before enabling them. Cube picks up file edits on your next message.
 - **Delete.** Press **Del** to remove the skill folder and all its files. Cube updates preserve edits, renames and deletions of bundled skills.
 

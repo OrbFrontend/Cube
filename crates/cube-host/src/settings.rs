@@ -3,10 +3,11 @@
 //! and the voice follow each change; the engine, once it is sent.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use cube_core::ambient::Handle;
 use cube_core::config::Config;
+use cube_core::settings::Keeper;
 
 use crate::voice::Voice;
 
@@ -52,6 +53,11 @@ impl Settings {
         Self(Arc::new(Inner { cube, voice, now, version: AtomicU64::new(1), on_disk }))
     }
 
+    /// The engine's way to them, for what the model changes.
+    pub(crate) fn keeper(&self) -> impl Keeper + use<> {
+        Reached(Arc::downgrade(&self.0))
+    }
+
     /// Counts up with each change.
     pub fn version(&self) -> u64 {
         self.0.version.load(Ordering::SeqCst)
@@ -89,5 +95,55 @@ impl Settings {
     pub fn send(&self) -> Result<(), String> {
         let now = self.0.now.lock().unwrap();
         self.0.cube.configure(now.cfg.clone())
+    }
+}
+
+/// The settings as the engine has them: it ends once every frontend is gone,
+/// so it must not keep their `Handle`.
+struct Reached(Weak<Inner>);
+
+impl Reached {
+    fn settings(&self) -> Result<Settings, String> {
+        self.0.upgrade().map(Settings).ok_or_else(|| "Cube is closing".into())
+    }
+}
+
+impl Keeper for Reached {
+    fn now(&self) -> Result<Config, String> {
+        Ok(self.settings()?.now().0)
+    }
+
+    fn change(&self, to: &dyn Fn(&Config) -> Result<Config, String>) -> Result<Option<String>, String> {
+        let settings = self.settings()?;
+        let was = settings.version();
+        let changed = settings.change(to)?;
+        if changed.version != was {
+            settings.send()?;
+        }
+        Ok(changed.unsaved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cube_core::ambient::{self, Cmd};
+
+    use super::*;
+
+    /// What the model changes reaches the engine, and the way there doesn't
+    /// keep Cube open.
+    #[test]
+    fn the_engine_changes_them_for_everyone() {
+        let (cube, rx) = ambient::channel();
+        let settings = Settings::in_memory(cube.clone(), Voice::idle(cube.clone()), &Config::default());
+        let keeper = settings.keeper();
+        let speaks = |now: &Config| Ok(Config { speak: true, ..now.clone() });
+        assert_eq!(keeper.change(&speaks), Ok(None));
+        assert!(settings.now().0.speak && keeper.now().unwrap().speak);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Config(c)) if c.speak));
+        assert_eq!(keeper.change(&speaks), Ok(None));
+        assert!(rx.try_recv().is_err(), "nothing changed");
+        drop((settings, cube));
+        assert!(keeper.now().is_err() && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
     }
 }

@@ -472,9 +472,14 @@ impl Hub {
         lock(&self.skills).clone()
     }
 
+    /// The folder they are in.
+    pub(crate) fn library(&self) -> Option<skills::Library> {
+        lock(&self.library).clone()
+    }
+
     /// Read them again. True if they changed.
     pub(crate) fn read_skills(&self) -> bool {
-        let Some(library) = lock(&self.library).clone() else { return false };
+        let Some(library) = self.library() else { return false };
         let all = library.read().0;
         if *self.skills() == all {
             return false;
