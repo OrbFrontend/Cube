@@ -39,7 +39,8 @@ Keep Cube running. Check **State** to see whether it’s watching, waiting or re
 | Edit a suggested follow-up | Press **→** in the empty message box, then **Enter** when ready |
 | Paste an image | **Ctrl+V** or **Alt+V**. You can also drop an image file on the terminal or paste its path. |
 | Undo an edit | **Ctrl+Z**. After a [masked paste](privacy.md#paste-keys-and-passwords), this can reveal the original text. |
-| Expand an Activity entry | Click it or select it with **↑**. Use **PgUp** and **PgDn** to scroll. |
+| Move in a long message | **↑** and **↓**. On the first or last row they go to the start or end of the text. |
+| Expand an Activity entry | Click it, or press **↑** with the message box empty or the cursor at its start. Use **PgUp** and **PgDn** to scroll. |
 | Copy text | Drag over the text, or press **Ctrl+O** to copy a selected entry |
 | Pause or resume | **Esc** on the main screen or your [desktop shortcut](privacy.md#pause-or-take-over) |
 | Quit | **Ctrl+C** or `/exit`. If commands left programs running, **y** stops them, **l** leaves them running and **n** cancels quitting. |

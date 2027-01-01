@@ -233,6 +233,8 @@ struct Editor {
     typing: bool,
     /// Enter starts a new line, and what is pasted keeps its own.
     lines: bool,
+    /// Where ↑ or ↓ last left the cursor, and the column they keep to.
+    goal: Option<(usize, usize)>,
 }
 
 impl Editor {
@@ -251,6 +253,7 @@ impl Editor {
         let end = self.text.len();
         let before = (self.text.clone(), self.at);
         let typing = std::mem::take(&mut self.typing);
+        self.goal = None;
         match k.code {
             _ if Self::undoes(&k) => {
                 if let Some((text, at)) = self.undo.pop() {
@@ -302,14 +305,31 @@ impl Editor {
         let start = self.text[..self.at].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
         start..self.text[self.at..].iter().position(|&c| c == '\n').map_or(self.text.len(), |i| self.at + i)
     }
-    /// Go `by` rows of `width` columns down, or up, to about the same place in
-    /// that row.
+    /// Go `by` rows of `width` columns down, or up, as ↑ and ↓ do on a Mac:
+    /// they keep to the column they started from, also past shorter rows, and
+    /// from the first or last row go to the start or end of the text.
     fn move_rows(&mut self, width: usize, by: isize) {
+        let cols = |c: &char| c.width().unwrap_or(0);
         let starts = self.starts(width);
         let row = starts.iter().rposition(|&s| s <= self.at).unwrap_or(0);
-        let to = row.saturating_add_signed(by).min(starts.len() - 1);
-        let end = starts.get(to + 1).map_or(self.text.len(), |next| next - 1);
-        self.at = (starts[to] + self.at - starts[row]).min(end);
+        let goal = match self.goal {
+            Some((at, goal)) if at == self.at => goal,
+            _ => self.text[starts[row]..self.at].iter().map(cols).sum(),
+        };
+        self.at = match row.checked_add_signed(by) {
+            None => 0,
+            Some(to) if to >= starts.len() => self.text.len(),
+            Some(to) => {
+                let end = starts.get(to + 1).map_or(self.text.len(), |next| next - 1);
+                let mut used = 0;
+                let fits = |c: &&char| {
+                    used += cols(c);
+                    used <= goal
+                };
+                starts[to] + self.text[starts[to]..end].iter().take_while(fits).count()
+            }
+        };
+        self.goal = Some((self.at, goal));
         self.typing = false;
     }
     /// `s` in place of the characters in `range`, with the cursor after it.
@@ -2908,6 +2928,11 @@ impl App {
                     }
                     self.forget_images();
                 }
+                // Until you write, they scroll the question.
+                KeyCode::Up | KeyCode::Down if !self.reply.text.is_empty() => {
+                    let width = self.typing_width();
+                    self.reply.move_rows(width, if k.code == KeyCode::Up { -1 } else { 1 });
+                }
                 code => match scroll_step(code, self.asked.get_mut().rows) {
                     Some(by) => _ = self.asked.get_mut().scroll(by),
                     None => {
@@ -3810,7 +3835,7 @@ impl App {
             // engine is busy, and the header shows it at once.
             KeyCode::Esc => _ = self.shared.lock().pause.toggle("Esc in Cube"),
             KeyCode::Enter => self.submit(false),
-            KeyCode::Up | KeyCode::Down => self.expand_next(k.code == KeyCode::Up),
+            KeyCode::Up | KeyCode::Down => self.up_or_down(k.code == KeyCode::Up),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let by = scroll_step(k.code, self.log_view.get().rows).unwrap_or(0);
                 self.scroll_log(by);
@@ -3827,7 +3852,7 @@ impl App {
                 let open = self.expanded.and_then(|id| activity_entries(&s).into_iter().find(|e| e.0 == id));
                 match open {
                     Some((_, e)) => self.copy = Some(e.diff.as_ref().map(|d| diffs::text(d)).or(e.more.clone()).iter().fold(e.text.clone(), |text, more| text + "\n" + more)),
-                    None => self.flash = yellow("No activity entry is selected. Press ↑ to select one, then Ctrl+O to copy it."),
+                    None => self.flash = yellow("No activity entry is selected. Press ↑ until one is, then Ctrl+O to copy it."),
                 }
             }
             KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3841,6 +3866,27 @@ impl App {
                 }
             }
         }
+    }
+
+    /// ↑ and ↓ move in the message. From its start ↑ goes on to the activity
+    /// log above it, and ↓ comes back from there.
+    fn up_or_down(&mut self, up: bool) {
+        let from = self.input.at;
+        if self.input.text.is_empty() || from == 0 && (up || self.expanded.is_some()) {
+            return self.expand_next(up);
+        }
+        let width = self.typing_width();
+        self.input.move_rows(width, if up { -1 } else { 1 });
+        // Passing an `@` doesn't open its list, which would take the next ↑ or ↓.
+        if self.input.at != from && mentions::typing(&self.input.text, self.input.at).is_some() {
+            self.slash = SlashList { of: self.input.value(), shut: true, ..Default::default() };
+        }
+    }
+
+    /// The columns of the box you type in, as last drawn: it is as wide as
+    /// the window.
+    fn typing_width(&self) -> usize {
+        text_width(self.last.borrow().area)
     }
 
     fn sessions_key(&mut self, k: KeyEvent) {
@@ -4440,7 +4486,8 @@ impl App {
                 let [question, answer] = Layout::vertical([Constraint::Min(2), Constraint::Length(height)]).areas(body);
                 let mut asked = self.asked.borrow_mut();
                 asked.show(q);
-                self.text_box(f, question, "Cube asks", &[], "↑↓", markdown::rows(q, text_width(question)), &mut asked);
+                let keys = if self.reply.text.is_empty() { "↑↓" } else { PAGE_KEYS };
+                self.text_box(f, question, "Cube asks", &[], keys, markdown::rows(q, text_width(question)), &mut asked);
                 self.boxed(f, answer, &with_facts("Your answer", lines_shown), reply);
             }
             Screen::Home => self.draw_home(f, body, &s),
@@ -4580,12 +4627,10 @@ impl App {
         let now = lines.len() as u16 + 2;
         // Ctrl+R and where it goes, beside where you type: the footer is full.
         // With `computer` off it would go nowhere.
-        let (run, key) = if !sees {
-            ("Enter to send".to_string(), Hit::Key(KeyCode::Enter, KeyModifiers::NONE))
-        } else {
+        let run = sees.then(|| {
             let to = if s.target.is_empty() { String::new() } else { format!(" in {}", s.target) };
-            (format!("Ctrl+R to execute immediately{to}"), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL))
-        };
+            format!("Ctrl+R to execute immediately{to}")
+        });
         // What you type grows into the activity log, never into the rest. An
         // opened message then takes what the log can still give.
         let suggested = self.suggested(s).map(|text| Editor { at: 0, ..Editor::new(text) });
@@ -4595,12 +4640,16 @@ impl App {
         }
         // Where shell commands start, in what the rest of the title leaves:
         // two corners, two spaces and the parentheses around that.
-        let rest = with_facts(&run, lines_shown.clone());
-        let room = (area.width as usize).saturating_sub(4 + rest.width() + 3);
+        let rest = match &run {
+            Some(run) => with_facts(run, lines_shown.clone()),
+            None => lines_shown.clone().unwrap_or_default(),
+        };
+        let room = (area.width as usize).saturating_sub(4 + if rest.is_empty() { 0 } else { rest.width() + 3 });
         let folder = s.folder.as_deref().map(|folder| ellipsize_start(&cube_core::files::shown(folder), room)).filter(|f| f != "…");
         // And where Ctrl+R starts in it.
         let (title, before) = match folder {
-            Some(folder) => (with_facts(&folder, std::iter::once(run.clone()).chain(lines_shown)), folder.width() + 2),
+            Some(folder) => (with_facts(&folder, run.iter().cloned().chain(lines_shown)), folder.width() + 2),
+            None if run.is_none() => (with_facts("Message", lines_shown), 0),
             None => (rest, 0),
         };
         if told.opens && self.told_open.as_ref() == newest_told(s) {
@@ -4638,9 +4687,11 @@ impl App {
         }
 
         self.boxed(f, input, &title, message);
-        // The title starts after the corner and a space.
-        let tip = Rect { x: input.x + 2 + before as u16, width: run.width() as u16, height: 1, ..input };
-        self.hit(tip.intersection(input), key);
+        if let Some(run) = run {
+            // The title starts after the corner and a space.
+            let tip = Rect { x: input.x + 2 + before as u16, width: run.width() as u16, height: 1, ..input };
+            self.hit(tip.intersection(input), Hit::Key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        }
     }
 
     /// One hit per visible item, scrolling just enough to show the selection.
@@ -5455,7 +5506,7 @@ impl App {
             "# Shortcuts",
             "Ctrl+W, Ctrl+U and Ctrl+K cut text. Ctrl+Y restores it. Ctrl+Z undoes an edit.",
             "PgUp and PgDn scroll the activity log or settings help. Click a message or a cut line to expand it.",
-            "Drag over text to copy it. ↑ or a click selects an activity entry, Ctrl+O copies it.",
+            "↑ and ↓ move in your message. From its start, or with the box empty, ↑ selects an activity entry, as a click does. Ctrl+O copies it. You can also drag over text to copy it.",
             "An edits entry shows the lines added and removed. If there are many, click it to see the rest. /diff shows all changes in this session.",
             cube_core::os::SELECT_TEXT,
         ];
@@ -6152,7 +6203,9 @@ mod tests {
         a.cfg.set_tool("computer", false);
         a.shared.lock().target = "Firefox".into();
         a.shared.lock().state = State::Ready("Cube’s terminal has focus".into());
-        shows(&render(&a), &["READY", "╭ Enter to send ─"], &["ON HOLD", "Ctrl+R"]);
+        shows(&render(&a), &["READY", "╭ Message ─", "Enter send"], &["ON HOLD", "Ctrl+R", "Enter to send"]);
+        a.shared.lock().folder = Some("/work/notes".into());
+        shows(&render(&a), &["╭ /work/notes ─"], &["Ctrl+R", "Enter to send"]);
         let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
         a.key(ctrl_r);
         assert!(rx.try_recv().is_err() && a.flash.is_some(), "nothing to send");
@@ -6160,7 +6213,7 @@ mod tests {
         a.key(ctrl_r);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "go"));
         type_text(&mut a, "on");
-        tap(&mut a, "Enter to send");
+        tap(&mut a, "Enter send");
         assert!(matches!(rx.try_recv(), Ok(Cmd::Say(t, ..)) if t == "on"));
     }
 
@@ -6647,6 +6700,76 @@ mod tests {
         let mut one = Editor::default();
         one.paste("a\nb");
         assert_eq!(one.value(), "a b");
+    }
+
+    #[test]
+    fn up_and_down_keep_their_column() {
+        let mut ed = Editor { lines: true, ..Editor::default() };
+        ed.paste("abcdef\nx\n日本語\nghijkl");
+        // From after the l: after the 語, as wide as six letters, and the x.
+        for (by, to) in [(-1, 12), (-1, 8), (-1, 6), (-1, 0), (-1, 0), (1, 8), (1, 12), (1, 19), (1, 19)] {
+            ed.move_rows(20, by);
+            assert_eq!(ed.at, to, "{by}");
+        }
+        // Any other key starts from where the cursor is.
+        ed.at = 8;
+        ed.key(KeyEvent::from(KeyCode::Left));
+        ed.move_rows(20, -1);
+        assert_eq!(ed.at, 0);
+        ed.key(KeyEvent::from(KeyCode::Right));
+        ed.move_rows(20, 2);
+        assert_eq!(ed.at, 9, "no half of a wide letter");
+    }
+
+    /// ↑ and ↓ move in the message, and from its start in the activity log.
+    #[test]
+    fn up_and_down_move_in_the_message() {
+        let a = &mut app(Screen::Home);
+        a.shared.lock().push_log(ambient::Entry { at: 1, more: Some("make --whole".into()), ..ambient::Entry::new("14:02:12", Kind::Shell, "make") });
+        // Two rows of 36 columns.
+        a.input.set("Sort the files in the folder @src/main by size.");
+        let all = a.input.text.len();
+        sized(a, 40, 30);
+        let row = a.input.starts(36)[1];
+        press(a, KeyCode::Up);
+        assert_eq!(a.input.at, all - row);
+        press(a, KeyCode::Up);
+        assert!(a.input.at == 0 && a.expanded.is_none());
+        press(a, KeyCode::Up);
+        assert!(a.input.at == 0 && a.expanded.is_some());
+        press(a, KeyCode::Down);
+        assert!(a.input.at == 0 && a.expanded.is_none());
+        press_keys(a, [KeyCode::Down, KeyCode::Down]);
+        assert!(a.input.at == all && a.expanded.is_none());
+        // On the way an `@` opens no list, which would keep the keys.
+        a.input.set("Sort @src/main.rs and all the others by size.");
+        a.input.at = a.input.starts(36)[1] + 8;
+        press(a, KeyCode::Up);
+        assert!(a.input.at == 8 && a.slash.shut && a.slash_list(&a.shared.lock()).0.is_empty());
+        press(a, KeyCode::Up);
+        assert_eq!(a.input.at, 0);
+        // Empty, it leaves them to the log.
+        a.input.set("");
+        press(a, KeyCode::Up);
+        assert!(a.expanded.is_some());
+    }
+
+    /// They scroll a long question until you write, and then move in the answer.
+    #[test]
+    fn up_and_down_move_in_an_answer() {
+        let a = &mut app(Screen::Home);
+        a.shared.lock().state = State::Question("Which file? ".repeat(200));
+        shows(&sized(a, 60, 20), &[", ↑↓)"], &[]);
+        press(a, KeyCode::Down);
+        assert_eq!(a.asked.get_mut().top, 1);
+        type_text(a, "Notes");
+        shows(&sized(a, 60, 20), &[", PgUp PgDn)"], &[]);
+        press(a, KeyCode::Up);
+        assert!(a.reply.at == 0 && a.asked.get_mut().top == 1);
+        press(a, KeyCode::Down);
+        assert_eq!(a.reply.at, 5);
+        press(a, KeyCode::PageUp);
+        assert!(a.reply.at == 5 && a.asked.get_mut().top == 0);
     }
 
     /// Skills are written, changed, turned on and deleted in Settings, and the
