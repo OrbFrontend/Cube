@@ -38,7 +38,6 @@ mod scripts;
 pub mod secrets;
 pub mod security;
 pub mod sessions;
-pub mod settings;
 pub mod skills;
 mod stalls;
 pub mod subagent;

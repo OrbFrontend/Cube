@@ -55,7 +55,6 @@ Turning off **computer** removes previous automatic screenshots, window listings
 - [Connected apps](../examples/README.md) running under your account can read activity, change settings and approve commands. Only run clients you trust.
 - [MCP servers](using-cube.md#use-apps-through-mcp-servers) receive tool arguments. Cube applies security rules to text before sending results to the model. Those rules can’t redact images.
 - The model receives the descriptions of [skills](using-cube.md#give-cube-skills) set to **When needed** and the instructions of any skill Cube loads. Keep private details out of both.
-- When you ask about or change [settings](using-cube.md#change-settings-by-asking), the model can read them, including endpoints, allowed paths and hosts, and your own security rules. It never receives saved API keys.
 - [Background agents](models.md#set-a-different-model-for-background-agents) can use a different model provider. Check **Subagent model** before delegating private work.
 
 ## Hide sensitive text

@@ -1577,7 +1577,6 @@ fn tool_help(name: &str) -> &'static str {
         "idle" => "Wait, keep watching the screen, and set or cancel a timer.",
         cube_core::tools::NAME => cube_core::os::CODE_HELP,
         cube_core::subagent::TOOL => "Start background agents that work on tasks of their own while Cube goes on. Each makes its own model calls, so this costs more. They have a shell if it is on, and take turns on screen unless Capture scope is Active window. They use at most 80 % of the hourly budget.",
-        cube_core::settings::NAME => "Read and change these settings and save skills when you ask. Cube shows you every change for approval, also in YOLO mode.",
         cube_core::mcp::NAME => "Use tools from apps and services. Local servers run outside the sandbox. By default, Cube asks before connecting and running tools.",
         _ => "",
     }

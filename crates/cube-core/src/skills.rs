@@ -9,7 +9,7 @@
 //! The others are named in the `skill` tool's schema, and the model reads one
 //! when a task calls for it. The user can also start a message with its name
 //! (`by_hand`). Commands in the sandbox can't change the folder, as it is
-//! Cube's own. The model writes one with the `settings` tool, if you approve it.
+//! Cube's own.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -48,10 +48,9 @@ const LISTED: usize = 40;
 const NEEDS: &str = "cube-needs";
 
 /// Those that come with Cube, with how they start out.
-const SHIPPED: [(&str, Mode, &str); 5] = [
+const SHIPPED: [(&str, Mode, &str); 4] = [
     ("agent-swarm", Mode::Needed, include_str!("../skills/agent-swarm/SKILL.md")),
     ("code-review", Mode::Needed, include_str!("../skills/code-review/SKILL.md")),
-    ("cube-settings", Mode::Needed, include_str!("../skills/cube-settings/SKILL.md")),
     ("research", Mode::Needed, include_str!("../skills/research/SKILL.md")),
     ("safety", Mode::Always, include_str!("../skills/safety/SKILL.md")),
 ];
@@ -227,42 +226,6 @@ fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// A `SKILL.md` to be written.
-pub(crate) struct Draft {
-    pub name: String,
-    /// What the file says now. None: the skill is new.
-    pub before: Option<String>,
-    pub after: String,
-    /// The skill's folder now, and the one it will have.
-    from: Option<PathBuf>,
-    to: PathBuf,
-}
-
-impl Draft {
-    pub fn file(&self) -> PathBuf {
-        self.to.join(FILE)
-    }
-
-    /// Write it, unless the file changed since.
-    pub fn write(&self, library: &Library) -> Result<(), String> {
-        if let Some(from) = &self.from
-            && std::fs::read_to_string(from.join(FILE)).ok() != self.before
-        {
-            return Err(format!("{} changed meanwhile. Read it again.", self.name));
-        }
-        let place = || {
-            cube_dirs::make_private(&library.0)?;
-            match &self.from {
-                Some(from) if *from != self.to => std::fs::rename(from, &self.to)?,
-                Some(_) => {}
-                None => std::fs::create_dir(&self.to)?,
-            }
-            put(&self.file(), &self.after)
-        };
-        place().map_err(|e| format!("Couldn’t save {}: {e}", self.name))
-    }
-}
-
 /// The folder with the skills.
 #[derive(Clone, Debug)]
 pub struct Library(PathBuf);
@@ -308,13 +271,6 @@ impl Library {
     /// Write a skill as typed in Settings: a new one, or `old` changed. Returns
     /// the name it has now.
     pub fn save(&self, old: Option<&Skill>, name: &str, description: &str, text: &str) -> Result<String, String> {
-        let draft = self.draft(old, name, description, text)?;
-        draft.write(self)?;
-        Ok(draft.name)
-    }
-
-    /// What `save` would write, to show before.
-    pub(crate) fn draft(&self, old: Option<&Skill>, name: &str, description: &str, text: &str) -> Result<Draft, String> {
         let (name, description) = (name.trim(), one_line(description));
         let name = match old {
             Some(o) if o.name == name => name.to_string(),
@@ -334,17 +290,25 @@ impl Library {
         if moved && to.symlink_metadata().is_ok() {
             return Err(format!("A skill named {name} already exists."));
         }
-        let unread = |o: &Skill, e: String| format!("Couldn’t read {}: {e}", o.name);
-        let before = old.map(|o| std::fs::read_to_string(o.folder.join(FILE)).map_err(|e| unread(o, e.to_string()))).transpose()?;
-        let head = match (old, &before) {
-            (Some(o), Some(t)) => split(t).map_err(|e| unread(o, e))?.0,
-            _ => String::new(),
+        let head = match old {
+            Some(o) => std::fs::read_to_string(o.folder.join(FILE)).map_err(|e| e.to_string()).and_then(|t| split(&t)).map_err(|e| format!("Couldn’t read {}: {e}", o.name))?.0,
+            None => String::new(),
         };
-        let after = written(&head, &name, &description, text)?;
-        if after.len() as u64 > LARGEST {
+        let whole = written(&head, &name, &description, text)?;
+        if whole.len() as u64 > LARGEST {
             return Err(format!("{FILE} exceeds the {} kB limit. Shorten the instructions.", LARGEST / 1024));
         }
-        Ok(Draft { name, before, after, from: old.map(|o| o.folder.clone()), to })
+        let place = || {
+            cube_dirs::make_private(&self.0)?;
+            match old {
+                Some(o) if moved => std::fs::rename(&o.folder, &to)?,
+                Some(_) => {}
+                None => std::fs::create_dir(&to)?,
+            }
+            put(&to.join(FILE), &whole)
+        };
+        place().map_err(|e| format!("Couldn’t save {name}: {e}"))?;
+        Ok(name)
     }
 
     /// Delete a skill with all its files. Of a link, only the link.
