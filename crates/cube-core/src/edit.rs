@@ -303,7 +303,7 @@ impl Tools {
             }
         }
         if let Some(name) = secret_named(&change) {
-            what += &format!(". It has ${name} as text, not the secret's value: only a command can use that");
+            what += &format!(". It has ${name} as text, not the secret's value: only a command that names it can use that");
         }
         if asks && plan.is_some() && self.access.is_granted() {
             what += &format!("\n{GRANTED}");

@@ -4,9 +4,11 @@
 //! - `$CUBE_SECRET_GITHUB_TOKEN_7F3K` stands for the value in the conversation,
 //!   on disk and in requests. The value is in this process's memory only, so
 //!   once Cube has quit the name stands for nothing.
-//! - The model is told nothing about them and trusted with nothing. A command
-//!   has a value only if it names the variable and you allow that command
-//!   (`tools::Tools::approve`); what is allowed for the session doesn't count.
+//! - The model is trusted with nothing. A command has a value only if it names
+//!   the variable and you allow that command (`tools::Tools::approve`); what is
+//!   allowed for the session doesn't count. The shell tool says so, and doesn't
+//!   run a command when a script it runs uses one that the command doesn't name
+//!   (`scripts`).
 //! - What the model reads goes through `Guard::scrub`, which takes the values
 //!   out again: whole, in part, and in the encodings a command has at hand. That
 //!   is for accidents. A command you allow can do anything with the value.

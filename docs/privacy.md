@@ -87,6 +87,7 @@ When Cube recognizes a secret in a message, it substitutes a name such as `$CUBE
 - **After pasting**, check the message box for substitutions. **Ctrl+Z** can undo masking and expose the original value. Typed secrets are checked when you press **Enter**.
 - **Detection has limits.** Cube looks for enabled security patterns, labeled values such as `DB_PASSWORD=…` and long random-looking strings. Short, unlabeled passwords and hexadecimal values can slip through.
 - **Before a shell command uses a hidden value**, Cube shows the command and asks each time, even with session-wide approval or YOLO mode. The command can save the secret or send it anywhere it can connect. Read it carefully.
+- **Scripts get a hidden value** only through a command that names it. The approval lists the scripts Cube found in the command, and they can use the value too. If Cube sees that a script needs a hidden value the command doesn’t name, it won’t run the command. It can miss scripts that other programs start, such as `make`.
 - **Afterward**, Cube tries to mask the value, fragments and common encodings in command output. It keeps the original value in memory until it quits. After restarting, old placeholders no longer work. Cube can’t type a hidden value into an app for you.
 
 If you discover an exposed key in an older session, replace the key and [delete the session](using-cube.md#manage-sessions).

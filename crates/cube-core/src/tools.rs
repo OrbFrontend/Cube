@@ -72,6 +72,7 @@ use crate::ambient::{ApprovalScope, NEXT_FOLDER};
 use crate::changes::{self, Effect};
 use crate::files::Files;
 use crate::proxy::Gate;
+use crate::scripts::{self, Script};
 use crate::secrets::Secret;
 
 pub struct Tools {
@@ -198,8 +199,9 @@ pub fn schema(start: &Path, scratch: &Path, access: &Access, computer: bool) -> 
     } else {
         format!("The first starts in {}. Put temporary files in {}.", start.display(), scratch.display())
     };
+    let secret = if cfg!(windows) { "$env:CUBE_SECRET_…" } else { "$CUBE_SECRET_…" };
     let mut tool = json!({"type":"function","function":{"name":NAME,
-        "description":format!("Run a command in a fresh {shell} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. {folders} {}{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", access.facts(scratch)),
+        "description":format!("Run a command in a fresh {shell} shell. It starts in the directory the last command ended in, so `cd` lasts; variables don't. `{secret}` has a value only in commands that name it: if a script uses it, also name it in the command that runs the script. {folders} {}{scripting} No terminal or input. Don't rely on background processes surviving. Returns exit status, stdout and stderr. Long output shows both ends and a path to the rest.", access.facts(scratch)),
         "parameters":{"type":"object","required":["command"],"properties":{
             "command":{"type":"string","minLength":1},"timeout_s":{"type":"number","description":format!("1–{TIMEOUT_MAX}, default {TIMEOUT}")}}}}});
     if let Some(help) = access.needs_help(computer) {
@@ -413,6 +415,17 @@ impl Tools {
             let why = format!("Not run: the working directory, {}, is {how}. {NEXT_FOLDER} {}", gone.display(), self.folder.display());
             return Err(not_run(&format!("its working directory is {how}"), why));
         }
+        let scripts = self.scripts(cmd, base.as_ref());
+        for s in &scripts {
+            let at = visible_path(&s.at);
+            let uses = crate::secrets::named(&s.text).map_err(|e| not_run("a secret is gone", format!("Not run: in {at}, {e}")))?;
+            // Empty there, it is a wrong password at best.
+            if let Some(one) = uses.iter().find(|u| secrets.iter().all(|s| s.name != u.name)) {
+                let (var, how) = if cfg!(windows) { ("$env:", "$null = $env:") } else { ("$", "export ") };
+                let why = format!("Not run: {at} uses {var}{0}, which would be empty: it has a value only if the command itself names it. Start the command with `{how}{0}`. The user is asked each time.", one.name);
+                return Err(not_run("a script uses a secret that the command doesn’t name", why));
+            }
+        }
         let mut note = unknown_args(args);
         let about = {
             let limit = if timeout > TIMEOUT { format!("\nTime limit: {timeout:.0} s") } else { String::new() };
@@ -422,7 +435,9 @@ impl Tools {
         let question = if !secrets.is_empty() {
             // With all else it needs: it is one decision, and for this command only.
             let more = if extra.is_empty() { String::new() } else { format!("{}\nModel’s reason: {}\n", access::shown(&extra), why(args)) };
-            Some((ApprovalScope::Secret, format!("Let this command use your hidden secrets?\nSecrets: {}\nIt can save them or send them anywhere it can connect to.\n{more}{about}", crate::secrets::shown(&secrets))))
+            let to: Vec<String> = scripts.iter().map(|s| visible_path(&s.at)).collect();
+            let to = if to.is_empty() { String::new() } else { format!("Scripts it runs get them too: {}\n", to.join(", ")) };
+            Some((ApprovalScope::Secret, format!("Let this command use your hidden secrets?\nSecrets: {}\nIt can save them or send them anywhere it can connect to.\n{to}{more}{about}", crate::secrets::shown(&secrets))))
         } else if !extra.is_empty() {
             // What it needs comes first: that is the decision.
             Some((ApprovalScope::Access, format!("Grant extra access to this command?\n{}\nModel’s reason: {}\n{about}", access::shown(&extra), why(args))))
@@ -469,6 +484,21 @@ impl Tools {
             }
         }
         Ok(Ready { secrets, ..self.ready(cmd, timeout, note, base, plan, &needs) })
+    }
+
+    /// The scripts that `cmd` runs, of those it can read.
+    fn scripts(&self, cmd: &str, plan: Option<&Plan>) -> Vec<Script> {
+        let read = |path: &Path| {
+            let at = match plan {
+                None => platform::sandbox::canonical(path).ok()?,
+                Some(plan) => match access::find(plan, path).1 {
+                    Place::Open { at, .. } => at,
+                    _ => return None,
+                },
+            };
+            scripts::text(access::open_there(&at).ok()?)
+        };
+        scripts::run_by(cmd, &self.folder, &|named, folder| self.access.path(named, folder), &read)
     }
 
     /// The image file a `view_image` call names, approved as a command that
@@ -1880,6 +1910,48 @@ mod tests {
             // Gone, it doesn't run with nothing in its place.
             let gone = if cfg!(windows) { "echo $env:CUBE_SECRET_OLD_2222" } else { "echo $CUBE_SECRET_OLD_2222" };
             assert!(sh(&mut t, gone, 'y').unwrap().contains("has no value"));
+        }
+    }
+
+    /// A script gets one through the command that runs it. Not named there, it
+    /// would be empty: a password helper once sent a blank password that way.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_gets_a_secret_only_if_the_command_names_it() {
+        if no_bwrap() {
+            return;
+        }
+        let key = format!("ghp_{}", crate::secrets::tests::made_up(201, 36));
+        let name = crate::secrets::hide(&key).1.remove(0).name;
+        for granted in [false, true] {
+            let (dir, mut t) = Tools::in_temp(&format!("cube-scripts-{granted}"), granted);
+            t.access.asks_each = false;
+            let at = dir.display();
+            crate::testing::write(&dir.join("ask.sh"), &format!("printf %s \"${name}\" | wc -c\n"));
+            crate::testing::write(&dir.join("mac"), &format!("#!/bin/sh\nexport SSH_ASKPASS=\"{at}/ask.sh\"\nsh \"$SSH_ASKPASS\"\n"));
+            crate::testing::write(&dir.join("old.sh"), "echo $CUBE_SECRET_OLD_2222\n");
+            let asked = std::cell::RefCell::new(vec![]);
+            let sh = |t: &mut Tools, cmd: &str| {
+                let ask = |_: ApprovalScope, q: &str| {
+                    asked.borrow_mut().push(q.to_string());
+                    'y'
+                };
+                t.call(&json!({"command": cmd}), &ask, &|| false).1.unwrap().show(Some(t), str::to_string)
+            };
+            let run = format!("W={at}; sh \"$W/mac\"");
+            let why = sh(&mut t, &run);
+            assert!(why.starts_with("Not run: ") && why.contains(&format!("ask.sh uses ${name}")) && why.contains(&format!("`export {name}`")), "{why}");
+            assert!(asked.borrow().is_empty(), "nothing to decide yet");
+            let out = sh(&mut t, &format!("export {name}; {run}"));
+            assert!(out.contains("40") && !out.contains("Not run"), "{out}");
+            assert_eq!(asked.borrow().len(), 1);
+            assert!(asked.borrow()[0].contains(&format!("Scripts it runs get them too: {at}/mac, {at}/ask.sh\n")), "{}", asked.borrow()[0]);
+            // Only read, it needs none.
+            let out = sh(&mut t, "cat ask.sh");
+            assert!(out.contains("wc -c") && !out.contains("Not run"), "{out}");
+            let out = sh(&mut t, "sh old.sh");
+            assert!(out.starts_with("Not run: in ") && out.contains("has no value"), "{out}");
+            assert_eq!(asked.borrow().len(), 1);
         }
     }
 
