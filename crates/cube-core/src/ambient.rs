@@ -2293,8 +2293,8 @@ struct Engine<'a> {
     closed: Option<u64>,
     /// What was changed since when, for a rewind.
     changes: Changes,
-    /// The conversation is from disk: before its first request it is fitted
-    /// to the model in use.
+    /// The conversation is from disk, or the settings changed: before its next
+    /// request it is fitted to the model in use.
     refit: bool,
     /// The model's timer: look again then, changed or not. One at a time.
     wake: Option<Wake>,
@@ -2850,6 +2850,7 @@ impl Engine<'_> {
         if skills {
             self.set_head();
         }
+        self.resize();
         self.link.log(Kind::Info, "settings applied");
     }
 
@@ -3275,7 +3276,6 @@ impl Engine<'_> {
         self.transcript = transcript;
         self.transcript.hide_views(if self.cfg.tool_on("computer") { &[] } else { &["computer"] });
         self.transcript.keep_changes();
-        self.refit = !self.transcript.is_empty();
         // Read again: the files may have changed since.
         self.project = None;
         self.earlier = state.earlier;
@@ -3310,9 +3310,7 @@ impl Engine<'_> {
         self.link.agents.enter();
         self.publish_wake();
         self.publish_said();
-        if self.refit {
-            self.publish_context();
-        }
+        self.resize();
         self.save();
         self.relook();
     }
@@ -3463,8 +3461,8 @@ impl Engine<'_> {
         }
         let shown = self.link.shared.lock().state.clone();
         self.link.set_state(State::Thinking);
-        // Just opened, it is sized for the model in use. Whether it still has
-        // to shrink for it is seen before the next look (`catch_up`).
+        // Sized for what the endpoint lists, too. Whether it still has to
+        // shrink for that is seen before the next look (`catch_up`).
         if self.refit {
             let listed = self.client.context_tokens();
             self.transcript.fit(&self.client, listed);
@@ -3520,6 +3518,17 @@ impl Engine<'_> {
         let (whole, state) = (self.transcript.checkpoint(), self.state());
         self.link.store(|s| s.checkpoint(&whole, state));
         self.publish_context();
+    }
+
+    /// The conversation or the settings are others now: size it for them, as
+    /// far as known without asking the endpoint. Whether it has to shrink for
+    /// that is seen before its next request (`catch_up`).
+    fn resize(&mut self) {
+        self.transcript.fit(&self.client, self.client.known_context());
+        self.refit = !self.transcript.is_empty();
+        if self.refit {
+            self.publish_context();
+        }
     }
 
     fn publish_context(&self) {
@@ -4498,8 +4507,9 @@ impl Engine<'_> {
         done
     }
 
-    /// A conversation from disk: say how long it was closed, and make it fit
-    /// the model in use, which may hold less than the one before.
+    /// A conversation from disk: say how long it was closed. That one, and any
+    /// after the settings changed, is made to fit the model in use, which may
+    /// hold less than the one before.
     fn catch_up(&mut self) {
         if let Some(at) = self.closed.take() {
             let screen = if self.cfg.tool_on("computer") { " Windows and what is on screen may have changed." } else { "" };
@@ -7093,6 +7103,72 @@ mod tests {
         assert_eq!(h.sessions().len(), 1);
         takes(&mut e, h.delete_session(&a, true));
         assert!(h.sessions().is_empty() && e.said().is_empty() && h.session().0 != a);
+    }
+
+    /// Settings whose model holds this much. Nothing answers at the endpoint.
+    fn holding(context: u64) -> Config {
+        let mut c = Config { endpoint: "http://127.0.0.1:9/v1".into(), settings_only: true, ..Config::default() };
+        c.set_model(Role::Cube, "m");
+        c.set_options(Role::Cube, cube_llm::options::Options { context: Some(context), ..Default::default() });
+        c
+    }
+
+    /// A conversation of more than `tokens`.
+    fn long(e: &mut Engine, h: &Handle, tokens: u64) {
+        takes(e, h.say("watch the log"));
+        while e.transcript.tokens() <= tokens {
+            reads(e, "idle");
+            e.transcript.note("x".repeat(30_000));
+            e.transcript.finish();
+        }
+        e.save();
+    }
+
+    /// A conversation from disk has the size you set from the start: that is
+    /// shown, and nothing is shortened for want of room it has.
+    #[test]
+    fn a_session_opened_again_has_the_size_you_set() {
+        let usual = cube_llm::transcript::CONTEXT;
+        let (cfg, root) = (holding(4 * usual), Temp::new("ambient-size-opened"));
+        let (h, link) = started_with(&cfg, &root, Session::Last, true);
+        let mut e = engine_with(cfg.clone(), &link);
+        assert_eq!(h.shared.lock().context, None, "nothing was said yet");
+        long(&mut e, &h, usual);
+        drop(e);
+        drop((h, link));
+        let (h, link) = started_with(&cfg, &root, Session::Last, true);
+        let mut e = engine_with(cfg, &link);
+        let size = e.transcript.tokens();
+        assert_eq!(h.shared.lock().context, Some((size, 4 * usual)));
+        // A look that a security rule holds back is followed by this, with no
+        // request before it. A spent budget would leave brief notes.
+        link.pause.set(false, "test");
+        e.cfg.budget_per_hour = 0.5;
+        link.agents.spent(Some(1.0));
+        e.compact();
+        assert!(size > usual && e.transcript.tokens() == size, "{size} → {}", e.transcript.tokens());
+    }
+
+    /// Another size in Settings is shown at once, and a smaller one holds from
+    /// the next request on, not only once that was answered.
+    #[test]
+    fn another_size_in_settings_counts_at_once() {
+        let root = Temp::new("ambient-size-set");
+        let (h, link) = started_with(&holding(64_000), &root, Session::Last, true);
+        let mut e = engine_with(holding(64_000), &link);
+        long(&mut e, &h, 20_000);
+        let size = e.transcript.tokens();
+        for context in [100_000, 16_000] {
+            takes(&mut e, h.configure(holding(context)));
+            assert_eq!(h.shared.lock().context, Some((size, context)));
+        }
+        link.pause.set(false, "test");
+        e.cfg.budget_per_hour = 0.5;
+        link.agents.spent(Some(1.0));
+        e.catch_up();
+        let (now, most) = h.shared.lock().context.unwrap();
+        assert!(now == e.transcript.tokens() && now < most && most == 16_000, "{size} → {now} of {most}");
+        assert!(request(&e).contains("watch the log"));
     }
 
     /// The model in use now may hold less than the one before: the

@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use cube_llm::transcript::{Image, Look, Transcript};
+use cube_llm::transcript::{CONTEXT, Image, Look, Transcript};
 use cube_llm::{Client, Piece, ToolCall, Ttl};
 use platform::input::user_idle_secs;
 use platform::screen::{self, Frame, WindowInfo};
@@ -446,9 +446,25 @@ impl Hub {
     pub(crate) fn configure(&self, cfg: &Config, home: Option<i32>) {
         // First: agents take in what there is once `cfg` is another.
         self.read_skills();
-        *lock(&self.cfg) = Arc::new(cfg.clone());
+        let was = std::mem::replace(&mut *lock(&self.cfg), Arc::new(cfg.clone()));
         *lock(&self.home) = home;
         self.mcp.configure(cfg);
+        if cfg.line(Role::Agents) != was.line(Role::Agents) || cfg.options_of(Role::Agents).context != was.options_of(Role::Agents).context {
+            self.show_size();
+            self.publish();
+        }
+    }
+
+    /// Show what the agents' conversations may hold with the settings as they
+    /// are. Before its next request each is fitted to that, and to what the
+    /// endpoint lists (`Worker::compact`).
+    fn show_size(&self) {
+        let size = self.cfg().options_of(Role::Agents).context.unwrap_or(CONTEXT);
+        for a in self.all() {
+            if let Some((_, most)) = &mut a.book().context {
+                *most = size;
+            }
+        }
     }
 
     /// The skills there are, as last read.
@@ -926,6 +942,7 @@ impl Hub {
             agents.push(revive(l, &agents));
         }
         *lock(&self.roster) = Roster { session: id, agents };
+        self.show_size();
         for why in damaged {
             self.shared.lock().push_log(Entry::new(now(), Kind::Error, why));
         }
@@ -1795,6 +1812,7 @@ impl Worker {
         }
         let ctx = Ctx::bare(home, opts, true, Arc::new(agent::Terminal { home }));
         let client = client(&hub, &agent, &cfg, &meta.route);
+        transcript.fit(&client, None);
         Self {
             tools, system,
             hub, agent, run, cfg, client, ctx, files: work, start, transcript,
@@ -1989,6 +2007,11 @@ impl Worker {
     /// Before a look, as in task mode.
     fn compact(&mut self) {
         let (client, hub) = (&self.client, &self.hub);
+        // One from disk, or from before the settings changed, isn't sized for
+        // this model yet. With nothing to shorten that can wait for the reply.
+        if !self.transcript.is_empty() {
+            self.transcript.fit(client, client.context_tokens());
+        }
         let mut cost = 0.0;
         let done = self.transcript.compact(client, &mut |m| {
             let p = client.prose(Piece::Summary, m)?;
@@ -3804,6 +3827,52 @@ mod tests {
         assert_eq!(all.matches("found by dies-part").count(), 1, "{all}");
         // It has gone up: sent on, the one it was for doesn't have it again.
         assert!(back.iter().all(|a| a.book().state.inbox.is_empty()));
+    }
+
+    /// An agent from disk goes on with all of its conversation where your
+    /// settings have room for it, and with a shorter one where they don't:
+    /// both from its first request on, and shown before that.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn an_agent_from_disk_has_the_size_you_set() {
+        let fake = Fake::new(|r| match who(r).as_str() {
+            "solo" => done(&format!("part {}. {}", turn(r), "x".repeat(CONTEXT as usize))),
+            _ => Answer::Words("It did some parts."),
+        });
+        let sized = |context| {
+            let mut c = fake.with_agents();
+            c.set_options(Role::Agents, cube_llm::options::Options { context: Some(context), ..Default::default() });
+            c
+        };
+        let (_root, h, link, _over) = cube("size", &sized(4 * CONTEXT));
+        h.say("hello").unwrap();
+        let shown = || h.shared.lock().agents[0].context.unwrap();
+        let reload = || {
+            link.agents.leave();
+            link.agents.enter();
+        };
+        let goes_on = || {
+            let before = fake.asked().len();
+            assert!(says(&link, "solo", "go on").contains("goes on where it left off"));
+            result(&link, "solo", Status::Finished);
+            fake.asked().split_off(before)
+        };
+        start(&link, "solo");
+        result(&link, "solo", Status::Finished);
+        (0..3).for_each(|_| _ = goes_on());
+        reload();
+        let (size, most) = shown();
+        assert!(size > CONTEXT && most == 4 * CONTEXT, "{size} of {most}");
+        let asked = goes_on();
+        assert!(asked.len() == 1 && asked[0].to_string().contains("part 0."), "it went on with less");
+        link.agents.configure(&sized(CONTEXT / 2), None);
+        assert_eq!(shown().1, CONTEXT / 2);
+        reload();
+        assert_eq!(shown().1, CONTEXT / 2);
+        let asked = goes_on();
+        let last = asked.last().unwrap();
+        assert!(who(last) == "solo" && !last.to_string().contains("part 0.") && told(last).contains("It did some parts."), "it went on with all of it");
+        assert!(shown().0 < size);
     }
 
     /// Many end at once, each its own way, as some are stopped: every result is

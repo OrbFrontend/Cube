@@ -1031,7 +1031,7 @@ impl Client {
     pub fn call_for_look(&self, messages: &[Value], tools: &Value, words: bool) -> (Result<ToolCall, String>, Option<u64>) {
         if self.load(&self.model).context.is_some() || matches!(&self.routes()[..], [r] if self.needs_maximum(r)) {
             let reply = self.answer(messages, tools, words);
-            return (reply, self.load(&self.model).context.flatten());
+            return (reply, self.known_context());
         }
         let replied: Mutex<Option<Instant>> = Mutex::default();
         std::thread::scope(|s| {
@@ -1064,6 +1064,11 @@ impl Client {
     /// training size, often far more than the server holds (`meta.n_ctx`).
     pub fn context_tokens(&self) -> Option<u64> {
         self.context_unless(|| false)
+    }
+
+    /// `context_tokens` as far as it was asked already: waits for nothing.
+    pub fn known_context(&self) -> Option<u64> {
+        self.load(&self.model).context.flatten()
     }
 
     /// `context_tokens`, given up once `late` says so.
