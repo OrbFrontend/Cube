@@ -389,13 +389,13 @@ fn char_inputs(c: char, layout: HKL) -> Vec<INPUT> {
     }
 }
 
-/// The batches `type_text` sends: whole characters, about `TYPE_CHUNK` units each.
-fn text_batches(text: &str, layout: HKL) -> Vec<Vec<INPUT>> {
+/// The batches `type_text` sends: whole characters, at least `units` units each.
+fn text_batches(text: &str, layout: HKL, units: usize) -> Vec<Vec<INPUT>> {
     let mut out = vec![];
     let mut batch: Vec<INPUT> = vec![];
     for c in text.chars() {
         batch.extend(char_inputs(c, layout));
-        if batch.len() >= TYPE_CHUNK * 2 {
+        if batch.len() >= units * 2 {
             out.push(std::mem::take(&mut batch));
         }
     }
@@ -449,6 +449,53 @@ impl Drop for ImeOff {
     }
 }
 
+/// A text box that gets its characters one by one. Notepad on Windows 11 can let
+/// them wait, above all when it has just started, and those that wait together
+/// all become the last one: "from the lab" arrived as "rrom bbbbbbb" (opensky
+/// 5eba320). The older boxes take a batch (lab 22).
+struct OneByOne {
+    text_box: HWND,
+    /// The selection, as `EM_GETSEL` packs it. None: not known yet.
+    caret: Option<usize>,
+    /// Whether the box still says where its caret is.
+    tells: bool,
+}
+
+impl OneByOne {
+    const EM_GETSEL: u32 = 0xb0;
+    /// How long a box may stand still before the rest goes on without asking:
+    /// it can also ignore a character.
+    const LIMIT: Duration = Duration::from_secs(8);
+
+    /// None: a box that takes a batch.
+    fn new() -> Option<Self> {
+        let text_box = focused().filter(|&h| win::class_of(h).eq_ignore_ascii_case("RichEditD2DPT"))?;
+        let mut all = Self { text_box, caret: None, tells: true };
+        all.wait();
+        Some(all)
+    }
+
+    /// Wait until the caret has moved on from where it was.
+    fn wait(&mut self) {
+        let start = Instant::now();
+        while self.tells {
+            let mut at = 0;
+            let answered = unsafe { SendMessageTimeoutW(self.text_box, Self::EM_GETSEL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut at)) }.0 != 0;
+            // Too far into the text to say.
+            if answered && at as u32 == u32::MAX {
+                break;
+            }
+            if answered && self.caret != Some(at) {
+                self.caret = Some(at);
+                return;
+            }
+            self.tells = start.elapsed() < Self::LIMIT;
+            sleep(Duration::from_millis(2));
+        }
+        sleep(Duration::from_millis(15));
+    }
+}
+
 /// Type text as Unicode key events (layout and IME independent) into the
 /// app's focused control, after bringing the app to the front. Stops if
 /// another app comes to the front: SendInput goes to whatever window is in
@@ -462,15 +509,19 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     ensure_front(pid)?;
     let layout = typed_on();
     let plain = ImeOff::new(layout);
-    for (i, batch) in text_batches(text, layout).iter().enumerate() {
-        // Switching it off waits for the app, long enough for another one to
-        // come to the front (opensky 9511dd6).
-        if (i > 0 || plain.is_some()) && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
+    let mut slow = OneByOne::new();
+    for (i, batch) in text_batches(text, layout, if slow.is_some() { 1 } else { TYPE_CHUNK }).iter().enumerate() {
+        // Both wait for the app, long enough for another one to come to the
+        // front (opensky 9511dd6).
+        if (i > 0 || plain.is_some() || slow.is_some()) && !win::wait_foreground(None, |f| win::window_pid(f) == pid) {
             let typed = if i > 0 { "stopped typing partway" } else { "nothing was typed" };
             return Err(format!("another window came to the front; {typed}"));
         }
         send_keys(batch)?;
-        sleep(Duration::from_millis(10));
+        match &mut slow {
+            Some(s) => s.wait(),
+            None => sleep(Duration::from_millis(10)),
+        }
     }
     Ok(())
 }
@@ -516,6 +567,11 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: CUBE_MARK } },
     }
+}
+
+/// Input that does nothing, for `win::let_forward`.
+pub(crate) fn empty_event() {
+    send(&[mouse_input(MOUSE_EVENT_FLAGS(0), 0, 0, 0)]);
 }
 
 /// Whether real mouse input at this point arrives.
@@ -940,7 +996,7 @@ mod tests {
                 }
             }
         }
-        let text = text_batches("ab", own()).concat();
+        let text = text_batches("ab", own(), TYPE_CHUNK).concat();
         let up = releases(&text[..3]);
         assert_eq!(up.len(), 1);
         assert_eq!(unsafe { up[0].Anonymous.ki.wScan }, b'b' as u16);
@@ -950,10 +1006,10 @@ mod tests {
     fn batches_never_split_a_character() {
         // 31 letters (62 events), then an emoji (4) straddles the 64-event mark.
         let text = format!("{}😀b", "a".repeat(31));
-        let batches = text_batches(&text, own());
+        let batches = text_batches(&text, own(), TYPE_CHUNK);
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [66, 2]);
         let long = "x".repeat(200);
-        assert!(text_batches(&long, own()).iter().all(|b| b.len() == TYPE_CHUNK * 2 || b.len() == 200 * 2 % (TYPE_CHUNK * 2)));
+        assert!(text_batches(&long, own(), TYPE_CHUNK).iter().all(|b| b.len() == TYPE_CHUNK * 2 || b.len() == 200 * 2 % (TYPE_CHUNK * 2)));
     }
 
     #[test]

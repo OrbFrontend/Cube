@@ -31,6 +31,13 @@ const CLEAR_SPEECH_RMS: f32 = 0.125;
 /// A sample counts for at most this many times the speech threshold: a key tap
 /// is a peak of a millisecond, louder than a vowel over a whole frame (lab 59).
 const PEAK: f32 = 4.0;
+/// How much of the loudest sound is your voice: a door or a key is shorter.
+const VOICE: Duration = Duration::from_millis(400);
+/// What stays below this share of your voice is the room, even one that is
+/// never quiet, with music, a TV or people in it (opensky 7cf6410).
+const ROOM_SHARE: f32 = 0.3;
+/// How much to hear before you speak to know that the room isn't quiet.
+const LEAD: Duration = Duration::from_millis(300);
 /// One step of the speech detector.
 const FRAME: Duration = Duration::from_millis(20);
 /// A microphone that gives only exact zeros this long is off (macOS gives
@@ -82,6 +89,8 @@ struct Talk {
     threshold: f32,
     speech_frames: usize,
     quiet_frames: usize,
+    /// For how many frames you have been quiet, in whatever room.
+    pause: usize,
     /// Stays: a room that gets louder doesn't take back what you said.
     said: bool,
     any_sound: bool,
@@ -92,7 +101,7 @@ struct Talk {
 impl Talk {
     fn new(rate: u32) -> Self {
         let frame = (rate as f64 * FRAME.as_secs_f64()) as usize;
-        Self { rate, frame: frame.max(1), samples: vec![], converted: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, said: false, any_sound: false, paused_at: None }
+        Self { rate, frame: frame.max(1), samples: vec![], converted: vec![], levels: vec![], threshold: 0.0, speech_frames: 0, quiet_frames: 0, pause: 0, said: false, any_sound: false, paused_at: None }
     }
 
     fn frames_in(&self, d: Duration) -> usize {
@@ -105,6 +114,21 @@ impl Talk {
         let at = recent.len() / 20;
         let floor = *recent.select_nth_unstable_by(at, f32::total_cmp).1;
         (3.0 * floor).min(CLEAR_SPEECH_RMS).max(1.7 * floor).max(MIN_SPEECH_RMS)
+    }
+
+    /// For how many frames nothing has come near the loudness of your voice, in
+    /// a room that made sounds before you spoke. In a quiet one, or if you spoke
+    /// at once, it can be you, going on softly: 0.
+    fn below_voice(&self) -> usize {
+        let (n, word) = (self.levels.len(), self.frames_in(ENOUGH_SPEECH));
+        let Some(at) = n.checked_sub(self.frames_in(VOICE)) else { return 0 };
+        let voice = *self.levels.clone().select_nth_unstable_by(at, f32::total_cmp).1;
+        let mut words = self.levels.windows(word).map(|w| w.iter().all(|&l| l >= ROOM_SHARE * voice));
+        let (Some(first), Some(last)) = (words.clone().position(|w| w), words.rposition(|w| w)) else { return 0 };
+        // Zeros are a microphone that isn't there yet.
+        let on = self.levels.iter().position(|&l| l != 0.0).unwrap_or(0);
+        let quiet = first < on + self.frames_in(LEAD) || self.levels[on..on + word].iter().all(|&l| l <= self.threshold);
+        if quiet { 0 } else { n - last - word }
     }
 
     fn count(&mut self, i: usize) {
@@ -140,7 +164,8 @@ impl Talk {
                 self.count(i);
             }
             self.said |= self.speech_frames >= self.frames_in(ENOUGH_SPEECH);
-            if self.said && self.quiet_frames >= self.frames_in(PAUSE_ENDS) {
+            self.pause = self.quiet_frames.max(self.below_voice());
+            if self.said && self.pause >= self.frames_in(PAUSE_ENDS) {
                 return Ok(Some(Ended::Paused));
             }
             if !self.said && frames >= self.frames_in(WAIT_FOR_SPEECH) {
@@ -153,11 +178,11 @@ impl Talk {
     /// Tell what changed since the last time. After every `feed`, also the
     /// one that ends the recording: it may have brought speech.
     fn tell(&mut self, on: &mut dyn FnMut(Moment)) {
-        if self.paused_at.is_some_and(|at| self.quiet_frames < self.levels.len() - at) {
+        if self.paused_at.is_some_and(|at| self.pause < self.levels.len() - at) {
             self.paused_at = None;
             on(Moment::Speech);
         }
-        if self.paused_at.is_none() && self.said && self.quiet_frames >= self.frames_in(PAUSE_MAY_END) {
+        if self.paused_at.is_none() && self.said && self.pause >= self.frames_in(PAUSE_MAY_END) {
             self.paused_at = Some(self.levels.len());
             on(Moment::Pause(self.recording()));
         }
@@ -521,6 +546,21 @@ mod tests {
             assert_eq!(ended, Ended::Paused);
             assert!((2.6..2.9).contains(&at), "1.2 s after the speech ended at 1.5 s: {at}");
         }
+    }
+
+    /// Nor does music, while you can go on softly where it is quiet.
+    #[test]
+    fn what_stays_far_below_your_voice_is_the_room_if_the_room_made_sounds() {
+        let rate = 16_000;
+        let notes = [0.05, 0.01, 0.06, 0.03, 0.012].map(|amp| tone(rate, 0.2, amp)).concat();
+        let music = |secs: usize| notes.repeat(secs);
+        let (ended, at) = run(rate, &[music(1), tone(rate, 1.0, 0.3), music(6)].concat()).unwrap().unwrap();
+        assert_eq!(ended, Ended::Paused);
+        assert!((3.1..3.4).contains(&at), "1.2 s after the speech ended at 2 s: {at}");
+        let quiet = |secs| noise(rate, secs, 0.002);
+        let softly = [quiet(1.0), tone(rate, 1.0, 0.3), quiet(0.5), tone(rate, 2.0, 0.05), quiet(3.0)].concat();
+        let (_, at) = run(rate, &softly).unwrap().unwrap();
+        assert!((5.6..5.9).contains(&at), "1.2 s after the soft part ended at 4.5 s: {at}");
     }
 
     #[test]

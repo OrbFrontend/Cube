@@ -503,9 +503,12 @@ pub fn diff_near_except(a: &Frame, b: &Frame, at: (f64, f64), moving: Option<&Mo
     changed_around(a, b, at, near_reach(a), moving).0
 }
 
-/// How far from a point still counts as near it.
+/// How far from a point still counts as near it. As much less as the picture is
+/// shrunk: in one of a 5120 px wide display, a twelfth of it covered a whole
+/// calculator, and no key seemed to do anything (opensky 365cf6a).
 fn near_reach(a: &Frame) -> i64 {
-    (a.width.max(a.height) as i64 / 12).max(24)
+    let shrunk = (a.width as f64 / a.bounds.w.max(1.0)).min(1.0);
+    ((a.width.max(a.height) as f64 / 12.0 * shrunk) as i64).max(24)
 }
 
 /// How much of the square of half-side `r` pixels around grid point (nx, ny)
@@ -933,6 +936,17 @@ mod tests {
         assert_eq!(scroll_shift(&before, &after, text, 300), Some(300));
         assert_eq!(scroll_shift(&before, &after, blank, 300), None, "nothing at the point to tell by");
         assert_eq!(scroll_shift(&before, &before, text, 300), Some(0));
+    }
+
+    /// The key for the second 5 of "55" seemed to do nothing.
+    #[test]
+    fn a_wide_screen_does_not_put_a_whole_calculator_around_its_key() {
+        let shows = |digits: usize| Frame {
+            bounds: Rect { x: 0.0, y: 0.0, w: 5120.0, h: 1440.0 },
+            ..frame(1440, 405, |x, y| if (761 - 8 * digits..761).contains(&x) && (142..154).contains(&y) { 0 } else { 255 })
+        };
+        let key = (708.0 / 1.44, 206.0 / 0.405);
+        assert!(!only_caret_differs_beside(&shows(1), &shows(2), key));
     }
 
     /// The wrong mail would be deleted.

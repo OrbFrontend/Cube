@@ -71,7 +71,7 @@ A path that doesn’t exist stays ordinary text. In answers to Cube’s question
 
 ## Speak to Cube
 
-Press **Ctrl+T** and allow microphone access if prompted. The first use downloads about 250 MB for local speech recognition. Wait until Cube is listening, then speak. Pause or press **Ctrl+T** again to finish. Cube sends the transcription as a message or as the answer to an open question. Saying just “stop” while Cube is working pauses it.
+Press **Ctrl+T** and allow microphone access if prompted. The first use downloads about 250 MB for local speech recognition. Wait until Cube is listening, then speak. Pause or press **Ctrl+T** again to finish. Cube sends the transcription as a message or as the answer to an open question. Saying just “stop”, or “wait, stop”, while Cube is working pauses it.
 
 Turn on **Settings › Speak replies** to hear replies and questions aloud. Cube uses the system voice by default. If you’ve configured a speech server, it receives the text to read aloud. You can [test the microphone and voice separately](command-line.md#check-voice-and-desktop-access).
 

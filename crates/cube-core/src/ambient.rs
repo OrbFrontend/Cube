@@ -741,9 +741,13 @@ impl Pause {
 const SAID_STOP: &str = "you said “stop”";
 
 /// Whether `text` says to stop and nothing else, as typed or as speech
-/// recognition writes it.
+/// recognition writes it. In a hurry people say it twice, or "Wait, stop!"
+/// (opensky 2a79965).
 fn only_stop(text: &str) -> bool {
-    text.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("stop")
+    const FIRST: [&str; 8] = ["wait", "no", "oh", "ok", "okay", "hey", "whoa", "please"];
+    let text = text.to_lowercase();
+    let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).skip_while(|w| FIRST.contains(w)).peekable();
+    words.peek().is_some() && words.all(|w| w == "stop")
 }
 
 /// Turn the pause gesture into the switch, for as long as it is in use.
@@ -7878,6 +7882,8 @@ mod tests {
         for (text, state, pauses) in [
             ("stop", State::Thinking, true),
             (" STOP!", State::Acting, true),
+            ("Wait, stop! Stop!", State::Acting, true),
+            ("no, wait", State::Acting, false),
             ("stop the music", State::Acting, false),
             ("don't stop", State::Acting, false),
             ("stop", State::Watching, false),

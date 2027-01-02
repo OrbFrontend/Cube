@@ -1708,7 +1708,7 @@ fn app_matches(name: &str, app: &str) -> bool {
 /// Launch an app by name, or switch to it.
 fn open_app(name: &str) -> bool {
     // macOS `open -a` switches by itself; elsewhere a running app is switched to first.
-    let running = || screen::windows().iter().find(|w| ax::app_name(w.pid).is_some_and(|n| n.eq_ignore_ascii_case(name))).is_some_and(|w| ax::bring_to_front(w.pid));
+    let running = || ax::pid_for_app(name).is_some_and(ax::bring_to_front);
     (!cfg!(target_os = "macos") && running()) || ax::open_app(name).is_ok()
 }
 
@@ -1881,7 +1881,10 @@ impl Ctx {
             if expired {
                 let who = app.unwrap_or_else(|| front.map_or("no app".into(), |p| format!("pid {p}")));
                 let why = if matched { " without a stable window" } else { "" };
-                return refused(frame, format!("ERROR asked for {name}; {who} is in front after 5 s{why}"));
+                // Told only that, a model opens another one (opensky e1316d9).
+                return refused(frame, format!(
+                    "ERROR asked for {name}; {who} is in front after 5 s{why}. It may still be starting, or be behind another window: look for it before you open it again"
+                ));
             }
             sleep(Duration::from_millis(100));
         }

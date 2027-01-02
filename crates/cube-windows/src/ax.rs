@@ -1142,6 +1142,7 @@ pub fn open_app(name: &str) -> Result<(), String> {
     if let Some(lnk) = start_menu_shortcut(name) {
         tries.push(lnk);
     }
+    win::let_forward();
     for t in &tries {
         if shell_open(t) {
             return Ok(());
