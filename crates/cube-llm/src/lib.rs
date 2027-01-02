@@ -258,6 +258,13 @@ pub struct Client {
     failed_status: AtomicU16,
 }
 
+/// What a route made of a request.
+enum Answer {
+    Reply(Value),
+    /// The status and what came with it.
+    Refusal(u16, String),
+}
+
 /// In place of a status: the provider couldn't be reached, or hung up.
 const NO_ANSWER: u16 = 1;
 /// And when the reply went in circles, asked again too.
@@ -674,8 +681,7 @@ impl Client {
     /// its body, a streamed reply put together. `sent` counts the bytes of
     /// every attempt. A tool call that takes far longer to begin than the
     /// model's last ones is sent again; one that has begun may take its time.
-    fn post(&self, r: &Route, auth: Auth, body: Vec<u8>, sent: &mut usize, prose: bool) -> Result<(u16, String), String> {
-        let body: Arc<[u8]> = body.into();
+    fn post(&self, r: &Route, auth: Auth, body: &Arc<[u8]>, sent: &mut usize, prose: bool) -> Result<(u16, String), String> {
         let took = if prose { vec![] } else { self.load(&self.model).took };
         let mut attempt = 0;
         loop {
@@ -730,7 +736,32 @@ impl Client {
         }
     }
 
-    /// Send until a route answers: retry 429/5xx, swap auth once on a
+    /// `post`, retrying 429/5xx: `transient` counts those, two at most.
+    fn ask(&self, r: &Route, auth: Auth, body: Vec<u8>, sent: &mut usize, prose: bool, transient: &mut u64) -> Result<Answer, String> {
+        let body = body.into();
+        loop {
+            let (mut status, mut text) = self.post(r, auth, &body, sent, prose)?;
+            if status < 400 {
+                let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                    return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
+                };
+                // OpenRouter can answer 200 with an error object, and any
+                // stream can end in one.
+                let Some(e) = errors::in_reply(&v) else { return Ok(Answer::Reply(v)) };
+                status = errors::status(e);
+                // What follows reads it as the body of a refusal.
+                text = json!({"error":e}).to_string();
+            }
+            if (status != 429 && status < 500) || *transient >= 2 {
+                return Ok(Answer::Refusal(status, text));
+            }
+            *transient += 1;
+            eprintln!("Model provider answered HTTP {status}. Retrying model request.");
+            self.pause(Duration::from_millis(1500 * *transient))?;
+        }
+    }
+
+    /// Send until a route answers: retry 429/5xx (`ask`), swap auth once on a
     /// 401/403 where the route is ambiguous, move to the next route on a
     /// 404/405, leave out a field of Cube's own that is refused by name
     /// (`refused.rs`), lower a refused reasoning effort, and as a last resort drop
@@ -774,14 +805,8 @@ impl Client {
                     }
                 }
                 let body = self.body(r, messages, tools, markers, fields.clone(), &refused)?;
-                let (mut status, mut text) = self.post(r, auth, body, &mut sent, prose)?;
-                if status < 400 {
-                    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                        return Err(format!("Could not read the model response: {}", errors::sentence(&text)));
-                    };
-                    // OpenRouter can answer 200 with an error object, and any
-                    // stream can end in one.
-                    let Some(e) = errors::in_reply(&v) else {
+                let (status, text) = match self.ask(r, auth, body, &mut sent, prose, &mut transient)? {
+                    Answer::Reply(v) => {
                         self.compare_effort(&fields);
                         self.update(&model, |f| {
                             f.cache_markers_refused |= withdrawn;
@@ -789,17 +814,9 @@ impl Client {
                             f.route = Some(r.clone());
                         });
                         return Ok((v, r.protocol, sent));
-                    };
-                    status = errors::status(e);
-                    // What follows reads it as the body of a refusal.
-                    text = json!({"error":e}).to_string();
-                }
-                if (status == 429 || status >= 500) && transient < 2 {
-                    transient += 1;
-                    eprintln!("Model provider answered HTTP {status}. Retrying model request.");
-                    self.pause(Duration::from_millis(1500 * transient))?;
-                    continue;
-                }
+                    }
+                    Answer::Refusal(status, text) => (status, text),
+                };
                 if !auth_retried && let Some(other) = route::other_auth(r, status) {
                     (auth, auth_retried) = (other, true);
                     continue;

@@ -2406,6 +2406,25 @@ struct Shot {
     look: u128,
 }
 
+/// What a request says besides the conversation (`Engine::compose`).
+struct Wording {
+    system: String,
+    tools: Value,
+    /// What to log of the files it brings, once they are sent.
+    attached: Vec<Result<String, String>>,
+}
+
+/// What came of a request (`Engine::send`).
+struct Sent {
+    result: Result<cube_llm::ToolCall, String>,
+    /// The model's context, where the endpoint says.
+    context: Option<u64>,
+    /// The pause switch as it was when the model was asked.
+    flips: u64,
+    /// When it was asked.
+    t0: Instant,
+}
+
 /// Whether Cube has the screen (lab 83). Without it nothing is captured, and
 /// the model works from the conversation (`Engine::chat`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -4601,7 +4620,6 @@ impl Engine<'_> {
     fn ask_model(&mut self, mut look: Look, said: Vec<(String, String)>, shot: Option<Shot>, started: Instant) -> Result<(), String> {
         self.turn += 1;
         self.ran_at = None;
-        let turn = self.turn;
         let view = shot.as_ref().map_or(self.here_key(), |s| s.view);
         // Paused during the capture or the listing: send nothing.
         if self.sync_pause() {
@@ -4614,65 +4632,11 @@ impl Engine<'_> {
             self.relook_view(view);
             return Ok(());
         }
-        // Looks can be minutes apart: the transcript keeps the cache for an hour.
-        // A chat sends the same system prompt and tools, so the cache holds.
-        if let Some((at, _)) = &self.job {
-            look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
-        }
-        for (at, _, call) in &self.calls {
-            look.text.push_str(&format!(" MCP call from {at} is still running: {}.", call.far()));
-        }
-        // "Undo that" isn't about what came after it was written.
-        if self.inbox.first().is_some_and(|(at, _)| *at < self.busy_until) {
-            look.text.push_str(&format!(" Your last calls ended at {}. The user hadn't seen all their results in anything written before that.", clock::time_or_date(self.busy_until)));
-        }
-        let on = self.tools_on();
-        if on.contains(&subagent::TOOL) {
-            look.text.push_str(&self.link.agents.roster(None));
-        }
-        let attached = self.bring(&mut look, &said);
-        self.meet_character();
-        let (system, tools) = self.wording(&on);
-        if on.contains(&"computer") {
-            self.ctx.note_zoom_exit(&mut self.transcript);
-        }
-        // Another agent is finding out whether the provider is back.
-        let Some(leave) = self.link.holds.go(&self.client, Instant::now()) else {
+        let wording = self.compose(&mut look, &said);
+        let Some(Sent { result, context, flips, t0 }) = self.send(&look, &wording, shot.as_ref(), started) else {
             self.relook_view(view);
             return Ok(());
         };
-        let messages = self.transcript.messages(&self.client, &system, &look);
-        self.repeats.look(started);
-        let t0 = Instant::now();
-        let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        // A command still running may be creating the file an edit needs.
-        self.client.stop_doomed(self.ctx.opts.code.as_ref().filter(|_| self.job.is_none()).map(|t| t.doomed()));
-        let (result, context) = self.client.call_for_look(&messages, &tools, !self.client.options.must_call());
-        self.client.stop_doomed(None);
-        drop(messages);
-        leave.ended(&self.client, &result, Instant::now());
-        if let Some(notice) = self.client.take_notice() {
-            // Another effort than the one set, from now on.
-            self.link.show_model(&self.client);
-            self.link.log(Kind::Info, notice);
-        }
-        if self.link.leaving() || self.link.wanted() {
-            // The session shown next has no part in it.
-            self.link.shared.lock().thinking = Thinking::default();
-        } else {
-            self.link.shared.lock().end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
-        }
-        let timing = match &shot {
-            Some(s) if look.jpeg.is_some() => {
-                let mut timing = agent::look_timing(started, t0, &s.seen);
-                if let Some(b) = self.since_batch.take() {
-                    timing["after_batch"] = json!({"ms": started.saturating_duration_since(b.at).as_millis(), "held_up": b.why});
-                }
-                timing
-            }
-            _ => json!({"model_ms": t0.elapsed().as_millis()}),
-        };
-        agent::save_look(&look, || self.transcript.record(&self.client, &look), &result, &self.client.model, timing, None);
         // Paused while the model thought, even if resumed since: the look is
         // dropped. What you said stays unread, and this view is looked at
         // again after you resume.
@@ -4711,45 +4675,7 @@ impl Engine<'_> {
             }
         }
         let call = result?;
-        self.log_attached(attached);
-        self.failed_looks = 0;
-        self.unread_result = false;
-        // Read, in a look or in a chat.
-        self.woke = None;
-        // Read: from now on it's in the conversation, with the look it came in.
-        self.inbox.clear();
-        self.answered.clear();
-        for name in self.skills_in(&said) {
-            self.has_skill(&name, look.id as u64);
-        }
-        self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
-        let looked = look.jpeg.is_some();
-        self.show_next &= !looked;
-        self.changes.told_in(look.id as u64);
-        self.transcript.push(&self.client, look, &call);
-        self.transcript.fit(&self.client, context);
-        self.publish_context();
-        self.publish_said();
-        // Before anything it calls for runs.
-        self.save();
-        if let Some(why) = calls::dropped(&call) {
-            self.transcript.note_next(why);
-        }
-        self.link.agents.answered(&call);
-        // One that was stopped doesn't say, whatever the provider does.
-        let cost_unknown = call.cost.is_none() && !call.stopped;
-        if cost_unknown && !self.warned_cost {
-            self.warned_cost = true;
-            self.link.log(Kind::Error, format!("{} doesn’t report what calls cost: spending isn’t counted, and the hourly budget can’t hold Cube", self.client.endpoint));
-        }
-        {
-            let mut s = self.link.shared.lock();
-            if !call.stopped {
-                s.cost_unknown = cost_unknown;
-            }
-            s.looks += usize::from(looked);
-            s.note = call.args["note"].as_str().unwrap_or("").to_string();
-        }
+        self.took_in(look, said, &call, context, wording.attached);
         let acts = call.calls().any(|(name, _)| acts(name));
         let words = words(&call);
         if call.name != "idle" || !call.more.is_empty() || words.is_some() {
@@ -4781,8 +4707,124 @@ impl Engine<'_> {
             self.your_turn(words.as_deref().unwrap_or_default());
             return Ok(());
         }
-        let mut shot = shot;
-        let plan = calls::plan(&call);
+        self.carry_out(&call, words.as_deref(), shot, view, started, flips, &took)
+    }
+
+    /// What the next request says besides the conversation: what is going on
+    /// goes into `look`, with what the messages it reads (`said`) bring.
+    fn compose(&mut self, look: &mut Look, said: &[(String, String)]) -> Wording {
+        // Looks can be minutes apart: the transcript keeps the cache for an hour.
+        // A chat sends the same system prompt and tools, so the cache holds.
+        if let Some((at, _)) = &self.job {
+            look.text.push_str(&format!(" The shell command from {at} is still running; another shell call stops it."));
+        }
+        for (at, _, call) in &self.calls {
+            look.text.push_str(&format!(" MCP call from {at} is still running: {}.", call.far()));
+        }
+        // "Undo that" isn't about what came after it was written.
+        if self.inbox.first().is_some_and(|(at, _)| *at < self.busy_until) {
+            look.text.push_str(&format!(" Your last calls ended at {}. The user hadn't seen all their results in anything written before that.", clock::time_or_date(self.busy_until)));
+        }
+        let on = self.tools_on();
+        if on.contains(&subagent::TOOL) {
+            look.text.push_str(&self.link.agents.roster(None));
+        }
+        let attached = self.bring(look, said);
+        self.meet_character();
+        let (system, tools) = self.wording(&on);
+        if on.contains(&"computer") {
+            self.ctx.note_zoom_exit(&mut self.transcript);
+        }
+        Wording { system, tools, attached }
+    }
+
+    /// Ask the model what to do about `look`. None: nothing was sent.
+    fn send(&mut self, look: &Look, wording: &Wording, shot: Option<&Shot>, started: Instant) -> Option<Sent> {
+        // Another agent is finding out whether the provider is back.
+        let leave = self.link.holds.go(&self.client, Instant::now())?;
+        let messages = self.transcript.messages(&self.client, &wording.system, look);
+        self.repeats.look(started);
+        let t0 = Instant::now();
+        let flips = self.link.pause.flips.load(Ordering::SeqCst);
+        // A command still running may be creating the file an edit needs.
+        self.client.stop_doomed(self.ctx.opts.code.as_ref().filter(|_| self.job.is_none()).map(|t| t.doomed()));
+        let (result, context) = self.client.call_for_look(&messages, &wording.tools, !self.client.options.must_call());
+        self.client.stop_doomed(None);
+        drop(messages);
+        leave.ended(&self.client, &result, Instant::now());
+        if let Some(notice) = self.client.take_notice() {
+            // Another effort than the one set, from now on.
+            self.link.show_model(&self.client);
+            self.link.log(Kind::Info, notice);
+        }
+        if self.link.leaving() || self.link.wanted() {
+            // The session shown next has no part in it.
+            self.link.shared.lock().thinking = Thinking::default();
+        } else {
+            self.link.shared.lock().end_thinking(result.as_ref().ok().map(|c| c.reasoning.as_str()));
+        }
+        let timing = match shot {
+            Some(s) if look.jpeg.is_some() => {
+                let mut timing = agent::look_timing(started, t0, &s.seen);
+                if let Some(b) = self.since_batch.take() {
+                    timing["after_batch"] = json!({"ms": started.saturating_duration_since(b.at).as_millis(), "held_up": b.why});
+                }
+                timing
+            }
+            _ => json!({"model_ms": t0.elapsed().as_millis()}),
+        };
+        agent::save_look(look, || self.transcript.record(&self.client, look), &result, &self.client.model, timing, None);
+        Some(Sent { result, context, flips, t0 })
+    }
+
+    /// The model read `look`, and with it what you said: both are in the
+    /// conversation from now on, with its answer.
+    fn took_in(&mut self, look: Look, said: Vec<(String, String)>, call: &cube_llm::ToolCall, context: Option<u64>, attached: Vec<Result<String, String>>) {
+        self.log_attached(attached);
+        self.failed_looks = 0;
+        self.unread_result = false;
+        // Read, in a look or in a chat.
+        self.woke = None;
+        // Read: from now on it's in the conversation, with the look it came in.
+        self.inbox.clear();
+        self.answered.clear();
+        for name in self.skills_in(&said) {
+            self.has_skill(&name, look.id as u64);
+        }
+        self.heard.extend(said.into_iter().map(|(at, m)| (look.id, at, m)));
+        let looked = look.jpeg.is_some();
+        self.show_next &= !looked;
+        self.changes.told_in(look.id as u64);
+        self.transcript.push(&self.client, look, call);
+        self.transcript.fit(&self.client, context);
+        self.publish_context();
+        self.publish_said();
+        // Before anything it calls for runs.
+        self.save();
+        if let Some(why) = calls::dropped(call) {
+            self.transcript.note_next(why);
+        }
+        self.link.agents.answered(call);
+        // One that was stopped doesn't say, whatever the provider does.
+        let cost_unknown = call.cost.is_none() && !call.stopped;
+        if cost_unknown && !self.warned_cost {
+            self.warned_cost = true;
+            self.link.log(Kind::Error, format!("{} doesn’t report what calls cost: spending isn’t counted, and the hourly budget can’t hold Cube", self.client.endpoint));
+        }
+        {
+            let mut s = self.link.shared.lock();
+            if !call.stopped {
+                s.cost_unknown = cost_unknown;
+            }
+            s.looks += usize::from(looked);
+            s.note = call.args["note"].as_str().unwrap_or("").to_string();
+        }
+    }
+
+    /// Run the calls of a reply in turn. `words`: what it said to you.
+    #[allow(clippy::too_many_arguments)]
+    fn carry_out(&mut self, call: &cube_llm::ToolCall, words: Option<&str>, mut shot: Option<Shot>, view: u32, started: Instant, flips: u64, took: &dyn Fn() -> String) -> Result<(), String> {
+        let plan = calls::plan(call);
         let mut held = vec![];
         for (i, (name, args)) in call.calls().enumerate() {
             if i > 0 {
@@ -4811,7 +4853,7 @@ impl Engine<'_> {
                     self.rest = Ok(());
                     // Said, and it goes on if more comes after it.
                     if plan[i + 1..].iter().all(Option::is_some) {
-                        self.your_turn(words.as_deref().unwrap_or_default());
+                        self.your_turn(words.unwrap_or_default());
                     }
                 }
                 (None, None) => {
@@ -4823,14 +4865,14 @@ impl Engine<'_> {
                     self.rest = Err(calls::AFTER);
                     // A question doesn't come once you wrote.
                     self.more = call.calls().zip(&plan).skip(i + 1).any(|((name, _), not)| not.is_none() && name != "ask");
-                    self.run_call(name, args, &mut shot, view, started, &took)?;
+                    self.run_call(name, args, &mut shot, view, started, took)?;
                 }
             }
         }
         // On the way to another session, the log may already be that one's.
         if !held.is_empty() && !self.link.leaving() {
             let shown = format!("Not run from the same reply: {}", held.join(", "));
-            audit(json!({"turn": turn, "skipped": shown}));
+            audit(json!({"turn": self.turn, "skipped": shown}));
             self.link.log(Kind::Yield, shown);
         }
         Ok(())
