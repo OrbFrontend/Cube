@@ -1940,6 +1940,9 @@ const USER_KEPT: usize = 10;
 /// And this many go into the task of a model that only acts (`Engine::goal`).
 const GOAL_KEPT: usize = 4;
 
+/// So many steps in a row that change nothing stop such a model.
+const STUCK: usize = 4;
+
 /// Reject malformed user-facing calls before they can prompt or notify.
 fn missing_text(name: &str, args: &Value) -> Option<&'static str> {
     let key = match name {
@@ -1976,6 +1979,8 @@ const CUT_OFF: &str = "cut off";
 /// that do (`Client::went_in_circles`).
 const CIRCLING: &str = "the same calls";
 const RAMBLING: &str = "the same words";
+/// And for a model that only acts, whose steps change nothing (`STUCK`).
+const GETS_NOWHERE: &str = "steps that change nothing";
 
 /// Count a call for a tool that's off: how many in a row for this tool.
 fn count_refusal(refused: &mut Option<(String, u32)>, name: &str) -> u32 {
@@ -3114,6 +3119,14 @@ impl Engine<'_> {
         }
     }
 
+    /// A model that only acts can't read that its steps change nothing, and may
+    /// go on for as long as you let it.
+    fn stop_if_stuck(&mut self) {
+        if self.transcript.stuck(self.goal().2) >= STUCK {
+            self.wait_for_you(GETS_NOWHERE, "The last few steps changed nothing. Write what to do instead.");
+        }
+    }
+
     /// Nothing more until you step in. You may be away and count on Cube.
     fn wait_for_you(&mut self, what: &str, says: &str) {
         self.refused = Some((what.into(), REFUSALS));
@@ -3979,6 +3992,7 @@ impl Engine<'_> {
                 MISSING_TEXT => ("Waiting for your message.".into(), format!("The model omitted required text {n} times in a row. Write to go on.")),
                 BAD_WAKE => ("Waiting for your message.".into(), format!("The model’s timed check was malformed {n} times in a row. Write to go on.")),
                 LOOPING => ("Waiting for your message.".into(), "Cube did the same steps many times and can’t tell if that’s finished. Check the screen, then write to go on.".into()),
+                GETS_NOWHERE => ("Waiting for your message.".into(), format!("The last {STUCK} steps changed nothing. Write what to do instead, or do it yourself and write to go on.")),
                 CIRCLING => ("Waiting for your message.".into(), "Cube made the same calls over and over, with the same results. Write to go on.".into()),
                 RAMBLING => (
                     "Waiting for your message or another model in Settings › Model.".into(),
@@ -5980,7 +5994,7 @@ impl Engine<'_> {
         link.agents.main_acted();
         self.did(acted.then(|| plan.effect()));
         if acted {
-            self.transcript.note_acted();
+            self.transcript.note_acted(!matches!(end, Ok(BatchEnd::Finished(false))));
         }
         let (took, picture) = (since.elapsed(), frame.digest());
         // Named before you get your app back below: then it's another view.
@@ -6025,8 +6039,8 @@ impl Engine<'_> {
             }
             // At once, not at the check planned before the model call. With
             // nothing to show for it, a slow app gets the usual time to react,
-            // except with a model that only acts: it has to be quick, and the
-            // same step there again is held back anyway (`DeadSpots`).
+            // except with a model that only acts: it has to be quick, and is
+            // stopped if it gets nowhere. What tells others so, it can't read.
             BatchEnd::Finished(changed) => {
                 if changed {
                     self.repeats.ran(window, did, Instant::now());
@@ -6041,6 +6055,7 @@ impl Engine<'_> {
                 if at_once {
                     self.next_check = Instant::now();
                 }
+                self.stop_if_stuck();
             }
             BatchEnd::Stop => {}
         }
@@ -6655,6 +6670,32 @@ mod tests {
         assert_eq!((&asked[2]["history"], &asked[2]["routing"]["verify_before_finish"]), (&json!([]), &json!(true)));
         assert!(asked.len() == 3 && e.inbox.is_empty() && e.sight == Sight::Off);
         assert!(texts(&h).iter().any(|t| t == "Done."), "{:?}", texts(&h));
+    }
+
+    #[test]
+    fn a_model_that_only_acts_stops_when_it_gets_nowhere() {
+        cube!(root, h, link, e, "skycua-stuck", New);
+        link.pause.set(false, "test");
+        takes(&mut e, h.say("open it"));
+        reads(&mut e, "tell");
+        let step = |e: &mut Engine, changed: bool| {
+            let mut call = said_call("computer");
+            call.message["skycua"] = json!({"route":"fast","plan":{"actions":[{"kind":"key","key":"Enter"}]}});
+            e.transcript.push(&e.client, Look { id: agent::look_id(), ..Look::default() }, &call);
+            e.transcript.note_acted(changed);
+            e.stop_if_stuck();
+        };
+        for changed in [false, false, true, false, false, false] {
+            step(&mut e, changed);
+            assert!(e.refused.is_none());
+        }
+        step(&mut e, false);
+        assert!(e.follow_front().unwrap_err().contains("changed nothing"));
+        // What you write counts from here on.
+        takes(&mut e, h.say("click the first result"));
+        reads(&mut e, "tell");
+        step(&mut e, false);
+        assert!(e.refused.is_none());
     }
 
     #[test]

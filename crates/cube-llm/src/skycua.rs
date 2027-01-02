@@ -37,15 +37,21 @@ const LONGEST_ROUND: usize = 6;
 /// A notch of the wheel, in screenshot pixels.
 const NOTCH: i64 = 100;
 
-/// An action that ran: the reply it was in, and the screen before it.
+/// What ran: the reply it was in, the screen before it, and whether it changed
+/// anything there, as far as Cube could see.
 pub(crate) struct Done<'a> {
     pub kept: &'a Value,
     pub jpeg: Option<&'a [u8]>,
+    pub changed: bool,
 }
 
 impl Done<'_> {
     fn fast(&self) -> bool {
         self.kept["route"] == "fast"
+    }
+
+    fn waits(&self) -> bool {
+        self.kept["plan"]["actions"].as_array().is_some_and(|a| a.iter().all(|a| a["kind"] == "wait"))
     }
 }
 
@@ -102,6 +108,21 @@ fn in_rounds(newest: &[&Value]) -> bool {
     (2..=LONGEST_ROUND).any(|n| newest.len() >= 2 * n && (0..n).all(|i| same(newest[i], newest[i + n])))
 }
 
+/// How many of the last steps changed nothing. Waiting is none of them.
+pub(crate) fn stuck(done: &[Done]) -> usize {
+    done.iter().rev().filter(|d| !d.waits()).take_while(|d| !d.changed).count()
+}
+
+/// What was done twice just now and changed nothing, if it has no place on
+/// screen: Enter in a field that ignores it. The fast route would go on with
+/// it, so it is taken from what Cube can do for the next step.
+fn useless<'a>(recent: &[Done<'a>]) -> Option<&'a str> {
+    let [.., a, b] = recent else { return None };
+    let kind = b.kept["plan"]["actions"][0]["kind"].as_str()?;
+    let again = !a.changed && !b.changed && same(a.kept, b.kept);
+    (again && ["key", "hotkey", "type", "scroll"].contains(&kind)).then_some(kind)
+}
+
 /// The request for `jpeg`, after `done`, oldest first, the last `new` of them
 /// since the user last wrote. `extra`: their own fields, which come last.
 /// None: the screenshot can't be read.
@@ -111,8 +132,7 @@ pub(crate) fn request(task: &str, done: &[Done], jpeg: &[u8], new: usize, sessio
     frames.reverse();
     // What led nowhere before the user wrote says nothing about what they want now.
     let recent = &done[done.len() - new..];
-    let mut after = jpeg;
-    let still = recent.iter().rev().take_while(|d| d.fast() && d.jpeg.is_some_and(|j| std::mem::replace(&mut after, j) == j)).count();
+    let still = recent.iter().rev().take_while(|d| d.fast() && !d.changed).count();
     let fast: Vec<&Value> = recent.iter().rev().take_while(|d| d.fast()).map(|d| d.kept).collect();
     let again = fast.windows(2).take_while(|w| same(w[0], w[1])).count();
     let stalled = still.max(again).max(in_rounds(&fast).into());
@@ -129,7 +149,7 @@ pub(crate) fn request(task: &str, done: &[Done], jpeg: &[u8], new: usize, sessio
         "observation": frame(jpeg)?,
         "history": history,
         "history_frames": frames,
-        "context": {"slow_plan_handoff": true, "preserve_thinking": false, "screen_unchanged": done.last().is_some_and(|d| d.jpeg == Some(jpeg))},
+        "context": {"slow_plan_handoff": true, "preserve_thinking": false, "screen_unchanged": done.last().is_some_and(|d| !d.changed)},
         "routing": {
             "escalations_used": done.iter().filter(|d| !d.fast()).count(),
             "stall_detected": stalled > 0, "stall_count": stalled, "same_frame_count": still, "repeat_action_count": again,
@@ -137,7 +157,7 @@ pub(crate) fn request(task: &str, done: &[Done], jpeg: &[u8], new: usize, sessio
             // comes before anything was done may have missed what they wrote.
             "verify_before_finish": new == 0,
         },
-        "capabilities": ABLE,
+        "capabilities": ABLE.iter().filter(|a| Some(**a) != useless(recent)).collect::<Vec<_>>(),
     });
     for (key, value) in extra {
         match (body.get_mut(key).and_then(Value::as_object_mut), value) {
@@ -344,7 +364,7 @@ mod tests {
         assert_eq!(steps_of(json!([down, up])), json!([{"action":"hover","x":0.0,"y":100.0}, drag]));
         let a = shot(1);
         let before = done_by(json!([down]));
-        let held = Pointer::after(&[Done { kept: &before, jpeg: Some(&a) }]);
+        let held = Pointer::after(&[Done { kept: &before, jpeg: Some(&a), changed: true }]);
         assert_eq!(reply(&act(json!([up])), (400, 200), held).unwrap().args["steps"], json!([drag]));
         // Let go where it was pressed.
         assert_eq!(reply(&act(json!([{"kind":"mouse_up"}])), (400, 200), held).unwrap().args["steps"][0]["action"], "click");
@@ -371,7 +391,7 @@ mod tests {
         let click = done_by(json!([{"kind":"click","point":[0.5, 0.5]}]));
         let typed = done_by(json!([{"kind":"type","text":"x"}]));
         // All that was done, but only the last screenshot.
-        let done = [Done { kept: &typed, jpeg: None }, Done { kept: &click, jpeg: Some(&a) }, Done { kept: &typed, jpeg: Some(&b) }];
+        let done = [(&typed, None), (&click, Some(&a[..])), (&typed, Some(&b[..]))].map(|(kept, jpeg)| Done { kept, jpeg, changed: true });
         let r = request("t", &done, &now, 3, "s", &Map::new()).unwrap();
         assert_eq!((r["history"].as_array().unwrap().len(), r["history_frames"].as_array().unwrap().len()), (3, 1));
         assert!(["done", "fail"].iter().all(|end| r["capabilities"].as_array().unwrap().contains(&json!(end))));
@@ -381,6 +401,26 @@ mod tests {
         assert!(request("t", &done, b"not a picture", 3, "s", &Map::new()).is_none());
     }
 
+    /// Enter in a field that ignores it: the third time isn't offered.
+    #[test]
+    fn what_does_nothing_is_not_offered_again() {
+        let a = shot(1);
+        let (enter, tab) = (done_by(json!([{"kind":"key","key":"Enter"}])), done_by(json!([{"kind":"key","key":"Tab"}])));
+        let (click, wait) = (done_by(json!([{"kind":"click","point":[0.5, 0.5]}])), done_by(json!([{"kind":"wait"}])));
+        let did = |kept, changed| Done { kept, jpeg: Some(&a[..]), changed };
+        let offers = |done: &[Done], new: usize| {
+            let r = request("t", done, &a, new, "s", &Map::new()).unwrap();
+            assert!(r["capabilities"].as_array().unwrap().contains(&json!("click")));
+            r["capabilities"].as_array().unwrap().contains(&json!("key"))
+        };
+        assert!(!offers(&[did(&enter, false), did(&enter, false)], 2));
+        // Another key, one that did something, and from before the user wrote.
+        assert!(offers(&[did(&tab, false), did(&enter, false)], 2) && offers(&[did(&enter, true), did(&enter, false)], 2));
+        assert!(offers(&[did(&enter, false), did(&enter, false)], 1) && offers(&[did(&click, false), did(&click, false)], 2));
+        assert_eq!(stuck(&[did(&click, true), did(&enter, false), did(&wait, false), did(&click, false)]), 2);
+        assert_eq!(stuck(&[did(&enter, false), did(&click, true), did(&wait, false)]), 0);
+    }
+
     #[test]
     fn going_nowhere_is_told() {
         let (a, now) = (shot(1), shot(3));
@@ -388,18 +428,19 @@ mod tests {
         let click = done_by(json!([{"kind":"click","point":[0.5, 0.5]}]));
         let routing = |done: &[Done], jpeg: &[u8], new: usize| request("t", done, jpeg, new, "s", &Map::new()).unwrap()["routing"].clone();
         // The same click again, though the screen changed.
-        let r = routing(&[Done { kept: &near, jpeg: Some(&a) }, Done { kept: &click, jpeg: Some(&now) }], &a, 2);
+        let did = |kept, changed| Done { kept, jpeg: Some(&a[..]), changed };
+        let r = routing(&[did(&near, true), did(&click, true)], &now, 2);
         assert_eq!((&r["repeat_action_count"], &r["same_frame_count"], &r["stall_count"]), (&json!(1), &json!(0), &json!(1)));
         // Nothing changed.
-        let r = routing(&[Done { kept: &click, jpeg: Some(&a) }], &a, 1);
+        let r = routing(&[did(&click, false)], &now, 1);
         assert_eq!((&r["same_frame_count"], &r["stall_detected"], &r["verify_before_finish"]), (&json!(1), &json!(true), &json!(false)));
         // The user wrote since.
-        let r = routing(&[Done { kept: &click, jpeg: Some(&a) }], &a, 0);
+        let r = routing(&[did(&click, false)], &now, 0);
         assert_eq!((&r["same_frame_count"], &r["stall_detected"], &r["verify_before_finish"]), (&json!(0), &json!(false), &json!(true)));
         // The same three steps over again, on screens that change.
         let round = [click.clone(), done_by(json!([{"kind":"type","text":"x"}])), done_by(json!([{"kind":"key","key":"Enter"}]))];
         let shots: Vec<_> = (10..16).map(shot).collect();
-        let steps: Vec<_> = shots.iter().enumerate().map(|(i, s)| Done { kept: &round[i % 3], jpeg: Some(s) }).collect();
+        let steps: Vec<_> = shots.iter().enumerate().map(|(i, s)| Done { kept: &round[i % 3], jpeg: Some(s), changed: true }).collect();
         assert_eq!((&routing(&steps[1..], &a, 5)["stall_count"], &routing(&steps, &a, 6)["stall_count"]), (&json!(0), &json!(1)));
         // Your own fields add to Cube's.
         let extra = json!({"mode":"skycua_dual","routing":{"verify_before_finish":true}});

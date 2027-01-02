@@ -52,6 +52,7 @@ With all three changes, two of the tasks above ran again on the test desktop. Bo
 
 ## Found on the way
 - **`capabilities` has to name `done` and `fail`.** Without them the fast route can't end. It went on past the end: it renamed the same file over and over, and archived a message nobody asked for.
+- **It can't read that a step changed nothing.** In Firefox's tab search, which ignores Enter if no open tab matches, it pressed Enter 13 times in a row without effect, for almost a minute. What Cube tells other models in words never reaches it, and its requests said "nothing changed" only for the very same picture, which a real screen never gives. Now Cube's own check of each step counts. What did nothing twice, such as a key, isn't in `capabilities` for the next step. After four steps without effect Cube stops and waits for the user. In the same place it then clicked elsewhere on the third step.
 - **A stall counts from the user's last message.** Carried over, it cost the next task a slow step at once.
 - **Rounds of several steps** (right-click, rename, type, return, again) count as a stall too, not only the same step twice.
 - **A slow step** writes 13 tokens a second here. SkyCUA's limit of 8192 would be ten minutes.

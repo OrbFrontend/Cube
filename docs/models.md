@@ -41,6 +41,7 @@ Cube saves one key per URL and separate request options for each model at that U
 | --- | --- |
 | No answers to questions | It replies only when it’s done, stuck or needs you. |
 | Your last four messages count | Say again what matters from earlier ones, or start a new session. |
+| It stops and waits for you | After four steps in a row that change nothing. Write what to do instead. |
 | “Done” when it isn’t | It can report success without checking. Check the result, above all where it’s hard to undo. |
 
 **To have it reason when it’s unsure or stuck**, enter `{"mode": "skycua_dual"}` in **Settings › Model › Extra fields**. It gets a little more right, but in 4 bits such a step takes 10 to 90 seconds. Write or pause to cut it short.
