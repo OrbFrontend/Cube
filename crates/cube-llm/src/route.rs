@@ -9,6 +9,8 @@ pub enum Protocol {
     OpenAi,
     /// Anthropic Messages, `POST …/messages`
     Anthropic,
+    /// SkyCUA, `POST …/cua/act`: a model that only acts on the screen (`skycua`).
+    SkyCua,
 }
 
 /// How the key travels.
@@ -68,6 +70,19 @@ pub fn preset(url: &str) -> Option<Preset> {
     PRESETS.into_iter().chain(KNOWN).find(|p| split(p.url).is_some_and(|u| u.host == host))
 }
 
+/// What Cube calls the model at a SkyCUA server, which has one and doesn't say.
+pub(crate) const SKYCUA: &str = "SkyCUA";
+
+/// The model at an endpoint if the user chose none. Empty: they have to.
+pub fn usual_model(url: &str) -> &'static str {
+    if only_acts(url) { SKYCUA } else { preset(url).map_or("", |p| p.model) }
+}
+
+/// Whether the model at this endpoint only acts on the screen (`skycua`).
+pub fn only_acts(url: &str) -> bool {
+    deterministic(url).protocol == Protocol::SkyCua
+}
+
 /// Whether the endpoint is on this machine, where servers rarely want a key.
 pub fn is_local(url: &str) -> bool {
     split(url.trim()).is_some_and(|u| {
@@ -110,6 +125,7 @@ fn resource(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::OpenAi => "/chat/completions",
         Protocol::Anthropic => "/messages",
+        Protocol::SkyCua => "/cua/act",
     }
 }
 
@@ -144,6 +160,9 @@ pub fn deterministic(endpoint: &str) -> Route {
     }
     if path.ends_with("/messages") {
         return resource_route(Protocol::Anthropic, endpoint, true);
+    }
+    if path.ends_with("/cua/act") {
+        return resource_route(Protocol::SkyCua, endpoint, true);
     }
     // Google's own OpenAI base path is as explicit as a resource URL.
     base_route(Protocol::OpenAi, endpoint, Dialect::of(endpoint) == Dialect::Google)
@@ -257,6 +276,8 @@ mod tests {
         let r = deterministic("https://generativelanguage.googleapis.com/v1beta/openai");
         assert_eq!((r.url.as_str(), r.authoritative), ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", true));
         assert_eq!(candidates("https://api.anthropic.com/v1/messages", None).len(), 1);
+        let r = deterministic("http://localhost:8000/v1/cua/act");
+        assert_eq!((r.protocol, r.auth, r.authoritative), (Protocol::SkyCua, Auth::Bearer, true));
     }
 
     #[test]

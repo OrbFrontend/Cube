@@ -49,6 +49,7 @@ pub fn efforts(protocol: Protocol) -> &'static [&'static str] {
     match protocol {
         Protocol::OpenAi => &EFFORTS,
         Protocol::Anthropic => &ANTHROPIC_EFFORTS,
+        Protocol::SkyCua => &[],
     }
 }
 
@@ -113,6 +114,10 @@ impl Options {
     /// what Cube needs to read the reply and keep the model's reasoning.
     pub fn fields(&self, protocol: Protocol, dialect: Dialect, has_tools: bool) -> Map<String, Value> {
         let mut f = Map::new();
+        if protocol == Protocol::SkyCua {
+            // It takes none of the others.
+            return self.extra.clone().into_iter().collect();
+        }
         let anthropic = protocol == Protocol::Anthropic;
         if let Some(n) = self.max_tokens.or(anthropic.then_some(MAX_TOKENS)) {
             f.insert("max_tokens".into(), n.into());

@@ -23,6 +23,8 @@ pub(crate) enum Answer {
     Writing(&'static str, String),
     /// An answer without a call, as a summary is.
     Words(&'static str),
+    /// This, as it is.
+    Plain(Value),
     Refused(u16),
     /// Reasoning that says the same without end.
     Rambling,
@@ -185,6 +187,7 @@ fn serve(socket: TcpStream, seen: &Mutex<Vec<Value>>, answer: &dyn Fn(&Value) ->
             let call = json!({"id": "c1", "type": "function", "function": {"name": name, "arguments": args.to_string()}});
             send(200, message(json!({"role": "assistant", "tool_calls": [call]}), "tool_calls"));
         }
+        Answer::Plain(v) => send(200, v),
         Answer::Words(text) => send(200, message(json!({"role": "assistant", "content": text}), "stop")),
         Answer::Rambling => {
             let event = json!({"choices": [{"delta": {"reasoning_content": "Wait, let me check the button again. "}}]});

@@ -346,7 +346,7 @@ impl Config {
             return m;
         }
         let endpoint = self.endpoint_of(role);
-        let usual = || route::preset(&endpoint).map_or("", |p| p.model).to_string();
+        let usual = || route::usual_model(&endpoint).to_string();
         match role {
             Role::Cube => self.env("CUBE_MODEL").unwrap_or_else(usual),
             Role::Agents if endpoint == self.endpoint() => self.model(),

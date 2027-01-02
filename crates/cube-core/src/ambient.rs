@@ -1588,8 +1588,11 @@ impl Link {
     /// A model client that ends its calls when Cube quits or pauses.
     fn client(&self, cfg: &Config) -> Client {
         let (paused, wanted) = (self.pause.on.clone(), self.wanted.clone());
-        let halt = move || paused.load(Ordering::SeqCst) || wanted.load(Ordering::SeqCst);
         let shared = self.shared.clone();
+        // A slow step of a model that only acts can take minutes, and what you
+        // write meanwhile makes it void (`run_call`).
+        let (only_acts, sent) = (cube_llm::route::only_acts(&cfg.endpoint()), shared.clone());
+        let halt = move || paused.load(Ordering::SeqCst) || wanted.load(Ordering::SeqCst) || only_acts && !sent.lock().sent.is_empty();
         let hear = move |thought: Option<&str>| match thought {
             Some(piece) => shared.lock().thinking.add(piece),
             None => shared.lock().end_thinking(None),
@@ -1933,6 +1936,9 @@ fn tools(on: &[&str], scope: Scope, character: Option<&Character>, work: &std::p
 /// What the user said in looks no longer in the conversation: the newest
 /// this many are kept at its head.
 const USER_KEPT: usize = 10;
+
+/// And this many go into the task of a model that only acts (`Engine::goal`).
+const GOAL_KEPT: usize = 4;
 
 /// Reject malformed user-facing calls before they can prompt or notify.
 fn missing_text(name: &str, args: &Value) -> Option<&'static str> {
@@ -2693,7 +2699,14 @@ impl Engine<'_> {
                         break;
                     }
                 }
-                Cmd::Say(text, at, images) => self.hear(text, at, images),
+                Cmd::Say(text, at, images) => {
+                    self.hear(text, at, images);
+                    // It has no words to answer with: each message is a run.
+                    if self.client.only_acts() {
+                        self.run_why = "the user asked for it now".into();
+                        self.take_screen(clock::instant_of(at));
+                    }
+                }
                 Cmd::Run(text, at, images) => self.go(text, at, images),
                 Cmd::New(asked) => self.switch(None, asked),
                 Cmd::Open(id, asked) => self.switch(Some(&id), asked),
@@ -2982,6 +2995,15 @@ impl Engine<'_> {
                 self.save();
                 self.look_now(self.here_key());
             }
+        }
+        self.take_screen(at);
+    }
+
+    /// Take the screen for what you asked at `at`, and look at the app you were in.
+    fn take_screen(&mut self, at: Instant) {
+        if self.client.only_acts() && !self.tools_on().contains(&"computer") {
+            let why = if self.no_desktop { "there is no desktop to work on from here" } else { "the computer tool is off in Settings" };
+            return self.link.log(Kind::Error, format!("{} only acts on the screen, and {why}", self.client.model));
         }
         if self.cfg.tool_on("computer") && self.sight == Sight::Off {
             self.set_sight(Sight::Working);
@@ -3396,7 +3418,7 @@ impl Engine<'_> {
             return;
         }
         let Some(reply) = self.replied.take() else { return };
-        if !self.cfg.suggest || !self.link.shared.lock().suggests || self.over_budget() || self.link.holds.on(&self.client) {
+        if !self.cfg.suggest || self.client.only_acts() || !self.link.shared.lock().suggests || self.over_budget() || self.link.holds.on(&self.client) {
             return;
         }
         let Some(user) = self.heard.last().map(|(_, _, m)| m).or_else(|| self.earlier.last().map(|(_, m)| m)) else { return };
@@ -3454,7 +3476,11 @@ impl Engine<'_> {
         // Spent: the oldest turns keep a line each instead.
         let spent = self.over_budget();
         let done = self.summarize(|t, client, write| {
-            t.compact(client, &mut |m| if spent { Err("Hourly model budget reached.".into()) } else { write(m) })
+            t.compact(client, &mut |m| match spent {
+                true => Err("Hourly model budget reached.".into()),
+                false if client.only_acts() => Err(format!("{} writes no summaries.", client.model)),
+                false => write(m),
+            })
         });
         match done.note {
             Some(note) => {
@@ -3682,7 +3708,9 @@ impl Engine<'_> {
         {
             on.retain(|t| *t != subagent::TOOL);
         }
-        if !on.is_empty() && self.client.options.must_call() {
+        if self.client.only_acts() {
+            on.retain(|t| *t == "computer");
+        } else if !on.is_empty() && self.client.options.must_call() {
             on.push(TELL);
         }
         on
@@ -4486,6 +4514,11 @@ impl Engine<'_> {
     /// it's on. For what needs the screen the model calls `computer`.
     fn chat(&mut self, why: &str) -> Result<(), String> {
         self.follow_up = false;
+        if self.client.only_acts() {
+            self.unread_result = false;
+            self.take_screen(Instant::now());
+            return Ok(());
+        }
         self.link.set_state(State::Thinking);
         let said = self.unread();
         let on = self.tools_on();
@@ -4647,6 +4680,12 @@ impl Engine<'_> {
             self.relook_view(view);
             return Ok(());
         }
+        // Ended for what you just wrote, which comes next.
+        if result.is_err() && self.client.only_acts() && self.link.wrote() {
+            self.link.log(Kind::Yield, "Dropped the step in progress (you wrote meanwhile)");
+            self.relook_view(view);
+            return Ok(());
+        }
         // Ended for the Cube that waits for the session: what you said is read there.
         if result.is_err() && self.link.wanted() {
             self.ctx.release_cursor();
@@ -4713,6 +4752,13 @@ impl Engine<'_> {
     /// What the next request says besides the conversation: what is going on
     /// goes into `look`, with what the messages it reads (`said`) bring.
     fn compose(&mut self, look: &mut Look, said: &[(String, String)]) -> Wording {
+        // None of it can be told to a model that only acts (`goal`).
+        if self.client.only_acts() {
+            if said.iter().any(|(_, m)| m.contains('@') || !images::mentioned(m).is_empty()) {
+                self.link.log(Kind::Info, format!("{} reads only your words: images and files in a message aren’t sent", self.client.model));
+            }
+            return Wording { system: String::new(), tools: json!([]), attached: vec![] };
+        }
         // Looks can be minutes apart: the transcript keeps the cache for an hour.
         // A chat sends the same system prompt and tools, so the cache holds.
         if let Some((at, _)) = &self.job {
@@ -4738,19 +4784,37 @@ impl Engine<'_> {
         Wording { system, tools, attached }
     }
 
+    /// What you want, for a model that only acts: the last few things you said,
+    /// as the newest may only correct the one before ("no, the other one").
+    /// Also the looks that read the first and the last of them: None where no
+    /// look has yet.
+    fn goal(&self) -> (String, Option<u128>, Option<u128>) {
+        let earlier = self.earlier.iter().map(|(_, m)| (Some(0), m));
+        let heard = self.heard.iter().map(|(id, _, m)| (Some(*id), m));
+        let all: Vec<_> = earlier.chain(heard).chain(self.inbox.iter().map(|(_, m)| (None, m))).collect();
+        let kept = &all[all.len().saturating_sub(GOAL_KEPT)..];
+        let task = kept.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>().join("\n\nThe user then said: ");
+        (task, kept.first().and_then(|m| m.0), kept.last().and_then(|m| m.0))
+    }
+
     /// Ask the model what to do about `look`. None: nothing was sent.
     fn send(&mut self, look: &Look, wording: &Wording, shot: Option<&Shot>, started: Instant) -> Option<Sent> {
         // Another agent is finding out whether the provider is back.
         let leave = self.link.holds.go(&self.client, Instant::now())?;
-        let messages = self.transcript.messages(&self.client, &wording.system, look);
         self.repeats.look(started);
         let t0 = Instant::now();
         let flips = self.link.pause.flips.load(Ordering::SeqCst);
-        // A command still running may be creating the file an edit needs.
-        self.client.stop_doomed(self.ctx.opts.code.as_ref().filter(|_| self.job.is_none()).map(|t| t.doomed()));
-        let (result, context) = self.client.call_for_look(&messages, &wording.tools, !self.client.options.must_call());
-        self.client.stop_doomed(None);
-        drop(messages);
+        let (result, context) = if self.client.only_acts() {
+            let (task, from, asked) = self.goal();
+            (self.client.act(&self.transcript, look, &cube_llm::Goal { task: &task, from, asked }), None)
+        } else {
+            let messages = self.transcript.messages(&self.client, &wording.system, look);
+            // A command still running may be creating the file an edit needs.
+            self.client.stop_doomed(self.ctx.opts.code.as_ref().filter(|_| self.job.is_none()).map(|t| t.doomed()));
+            let answer = self.client.call_for_look(&messages, &wording.tools, !self.client.options.must_call());
+            self.client.stop_doomed(None);
+            answer
+        };
         leave.ended(&self.client, &result, Instant::now());
         if let Some(notice) = self.client.take_notice() {
             // Another effort than the one set, from now on.
@@ -4972,7 +5036,8 @@ impl Engine<'_> {
         }
         // What you wrote may answer the question, and would wait until you do.
         // And it gives back the screen, which is all a chat's call would get.
-        if (name == "ask" || name == "computer" && shot.is_none()) && self.link.wrote() {
+        // One that only acts is corrected this way: its step is from before that.
+        if (name == "ask" || name == "computer" && (shot.is_none() || self.client.only_acts())) && self.link.wrote() {
             self.follow_up = true;
             return self.skip(format!("Held back the model’s {name} call (you wrote meanwhile)"), WROTE_BEFORE);
         }
@@ -5914,6 +5979,9 @@ impl Engine<'_> {
         let end = agent::run_batch(&mut self.ctx, turn, &plan, marks, &seen, &mut frame, &mut self.dead, &mut log, &mut quiet_since, OnInput::Abort { paused: &link.pause.on, also: &|| link.leaving().then_some(agent::Interruption::Closed) }, &mut acting);
         link.agents.main_acted();
         self.did(acted.then(|| plan.effect()));
+        if acted {
+            self.transcript.note_acted();
+        }
         let (took, picture) = (since.elapsed(), frame.digest());
         // Named before you get your app back below: then it's another view.
         let ended_on = Some(BatchFrame { view: seen_view(&self.ctx), frame, at: Instant::now(), since: watch::now() });
@@ -5956,7 +6024,9 @@ impl Engine<'_> {
                 self.sync_pause();
             }
             // At once, not at the check planned before the model call. With
-            // nothing to show for it, a slow app gets the usual time to react.
+            // nothing to show for it, a slow app gets the usual time to react,
+            // except with a model that only acts: it has to be quick, and the
+            // same step there again is held back anyway (`DeadSpots`).
             BatchEnd::Finished(changed) => {
                 if changed {
                     self.repeats.ran(window, did, Instant::now());
@@ -5964,10 +6034,11 @@ impl Engine<'_> {
                 if !plan.steps.iter().all(|st| st["action"] == "wait") {
                     self.circles("computer", args, picture, took);
                 }
-                self.follow_up = changed;
+                let at_once = changed || self.client.only_acts();
+                self.follow_up = at_once;
                 self.after_batch = Some((changed, ended_on));
                 self.since_batch = Some(SinceBatch { at: Instant::now(), why: if changed { vec![] } else { vec!["the batch changed nothing"] } });
-                if changed {
+                if at_once {
                     self.next_check = Instant::now();
                 }
             }
@@ -6536,6 +6607,54 @@ mod tests {
         let r = results(&mut e, &fake);
         assert!(r[0].contains("created, 1 line") && r[1].contains("changed at line 1") && r[2].contains("a"), "{r:?}");
         assert!(r[3].contains("created") && r[4].contains("isn't in the file") && r[5].contains("changed at line 1") && r[6].contains("only on its own"), "{r:?}");
+    }
+
+    /// SkyCUA hears the last things you said. A message that comes while it
+    /// thinks holds its step back, or ends the request if that still runs.
+    #[test]
+    #[ignore = "requires permission to bind a loopback socket"]
+    fn a_model_that_only_acts_is_corrected_by_writing() {
+        cube!(root, h, link, e, "skycua", New);
+        link.pause.set(false, "test");
+        let you = h.clone();
+        let fake = Fake::new(move |r| {
+            let plan = match r["task"].as_str().unwrap() {
+                "turn it off" => {
+                    you.say("no, the other one").unwrap();
+                    json!({"actions":[{"kind":"click","point":[0.5, 0.5]}],"terminal":null})
+                }
+                t if t.ends_with("no, the other one") => {
+                    you.say("and save").unwrap();
+                    return Answer::Silence;
+                }
+                _ => json!({"actions":[],"terminal":"finished"}),
+            };
+            Answer::Plain(json!({"status":"ok","route":{"accepted":"fast"},"plan":plan}))
+        });
+        e.apply(Config { endpoint: format!("{}/cua/act", fake.url), ..fake.config("SkyCUA") });
+        assert_eq!(e.tools_on(), ["computer"]);
+        let frame = painted(64, 48, [255, 0], &[]);
+        let look = |e: &mut Engine| {
+            let (said, seen) = (e.unread(), agent::Observation::default());
+            let look = look_of(&said, None, "Settings", "", "", &frame, screen::jpeg(&frame).unwrap());
+            let id = look.id;
+            e.call(look, said, Some(Shot { view: 0, frame: frame.clone(), seen, look: id }), Instant::now()).unwrap();
+        };
+        takes(&mut e, h.say("turn it off"));
+        assert!(matches!(e.run, Some(Run::Switch(_))) && e.sight == Sight::Working, "each message is a run");
+        let writes = |h: &Handle| texts(h).iter().filter(|t| t.contains("you wrote meanwhile")).count();
+        for n in 1..3 {
+            look(&mut e);
+            assert!(writes(&h) == n && e.failed_looks == 0, "{:?}", texts(&h));
+            e.handle_cmds();
+        }
+        look(&mut e);
+        let asked = fake.asked();
+        assert_eq!(asked[2]["task"], "turn it off\n\nThe user then said: no, the other one\n\nThe user then said: and save");
+        // The step that was held back is none it took.
+        assert_eq!((&asked[2]["history"], &asked[2]["routing"]["verify_before_finish"]), (&json!([]), &json!(true)));
+        assert!(asked.len() == 3 && e.inbox.is_empty() && e.sight == Sight::Off);
+        assert!(texts(&h).iter().any(|t| t == "Done."), "{:?}", texts(&h));
     }
 
     #[test]

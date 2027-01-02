@@ -24,6 +24,31 @@ To use a hosted provider, **enter its URL yourself**. These are the addresses Cu
 
 Cube saves one key per URL and separate request options for each model at that URL. To remove a saved key, submit a blank **API key**. To remove a custom endpoint and its saved settings, highlight **Endpoint**, press **Del** and review the confirmation.
 
+## Use SkyCUA
+
+**This is early, and for most people a better model is worth waiting for.** On a single 24 GB card each step takes several seconds, and the model makes mistakes you have to catch. An ordinary model that reads images and calls tools does more in Cube today.
+
+[SkyCUA](https://github.com/Accio-org/SkyCUA) is an open model that **only acts on the screen**. It has its own server, `skycua-serve`, and doesn’t work through llama.cpp, Ollama or other chat servers. Other computer-use models work like any model in Cube if they read images and call tools through an OpenAI-compatible or Anthropic API. Cube doesn’t support other formats yet.
+
+1. Start `skycua-serve`. The full model needs about 54 GB of GPU memory. From Cube’s source, [`lab/probes/skycua/serve.py`](../lab/probes/skycua/serve.py) runs it in 4 bits on one 24 GB card.
+2. Set **Endpoint** to `http://localhost:8000/v1/cua/act`. The model is filled in.
+3. Turn on **computer** in **Settings › Tools** and set **Borrow cursor** to **On**.
+4. Open the app you want worked on and write what to do. Cube starts at once, in the window in front.
+
+**Watch it and correct it.** Write what’s wrong, such as “no, the other one”. Cube drops the step SkyCUA is deciding on and goes on with your correction. Pausing and your own mouse and keyboard work as with any model.
+
+| What to expect | Why |
+| --- | --- |
+| No answers to questions | It replies only when it’s done, stuck or needs you. |
+| Your last four messages count | Say again what matters from earlier ones, or start a new session. |
+| “Done” when it isn’t | It can report success without checking. Check the result, above all where it’s hard to undo. |
+
+**To have it reason when it’s unsure or stuck**, enter `{"mode": "skycua_dual"}` in **Settings › Model › Extra fields**. It gets a little more right, but in 4 bits such a step takes 10 to 90 seconds. Write or pause to cut it short.
+
+If steps feel slow, set **Borrow cursor** to **On** rather than **Human-like**.
+
+Shell, MCP, skills, agents, images and attached files aren’t available with it, nor is `cube agent`. The server has no password, so keep it on your own computer.
+
 ## If the model doesn’t answer
 
 | Symptom | What to check |

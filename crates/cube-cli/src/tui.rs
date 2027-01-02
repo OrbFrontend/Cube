@@ -5081,6 +5081,7 @@ impl App {
         let shape = match route.protocol {
             Protocol::OpenAi => "chat/completions",
             Protocol::Anthropic => "Messages",
+            Protocol::SkyCua => "cua/act",
         };
         Line::from(vec![Span::styled(format!("Sends ({shape}): "), DIM), Span::raw(serde_json::Value::Object(sends).to_string())])
     }

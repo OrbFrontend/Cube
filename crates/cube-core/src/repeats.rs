@@ -101,7 +101,7 @@ pub(crate) struct Repeats {
 impl Repeats {
     /// Scrolling or waiting on is no sign of trouble.
     fn leaves_traces(steps: &[Did]) -> bool {
-        steps.iter().any(|s| matches!(s.action.as_str(), "click" | "double_click" | "right_click" | "drag" | "type_text" | "menu"))
+        steps.iter().any(|s| matches!(s.action.as_str(), "click" | "double_click" | "triple_click" | "right_click" | "drag" | "type_text" | "menu"))
     }
 
     /// How often this batch ran, once that is as often as it may.

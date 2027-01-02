@@ -138,6 +138,10 @@ const SHAPES: [(&[&str], &[&str]); 14] = [
     (&["zoom"], &CORNERS),
 ];
 
+/// Steps only a model that only acts asks for (`Client::act`). The schema
+/// doesn't tell the others of them.
+const UNTOLD: [(&[&str], &[&str]); 1] = [(&["triple_click"], &["x", "y"])];
+
 /// All fields in each branch are required. Optional nested fields break
 /// drags on decoders that constrain key order (labs 49 and 50).
 /// Keep shared guidance on the tool so it isn't repeated in every branch.
@@ -2443,6 +2447,7 @@ impl Ctx {
         let act = || match kind {
             "click" => input::click(route, gx, gy, Button::Left, 1),
             "double_click" => input::click(route, gx, gy, Button::Left, 2),
+            "triple_click" => input::click(route, gx, gy, Button::Left, 3),
             "right_click" => input::click(route, gx, gy, Button::Right, 1),
             "scroll" => input::scroll(route, gx, gy, screen_dy(before, dy)),
             _ => unreachable!(),
@@ -2603,7 +2608,7 @@ fn check_step(st: &Value, ctx: &Ctx) -> Result<(), String> {
         return Err(format!("unknown key {key:?}. A step's keys are {}", step_keys().join(", ")));
     }
     let action = st["action"].as_str().ok_or("no action")?;
-    let shapes: Vec<&[&str]> = SHAPES.iter().filter(|(names, _)| names.contains(&action)).map(|(_, keys)| *keys).collect();
+    let shapes: Vec<&[&str]> = SHAPES.iter().chain(&UNTOLD).filter(|(names, _)| names.contains(&action)).map(|(_, keys)| *keys).collect();
     let nav = if ctx.ambient { Navigation::ambient(ctx.picks_windows()) } else { Navigation::task(ctx.opts.scope == Scope::Displays) };
     if shapes.is_empty() || !nav.offers(action) {
         return Err(format!("unknown action {action:?}"));
@@ -3607,7 +3612,7 @@ fn screen_dy(frame: &Frame, dy: i64) -> i32 {
 }
 
 fn is_pointer(action: &str) -> bool {
-    matches!(action, "click" | "double_click" | "right_click" | "scroll" | "hover" | "drag")
+    matches!(action, "click" | "double_click" | "triple_click" | "right_click" | "scroll" | "hover" | "drag")
 }
 
 /// What the model hears when it does the same thing too often (`Repeats`).
@@ -3694,7 +3699,7 @@ impl Aim {
     /// exempt: they move whatever pane is there. What moves by itself (a game,
     /// a video) is left out with `moving`.
     fn guessed_redrawn(&self, action: &str, planned: &Frame, now: &Frame, moving: Option<&screen::Moving>) -> bool {
-        if !matches!(action, "click" | "double_click" | "right_click" | "hover" | "drag") {
+        if !matches!(action, "click" | "double_click" | "triple_click" | "right_click" | "hover" | "drag") {
             return false;
         }
         let redrawn = |p| redrawn_at(planned, now, p, moving);
@@ -3705,7 +3710,7 @@ impl Aim {
     /// between the look and `now`: another row's button is there.
     fn row_moved(&self, action: &str, seen: &Frame, now: &Frame, moving: Option<&screen::Moving>) -> bool {
         let moved = |p| screen::row_moved(seen, now, p, moving);
-        matches!(action, "click" | "double_click" | "right_click" | "drag") && (moved(self.at()) || action == "drag" && moved(self.to()))
+        matches!(action, "click" | "double_click" | "triple_click" | "right_click" | "drag") && (moved(self.at()) || action == "drag" && moved(self.to()))
     }
 
     /// Whether each end has an id with a name of its own among `marks`: then

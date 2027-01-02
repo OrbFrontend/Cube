@@ -24,6 +24,7 @@ pub mod errors;
 pub mod options;
 mod refused;
 pub mod route;
+mod skycua;
 mod stream;
 pub mod transcript;
 mod written;
@@ -258,6 +259,16 @@ pub struct Client {
     failed_status: AtomicU16,
 }
 
+/// What the user wants, as far as a model that only acts is told (`Client::act`).
+pub struct Goal<'a> {
+    pub task: &'a str,
+    /// The look that read the first message in `task`: nothing from before it
+    /// is sent. None: the look being sent is that one.
+    pub from: Option<u128>,
+    /// The same for the last message.
+    pub asked: Option<u128>,
+}
+
 /// What a route made of a request.
 enum Answer {
     Reply(Value),
@@ -272,6 +283,9 @@ const IN_CIRCLES: u16 = 2;
 
 /// What a call answers when it was aborted.
 pub const ABORTED: &str = "Model request stopped: Cube is quitting";
+
+/// Why a model that only acts writes nothing.
+const ONLY_ACTS: &str = "This model only acts on the screen, in always-on mode. Choose another one for this in Settings.";
 
 /// How often a wait looks at the abort flag.
 const SLICE: Duration = Duration::from_millis(100);
@@ -669,6 +683,7 @@ impl Client {
                 let messages = &messages;
                 serde_json::to_vec(&ChatBody { model: &self.model, messages, tools, fields }).map_err(encode)
             }
+            Protocol::SkyCua => Err(ONLY_ACTS.into()),
             Protocol::Anthropic => {
                 let mut body = anthropic::body(&self.model, messages, tools, fields, markers)?;
                 body["stream"] = true.into();
@@ -797,7 +812,7 @@ impl Client {
                     if self.options.must_call() {
                         let choice = match r.protocol {
                             Protocol::Anthropic => json!({"type":"any"}),
-                            Protocol::OpenAi => json!("required"),
+                            Protocol::OpenAi | Protocol::SkyCua => json!("required"),
                         };
                         fields.insert("tool_choice".into(), choice);
                     } else {
@@ -1037,6 +1052,39 @@ impl Client {
         Ok(Prose { text, cost: reply.cost, prompt_tokens: reply.prompt_tokens, cached_tokens: reply.cached_tokens })
     }
 
+    /// Whether the model only acts on the screen (`skycua`): it is asked with
+    /// `act`, and never answers a conversation.
+    pub fn only_acts(&self) -> bool {
+        route::only_acts(&self.endpoint)
+    }
+
+    /// Ask a model that `only_acts` for its next action on the screen in `look`,
+    /// after what it did so far in `transcript`.
+    pub fn act(&self, transcript: &transcript::Transcript, look: &transcript::Look, goal: &Goal) -> Result<ToolCall, String> {
+        let r = route::deterministic(&self.endpoint);
+        self.failed_status.store(0, Ordering::Relaxed);
+        let done = transcript.done(goal.from);
+        let new = transcript.done(goal.asked).len();
+        let jpeg = look.jpeg.as_deref().unwrap_or_default();
+        let fields = self.options.fields(r.protocol, Dialect::Generic, false);
+        let mut request = skycua::request(goal.task, &done, jpeg, new, &self.session, &fields).ok_or("There is no screenshot to send")?;
+        request["request_id"] = look.id.to_string().into();
+        let body = serde_json::to_vec(&request).map_err(|e| format!("Could not encode the model request: {e}"))?;
+        let mut sent = 0;
+        // As prose: the slow route takes many times as long as the fast one,
+        // which is no sign that the server hangs.
+        match self.ask(&r, r.auth, body, &mut sent, true, &mut 0)? {
+            Answer::Reply(v) => {
+                let size = transcript::jpeg_size(jpeg).expect("it was sent");
+                Ok(ToolCall { sent_bytes: sent, ..skycua::reply(&v, size, skycua::Pointer::after(&done))? })
+            }
+            Answer::Refusal(status, text) => {
+                self.failed_status.store(status, Ordering::Relaxed);
+                Err(self.describe(&r, status, &text))
+            }
+        }
+    }
+
     /// Whether calls end now: Cube is quitting, or the halt holds.
     pub fn is_stopped(&self) -> bool {
         self.stopped().is_some()
@@ -1062,6 +1110,9 @@ impl Client {
     /// Model ids the endpoint lists, sorted. Models an endpoint says can't
     /// take images (OpenRouter lists input modalities) are left out.
     pub fn list_models(&self) -> Result<Vec<String>, String> {
+        if self.only_acts() {
+            return Ok(vec![route::SKYCUA.into()]);
+        }
         let (r, data) = self.model_entries(|| false).map_err(|e| e.why)?;
         let dialect = Dialect::of(&r.url);
         let mut ids: Vec<String> = data
@@ -1093,6 +1144,9 @@ impl Client {
         let known = self.load(&self.model);
         if let Some(context) = known.context {
             return context;
+        }
+        if self.only_acts() {
+            return None;
         }
         if known.list_again.is_some_and(|t| Instant::now() < t) {
             return None;

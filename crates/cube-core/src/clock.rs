@@ -18,6 +18,12 @@ pub fn ms_at(at: Instant) -> u64 {
     if at > now { now_ms() + ms(at - now) } else { now_ms().saturating_sub(ms(now - at)) }
 }
 
+/// The other way round, for a time that is past.
+pub(crate) fn instant_of(ms: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_millis(now_ms().saturating_sub(ms))).unwrap_or(now)
+}
+
 /// Local wall-clock time of `ms`, HH:MM:SS.
 pub fn time(ms: u64) -> String {
     let [.., h, m, s] = local(ms);

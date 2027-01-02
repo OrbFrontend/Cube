@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::route::Dialect;
+use crate::skycua::{self, Done};
 use crate::{ANTHROPIC_THINKING, Client, Piece, REASONING_FIELDS, ToolCall, Ttl, cache_control, image_part, remove_replayed, system_message};
 
 /// Earlier looks keep their screenshots up to `SHOTS_MAX`; past that only the
@@ -137,7 +138,7 @@ impl Vision {
 }
 
 /// Width and height from a JPEG's frame header.
-fn jpeg_size(jpeg: &[u8]) -> Option<(u64, u64)> {
+pub(crate) fn jpeg_size(jpeg: &[u8]) -> Option<(u64, u64)> {
     if !jpeg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
@@ -385,6 +386,9 @@ struct Turn {
     undone: Vec<String>,
     /// The ids of those that may make up for one before (`redone`).
     made: Vec<String>,
+    /// It acted on the screen (`note_acted`). Not saved either: what was on
+    /// screen then is gone.
+    acted: bool,
 }
 
 /// A turn as saved: without its screenshot and listing.
@@ -431,7 +435,7 @@ impl SavedTurn {
         let images: Vec<_> = self.images.into_iter().map(|number| Image { number, jpeg: Arc::default() }).collect();
         let pasted = SHOT_TOKENS * images.len() as u64;
         let look = Look { preface: self.preface, text: self.text, view_hint: self.view_hint, zoomed: self.zoomed, number: self.number, detail, images, id: self.id.into(), ..Look::default() };
-        Turn { look, shot: 0, pasted, call: self.call, undone: vec![], made: vec![] }
+        Turn { look, shot: 0, pasted, call: self.call, undone: vec![], made: vec![], acted: false }
     }
 }
 
@@ -610,7 +614,7 @@ pub struct Transcript {
 /// The reasoning fields Cube replays, all of them.
 pub(super) fn strip_reasoning(reply: &mut Value) {
     remove_replayed(reply, &REASONING_FIELDS);
-    remove_replayed(reply, &[ANTHROPIC_THINKING]);
+    remove_replayed(reply, &[ANTHROPIC_THINKING, skycua::KEPT]);
 }
 
 /// Makes the part for a look's screenshot, or for the pasted image with this number.
@@ -791,7 +795,7 @@ impl Transcript {
         let pasted = look.images.iter().map(|i| size(&i.jpeg)).sum();
         let by = (client.endpoint.clone(), client.model.clone());
         let made = Call { reply, reply_chars, by, id, line: one_line(&line, LINE_CHARS), result: vec![], done: false, more, begun: 0 };
-        self.turns.push(Turn { look, shot, pasted, call: made, undone: vec![], made: vec![] });
+        self.turns.push(Turn { look, shot, pasted, call: made, undone: vec![], made: vec![], acted: false });
         self.changed(|t| Change::Turn(Box::new(SavedTurn::of(t.turns.last().expect("just added")))));
         if call.prompt_tokens > 0 {
             self.counted = Some((call.prompt_tokens, self.estimate().saturating_sub(tokens(reply_chars))));
@@ -823,6 +827,20 @@ impl Transcript {
         if let Some(t) = self.turns.last_mut().filter(|t| !t.call.is_words()) {
             t.undone.push(t.call.open_id().to_string());
         }
+    }
+
+    /// The last call began to act on the screen.
+    pub fn note_acted(&mut self) {
+        if let Some(t) = self.turns.last_mut() {
+            t.acted = true;
+        }
+    }
+
+    /// What a model that only acts did on the screen, oldest first: from the
+    /// look `from` on, or nothing if that is yet to come.
+    pub(crate) fn done(&self, from: Option<u128>) -> Vec<Done<'_>> {
+        let since = self.turns.iter().filter(|t| t.acted && from.is_some_and(|id| t.look.id >= id));
+        since.filter_map(|t| Some(Done { kept: t.call.reply.get(skycua::KEPT)?, jpeg: t.look.jpeg.as_deref() })).collect()
     }
 
     /// The last call did something, maybe what calls that did nothing were

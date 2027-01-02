@@ -20,6 +20,11 @@ pub(crate) fn read(body: impl Read, protocol: Protocol, begun: impl Fn(), though
     match protocol {
         Protocol::OpenAi => join(body, Chat { message: json!({"role":"assistant"}), ..Default::default() }, begun, thought, doomed),
         Protocol::Anthropic => join(body, Messages::default(), begun, thought, doomed),
+        Protocol::SkyCua => {
+            let mut whole = String::new();
+            BufReader::new(body).read_to_string(&mut whole)?;
+            Ok(whole)
+        }
     }
 }
 
